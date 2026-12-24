@@ -711,6 +711,34 @@ fail:
 }
 #endif
 
+#if defined(WITH_VIDEO_FFMPEG)
+static BOOL testAvc444Reset(void)
+{
+	H264_CONTEXT* encoder = h264_context_new(TRUE);
+	const RECTANGLE_16 full = { 0, 0, 64, 64 };
+	BYTE src[64 * 64 * 4] = WINPR_C_ARRAY_INIT;
+	BOOL ok = encoder != nullptr;
+	for (BYTE version = 1; ok && version <= 2; version++)
+	{
+		BYTE lc = 0;
+		BYTE* mainData = nullptr;
+		BYTE* auxData = nullptr;
+		UINT32 mainSize = 0;
+		UINT32 auxSize = 0;
+		RDPGFX_H264_METABLOCK mainMeta = WINPR_C_ARRAY_INIT;
+		RDPGFX_H264_METABLOCK auxMeta = WINPR_C_ARRAY_INIT;
+		ok = h264_context_reset(encoder, 64, 64) &&
+		     avc444_compress(encoder, src, PIXEL_FORMAT_BGRX32, 256, 64, 64, version, &full, &lc,
+		                     &mainData, &mainSize, &auxData, &auxSize, &mainMeta, &auxMeta) > 0 &&
+		     lc == 0 && mainSize && auxSize;
+		free_h264_metablock(&mainMeta);
+		free_h264_metablock(&auxMeta);
+	}
+	h264_context_free(encoder);
+	return ok;
+}
+#endif
+
 int TestFreeRDPCodecH264(int argc, char* argv[])
 {
 	WINPR_ASSERT(argv);
@@ -787,6 +815,10 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	h264_context_free(encoder);
 #endif
 
+#if defined(WITH_VIDEO_FFMPEG)
+	if (!testAvc444Reset())
+		return -1;
+#endif
 	/* Decoder-only builds cannot run the compression tests. */
 	if (!testContextOptions(TRUE, width, height))
 		return -1;

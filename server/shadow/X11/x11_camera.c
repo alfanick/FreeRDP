@@ -44,6 +44,7 @@
 
 #define TAG SERVER_TAG("shadow.x11.camera")
 #define MAX_SAMPLE_SIZE (8U * 1024U * 1024U)
+#define MAX_DROPPED_SAMPLES 60U
 
 enum camera_state
 {
@@ -68,6 +69,9 @@ struct x11_shadow_camera
 	enum camera_state state;
 	BYTE version;
 	BYTE stream;
+	unsigned drops;
+	int sourceWidth;
+	int sourceHeight;
 	int fd;
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	x11PipewireCamera* pipewire;
@@ -152,23 +156,61 @@ static BOOL camera_prepare(x11ShadowCamera* camera)
 	return avcodec_open2(camera->decoder, codec, nullptr) >= 0;
 }
 
+static BOOL camera_dimensions(int width, int height)
+{
+	return width >= 16 && height >= 16 && width <= 1920 && height <= 1920 &&
+	       width * height <= 1920 * 1088;
+}
+
 static BOOL camera_output(x11ShadowCamera* camera)
 {
 	const AVFrame* frame = camera->frame;
-	if (frame->width != (int)camera->media.Width || frame->height != (int)camera->media.Height ||
-	    !sws_isSupportedInput(frame->format) || !frame->data[0])
+	if (!camera_dimensions(frame->width, frame->height) || !sws_isSupportedInput(frame->format) ||
+	    !frame->data[0])
+	{
+		WLog_WARN(TAG, "Unsupported decoded frame %dx%d, pixel format %d", frame->width,
+		          frame->height, frame->format);
 		return FALSE;
-	camera->scaler = sws_getCachedContext(
-	    camera->scaler, frame->width, frame->height, frame->format, frame->width, frame->height,
-	    AV_PIX_FMT_YUYV422, SWS_BILINEAR, nullptr, nullptr, nullptr);
+	}
+	const int width = (int)camera->media.Width;
+	const int height = (int)camera->media.Height;
+	int w = width;
+	int h = height;
+	const int stride = width * 2;
+	BYTE* dst[4] = { camera->pixels };
+	/* A mobile encoder can switch orientation or resolution during capture. Keep the
+	 * negotiated output size stable and center the image without stretching it. */
+	if (width * frame->height != height * frame->width)
+	{
+		if (width * frame->height > height * frame->width)
+			w = (height * frame->width / frame->height) & ~1;
+		else
+			h = width * frame->height / frame->width;
+		const ptrdiff_t strides[4] = { stride };
+		if (w < 2 || h < 1 ||
+		    av_image_fill_black(dst, strides, AV_PIX_FMT_YUYV422, AVCOL_RANGE_MPEG, width, height) <
+		        0)
+			return FALSE;
+		dst[0] += ((height - h) / 2) * stride + ((width - w) / 4) * 4;
+	}
+	if (camera->sourceWidth != frame->width || camera->sourceHeight != frame->height)
+	{
+		WLog_INFO(TAG, "Camera frame %dx%d, output %dx%d", frame->width, frame->height, width,
+		          height);
+		camera->sourceWidth = frame->width;
+		camera->sourceHeight = frame->height;
+	}
+	camera->scaler =
+	    sws_getCachedContext(camera->scaler, frame->width, frame->height, frame->format, w, h,
+	                         AV_PIX_FMT_YUYV422, SWS_BILINEAR, nullptr, nullptr, nullptr);
 	if (!camera->scaler)
 		return FALSE;
-	const int stride = frame->width * 2;
 	const BOOL flip = camera->media.Flags & CAM_MEDIA_TYPE_DESCRIPTION_FLAG_BottomUpImage;
-	BYTE* dst[4] = { camera->pixels + (flip ? camera->size - stride : 0) };
+	if (flip)
+		dst[0] += (h - 1) * stride;
 	const int lines[4] = { flip ? -stride : stride };
 	if (sws_scale(camera->scaler, (const uint8_t* const*)frame->data, frame->linesize, 0,
-	              frame->height, dst, lines) != frame->height)
+	              frame->height, dst, lines) != h)
 		return FALSE;
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	if (camera->pipewire)
@@ -178,37 +220,51 @@ static BOOL camera_output(x11ShadowCamera* camera)
 	return (n == (ssize_t)camera->size) || (n < 0 && (errno == EAGAIN || errno == EINTR));
 }
 
-static BOOL camera_decode(x11ShadowCamera* camera, const CAM_SAMPLE_RESPONSE* sample)
+static UINT camera_decode(x11ShadowCamera* camera, const CAM_SAMPLE_RESPONSE* sample)
 {
-	if (!sample->Sample || !sample->SampleSize || sample->SampleSize > MAX_SAMPLE_SIZE)
-		return FALSE;
+	if (!sample->SampleSize)
+		return ERROR_RETRY;
+	if (!sample->Sample || sample->SampleSize > MAX_SAMPLE_SIZE)
+		return ERROR_INVALID_DATA;
 	/* FFmpeg needs padded storage independent of the DVC receive buffer. */
 	AVPacket* packet = av_packet_alloc();
 	if (!packet)
-		return FALSE;
-	BOOL ok = FALSE;
+		return ERROR_NOT_ENOUGH_MEMORY;
+	UINT status = ERROR_NOT_ENOUGH_MEMORY;
 	if (av_new_packet(packet, (int)sample->SampleSize) < 0)
 		goto out;
 	memcpy(packet->data, sample->Sample, sample->SampleSize);
 	if (camera->decoder)
 	{
-		if (avcodec_send_packet(camera->decoder, packet) < 0)
-			goto out;
-		int rc = 0;
-		while ((rc = avcodec_receive_frame(camera->decoder, camera->frame)) == 0)
+		int rc = avcodec_send_packet(camera->decoder, packet);
+		if (rc >= 0)
 		{
-			const BOOL written = camera_output(camera);
-			av_frame_unref(camera->frame);
-			if (!written)
+			while ((rc = avcodec_receive_frame(camera->decoder, camera->frame)) == 0)
+			{
+				const BOOL written = camera_output(camera);
+				av_frame_unref(camera->frame);
+				if (!written)
+				{
+					status = ERROR_WRITE_FAULT;
+					goto out;
+				}
+			}
+			if (rc == AVERROR(EAGAIN))
+			{
+				status = CHANNEL_RC_OK;
 				goto out;
+			}
 		}
-		ok = rc == AVERROR(EAGAIN);
+		if (!camera->drops)
+			WLog_WARN(TAG, "Camera decoder failed (%d)", rc);
+		status = rc == AVERROR_INVALIDDATA ? ERROR_RETRY : ERROR_INVALID_DATA;
 	}
 	else
 	{
 		AVFrame* frame = camera->frame;
 		frame->width = (int)camera->media.Width;
 		frame->height = (int)camera->media.Height;
+		status = ERROR_INVALID_DATA;
 		switch (camera->media.Format)
 		{
 			case CAM_MEDIA_FORMAT_YUY2:
@@ -223,16 +279,24 @@ static BOOL camera_decode(x11ShadowCamera* camera, const CAM_SAMPLE_RESPONSE* sa
 			default:
 				goto out;
 		}
-		if (av_image_get_buffer_size(frame->format, frame->width, frame->height, 1) ==
-		        packet->size &&
-		    av_image_fill_arrays(frame->data, frame->linesize, packet->data, frame->format,
-		                         frame->width, frame->height, 1) == packet->size)
-			ok = camera_output(camera);
+		/* Raw camera buffers may include aligned row strides. Only accept an
+		 * exact size match for a complete, known plane layout. */
+		status = ERROR_RETRY;
+		for (int align = 1; align <= 256; align *= 2)
+		{
+			if (av_image_get_buffer_size(frame->format, frame->width, frame->height, align) !=
+			    packet->size)
+				continue;
+			if (av_image_fill_arrays(frame->data, frame->linesize, packet->data, frame->format,
+			                         frame->width, frame->height, align) == packet->size)
+				status = camera_output(camera) ? CHANNEL_RC_OK : ERROR_WRITE_FAULT;
+			break;
+		}
 		av_frame_unref(frame);
 	}
 out:
 	av_packet_free(&packet);
-	return ok;
+	return status;
 }
 
 static UINT camera_request(x11ShadowCamera* camera)
@@ -244,9 +308,36 @@ static UINT camera_request(x11ShadowCamera* camera)
 static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPONSE* response)
 {
 	x11ShadowCamera* camera = ctx->userdata;
-	if (camera->state != STREAMING || response->StreamIndex != camera->stream ||
-	    !camera_decode(camera, response))
+	if (camera->state != STREAMING || response->StreamIndex != camera->stream)
+	{
+		WLog_WARN(TAG, "Unexpected camera sample in state %u, stream %u (expected %u)",
+		          (unsigned)camera->state, response->StreamIndex, camera->stream);
 		return ERROR_INVALID_DATA;
+	}
+	const UINT rc = camera_decode(camera, response);
+	if (rc == ERROR_RETRY)
+	{
+		/* Skip empty startup samples or damaged frames until the next keyframe.
+		 * Bound both the retry count and request rate for an unresponsive client. */
+		if (++camera->drops == 1)
+			WLog_WARN(TAG, "Skipping unavailable camera sample (%" PRIuz " bytes)",
+			          response->SampleSize);
+		if (camera->drops >= MAX_DROPPED_SAMPLES)
+		{
+			WLog_WARN(TAG, "Too many consecutive invalid camera samples");
+			return ERROR_INVALID_DATA;
+		}
+		if (WaitForSingleObject(camera->stop, 33) != WAIT_TIMEOUT)
+			return CHANNEL_RC_OK;
+	}
+	else if (rc != CHANNEL_RC_OK)
+	{
+		WLog_WARN(TAG, "Camera %s failed (%" PRIuz " bytes, code %u)",
+		          rc == ERROR_WRITE_FAULT ? "output" : "input", response->SampleSize, rc);
+		return rc;
+	}
+	else
+		camera->drops = 0;
 	return camera_request(camera);
 }
 
@@ -332,8 +423,17 @@ static UINT camera_formats(CameraDeviceServerContext* ctx,
 			best = score;
 		}
 	}
-	if (!best || !camera_prepare(camera))
+	if (!best)
 		return ERROR_NOT_SUPPORTED;
+	const CAM_MEDIA_TYPE_DESCRIPTION* media = &camera->media;
+	WLog_INFO(TAG, "Camera stream %u, format %u, %ux%u at %u/%u fps", camera->stream,
+	          (unsigned)media->Format, media->Width, media->Height, media->FrameRateNumerator,
+	          media->FrameRateDenominator);
+	if (!camera_prepare(camera))
+	{
+		WLog_WARN(TAG, "Failed to initialize camera decoder or output");
+		return ERROR_NOT_SUPPORTED;
+	}
 	CAM_START_STREAMS_REQUEST req = { .N_Infos = 1 };
 	req.StartStreamsInfo[0].StreamIndex = camera->stream;
 	req.StartStreamsInfo[0].MediaTypeDescription = camera->media;

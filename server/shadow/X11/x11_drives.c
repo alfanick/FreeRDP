@@ -2,6 +2,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
 
@@ -41,6 +44,7 @@ typedef struct
 	char name[NAME_MAX + 1];
 	mode_t mode;
 	off_t size;
+	blkcnt_t blocks;
 	time_t mtime;
 } Entry;
 
@@ -52,6 +56,8 @@ struct x11_drives
 	RdpdrServerContext* channel;
 	struct fuse* fs;
 	char mountpath[PATH_MAX];
+	char linkpath[PATH_MAX];
+	int linkfd;
 	pthread_t thread;
 	BOOL writable;
 	BOOL mounted;
@@ -292,6 +298,11 @@ static int add_entry(x11Drives* d, const FILE_DIRECTORY_INFORMATION* info)
 	if (d->writable && !(info->FileAttributes & FILE_ATTRIBUTE_READONLY))
 		entry->mode |= S_IWUSR;
 	entry->size = info->EndOfFile.QuadPart > 0 ? info->EndOfFile.QuadPart : 0;
+	/* Some clients omit AllocationSize. Reporting zero allocated blocks
+	 * for all files misidentifies nonempty data as entirely sparse. */
+	const INT64 allocated =
+	    info->AllocationSize.QuadPart > 0 ? info->AllocationSize.QuadPart : entry->size;
+	entry->blocks = allocated / 512 + (allocated % 512 != 0);
 	entry->mtime = (time_t)(info->LastWriteTime.QuadPart / 10000000 - INT64_C(11644473600));
 	return 0;
 }
@@ -382,6 +393,7 @@ static int lookup(x11Drives* d, const Drive* drive, const char* path, struct sta
 			continue;
 		st->st_mode = entry->mode;
 		st->st_size = entry->size;
+		st->st_blocks = entry->blocks;
 		st->st_mtime = entry->mtime;
 		st->st_nlink = S_ISDIR(entry->mode) ? 2 : 1;
 		return 0;
@@ -716,8 +728,69 @@ static void* drive_loop(void* arg)
 	return NULL;
 }
 
+/* Keep the symlink inode pinned across the session. A link recreated by
+ * another process, even to the same target, belongs to that process. */
+static BOOL unlink_owned(const char* path, int fd)
+{
+	struct stat held = { 0 };
+	struct stat current = { 0 };
+	return fstat(fd, &held) == 0 && S_ISLNK(held.st_mode) && held.st_uid == getuid() &&
+	       lstat(path, &current) == 0 && current.st_dev == held.st_dev &&
+	       current.st_ino == held.st_ino && unlink(path) == 0;
+}
+
+static BOOL stale_drive_link(const x11Drives* d, int fd)
+{
+	char target[PATH_MAX];
+	const ssize_t n = readlinkat(fd, "", target, sizeof(target));
+	const size_t length = strlen(d->mountpath);
+	if (n < 0 || (size_t)n != length || memcmp(target, d->mountpath, length - 6))
+		return FALSE;
+	target[length] = '\0';
+	const char* suffix = target + length - 6;
+	if (strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6)
+		return FALSE;
+	/* Only recover dangling links. Leave other live mounts untouched. */
+	struct stat st = { 0 };
+	return lstat(target, &st) < 0 && errno == ENOENT;
+}
+
+static void publish_drive_link(x11Drives* d, const char* runtime)
+{
+	const char* opt = getenv("FREERDP_SHADOW_DRIVE_LINK");
+	if (!opt || strcmp(opt, "1"))
+		return;
+	/* The mount path already fit, and this name is seven bytes shorter. */
+	snprintf(d->linkpath, sizeof(d->linkpath), "%s/rdp-drives", runtime);
+	if (symlink(d->mountpath, d->linkpath) < 0)
+	{
+		if (errno != EEXIST)
+			goto fail;
+		const int old = open(d->linkpath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+		if (old < 0)
+			goto fail;
+		const BOOL removed = stale_drive_link(d, old) && unlink_owned(d->linkpath, old);
+		close(old);
+		if (!removed || symlink(d->mountpath, d->linkpath) < 0)
+			goto fail;
+	}
+	d->linkfd = open(d->linkpath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	if (d->linkfd >= 0)
+	{
+		char target[PATH_MAX];
+		const ssize_t n = readlinkat(d->linkfd, "", target, sizeof(target));
+		if (n >= 0 && (size_t)n == strlen(d->mountpath) && !memcmp(target, d->mountpath, n))
+			return;
+		close(d->linkfd);
+		d->linkfd = -1;
+	}
+fail:
+	WLog_WARN(TAG, "Could not publish client drive shortcut at %s", d->linkpath);
+}
+
 static BOOL create_mount(x11Drives* d)
 {
+	d->linkfd = -1;
 	const char* runtime = getenv("XDG_RUNTIME_DIR");
 	struct stat st = { 0 };
 	if (!runtime || runtime[0] != '/' || lstat(runtime, &st) != 0 || !S_ISDIR(st.st_mode) ||
@@ -747,6 +820,7 @@ static BOOL create_mount(x11Drives* d)
 	if (pthread_create(&d->thread, NULL, drive_loop, d) != 0)
 		return FALSE;
 	d->running = TRUE;
+	publish_drive_link(d, runtime);
 	WLog_INFO(TAG, "%s client drives at %s", d->writable ? "Read-write" : "Read-only",
 	          d->mountpath);
 	return TRUE;
@@ -812,6 +886,11 @@ void x11_drives_stop(x11Drives* d)
 	pthread_mutex_unlock(&d->lock);
 	if (d->mounted)
 	{
+		if (d->linkfd >= 0)
+		{
+			unlink_owned(d->linkpath, d->linkfd);
+			close(d->linkfd);
+		}
 		fuse_exit(d->fs);
 		fuse_unmount(d->fs);
 		if (d->running)

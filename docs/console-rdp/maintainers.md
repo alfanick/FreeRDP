@@ -1,0 +1,101 @@
+# Maintaining Console RDP
+
+Console RDP targets X11 Shadow. The starting point is upstream 3.33.1
+(`65bcca1913a28cbdd7eb913599f692bd2b707991`). The product version is separate
+from the upstream ABI. Builds disable tag-derived FreeRDP versions.
+
+## Reproduce a package
+
+Run from the repository root on a Linux host with Docker. Use one checkout
+per build or an empty dist directory. Only use the dependency and package
+installation helpers inside disposable containers.
+
+```sh
+python3 -B packaging/console-rdp/test_setup.py
+python3 -B docs/console-rdp/test_site.py
+packaging/console-rdp/ci-native resolute
+```
+
+The build accepts `noble`, `resolute`, `trixie`, `fc44` and `fc45`.
+Use a native ARM64 or x86-64 host. Mint follows its Ubuntu base. The
+x86-64 package contains a portable build and glibc-selected x86-64-v4
+libraries. Do not pass host-native CPU flags to distribution builds.
+
+The package contains six private libraries with renamed SONAMEs, a private
+Shadow executable and the user-facing tools and service. Check both the
+package file list and runtime dependencies when adding a new library.
+The release's CycloneDX files record the actual dynamic loader closure
+and distribution source package versions. System codecs and GPU drivers
+come from the host. Test with the distribution's own FFmpeg build.
+
+For a local TLS and authentication check use an extracted package, Xvfb,
+xauth, iproute2, util-linux and a FreeRDP 3 client. The test needs private
+user and network namespaces and uses temporary credentials.
+
+```sh
+dpkg-deb -x dist/*.deb build/native-check
+unshare -Urn python3 -B packaging/console-rdp/test_setup_native.py build/native-check/usr/lib/console-rdp
+```
+
+## Review upstream and licensing
+
+The [review ledger](../../packaging/console-rdp/reviewed.tsv) covers the
+published upstream advisories updated after 3.33.1. Run
+`packaging/console-rdp/review` with an authenticated GitHub CLI. New or
+revised advisories block publication. Review affected components in this
+fork, apply relevant fixes, exercise the affected paths and document
+the decision before updating the timestamp in the ledger. Do not
+automatically accept new entries. The initial backports come from
+[3.34.0](https://github.com/FreeRDP/FreeRDP/tree/3.34.0) and retain
+the fork's own transport and sound behavior.
+
+Include modification notices on changed upstream files. Retain the
+[distribution notices](../../packaging/console-rdp/NOTICE), third-party
+licenses and the website's font and artwork credits. Review new links and
+vendored code before distributing them. The signed source archive includes
+the fork, recipes and scripts used for that exact tag. For the corresponding
+system library sources use the source names and versions in the inventory
+with the distribution's source archive, for example `apt-get source ffmpeg`
+with deb-src enabled or `dnf download --srpm ffmpeg-free`. Source archives
+are available from [Debian](https://sources.debian.org/src/ffmpeg/),
+[Ubuntu](https://launchpad.net/ubuntu/+source/ffmpeg) and
+[Fedora](https://packages.fedoraproject.org/pkgs/ffmpeg/ffmpeg-free/).
+Keep the required sources available for the lifetime of the release.
+
+## Release
+
+GitHub Actions runs on pull requests, pushes to x11-console, manual dispatch
+and a weekly schedule. The original upstream-only workflows are retained
+under ci/upstream-workflows. Keep default token permissions read-only.
+Restrict the signing and github-pages environments to x11-console, review
+changes to that branch and leave immutable releases enabled. Do not run
+untrusted build scripts with signing secrets.
+
+1. Bump packaging/console-rdp/VERSION and the version pinned by setup.sh.
+   Add notes in docs/console-rdp/releases/console-rdp-vX.Y.Z.md. Update
+   installer documentation for any platform changes.
+2. A version increase on x11-console starts publication after all native
+   jobs and the disposable-key signing rehearsal pass. For initial
+   publication dispatch **Console RDP → publish** on x11-console.
+3. The signing job creates the signed tag, packages, manifest and
+   provenance, then publishes a completed draft. The repository job
+   verifies release assets, signs both repository formats and deploys
+   the website, bootstrap, public key and package repositories together.
+4. Verify the [public installer](repositories.md) and both repositories.
+   A failed draft can be resumed on the same revision. Use **rebuild**
+   to recreate Pages from published releases. Never replace published
+   binaries. Increment the version to ship corrections. The six most
+   recent versions stay in the repositories. Older packages and source
+   remain on GitHub Releases.
+
+## Signing
+
+The public primary fingerprint is
+`F74988044310FCCBF47A968253D3BEA044B61822`. Keep the certification key,
+recovery material and revocation certificate outside GitHub. The signing
+environment holds only the passphrase-protected signing subkey export in
+GPG_PRIVATE_KEY, GPG_PASSPHRASE and a public GPG_FINGERPRINT variable.
+Renew the signing subkey before expiry and keep old public subkeys for
+verification. A different primary requires an explicit pin and installed
+keyring transition. Suspend publication and investigate any failed
+signature check or suspected compromise before resuming.

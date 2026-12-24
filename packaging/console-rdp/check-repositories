@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Only run inside a disposable container. Validate the generated archive using native tools.
+set -euo pipefail
+source /etc/os-release
+if [[ $ID == fedora ]]; then
+  base="/site/rpm/$VERSION_ID/$(uname -m)"
+  cat >/etc/yum.repos.d/console-rdp.repo <<REPO
+[console-rdp]
+name=Console RDP
+baseurl=file://$base/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///site/signing-key.asc
+REPO
+  dnf -y --repo=console-rdp repoquery --available console-rdp > /tmp/candidate
+  grep -F console-rdp /tmp/candidate
+  rpmkeys --import /site/signing-key.asc
+  rpmkeys --checksig "$base/"*.rpm
+else
+  echo "deb [signed-by=/site/signing-key.asc] file:/site/apt/$VERSION_CODENAME/ ./" > /tmp/package.list
+  dpkg --add-architecture arm64
+  flags=(-o Dir::Etc::sourcelist=/tmp/package.list -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any)
+  apt-get "${flags[@]}" update
+  for arch in amd64 arm64; do
+    apt-cache "${flags[@]}" show "console-rdp:$arch" > /tmp/candidate
+    grep -Fx "Architecture: $arch" /tmp/candidate
+    awk '/^Filename: / {file=$2} /^SHA256: / {print $2 "  " file}' /tmp/candidate > /tmp/digests
+    (cd "/site/apt/$VERSION_CODENAME" && sha256sum -c --strict /tmp/digests)
+  done
+fi

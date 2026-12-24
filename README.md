@@ -68,6 +68,8 @@ This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to 
 
 ## Build from source on Linux
 
+See [Maintaining Console RDP](docs/console-rdp/maintainers.md) for reproducible package builds, security review and signed releases.
+
 Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavutil, libswscale, libswresample, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
 
 ```sh

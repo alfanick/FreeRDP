@@ -13,6 +13,8 @@ on:
         type: choice
         options: [publish, rebuild, test]
         required: true
+env:
+  GH_REPO: ${{ github.repository }}
 permissions:
   contents: read
 

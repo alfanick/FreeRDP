@@ -17,6 +17,7 @@
 
 #ifndef FREERDP_MULTITRANSPORT_H
 #define FREERDP_MULTITRANSPORT_H
+#define FREERDP_HAS_SERVER_MULTITRANSPORT 1
 
 #include <freerdp/api.h>
 #include <freerdp/types.h>
@@ -26,6 +27,30 @@
 extern "C"
 {
 #endif
+
+	/** Reliable server tunnel statistics. Byte counts include both directions for
+	 * each DVC category, and RDP-UDP packet overhead for the datagram totals.
+	 * Version 0x0101 denotes the RDP-UDP2 data phase. */
+	typedef struct
+	{
+		BOOL ready, gfx, media;
+		UINT32 version, rttMs, cwnd, inFlight, queuedBytes, maxDvcPdu;
+		UINT64 sentBytes, receivedBytes, retransmits;
+		UINT64 gfxBytes, cameraBytes, audioBytes, microphoneBytes;
+	} FreeRDP_MultitransportStats;
+
+	/** Enable reliable multitransport on an accepted TCP peer before Initialize.
+	 * The address must be numeric, non-wildcard and match the TCP local address.
+	 * An optional interface name requires kernel device binding. Any failure
+	 * leaves the peer TCP-only. Media enables eligible audio and camera DVCs. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_multitransport_server_enable(rdpContext* context,
+	                                                      const char* bindAddress,
+	                                                      const char* interfaceName, BOOL media);
+
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
+	                                                         FreeRDP_MultitransportStats* stats);
 
 	/** @brief State of a client side multitransport tunnel
 	 *  @since version 3.33.0

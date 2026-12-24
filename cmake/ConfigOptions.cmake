@@ -142,7 +142,7 @@ option(WITH_GFX_AZURE "[experimental,unstable ABI/API] Enable Azure extension su
 include(ConfigOptionsVideoToolbox)
 include(DetectIntrinsicSupport)
 cmake_dependent_option(WITH_H264_WEBCODECS "Decode H.264 with the browser's WebCodecs API" ON "EMSCRIPTEN" OFF)
-option(WITH_RDPEUDP "[experimental] Client UDP multitransport (MS-RDPEUDP, MS-RDPEUDP2, MS-RDPEMT), needs OpenSSL" OFF)
+option(WITH_RDPEUDP "[experimental] Client and server UDP multitransport (MS-RDPEUDP, MS-RDPEUDP2, MS-RDPEMT), needs OpenSSL" OFF)
 option(WITH_FFMPEG "Enable FFMPEG for audio/video encoding/decoding" ON)
 cmake_dependent_option(WITH_DSP_FFMPEG "Use FFMPEG for audio encoding/decoding" ON "WITH_FFMPEG" OFF)
 cmake_dependent_option(WITH_VIDEO_FFMPEG "Use FFMPEG for video encoding/decoding" ON "WITH_FFMPEG" OFF)

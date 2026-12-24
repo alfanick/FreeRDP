@@ -1253,7 +1253,139 @@ typedef struct
 	BOOL (*fn)(void);
 } TestCase;
 
+/* A complete loopback pair. Discard the first server payload to exercise
+ * out-of-order delivery, retransmission and the sender's window. */
+static BOOL server_pair(BOOL v3)
+{
+	BOOL rc = FALSE;
+	TestCtx downstream = { .server = INVALID_SOCKET };
+	TestCtx upstream = { .server = INVALID_SOCKET };
+	downstream.delivered = Stream_New(nullptr, 1024);
+	upstream.delivered = Stream_New(nullptr, 1024);
+	CHECK(downstream.delivered && upstream.delivered && server_open(&upstream));
+	downstream.udp = rdpudp_new(WLog_Get(TAG), v3 ? cookieHash : nullptr, on_receive, &downstream);
+	upstream.udp = rdpudp_new(WLog_Get(TAG), cookieHash, on_receive, &upstream);
+	CHECK(downstream.udp && upstream.udp);
+
+	struct sockaddr_storage peer = WINPR_C_ARRAY_INIT;
+	memcpy(&peer, &upstream.serverAddr, sizeof(upstream.serverAddr));
+	const SOCKET fd = upstream.server;
+	upstream.server = INVALID_SOCKET;
+	CHECK(rdpudp_listen(upstream.udp, fd, &peer));
+	CHECK(rdpudp_connect(downstream.udp, (const struct sockaddr*)&upstream.serverAddr,
+	                     sizeof(upstream.serverAddr)));
+	CHECK(pump(&upstream) && pump(&downstream));
+	CHECK(rdpudp_get_state(downstream.udp) == RDPUDP_STATE_ESTABLISHED);
+	CHECK(rdpudp_get_version(upstream.udp) ==
+	      (v3 ? RDPUDP_PROTOCOL_VERSION_3 : RDPUDP_PROTOCOL_VERSION_2));
+	CHECK(rdpudp_send(downstream.udp, (const BYTE*)"test", 4));
+	CHECK(pump(&upstream));
+	CHECK(Stream_GetPosition(upstream.delivered) == 4);
+	CHECK(pump(&downstream));
+	for (size_t i = 0; i < 256; i++)
+	{
+		BYTE packet[128] = WINPR_C_ARRAY_INIT;
+		memset(packet, (int)i, sizeof(packet));
+		CHECK(rdpudp_send(upstream.udp, packet, sizeof(packet)));
+	}
+	BYTE discard[1500] = WINPR_C_ARRAY_INIT;
+	CHECK(_recv(rdpudp_get_socket(downstream.udp), (char*)discard, sizeof(discard), 0) > 0);
+	FreeRDP_MultitransportStats stats = WINPR_C_ARRAY_INIT;
+	const UINT64 deadline = GetTickCount64() + 5000;
+	do
+	{
+		CHECK(pump(&downstream) && pump(&upstream));
+		rdpudp_get_stats(upstream.udp, &stats);
+		CHECK(GetTickCount64() < deadline);
+	} while (stats.inFlight || stats.queuedBytes);
+	CHECK(stats.retransmits >= 1);
+	CHECK(Stream_GetPosition(downstream.delivered) == 256 * 128);
+	for (size_t i = 0; i < 256 * 128; i++)
+		CHECK(Stream_Buffer(downstream.delivered)[i] == (BYTE)(i / 128));
+	rc = TRUE;
+fail:
+	ctx_free(&downstream);
+	ctx_free(&upstream);
+	return rc;
+}
+
+static BOOL server_legacy_recovers_loss(void)
+{
+	return server_pair(FALSE);
+}
+
+static BOOL server_udp2_recovers_loss(void)
+{
+	return server_pair(TRUE);
+}
+
+static BOOL legacy_syn(BOOL mismatched)
+{
+	BOOL rc = FALSE;
+	TestCtx server = { .server = INVALID_SOCKET };
+	TestCtx client = { .server = INVALID_SOCKET };
+	CHECK(server_open(&server) && server_open(&client));
+	server.udp = rdpudp_new(WLog_Get(TAG), cookieHash, on_receive, &server);
+	CHECK(server.udp);
+	struct sockaddr_storage peer = WINPR_C_ARRAY_INIT;
+	memcpy(&peer, &client.serverAddr, sizeof(client.serverAddr));
+	const SOCKET fd = server.server;
+	server.server = INVALID_SOCKET;
+	CHECK(rdpudp_listen(server.udp, fd, &peer));
+	CHECK(_connect(client.server, (const struct sockaddr*)&server.serverAddr,
+	               sizeof(server.serverAddr)) == 0);
+
+	BYTE wire[SYN_LENGTH] = WINPR_C_ARRAY_INIT;
+	wStream tmp = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&tmp, wire, sizeof(wire));
+	Stream_Write_UINT32_BE(s, UINT32_MAX);
+	Stream_Write_UINT16_BE(s, 64);
+	Stream_Write_UINT16_BE(s, FLAG_SYN | FLAG_SYNEX);
+	Stream_Write_UINT32_BE(s, 0x12345678);
+	Stream_Write_UINT16_BE(s, SYN_LENGTH);
+	Stream_Write_UINT16_BE(s, SYN_LENGTH);
+	Stream_Write_UINT16_BE(s, 1);
+	Stream_Write_UINT16_BE(s, RDPUDP_PROTOCOL_VERSION_3);
+	if (!mismatched)
+	{
+		wire[6] = 0; /* No SYNEX, legacy version 1. */
+		memset(wire + 16, 0, sizeof(wire) - 16);
+	}
+	CHECK(server_send_raw(&client, wire, 16));
+	CHECK(pump(&server));
+	CHECK(rdpudp_get_state(server.udp) == RDPUDP_STATE_LISTENING);
+	CHECK(server_send_raw(&client, wire, sizeof(wire)));
+	CHECK(pump(&server));
+	CHECK(rdpudp_get_state(server.udp) == RDPUDP_STATE_ESTABLISHED);
+	CHECK(rdpudp_get_version(server.udp) ==
+	      (mismatched ? RDPUDP_PROTOCOL_VERSION_2 : RDPUDP_PROTOCOL_VERSION_1));
+	CHECK(server_recv(&client, wire, sizeof(wire), 500) == sizeof(wire));
+	Stream_ResetPosition(s);
+	CHECK(Stream_Get_UINT32_BE(s) == 0x12345678);
+	Stream_Seek_UINT16(s);
+	CHECK(Stream_Get_UINT16_BE(s) == (FLAG_SYN | FLAG_ACK | (mismatched ? FLAG_SYNEX : 0)));
+	rc = TRUE;
+fail:
+	ctx_free(&client);
+	ctx_free(&server);
+	return rc;
+}
+
+static BOOL truncated_syn_is_ignored_and_v1_works(void)
+{
+	return legacy_syn(FALSE);
+}
+
+static BOOL wrong_cookie_hash_never_negotiates_udp2(void)
+{
+	return legacy_syn(TRUE);
+}
+
 static const TestCase cases[] = {
+	{ "wrong_cookie_hash_never_negotiates_udp2", wrong_cookie_hash_never_negotiates_udp2 },
+	{ "server_legacy_recovers_loss", server_legacy_recovers_loss },
+	{ "server_udp2_recovers_loss", server_udp2_recovers_loss },
+	{ "truncated_syn_is_ignored_and_v1_works", truncated_syn_is_ignored_and_v1_works },
 	{ "syn_offers_version_3_with_the_cookie_hash", syn_offers_version_3_with_the_cookie_hash },
 	{ "syn_offers_version_2_without_a_cookie_hash", syn_offers_version_2_without_a_cookie_hash },
 	{ "dummy_packets_are_acknowledged_but_not_delivered",

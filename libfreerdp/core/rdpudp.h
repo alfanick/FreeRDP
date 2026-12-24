@@ -23,8 +23,9 @@
 #include <winpr/wlog.h>
 
 #include <freerdp/api.h>
+#include <freerdp/multitransport.h>
 
-/** @brief The client side of a reliable (RDP-UDP-R) connection.
+/** @brief An endpoint of a reliable (RDP-UDP-R) connection.
  *
  * The SYN / SYN+ACK exchange always uses the [MS-RDPEUDP] datagram format. The version agreed
  * there decides the data phase: versions 1 and 2 keep using [MS-RDPEUDP], version 3 switches to
@@ -42,6 +43,7 @@ typedef enum
 {
 	RDPUDP_STATE_CLOSED,
 	RDPUDP_STATE_SYN_SENT,
+	RDPUDP_STATE_LISTENING,
 	RDPUDP_STATE_ESTABLISHED,
 	RDPUDP_STATE_FAILED
 } RDPUDP_STATE;
@@ -60,6 +62,11 @@ WINPR_ATTR_MALLOC(rdpudp_free, 1)
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL rdpUdp* rdpudp_new(wLog* log, const BYTE* cookieHash, rdpUdpReceiveFn receive,
                                  void* custom);
+
+/** Adopt a bound server socket. Only the TCP peer may establish a tunnel. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_listen(rdpUdp* udp, SOCKET sockfd, const struct sockaddr_storage* peer);
+FREERDP_LOCAL void rdpudp_get_stats(const rdpUdp* udp, FreeRDP_MultitransportStats* stats);
 
 /** Opens the socket and sends the SYN. */
 WINPR_ATTR_NODISCARD

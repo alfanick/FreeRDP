@@ -49,6 +49,14 @@ enum
 	DVC_OPEN_STATE_CLOSED = 3
 };
 
+enum
+{
+	WTS_SYNC_NONE,
+	WTS_SYNC_WAITING,
+	WTS_SYNC_ACTIVE,
+	WTS_SYNC_DECLINED
+};
+
 struct rdp_peer_channel
 {
 	WTSVirtualChannelManager* vcm;
@@ -63,6 +71,7 @@ struct rdp_peer_channel
 	wStream* receiveData;
 	wMessageQueue* queue;
 
+	mt_dvc_kind route; /* protected by writeLock or dynamicVirtualChannels */
 	BYTE dvc_open_state;
 	INT32 creationStatus;
 	UINT32 dvc_total_length;
@@ -89,6 +98,13 @@ struct WTSVirtualChannelManager
 	void* dvc_creation_status_userdata;
 
 	wHashTable* dynamicVirtualChannels;
+	BOOL tunnelReady;
+	UINT32 tunnelChunk;
+	UINT64 syncWaitSince;
+	UINT32 syncState;
+	wQueue* syncBacklog;
+	size_t syncBytes;
+	BOOL tunnelHooks;
 };
 
 WINPR_ATTR_NODISCARD

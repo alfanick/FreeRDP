@@ -310,7 +310,11 @@ static DWORD freerdp_peer_get_event_handles(freerdp_peer* client, HANDLE* events
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->context);
 	WINPR_ASSERT(client->context->rdp);
-	return transport_get_event_handles(client->context->rdp->transport, events, count);
+	rdpRdp* rdp = client->context->rdp;
+	DWORD n = transport_get_event_handles(rdp->transport, events, count);
+	if (n && n < count && rdp->settings->SupportMultitransport)
+		events[n++] = multitransport_get_event_handle(rdp->multitransport);
+	return n;
 }
 
 static BOOL freerdp_peer_check_fds(freerdp_peer* peer)
@@ -955,38 +959,14 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 			break;
 
 		case CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_REQUEST:
-			if (settings->SupportMultitransport &&
-			    ((settings->MultitransportFlags & INITIATE_REQUEST_PROTOCOL_UDPFECR) != 0))
-			{
-				/* only UDP reliable for now, nobody does lossy UDP (MS-RDPUDP only) these days */
-				ret = multitransport_server_request(rdp->multitransport,
-				                                    INITIATE_REQUEST_PROTOCOL_UDPFECR);
-				switch (ret)
-				{
-					case STATE_RUN_SUCCESS:
-						if (!rdp_server_transition_to_state(
-						        rdp, CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE))
-							ret = STATE_RUN_FAILED;
-						break;
-					case STATE_RUN_CONTINUE:
-						/* mismatch on the supported kind of UDP transports */
-						if (!rdp_server_transition_to_state(
-						        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
-							ret = STATE_RUN_FAILED;
-						break;
-					default:
-						break;
-				}
-			}
-			else
-			{
-				if (rdp_server_transition_to_state(
-				        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
-					ret = STATE_RUN_CONTINUE; /* Rerun, initialize next state */
-			}
-			break;
-		case CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE:
-			ret = peer_recv_pdu(client, s);
+			/* Soft-Sync allows desktop activation on TCP while the tunnel is built.
+			 * A filtered UDP path must never stall Demand Active. */
+			if (state_run_failed(multitransport_server_request(rdp->multitransport,
+			                                                   INITIATE_REQUEST_PROTOCOL_UDPFECR)))
+				return STATE_RUN_FAILED;
+			if (rdp_server_transition_to_state(
+			        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
+				ret = STATE_RUN_CONTINUE;
 			break;
 
 		case CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE:

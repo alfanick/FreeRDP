@@ -27,6 +27,8 @@
 
 #include "../mcs.h"
 #include "../rdp.h"
+#include "../server.h"
+#include <freerdp/channels/rdpgfx.h>
 
 #define TEST_SVC_CHANNEL_ID 1004
 
@@ -79,6 +81,53 @@ static BOOL test_dynvc_data(freerdp_peer* client, HANDLE dvc)
 	return TRUE;
 }
 
+static size_t syncRequests;
+static size_t fragments;
+
+static BOOL tcp_send(freerdp_peer* client, UINT16 channelId, const BYTE* data, size_t length)
+{
+	WINPR_UNUSED(client);
+	if (!length || channelId != TEST_SVC_CHANNEL_ID)
+		return FALSE;
+	if (data[0] == 0x80)
+	{
+		/* Only channel 2, the graphics DVC, is eligible. */
+		const BYTE expected[] = { 0x80, 0, 18, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0 };
+		if (length != sizeof(expected) || memcmp(data, expected, length))
+			return FALSE;
+		syncRequests++;
+	}
+	if ((data[0] >> 4) == DATA_FIRST_PDU || (data[0] >> 4) == DATA_PDU)
+		fragments++;
+	return TRUE;
+}
+
+static BOOL test_sync(freerdp_peer* client, WTSVirtualChannelManager* vcm)
+{
+	client->SendChannelData = tcp_send;
+	HANDLE gfx = WTSVirtualChannelOpenEx(vcm->SessionId, RDPGFX_DVC_CHANNEL_NAME,
+	                                     WTS_CHANNEL_OPTION_DYNAMIC);
+	const BYTE open[] = { 0x10, 2, 0, 0, 0, 0 };
+	if (!gfx || !recv_pdu(client, open, sizeof(open)))
+		return FALSE;
+	vcm->tunnelReady = TRUE;
+	if (!WTSVirtualChannelManagerCheckFileDescriptor(vcm) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptor(vcm) || syncRequests != 1)
+		return FALSE;
+
+	/* The complete fragmented message must stay behind the barrier. */
+	char frame[4200] = WINPR_C_ARRAY_INIT;
+	ULONG written = 0;
+	if (!WTSVirtualChannelWrite(gfx, frame, sizeof(frame), &written) || written != sizeof(frame) ||
+	    !WTSVirtualChannelManagerCheckFileDescriptor(vcm) || fragments != 0)
+		return FALSE;
+	const BYTE invalid[] = { 0x90, 0, 1, 0, 0, 0, 3, 0, 0, 0 };
+	const BYTE decline[] = { 0x90, 0, 0, 0, 0, 0 };
+	return !recv_pdu(client, invalid, sizeof(invalid)) &&
+	       recv_pdu(client, decline, sizeof(decline)) && fragments == 3 &&
+	       WTSVirtualChannelManagerCheckFileDescriptor(vcm) && syncRequests == 1;
+}
+
 static BOOL test_dynvc_pdus(void)
 {
 	BOOL rc = FALSE;
@@ -119,7 +168,7 @@ static BOOL test_dynvc_pdus(void)
 	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
 		goto fail;
 
-	if (!test_dynvc_data(client, dvc))
+	if (!test_dynvc_data(client, dvc) || !test_sync(client, vcm))
 		goto fail;
 
 	/* A DYNVC PDU truncated to its header byte lacks the required ChannelId

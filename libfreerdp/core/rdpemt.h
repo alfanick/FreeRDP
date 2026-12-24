@@ -27,7 +27,7 @@
 #include <freerdp/config.h>
 #include <freerdp/api.h>
 
-/** @brief A client side multitransport tunnel.
+/** @brief A client or server multitransport tunnel.
  *
  * Runs its own thread: it brings up a reliable RDP-UDP connection, a TLS session inside it, and
  * the [MS-RDPEMT] tunnel inside that, and then carries tunnel data both ways.
@@ -53,6 +53,18 @@ typedef void (*rdpEmtEventFn)(void* custom, rdpEmt* emt, RDPEMT_EVENT event, con
 typedef BOOL (*rdpEmtReceiverFn)(void* custom, wStream* s);
 
 #if defined(WITH_RDPEUDP)
+#include <freerdp/multitransport.h>
+#include "../crypto/tls.h"
+
+/** Takes ownership of sockfd even on failure. Copies the certificate and key
+ * of the negotiated main TLS connection before starting the tunnel thread. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL rdpEmt* rdpemt_accept(wLog* log, UINT32 requestId, const BYTE* cookie, SOCKET sockfd,
+                                    const struct sockaddr_storage* peer, SSL* mainTls,
+                                    rdpEmtEventFn callback, void* custom);
+FREERDP_LOCAL void rdpemt_get_stats(rdpEmt* emt, FreeRDP_MultitransportStats* stats);
+FREERDP_LOCAL BOOL rdpemt_set_deadline(rdpEmt* emt, UINT64 deadline);
+FREERDP_LOCAL BOOL rdpemt_is_failed(rdpEmt* emt);
 
 /** UDP multitransport is compiled in (-DWITH_RDPEUDP=ON, which requires OpenSSL). */
 WINPR_ATTR_NODISCARD

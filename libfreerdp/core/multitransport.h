@@ -42,7 +42,20 @@ typedef state_run_t (*MultiTransportResponseCb)(rdpMultitransport* multi, UINT32
                                                 UINT32 hrResponse);
 
 #define RDPUDP_COOKIE_LEN 16
-#define RDPUDP_COOKIE_HASHLEN 32
+typedef enum
+{
+	MT_DVC_TCP = 0,
+	MT_DVC_GFX,
+	MT_DVC_CAMERA,
+	MT_DVC_AUDIO,
+	MT_DVC_MICROPHONE
+} mt_dvc_kind;
+
+FREERDP_LOCAL void multitransport_server_failed(rdpMultitransport* multi);
+FREERDP_LOCAL BOOL multitransport_server_media(const rdpMultitransport* multi);
+FREERDP_LOCAL void multitransport_server_route(rdpMultitransport* multi, mt_dvc_kind kind,
+                                               size_t length);
+FREERDP_LOCAL void multitransport_server_sync(rdpMultitransport* multi, BOOL pending, BOOL active);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s);

@@ -72,6 +72,8 @@ struct rdp_emt
 	wLog* log;
 	CRITICAL_SECTION lock;
 	HANDLE thread;
+	HANDLE wake;
+	BOOL sleeping;
 	LONG stop; /* set by rdpemt_free, read by the thread; Interlocked functions only */
 
 	UINT32 requestId;
@@ -95,11 +97,13 @@ struct rdp_emt
 	BIO* rbio;
 	BIO* wbio;
 
+	BOOL server;
 	BOOL tlsStarted;
 	BOOL handshakeDone;
 	BOOL ready;
 	BOOL failed;
 	UINT64 started;
+	UINT64 deadline;
 
 	/* TLS output not yet on the connection, and plaintext not yet parsed into tunnel PDUs;
 	 * the position of each is how much they hold */
@@ -362,7 +366,7 @@ static BOOL emt_process_subheaders(rdpEmt* emt, const BYTE* data, size_t length)
 		}
 
 		const BYTE subHeaderType = data[1];
-		if (subHeaderType == RDPTUNNEL_SUBHEADER_AUTODETECT_REQUEST)
+		if (!emt->server && subHeaderType == RDPTUNNEL_SUBHEADER_AUTODETECT_REQUEST)
 			emt->callback(emt->custom, emt, RDPEMT_EVENT_AUTODETECT_REQUEST, data, subHeaderLength);
 		else
 			WLog_Print(emt->log, WLOG_DEBUG, "ignoring tunnel subheader of type 0x%02" PRIx8,
@@ -407,6 +411,12 @@ static BOOL emt_process_pdus(rdpEmt* emt)
 				return FALSE;
 			break;
 		}
+		if (emt->server && ((!emt->ready && action != RDPTUNNEL_ACTION_CREATEREQUEST) ||
+		                    (emt->ready && action != RDPTUNNEL_ACTION_DATA)))
+		{
+			emt_fail(emt, "unexpected tunnel action");
+			return FALSE;
+		}
 		/* the subheaders go up ahead of the payload of their PDU */
 		if (!emt_process_subheaders(emt, Stream_ConstPointer(s),
 		                            headerLength - RDPTUNNEL_HEADER_LENGTH))
@@ -415,6 +425,31 @@ static BOOL emt_process_pdus(rdpEmt* emt)
 
 		switch (action)
 		{
+			case RDPTUNNEL_ACTION_CREATEREQUEST:
+			{
+				/* [MS-RDPEMT] 2.2.2.1. The SYN hash is public. Only the cookie
+				 * delivered over the main TLS connection binds this TLS stream. */
+				if (!emt->server || emt->ready || payloadLength != 24 ||
+				    headerLength != RDPTUNNEL_HEADER_LENGTH ||
+				    Stream_Get_UINT32(s) != emt->requestId)
+					return FALSE;
+				Stream_Seek_UINT32(s); /* Reserved */
+				if (CRYPTO_memcmp(Stream_ConstPointer(s), emt->cookie, sizeof(emt->cookie)) != 0)
+				{
+					emt_fail(emt, "tunnel binding rejected");
+					return FALSE;
+				}
+				Stream_Seek(s, sizeof(emt->cookie));
+				OPENSSL_cleanse(emt->cookie, sizeof(emt->cookie));
+				const BYTE success[4] = WINPR_C_ARRAY_INIT;
+				if (!emt_write_pdu(emt, RDPTUNNEL_ACTION_CREATERESPONSE, nullptr, 0, success,
+				                   sizeof(success)))
+					return FALSE;
+				emt->ready = TRUE;
+				emt->callback(emt->custom, emt, RDPEMT_EVENT_READY, nullptr, 0);
+				break;
+			}
+
 			case RDPTUNNEL_ACTION_CREATERESPONSE:
 			{
 				/* [MS-RDPEMT] 2.2.2.2 RDP_TUNNEL_CREATERESPONSE */
@@ -472,11 +507,11 @@ static BOOL emt_run_tls(rdpEmt* emt)
 	{
 		ERR_clear_error();
 		const int rc = SSL_do_handshake(emt->ssl);
+		const int err = (rc == 1) ? SSL_ERROR_NONE : SSL_get_error(emt->ssl, rc);
 		if (!emt_flush_tls(emt))
 			return FALSE;
 		if (rc != 1)
 		{
-			const int err = SSL_get_error(emt->ssl, rc);
 			if ((err == SSL_ERROR_WANT_READ) || (err == SSL_ERROR_WANT_WRITE))
 				return TRUE;
 			log_ssl_errors(emt, "TLS handshake");
@@ -487,12 +522,12 @@ static BOOL emt_run_tls(rdpEmt* emt)
 		emt->handshakeDone = TRUE;
 		WLog_Print(emt->log, WLOG_DEBUG, "tunnel TLS session established (%s, %s)",
 		           SSL_get_version(emt->ssl), SSL_get_cipher_name(emt->ssl));
-		if (!emt_verify_peer(emt))
+		if (!emt->server && !emt_verify_peer(emt))
 		{
 			emt_fail(emt, "certificate mismatch");
 			return FALSE;
 		}
-		if (!emt_send_create_request(emt))
+		if (!emt->server && !emt_send_create_request(emt))
 		{
 			emt_fail(emt, "failed to send the Tunnel Create Request");
 			return FALSE;
@@ -550,7 +585,8 @@ static BOOL emt_start_tls(rdpEmt* emt)
 {
 	WINPR_ASSERT(emt);
 
-	emt->ctx = SSL_CTX_new(TLS_client_method());
+	if (!emt->server)
+		emt->ctx = SSL_CTX_new(TLS_client_method());
 	if (!emt->ctx)
 		return FALSE;
 
@@ -561,7 +597,8 @@ static BOOL emt_start_tls(rdpEmt* emt)
 	}
 	SSL_CTX_set_options(emt->ctx, SSL_OP_NO_TICKET | SSL_OP_NO_COMPRESSION);
 	/* the certificate is checked against the main connection's in emt_verify_peer */
-	SSL_CTX_set_verify(emt->ctx, SSL_VERIFY_NONE, nullptr);
+	if (!emt->server)
+		SSL_CTX_set_verify(emt->ctx, SSL_VERIFY_NONE, nullptr);
 	if (!SSL_CTX_set_cipher_list(emt->ctx, "ECDHE-RSA-AES256-GCM-SHA384:"
 	                                       "ECDHE-RSA-AES128-GCM-SHA256:"
 	                                       "ECDHE-ECDSA-AES256-GCM-SHA384:"
@@ -609,7 +646,10 @@ static BOOL emt_start_tls(rdpEmt* emt)
 		return FALSE;
 	}
 	SSL_set_bio(emt->ssl, emt->rbio, emt->wbio);
-	SSL_set_connect_state(emt->ssl);
+	if (emt->server)
+		SSL_set_accept_state(emt->ssl);
+	else
+		SSL_set_connect_state(emt->ssl);
 	if (emt->hostname)
 		(void)SSL_set_tlsext_host_name(emt->ssl, emt->hostname);
 
@@ -653,7 +693,8 @@ static BOOL emt_poll(rdpEmt* emt)
 		}
 	}
 
-	if (!emt->ready && (GetTickCount64() - emt->started > RDPEMT_SETUP_TIMEOUT_MS))
+	if ((emt->server && emt->deadline && GetTickCount64() >= emt->deadline) ||
+	    (!emt->server && !emt->ready && GetTickCount64() - emt->started > RDPEMT_SETUP_TIMEOUT_MS))
 	{
 		emt_fail(emt, "timed out");
 		return FALSE;
@@ -664,16 +705,21 @@ static BOOL emt_poll(rdpEmt* emt)
 
 /* Waits until a datagram arrives or the timeout in milliseconds passes. Waking up early, or
  * from an interrupted wait, only makes the timers run sooner. */
-static void emt_wait_readable(SOCKET sockfd, UINT32 timeout)
+static void emt_wait_readable(SOCKET sockfd, UINT32 timeout, HANDLE wake)
 {
 #if !defined(_WIN32) && defined(WINPR_HAVE_POLL_H)
 	/* unlike an fd_set, poll takes any descriptor number */
-	struct pollfd pollset = WINPR_C_ARRAY_INIT;
-	pollset.fd = WINPR_ASSERTING_INT_CAST(int, sockfd);
-	pollset.events = POLLIN;
+	struct pollfd pollset[2] = WINPR_C_ARRAY_INIT;
+	pollset[0].fd = WINPR_ASSERTING_INT_CAST(int, sockfd);
+	pollset[0].events = POLLIN;
+	pollset[1].fd = wake ? GetEventFileDescriptor(wake) : -1;
+	pollset[1].events = POLLIN;
 	const UINT32 ms = (timeout > INT32_MAX) ? INT32_MAX : timeout;
-	(void)poll(&pollset, 1, WINPR_ASSERTING_INT_CAST(int, ms));
+	(void)poll(pollset, ARRAYSIZE(pollset), WINPR_ASSERTING_INT_CAST(int, ms));
+	if (wake && pollset[1].revents)
+		(void)ResetEvent(wake);
 #else
+	WINPR_UNUSED(wake);
 #if !defined(_WIN32)
 	/* an fd_set only holds descriptors below FD_SETSIZE */
 	if (sockfd >= FD_SETSIZE)
@@ -714,14 +760,16 @@ static DWORD WINAPI emt_thread(LPVOID arg)
 		EnterCriticalSection(&emt->lock);
 		const UINT32 timeout = rdpudp_get_timeout(emt->udp);
 		const SOCKET sockfd = rdpudp_get_socket(emt->udp);
+		emt->sleeping = timeout > 1;
 		LeaveCriticalSection(&emt->lock);
 
-		emt_wait_readable(sockfd, timeout);
+		emt_wait_readable(sockfd, timeout, emt->wake);
 
 		if (emt_stopping(emt))
 			break;
 
 		EnterCriticalSection(&emt->lock);
+		emt->sleeping = FALSE;
 		const BOOL rc = emt_poll(emt);
 		LeaveCriticalSection(&emt->lock);
 		if (!rc)
@@ -732,13 +780,13 @@ static DWORD WINAPI emt_thread(LPVOID arg)
 	return 0;
 }
 
-rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie, const char* hostname,
-                   const BYTE* publicKey, size_t publicKeyLength, rdpEmtEventFn callback,
-                   void* custom)
+static rdpEmt* emt_new(wLog* log, UINT32 requestId, const BYTE* cookie, const char* hostname,
+                       const BYTE* publicKey, size_t publicKeyLength, rdpEmtEventFn callback,
+                       void* custom)
 {
 	WINPR_ASSERT(log);
 	WINPR_ASSERT(cookie);
-	WINPR_ASSERT(publicKey);
+	WINPR_ASSERT(publicKey || !publicKeyLength);
 	WINPR_ASSERT(callback);
 
 	rdpEmt* emt = calloc(1, sizeof(rdpEmt));
@@ -763,11 +811,14 @@ rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie, const char* 
 			goto fail;
 	}
 
-	emt->publicKey = malloc(publicKeyLength);
-	if (!emt->publicKey)
-		goto fail;
-	memcpy(emt->publicKey, publicKey, publicKeyLength);
-	emt->publicKeyLength = publicKeyLength;
+	if (publicKeyLength)
+	{
+		emt->publicKey = malloc(publicKeyLength);
+		if (!emt->publicKey)
+			goto fail;
+		memcpy(emt->publicKey, publicKey, publicKeyLength);
+		emt->publicKeyLength = publicKeyLength;
+	}
 
 	/* [MS-RDPEUDP] 2.2.2.9: cookieHash is the SHA-256 hash of the securityCookie. It is sent
 	 * with each 32 bit word byte swapped, which is what Windows accepts. */
@@ -806,6 +857,91 @@ fail:
 	return nullptr;
 }
 
+rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie, const char* hostname,
+                   const BYTE* publicKey, size_t publicKeyLength, rdpEmtEventFn callback,
+                   void* custom)
+{
+	if (!publicKey || !publicKeyLength)
+		return nullptr;
+	return emt_new(log, requestId, cookie, hostname, publicKey, publicKeyLength, callback, custom);
+}
+
+rdpEmt* rdpemt_accept(wLog* log, UINT32 requestId, const BYTE* cookie, SOCKET sockfd,
+                      const struct sockaddr_storage* peer, SSL* mainTls, rdpEmtEventFn callback,
+                      void* custom)
+{
+	rdpEmt* emt = emt_new(log, requestId, cookie, nullptr, nullptr, 0, callback, custom);
+	if (!emt)
+	{
+		closesocket(sockfd);
+		return nullptr;
+	}
+
+	/* Adopt the socket even when TLS setup fails. Copy references to the exact
+	 * negotiated identity; the tunnel thread never touches the main SSL object. */
+	emt->server = TRUE;
+	if (!rdpudp_listen(emt->udp, sockfd, peer) || !mainTls)
+		goto fail;
+	X509* cert = SSL_get_certificate(mainTls);
+	EVP_PKEY* key = SSL_get_privatekey(mainTls);
+	STACK_OF(X509)* chain = nullptr;
+	emt->ctx = SSL_CTX_new(TLS_server_method());
+	if (!cert || !key || !emt->ctx || SSL_CTX_use_certificate(emt->ctx, cert) != 1 ||
+	    SSL_CTX_use_PrivateKey(emt->ctx, key) != 1 || SSL_CTX_check_private_key(emt->ctx) != 1)
+		goto fail;
+	if (SSL_get0_chain_certs(mainTls, &chain) == 1 && chain &&
+	    SSL_CTX_set1_chain(emt->ctx, chain) != 1)
+		goto fail;
+	SSL_CTX_set_session_cache_mode(emt->ctx, SSL_SESS_CACHE_OFF);
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+	if (SSL_CTX_set_num_tickets(emt->ctx, 0) != 1)
+		goto fail;
+#endif
+	emt->started = GetTickCount64();
+	emt->deadline = emt->started + 8000;
+#if !defined(_WIN32) && defined(WINPR_HAVE_POLL_H)
+	emt->wake = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!emt->wake)
+		goto fail;
+#endif
+	emt->thread = CreateThread(nullptr, 0, emt_thread, emt, 0, nullptr);
+	if (!emt->thread)
+		goto fail;
+	return emt;
+fail:
+	rdpemt_free(emt);
+	return nullptr;
+}
+
+void rdpemt_get_stats(rdpEmt* emt, FreeRDP_MultitransportStats* stats)
+{
+	EnterCriticalSection(&emt->lock);
+	rdpudp_get_stats(emt->udp, stats);
+	const size_t max = rdpudp_get_max_payload(emt->udp);
+	if (max > TLS_RECORD_OVERHEAD + RDPTUNNEL_HEADER_LENGTH)
+		stats->maxDvcPdu =
+		    WINPR_ASSERTING_INT_CAST(UINT32, max - TLS_RECORD_OVERHEAD - RDPTUNNEL_HEADER_LENGTH);
+	LeaveCriticalSection(&emt->lock);
+}
+
+BOOL rdpemt_set_deadline(rdpEmt* emt, UINT64 deadline)
+{
+	EnterCriticalSection(&emt->lock);
+	const BOOL valid = !emt->failed && (!emt->deadline || GetTickCount64() < emt->deadline);
+	if (valid)
+		emt->deadline = deadline;
+	LeaveCriticalSection(&emt->lock);
+	return valid;
+}
+
+BOOL rdpemt_is_failed(rdpEmt* emt)
+{
+	EnterCriticalSection(&emt->lock);
+	const BOOL failed = emt->failed;
+	LeaveCriticalSection(&emt->lock);
+	return failed;
+}
+
 BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen)
 {
 	WINPR_ASSERT(emt);
@@ -826,12 +962,17 @@ void rdpemt_free(rdpEmt* emt)
 
 	/* not InterlockedExchange: WinPR's reads the old value non-atomically */
 	InterlockedIncrement(&emt->stop);
+	if (emt->wake)
+		(void)SetEvent(emt->wake);
 	if (emt->thread)
 	{
 		(void)WaitForSingleObject(emt->thread, INFINITE);
 		(void)CloseHandle(emt->thread);
 	}
 
+	if (emt->wake)
+		(void)CloseHandle(emt->wake);
+	OPENSSL_cleanse(emt->cookie, sizeof(emt->cookie));
 	SSL_free(emt->ssl); /* frees both BIOs */
 	SSL_CTX_free(emt->ctx);
 	rdpudp_free(emt->udp);
@@ -855,6 +996,13 @@ BOOL rdpemt_send_data(rdpEmt* emt, const BYTE* data, size_t length)
 		rc = emt_write_pdu(emt, RDPTUNNEL_ACTION_DATA, nullptr, 0, data, length);
 		if (!rc)
 			emt_fail(emt, "failed to send tunnel data");
+		/* A previously idle poll can sleep for 50 ms. Recompute the pacing
+		 * and retransmission deadlines promptly when a frame arrives. */
+		if (emt->wake && emt->sleeping)
+		{
+			emt->sleeping = FALSE;
+			(void)SetEvent(emt->wake);
+		}
 	}
 	LeaveCriticalSection(&emt->lock);
 	return rc;

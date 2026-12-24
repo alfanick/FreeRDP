@@ -138,6 +138,10 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_public_key(rdpTransport* transport, const BYTE** data,
                                             DWORD* length);
 
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_local_address(rdpTransport* transport,
+                                               struct sockaddr_storage* address, size_t* length);
+
 /** The address of the server when the main connection runs directly over TCP. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_peer_address(rdpTransport* transport,

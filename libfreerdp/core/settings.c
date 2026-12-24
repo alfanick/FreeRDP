@@ -1122,15 +1122,16 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, 0))
 		goto out_fail;
 
+	/* Servers opt in per peer after an exclusive, address-checked bind. */
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
-	                                 TRANSPORT_TYPE_UDP_FECR))
+	                                 server ? 0 : TRANSPORT_TYPE_UDP_FECR))
 		goto out_fail;
 	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
 	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
 	 * Initiate Multitransport Requests, as a client built without UDP does. */
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, !server))
 		goto out_fail;
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, !server))
 		goto out_fail;
 
 	if (!settings_init_computer_name(settings))

@@ -134,6 +134,51 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(installer.SetupError):
             installer.resolve(fixed, [more])
 
+    def test_address_following_stops_before_binding_a_public_ip(self):
+        for iface in ("eth0", "tailscale0"):
+            for value in ("8.8.8.8", "2001:4860:4860::8888"):
+                public = A(iface, value)
+                previous = dict(network, INTERFACE=iface, ADDRESS=f"auto{public.version}")
+                with self.assertRaises(installer.SetupError):
+                    installer.resolve(previous, [public])
+                with patch("builtins.input", side_effect=["", "n"]):
+                    with self.assertRaises(installer.SetupError):
+                        installer.choose_network({}, [public])
+                # Consent permits only the fixed address, with no follow prompt.
+                with patch("builtins.input", side_effect=["", "y", ""]):
+                    fixed = installer.choose_network({}, [public])
+                self.assertEqual(fixed["ADDRESS"], value)
+                self.assertEqual(installer.resolve(fixed, [public]), public)
+
+    def test_tailscale_follows_cgnat_and_ula_addresses(self):
+        for ip in ("100.64.1.17", "fd7a:115c:a1e0::1"):
+            vpn = A("tailscale0", ip)
+            with patch("builtins.input", return_value=""):
+                preferred = installer.choose_network({}, [vpn, self.ip])
+            self.assertEqual(preferred["ADDRESS"], f"auto{vpn.version}")
+            self.assertEqual(installer.resolve(preferred, [vpn, self.ip]), vpn)
+
+    def test_fedora_remove_keeps_unrelated_dependencies(self):
+        repo = installer.repository({"ID": "fedora", "VERSION_ID": "44"}, "x86_64")
+        with (
+            patch.object(installer, "execute") as calls,
+            patch.object(installer, "repo_files", return_value=(False, False)),
+            patch.object(installer, "SHADOW", self.config / "not-installed"),
+        ):
+            installer.remove_package(repo)
+        calls.assert_called_once_with("sudo", "dnf", "remove", "--no-autoremove", "console-rdp")
+
+    def test_rear_camera_selector(self):
+        share = dict(installer.IPAD, CAMERA_DEVICE="rear", LOCATION="0", INPUT="", ASPECT="")
+        installer.save_config("network.conf", network)
+        installer.save_config("sharing.conf", share, installer.FEATURE)
+        installer.save_config("performance.conf", installer.PERFORMANCE, installer.FEATURE)
+        self.assertEqual(installer.configuration()[1]["CAMERA_DEVICE"], "rear")
+        share["CAMERA_DEVICE"] = "back"
+        installer.save_config("sharing.conf", share, installer.FEATURE)
+        with self.assertRaises(installer.SetupError):
+            installer.configuration()
+
     def test_private_settings(self):
         with patch("builtins.input", side_effect=["2", "", "", "", ""]):
             share, perf, location = installer.choose_features({}, {})

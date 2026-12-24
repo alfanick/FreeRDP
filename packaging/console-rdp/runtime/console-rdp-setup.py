@@ -237,7 +237,7 @@ def remove_package(repo):
     if repo.manager == "apt":
         execute("sudo", "apt-get", "remove", "console-rdp")
     else:
-        execute("sudo", "dnf", "--no-autoremove", "remove", "console-rdp")
+        execute("sudo", "dnf", "remove", "--no-autoremove", "console-rdp")
     if SHADOW.exists():
         raise SetupError("Package still present. Keeping repository files.")
     if exists:
@@ -261,12 +261,14 @@ class Address:
 
     @property
     def kind(self):
+        address = ipaddress.ip_address(self.ip)
+        if address.is_global:
+            return "public address"
         if self.interface == "tailscale0":
             return "Tailscale"
-        address = ipaddress.ip_address(self.ip)
         if address.is_loopback:
             return "local only"
-        return "public address" if address.is_global else "private network"
+        return "private network"
 
 
 def addresses():
@@ -305,6 +307,8 @@ def resolve(network, choices):
         raise SetupError(
             f"Need one matching address on {name} for {address}. No other interface will be used."
         )
+    if address.startswith("auto") and candidates[0].kind == "public address":
+        raise SetupError(f"{name} now has a public address. Select it explicitly in console-rdp setup.")
     return candidates[0]
 
 
@@ -332,9 +336,13 @@ def choose_network(old, choices):
     ):
         raise SetupError("Choose a private network or VPN.")
     unique = sum(a.interface == current.interface and a.version == current.version for a in choices) == 1
-    follow = unique and confirm(
-        f"Follow address changes on {current.interface} (IPv{current.version})?",
-        old.get("ADDRESS", "auto" if current.kind == "Tailscale" else "").startswith("auto"),
+    follow = (
+        current.kind != "public address"
+        and unique
+        and confirm(
+            f"Follow address changes on {current.interface} (IPv{current.version})?",
+            old.get("ADDRESS", "auto" if current.kind == "Tailscale" else "").startswith("auto"),
+        )
     )
     while True:
         default = old.get("PORT", "3389")
@@ -592,7 +600,7 @@ def configuration():
         "CLIPBOARD": ("0", "1", "rich"),
         "DRIVES": ("0", "1", "rw"),
         "CAMERA": ("0", "pipewire"),
-        "CAMERA_DEVICE": ("all", "front", "back"),
+        "CAMERA_DEVICE": ("all", "front", "rear"),
         "CAMERA_SIZE": ("1280x720", "1920x1080"),
         "QUALITY": ("auto", "responsive", "sharp"),
         "HWACCEL": ("0", "auto"),

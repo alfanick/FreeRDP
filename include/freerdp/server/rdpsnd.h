@@ -59,6 +59,8 @@ extern "C"
 	typedef UINT (*psRdpsndServerClose)(RdpsndServerContext* context);
 
 	typedef void (*psRdpsndServerActivated)(RdpsndServerContext* context);
+	typedef UINT (*psRdpsndServerReady)(RdpsndServerContext* context);
+	typedef void (*psRdpsndServerAudioSent)(RdpsndServerContext* context, UINT32 payloadBytes);
 
 	struct s_rdpsnd_server_context
 	{
@@ -152,7 +154,7 @@ extern "C"
 
 		/**
 		 * Send server formats and version to the client. Automatically sent, when
-		 * opening the channel.
+		 * opening the channel unless deferFormats is set.
 		 * Also used to restart the protocol after sending the Close PDU.
 		 */
 		WINPR_ATTR_NODISCARD psRdpsndServerSendFormats SendFormats;
@@ -180,6 +182,13 @@ extern "C"
 
 		UINT16 udpPort;  /** @since version 3.14.0 */
 		UINT8 lastblock; /** @since version 3.14.0 */
+
+		/* A server with its own event loop can wait for a DVC open response
+		 * before SendFormats. IsReady returns ERROR_IO_PENDING until then. */
+		BOOL deferFormats;
+		WINPR_ATTR_NODISCARD psRdpsndServerReady IsReady;
+		/* Called under the send lock for successfully written audio payloads. */
+		psRdpsndServerAudioSent AudioSent;
 	};
 
 	FREERDP_API void rdpsnd_server_context_free(RdpsndServerContext* context);

@@ -48,9 +48,12 @@ struct x11_shadow_audio
 	size_t silence;
 };
 
-/* Match the other shadow backends. All formats use stereo, 16-bit, 48 kHz
- * input, so a build without a resampler can send PCM or encode Opus. */
+/* Server preference. Monitor capture stays stereo S16 at 48 kHz. */
 static const AUDIO_FORMAT offered[] = {
+	{ WAVE_FORMAT_AAC_MS, 2, AUDIO_RATE, 16000, 4, 16, 0, nullptr },
+#ifdef WITH_DSP_FFMPEG
+	{ WAVE_FORMAT_AAC_MS, 2, 44100, 16000, 4, 16, 0, nullptr },
+#endif
 	{ WAVE_FORMAT_OPUS, 2, AUDIO_RATE, 12000, 1, 16, 0, nullptr },
 	{ WAVE_FORMAT_PCM, 2, AUDIO_RATE, AUDIO_RATE* FRAME_BYTES, FRAME_BYTES, 16, 0, nullptr }
 };

@@ -31,6 +31,8 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD int shadow_client_rdpsnd_init(rdpShadowClient* client);
 	void shadow_client_rdpsnd_uninit(rdpShadowClient* client);
+	void shadow_client_rdpsnd_tick(rdpShadowClient* client);
+	void shadow_client_rdpsnd_failed(rdpShadowClient* client);
 
 #ifdef __cplusplus
 }

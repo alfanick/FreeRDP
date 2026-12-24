@@ -18,6 +18,8 @@
 
 #include <freerdp/config.h>
 
+#include <freerdp/channels/drdynvc.h>
+#include <freerdp/log.h>
 #include "shadow.h"
 
 #include "shadow_channels.h"
@@ -39,10 +41,12 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 			return ERROR_NOT_READY;
 	}
 
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME))
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME) ||
+	    (client->subsystem->rdpsndFormats &&
+	     WTSVirtualChannelManagerIsChannelJoined(client->vcm, DRDYNVC_SVC_CHANNEL_NAME)))
 	{
 		if (shadow_client_rdpsnd_init(client) < 0)
-			return ERROR_NOT_READY;
+			WLog_WARN(SERVER_TAG("shadow"), "Speaker redirection unavailable");
 	}
 
 	if (client->subsystem->AudinServerReceiveSamples && !shadow_client_audin_init(client))

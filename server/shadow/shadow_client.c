@@ -1530,6 +1530,132 @@ static BOOL shadow_client_send_avc420(rdpShadowClient* client, const BYTE* pSrcD
 }
 
 WINPR_ATTR_NODISCARD
+/* AVC is optional on mobile clients. For the RFX family compare against the
+ * client's last frame, move matching pixels on the client first, and only
+ * encode the corrections. The encoder source is always the entire desktop. */
+static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, UINT32 stride,
+                                     UINT32 format, UINT16 width, UINT16 height, BOOL progressive,
+                                     const RECTANGLE_16* damage, RDPGFX_SURFACE_COMMAND* cmd,
+                                     const RDPGFX_START_FRAME_PDU* start,
+                                     const RDPGFX_END_FRAME_PDU* end)
+{
+	rdpShadowEncoder* enc = client->encoder;
+	RdpgfxServerContext* gfx = client->rdpgfx;
+	const UINT32 codec = progressive ? FREERDP_CODEC_PROGRESSIVE : FREERDP_CODEC_REMOTEFX;
+	if (shadow_encoder_prepare(enc, codec) < 0 || format != PIXEL_FORMAT_BGRX32 ||
+	    !stride || height > UINT32_MAX / stride)
+		return FALSE;
+	UINT16 count = 0;
+	RFX_RECT* tiles = nullptr;
+	wStream* stream = nullptr;
+	BOOL ok = FALSE;
+	RDPGFX_SURFACE_TO_SURFACE_PDU move = WINPR_C_ARRAY_INIT;
+	RDPGFX_POINT16 destination = WINPR_C_ARRAY_INIT;
+	RDPGFX_SURFACE_COMMAND bounds = *cmd;
+	const BOOL valid = enc->gfxSnapshotValid && enc->gfxSnapshotWidth == width &&
+	                   enc->gfxSnapshotHeight == height && enc->gfxSnapshotStep == stride;
+	const BOOL moved = valid && gfx->SurfaceToSurface && !getenv("FREERDP_SHADOW_NO_MOVE") &&
+	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
+	if (valid)
+	{
+		bounds.left = damage->left;
+		bounds.right = damage->right;
+		bounds.top = damage->top;
+		bounds.bottom = damage->bottom;
+	}
+	if (shadow_rfx_plan_tiles(enc, data, stride, &bounds, width, height, &tiles, &count) < 0)
+		goto out;
+	if (!count && !moved)
+	{
+		enc->frameId--;
+		ok = TRUE;
+		goto out;
+	}
+
+	const UINT64 now = GetTickCount64();
+	/* Keep small updates such as pointer motion or typing at full quality.
+	 * Raise quantization during sustained motion, recover on low traffic. */
+	const UINT32 budget = enc->server->h264BitRate / (8 * 30);
+	if (now - enc->tileLast > 350)
+		enc->tileLevel = 0;
+	const UINT32 level = count > 16 ? enc->tileLevel : 0;
+	if (count && progressive)
+	{
+		if (!progressive_context_set_compression(enc->progressive, level))
+			goto out;
+		REGION16 region;
+		region16_init(&region);
+		BOOL ready = TRUE;
+		for (UINT16 i = 0; i < count; i++)
+		{
+			const RFX_RECT* t = &tiles[i];
+			const RECTANGLE_16 r = { t->x, t->y, (UINT16)(t->x + t->width),
+			                          (UINT16)(t->y + t->height) };
+			if (!region16_union_rect(&region, &region, &r))
+			{
+				ready = FALSE;
+				break;
+			}
+		}
+		const int rc = ready ? progressive_compress(enc->progressive, data, stride * height,
+		                                           format, width, height, stride, &region,
+		                                           &cmd->data, &cmd->length) : -1;
+		region16_uninit(&region);
+		if (rc <= 0)
+			goto out;
+		cmd->codecId = RDPGFX_CODECID_CAPROGRESSIVE;
+	}
+	else if (count)
+	{
+		stream = Stream_New(nullptr, 4096);
+		if (!stream || !rfx_context_set_compression(enc->rfx, level) ||
+		    !rfx_compose_message(enc->rfx, stream, tiles, count, data, width, height, stride) ||
+		    Stream_GetPosition(stream) > UINT32_MAX)
+			goto out;
+		cmd->codecId = RDPGFX_CODECID_CAVIDEO;
+		cmd->data = Stream_Buffer(stream);
+		cmd->length = (UINT32)Stream_GetPosition(stream);
+	}
+
+	if (moved)
+	{
+		move.surfaceIdSrc = move.surfaceIdDest = cmd->surfaceId;
+		if (gfx->StartFrame(gfx, start) != CHANNEL_RC_OK ||
+		    gfx->SurfaceToSurface(gfx, &move) != CHANNEL_RC_OK ||
+		    (count && gfx->SurfaceCommand(gfx, cmd) != CHANNEL_RC_OK) ||
+		    gfx->EndFrame(gfx, end) != CHANNEL_RC_OK)
+			goto out;
+	}
+	else if (gfx->SurfaceFrameCommand(gfx, cmd, start, end) != CHANNEL_RC_OK)
+		goto out;
+
+	shadow_rfx_commit_tiles(enc, data, stride, tiles, count, cmd->length);
+	enc->tileLast = now;
+	if (now - enc->tileAdjusted >= 150)
+	{
+		if (count > 16 && (cmd->length > budget + budget / 4 ||
+		                   shadow_encoder_inflight_frames(enc) >= 4))
+			enc->tileLevel = MIN(enc->tileLevel + 1, 4u);
+		else if (cmd->length < budget * 3 / 4 && enc->tileLevel)
+			enc->tileLevel--;
+		enc->tileAdjusted = now;
+	}
+	if (!enc->tileLogged)
+	{
+		WLog_INFO(TAG, "Adaptive %s tile updates enabled", progressive ? "Progressive" : "RemoteFX");
+		enc->tileLogged = TRUE;
+	}
+	ok = TRUE;
+out:
+	if (!ok)
+		shadow_rfx_invalidate_snapshot(enc);
+	cmd->data = nullptr;
+	Stream_Free(stream, TRUE);
+	free(tiles);
+	return ok;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_rfx(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
                                    UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
                                    RDPGFX_SURFACE_COMMAND* cmd,
@@ -1938,6 +2064,11 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	}
 
 #endif
+	const BOOL useRfx = freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0);
+	if (encoder->adaptive && !client->server->shareSubRect &&
+	    (useRfx || freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive)))
+		return shadow_client_send_tiles(client, pSrcData, nSrcStep, SrcFormat, srcWidth, srcHeight,
+		                                !useRfx, damage, &cmd, &cmdstart, &cmdend);
 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0))
 	{
 		/* The RFX source image dims must be the whole surface: the tile grid
@@ -2949,12 +3080,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	ChannelEvent = WTSVirtualChannelManagerGetEventHandle(client->vcm);
 	WINPR_ASSERT(ChannelEvent);
 
-#if defined(__linux__)
-	/* X11 implements scan codes only. Request them from mobile clients. */
-	rc = freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, FALSE);
-#else
 	rc = freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE);
-#endif
 	WINPR_ASSERT(rc);
 	rc = freerdp_settings_set_bool(settings, FreeRDP_HasHorizontalWheel, TRUE);
 	WINPR_ASSERT(rc);

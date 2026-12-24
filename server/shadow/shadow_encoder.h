@@ -60,6 +60,11 @@ struct rdp_shadow_encoder
 #endif
 	UINT32 fps;
 	UINT32 maxFps;
+	BOOL adaptive;
+	BOOL tileLogged;
+	UINT32 tileLevel;
+	UINT64 tileLast;
+	UINT64 tileAdjusted;
 	UINT32 targetBitrate;
 	UINT64 rateWindow;
 	UINT32 minPending;

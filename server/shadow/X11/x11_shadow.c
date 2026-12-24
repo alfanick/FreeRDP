@@ -200,13 +200,23 @@ static int x11_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowC
 
 #endif
 
+#ifdef WITH_XTEST
+#include <X11/XKBlib.h>
+
+/* A shadow client has its own input thread. Never join UTF-16 units from
+ * different clients, or retain a partial sequence across reconnects. */
+static WINPR_TLS UINT16 x11_high_surrogate;
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL x11_shadow_input_synchronize_event(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
                                                WINPR_ATTR_UNUSED rdpShadowClient* client,
                                                WINPR_ATTR_UNUSED UINT32 flags)
 {
-	/* TODO: Implement */
-	WLog_WARN(TAG, "not implemented");
+	/* Keep the shared desktop's lock keys intact on client focus changes. */
+#ifdef WITH_XTEST
+	x11_high_surrogate = 0;
+#endif
 	return TRUE;
 }
 
@@ -224,6 +234,7 @@ static BOOL x11_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem, rdpSh
 	if (!client || !subsystem)
 		return FALSE;
 
+	x11_high_surrogate = 0;
 	if (flags & KBD_FLAGS_EXTENDED)
 		extended = TRUE;
 
@@ -258,14 +269,169 @@ static BOOL x11_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem, rdpSh
 	return TRUE;
 }
 
+#ifdef WITH_XTEST
+static KeySym x11_shadow_unicode_keysym(UINT16 unit)
+{
+	const UINT16 high = x11_high_surrogate;
+	x11_high_surrogate = 0;
+	if (unit >= 0xd800 && unit <= 0xdbff)
+	{
+		x11_high_surrogate = unit;
+		return NoSymbol;
+	}
+	if (unit >= 0xdc00 && unit <= 0xdfff)
+	{
+		if (!high)
+			return NoSymbol;
+		const UINT32 point = 0x10000 + ((high - 0xd800) << 10) + (unit - 0xdc00);
+		return 0x01000000U | point;
+	}
+	switch (unit)
+	{
+		case 0x08:
+			return XK_BackSpace;
+		case 0x09:
+			return XK_Tab;
+		case 0x0a:
+		case 0x0d:
+			return XK_Return;
+		case 0x1b:
+			return XK_Escape;
+		case 0x7f:
+			return XK_Delete;
+		case 0x20ac:
+			return XK_EuroSign;
+		default:
+			if (unit < 0x20 || (unit >= 0x80 && unit < 0xa0))
+				return NoSymbol;
+			return unit <= 0xff ? unit : 0x01000000U | unit;
+	}
+}
+
+static BOOL x11_key_pressed(const char keys[32], int code)
+{
+	return ((unsigned char)keys[code / 8] & (1U << (code % 8))) != 0;
+}
+
+/* Do not reuse a key with any mapping, modifier binding or held state. */
+static KeyCode x11_unused_key(Display* display, int first, int last, const char keys[32])
+{
+	int columns = 0;
+	KeyCode result = 0;
+	KeySym* map = XGetKeyboardMapping(display, (KeyCode)first, last - first + 1, &columns);
+	XModifierKeymap* modifiers = XGetModifierMapping(display);
+	if (map && modifiers && columns > 0)
+	{
+		for (int code = last; code >= first; code--)
+		{
+			if (x11_key_pressed(keys, code) ||
+			    (modifiers->max_keypermod > 0 &&
+			     memchr(modifiers->modifiermap, code, (size_t)modifiers->max_keypermod * 8)))
+				continue;
+			const KeySym* row = &map[(code - first) * columns];
+			int i = 0;
+			while (i < columns && row[i] == NoSymbol)
+				i++;
+			if (i == columns)
+			{
+				result = (KeyCode)code;
+				break;
+			}
+		}
+	}
+	if (map)
+		XFree(map);
+	if (modifiers)
+		XFreeModifiermap(modifiers);
+	return result;
+}
+
+static void x11_type_keysym(Display* display, KeySym sym)
+{
+	XkbStateRec state = { 0 };
+	char keys[32] = { 0 };
+	int first = 0;
+	int last = 0;
+	XDisplayKeycodes(display, &first, &last);
+	if (first <= 0 || last > 255 || first > last ||
+	    XkbGetState(display, XkbUseCoreKbd, &state) != Success || !XQueryKeymap(display, keys))
+		return;
+
+	/* Try the active layout first, then only add modifiers needed for this
+	 * symbol. Never release any modifier already held by the user. */
+	const unsigned current = XkbStateFieldFromRec(&state);
+	const KeyCode shift = XKeysymToKeycode(display, XK_Shift_L);
+	const KeyCode level3 = XKeysymToKeycode(display, XK_ISO_Level3_Shift);
+	const unsigned altgr = XkbKeysymToModifiers(display, XK_ISO_Level3_Shift);
+	const unsigned masks[] = { 0, ShiftMask, altgr, ShiftMask | altgr };
+	for (size_t i = 0; i < ARRAYSIZE(masks); i++)
+	{
+		const unsigned add = masks[i];
+		if ((current & add) || (i >= 2 && (!level3 || !altgr || x11_key_pressed(keys, level3))) ||
+		    ((add & ShiftMask) && (!shift || x11_key_pressed(keys, shift))))
+			continue;
+		for (int key = first; key <= last; key++)
+		{
+			unsigned consumed = 0;
+			KeySym candidate = NoSymbol;
+			if (x11_key_pressed(keys, key) ||
+			    !XkbLookupKeySym(display, (KeyCode)key, current | add, &consumed, &candidate) ||
+			    candidate != sym)
+				continue;
+			if (add & ShiftMask)
+				XTestFakeKeyEvent(display, shift, True, CurrentTime);
+			if (add & altgr)
+				XTestFakeKeyEvent(display, level3, True, CurrentTime);
+			XTestFakeKeyEvent(display, (unsigned)key, True, CurrentTime);
+			XTestFakeKeyEvent(display, (unsigned)key, False, CurrentTime);
+			if (add & altgr)
+				XTestFakeKeyEvent(display, level3, False, CurrentTime);
+			if (add & ShiftMask)
+				XTestFakeKeyEvent(display, shift, False, CurrentTime);
+			return;
+		}
+	}
+
+	/* Queue the mapping, both events and restoration together. The XTest
+	 * delays allow clients to process MappingNotify before the key press
+	 * and resolve it before the unused key is cleared again. */
+	const KeyCode key = x11_unused_key(display, first, last, keys);
+	if (key)
+	{
+		KeySym empty = NoSymbol;
+		XChangeKeyboardMapping(display, key, 1, &sym, 1);
+		XTestFakeKeyEvent(display, key, True, 8);
+		XTestFakeKeyEvent(display, key, False, 16);
+		XChangeKeyboardMapping(display, key, 1, &empty, 1);
+		XSync(display, False);
+	}
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL x11_shadow_input_unicode_keyboard_event(WINPR_ATTR_UNUSED rdpShadowSubsystem* subsystem,
                                                     WINPR_ATTR_UNUSED rdpShadowClient* client,
                                                     WINPR_ATTR_UNUSED UINT16 flags,
                                                     WINPR_ATTR_UNUSED UINT16 code)
 {
-	/* TODO: Implement */
-	WLog_WARN(TAG, "not implemented");
+#ifdef WITH_XTEST
+	if (!client || !subsystem)
+		return FALSE;
+	/* A Unicode press represents text. Send a complete stroke, including
+	 * when a software keyboard omits the corresponding release. */
+	if (flags & KBD_FLAGS_RELEASE)
+		return TRUE;
+	const KeySym sym = x11_shadow_unicode_keysym(code);
+	if (sym == NoSymbol)
+		return TRUE;
+	Display* display = ((x11ShadowSubsystem*)subsystem)->display;
+	XLockDisplay(display);
+	XTestGrabControl(display, True);
+	x11_type_keysym(display, sym);
+	XTestGrabControl(display, False);
+	XFlush(display);
+	XUnlockDisplay(display);
+#endif
 	return TRUE;
 }
 

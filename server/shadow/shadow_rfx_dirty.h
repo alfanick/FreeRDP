@@ -54,6 +54,15 @@ extern "C"
 {
 #endif
 
+	/* Optional same-surface copy for RFX/Progressive. On TRUE the snapshot
+	 * already reflects the copy. Supply both surface IDs, plan tiles over the
+	 * original damage, and send the copy before the corrections in one frame.
+	 * Invalidate the snapshot on any failure or abandoned frame. */
+	WINPR_ATTR_NODISCARD
+	BOOL shadow_rfx_plan_move(rdpShadowEncoder* encoder, const BYTE* data, UINT32 stride,
+	                          const RECTANGLE_16* damage, RDPGFX_SURFACE_TO_SURFACE_PDU* move,
+	                          RDPGFX_POINT16* destination);
+
 	/* Return the list of tiles (RFX_RECT, surface absolute coordinates) below
 	 * cmd whose content differs from the last encoded snapshot. rects is
 	 * allocated here and freed by the caller. Returns 0 on success and <0 on

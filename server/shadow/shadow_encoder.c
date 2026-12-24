@@ -99,10 +99,11 @@ UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 	 * in-progress. Note that it only works when subsystem implementation
 	 * calls shadow_encoder_preferred_fps and takes the suggestion.
 	 */
-	if (encoder->targetBitrate && encoder->h264 &&
-	    freerdp_settings_get_bool(encoder->client->context.settings, FreeRDP_GfxH264))
+	if (encoder->adaptive)
 	{
-		shadow_adjust_rate(encoder, (UINT32)inFlightFrames);
+		if (encoder->targetBitrate && encoder->h264 &&
+		    freerdp_settings_get_bool(encoder->client->context.settings, FreeRDP_GfxH264))
+			shadow_adjust_rate(encoder, (UINT32)inFlightFrames);
 		encoder->fps = encoder->maxFps;
 	}
 	else if (inFlightFrames > 1)
@@ -654,6 +655,8 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	if (!encoder)
 		return nullptr;
 
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	encoder->adaptive = adaptive && strcmp(adaptive, "1") == 0;
 	encoder->client = client;
 	encoder->server = server;
 	encoder->fps = 16;

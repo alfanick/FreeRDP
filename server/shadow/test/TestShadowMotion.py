@@ -10,6 +10,8 @@ Run freerdp-shadow-cli on a dedicated 3840x2160x30 Xvfb root, then connect
 one xfreerdp on a separate 3840x2160x24 Xvfb at the top left, without a
 window manager. Supply both display cookies through XAUTHORITY. Pass --half
 (or set FREERDP_SHADOW_HALF=1) when testing the half-size server output.
+When padding vertically, enlarge the viewer Xvfb height by twice the top
+margin and supply --top with the number of pixels in that margin.
 Requires Linux /proc, iproute2 ss, Python 3.10+, python-xlib, Pillow 9.1+,
 NumPy 1.17+ and DejaVu Sans Mono.
 
@@ -42,7 +44,7 @@ TRAVEL = 1300
 BITS, CELL = 8, 20
 
 
-def open_xvfb(name, depth):
+def open_xvfb(name, depth, height=HEIGHT):
     """Verify the peer of the connected socket before drawing or sampling."""
     if not re.fullmatch(r":[1-9][0-9]*", name):
         raise ValueError("use a local disposable Xvfb display such as :92")
@@ -58,10 +60,10 @@ def open_xvfb(name, depth):
         screen = connection.screen()
         if (screen.width_in_pixels, screen.height_in_pixels, screen.root_depth) != (
             WIDTH,
-            HEIGHT,
+            height,
             depth,
         ):
-            raise ValueError(f"{name} must use Xvfb -screen 0 {WIDTH}x{HEIGHT}x{depth}")
+            raise ValueError(f"{name} must use Xvfb -screen 0 {WIDTH}x{height}x{depth}")
         return connection
     except Exception:
         connection.close()
@@ -119,12 +121,12 @@ def bytes_sent(port):
     return int(counts[0])
 
 
-def observe(viewer, scale, stop):
+def observe(viewer, scale, top, stop):
     root = viewer.screen().root
     samples = []
     previous = None
     while not stop.is_set():
-        row = root.get_image(0, 5, BITS * CELL // scale, 1, X.ZPixmap, 0xFFFFFFFF).data
+        row = root.get_image(0, top + 5, BITS * CELL // scale, 1, X.ZPixmap, 0xFFFFFFFF).data
         value = sum(
             (row[4 * ((bit * CELL + CELL // 2) // scale)] > 128) << bit for bit in range(BITS)
         )
@@ -144,7 +146,7 @@ def run(source, viewer, gc, args, scene, horizontal):
     stop = threading.Event()
     rates = []
     with ThreadPoolExecutor(max_workers=1) as worker:
-        observed = worker.submit(observe, viewer, 2 if args.half else 1, stop)
+        observed = worker.submit(observe, viewer, 2 if args.half else 1, args.top, stop)
         try:
             time.sleep(0.1)
             last_bytes = bytes_sent(args.port)
@@ -185,13 +187,16 @@ def main():
     parser.add_argument(
         "--half", action="store_true", default=os.getenv("FREERDP_SHADOW_HALF") == "1"
     )
+    parser.add_argument("--top", type=int, default=0, help="height of the top black bar")
     args = parser.parse_args()
+    if not 0 <= args.top < HEIGHT:
+        parser.error("invalid top margin")
     if not 1 <= args.port <= 65535 or args.seconds < 1 or args.source == args.viewer:
         parser.error("use a valid TCP port, a positive duration and distinct test displays")
     try:
         with (
             closing(open_xvfb(args.source, 30)) as source,
-            closing(open_xvfb(args.viewer, 24)) as viewer,
+            closing(open_xvfb(args.viewer, 24, HEIGHT + 2 * args.top)) as viewer,
         ):
             bytes_sent(args.port)
             gc = source.screen().root.create_gc()

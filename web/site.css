@@ -90,7 +90,10 @@ h1 {
 .button .down { transform: rotate(135deg); }
 em { color: var(--accent); font-style: normal; }
 .pitch p { max-width: 24em; font-size: clamp(1.05rem, 1.4vw, 1.23rem); letter-spacing: -.014em; line-height: 1.67; }
-.actions { flex-wrap: wrap; gap: 14px; margin-top: 34px; }
+.pitch strong { white-space: nowrap; }
+.actions { flex-wrap: wrap; gap: 14px; margin-top: 30px; }
+.identity { display: flex; align-items: center; gap: 7px; margin-top: 18px; font-size: .9rem; color: var(--soft); }
+.identity .icon { color: #237757; }
 .button {
   font-size: 1rem;
   font-weight: 800;
@@ -132,6 +135,17 @@ em { color: var(--accent); font-style: normal; }
 .platforms ul { flex: 1; gap: 15px; }
 .platforms li { gap: 10px; font-size: 1.12rem; font-weight: 780; color: #484a43; letter-spacing: -.04em; }
 .platforms img { width: 27px; height: 27px; opacity: .7; }
+
+.sharing {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(26px, 3vw, 46px);
+  border-bottom: 1px solid var(--line);
+  padding-block: clamp(48px, 5.3vw, 76px);
+}
+.sharing h3 { display: flex; align-items: center; gap: 10px; }
+.sharing .icon { color: #c83c15; stroke-width: 1.8; }
+.sharing p { margin-top: 10px; font-size: .965rem; }
 
 .section {
   display: grid;
@@ -265,6 +279,7 @@ footer .brand { font-size: 1.16rem; }
 footer p { margin-right: auto; font-weight: 550; }
 
 @media (max-width: 1100px) {
+  .sharing { grid-template-columns: 1fr 1fr; column-gap: 7%; }
   .hero { grid-template-columns: 49% 51%; }
   .button { padding: 14px 16px; font-size: .94rem; }
   .platforms .wrap { gap: 4%; }
@@ -301,7 +316,8 @@ footer p { margin-right: auto; font-weight: 550; }
   .github .icon { display: none; }
   .hero { grid-template-columns: 100%; text-align: center; justify-items: center; padding-block: 41px 27px; gap: 28px; }
   .pitch p { max-width: 27em; margin-inline: auto; font-size: 1.04rem; }
-  .meta, .actions { justify-content: center; }
+  .meta, .actions, .identity { justify-content: center; }
+  .identity { font-size: .83rem; margin-top: 15px; }
   .meta { gap: 10px; font-size: .82rem; }
   h1 { font-size: clamp(2.95rem, 15vw, 5.25rem); margin-block: .27em .31em; }
   .actions { margin-top: 24px; }
@@ -321,12 +337,17 @@ footer p { margin-right: auto; font-weight: 550; }
   footer .brand { width: 100%; }
   .preview span { width: 34px; height: 34px; right: 7px; bottom: 7px; }
 }
+@media (max-width: 600px) {
+  .sharing { grid-template-columns: 1fr; }
+  .sharing p { margin: 6px 0 0 34px; }
+}
 @media (max-width: 385px) {
   nav a[href="#install"] { display: none; }
   .button { padding: 12px 10px; font-size: .845rem; }
   .actions { gap: 8px; }
   .button:not(.primary) .icon { display: none; }
   .pitch p { font-size: .98rem; }
+  .identity { font-size: .76rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   :root { scroll-behavior: auto; }

@@ -1,7 +1,7 @@
 <!-- Modified by the Console RDP project, 2026. -->
 # Console RDP
 
-**Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor in a running X11 session over native RDP. You and anyone at the computer see and control the same windows.
+**Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor from your **X11 or Wayland** desktop over native RDP. Play Linux audio on your tablet, use the tablet camera and microphone in a call, edit files on redirected drives and share the clipboard. You and anyone at the computer see and control the same windows.
 
 [Website](https://alfanick.github.io/FreeRDP/) · [Setup](docs/console-rdp/install.md) · [Windows App on iPad](docs/console-rdp/ipad.md) · [Compare with FreeRDP and VNC](docs/console-rdp/compare.md) · [Signed packages](docs/console-rdp/repositories.md)
 
@@ -15,22 +15,23 @@ Run this in a terminal as the logged-in Linux desktop user.
 curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash
 ```
 
-[Inspect the installer](setup.sh) or [verify and install the packages manually](docs/console-rdp/repositories.md). Signed repositories target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Native x86-64 and ARM64 builds use the corresponding Ubuntu, Debian or Fedora base. **An X11 desktop with systemd user services is required.** Wayland sessions are unsupported.
+[Inspect the installer](setup.sh) or [verify and install the packages manually](docs/console-rdp/repositories.md). Signed repositories target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Native x86-64 and ARM64 builds use the corresponding Ubuntu, Debian or Fedora base. **Use an X11 desktop or a Wayland session on KDE Plasma or GNOME.** Setup selects the libraries for your session. The RDP server runs as your desktop user through `systemd --user`. Installing packages requires administrator access.
 
-1. Pick a trusted interface, IP address and monitor. Choose **Desktop**, **Full iPad** or **Custom**. Set a separate RDP password when prompted.
+1. Pick a trusted interface, IP address and monitor. Choose **Desktop**, **Full iPad** or **Custom**. Set a separate RDP password when prompted. On Wayland, [approve screen and input access](docs/console-rdp/install.md#wayland-approval) on the local desktop.
 2. In [Windows App on iPad](docs/console-rdp/ipad.md), tap **+ → PC**, enter the address from setup and choose which devices to share. Other native RDP clients can connect too.
 3. Verify the server certificate fingerprint and sign in using the RDP username and password. Run `rdpctl watch` on Linux to see the active codec, frame rate and transport.
 
-Setup enables `console-rdp.service` for your graphical login. It uses NLA, TLS and a single client connection. The user service binds only to the chosen interface and address. **Use a private network or VPN.** Setup leaves the firewall and your existing RDP clients alone.
+Setup enables `console-rdp.service` for your graphical login. It uses NLA, TLS and a single client connection. The user service binds only to the chosen interface and address. **Use a private network or VPN.** Setup leaves the firewall and your existing RDP clients alone. Locking the Wayland desktop disconnects the client. Unlock locally before reconnecting.
 
-Full iPad enables read/write access to redirected drives, rich clipboard, speakers, on-demand microphone and cameras, touch and pen. Linux apps can modify or delete client files. Location sharing is a separate opt-in. Each device depends on client support and permissions.
+Full iPad enables read/write access to redirected drives, rich clipboard, speakers, on-demand microphone and cameras, and touch. On Wayland, clipboard and touch depend on portal support. Pen requires a separate opt-in there. Linux apps can modify or delete client files. Location sharing is a separate opt-in. Each device depends on client support and permissions.
 
 ## Everyday commands
 
 ```sh
 console-rdp setup       # Reconfigure your user service
 console-rdp doctor      # Check local requirements and listener
-console-rdp status      # Inspect the service
+console-rdp status      # Inspect the service and Wayland portal state
+console-rdp reauthorize # Request Wayland access again after disconnecting
 console-rdp password    # Change the separate RDP password
 rdpctl status           # Inspect the active RDP session
 ```
@@ -41,7 +42,7 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-Console RDP 0.2.1 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds depth-30 capture, adaptive graphics, live controls and X11 device bridges. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.3.0](docs/console-rdp/releases/console-rdp-v0.3.0.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma and GNOME portal support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 
@@ -49,14 +50,15 @@ The comparison covers the [X11 Shadow server](https://github.com/FreeRDP/FreeRDP
 
 | Area | Upstream X11 Shadow | This branch |
 | --- | --- | --- |
+| Wayland | The X11 backend captures X displays. Upstream also has a separate experimental [Mutter backend](server/shadow/Mutter/). | The new [portal backend](server/shadow/Portal/) shares one approved monitor through PipeWire on KDE Plasma and GNOME and sends input through EIS or the portal. |
 | Capture | X11 depths 24 and 32 with shared-memory capture | Adds little-endian XRGB2101010 at depth 30. Converts a private copy to 8 bits per channel and leaves the local display unchanged. |
 | Display and input | X11 desktop sharing, keyboard scan codes, Unicode and pointer events | Adds optional aspect padding, downscaling, a composited cursor and client coordinate correction for tablets. |
 | Compression | AVC, RemoteFX, Progressive and ZGFX, with optional HEVC and AV1 support | Adapts frame pacing, bitrate and tile quality to delivery feedback. Adds tile differences, idle upgrades, lossless UI patches, scrolling copies, solid fills and a bounded tile cache. |
 | Transport | Experimental server UDP, Soft-Sync and network measurements | Pins UDP to the TCP listener’s interface and the client’s IP. Moves graphics and eligible media channels, reports traffic by channel and uses TCP on a quick retry after tunnel loss. |
 | Hardware | FFmpeg and optional hardware acceleration | Adds low-latency VAAPI upload and bitrate control for compatible AVC420 and HEVC420 encoders. Can decode redirected H.264 and MJPEG camera frames via VAAPI. |
 | Live controls | Startup settings | [rdpctl](server/shadow/tools/rdpctl) shows negotiated codecs, changes quality, bandwidth and frame rate during a session, and sets the next connection’s codec preference. |
-| Touch and pen | Pointer and keyboard control | Adds optional RDPEI multitouch and pen input through Linux uinput. |
-| Clipboard | No X11 text bridge | Bidirectional CLIPRDR Unicode text, with opt-in HTML, RTF and PNG or DIB images. The X11 PRIMARY selection and file lists stay separate. |
+| Touch and pen | Pointer and keyboard control | RDPEI touch through the Wayland portal or X11 uinput. Optional pen via uinput. |
+| Clipboard | No X11 text bridge | Bidirectional CLIPRDR Unicode text, with opt-in HTML, RTF and PNG or DIB images. Wayland needs the Clipboard portal and permission. X11 PRIMARY and file lists stay separate. |
 | Client files | No X11 drive mount | RDPDR drives mounted through FUSE 3 for the connection, with separate read-only and read/write modes. |
 | Sound | No X11 desktop playback capture | Sends the default output monitor using RDPSND. Negotiates compressed or PCM playback, prefers the dynamic channel and falls back to static audio. |
 | Microphone | No X11 virtual input device | Publishes **FreeRDP Microphone** through PipeWire, with on-demand Opus, AAC or PCM audio. Releases AUDIN after the last reader leaves. |
@@ -70,7 +72,7 @@ Shadow on this branch does not redirect smart cards, YubiKeys, WebAuthn or gener
 
 See [Maintaining Console RDP](docs/console-rdp/maintainers.md) for reproducible package builds, security review and signed releases.
 
-Use the [native package recipe](packaging/console-rdp/dependencies) as a reference for distribution-specific package names. Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavformat, libavutil, libswscale, libswresample, libaom, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
+Use the [native package recipe](packaging/console-rdp/dependencies) as a reference for distribution-specific package names. For X11, install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. The Wayland server needs libsystemd, libei 1.1 or newer, libxkbcommon, PipeWire 0.3.49 or newer, libwayland-client, wayland-scanner and wayland-protocols. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavformat, libavutil, libswscale, libswresample, libaom, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -91,6 +93,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCHANNEL_RDPECAM_SERVER=ON -DCHANNEL_LOCATION_SERVER=ON -DWITH_CLIENT_SDL=OFF
 cmake --build build --parallel --target freerdp-shadow-cli
 ```
+
+This example builds X11. To also compile the portal backend, add `-DWITH_SHADOW_PORTAL=ON`. For a standalone Wayland server, additionally set `-DWITH_X11=OFF -DWITH_SHADOW_X11=OFF -DWITH_CLIENT=OFF` in a fresh build directory. `WITH_WAYLAND` controls the FreeRDP client. The [native package build](packaging/console-rdp/build.sh) compiles separate servers, so installing either set of display libraries is sufficient.
 
 For a build that will run on the same CPU, set `CFLAGS="-march=native -mtune=native"` and `CXXFLAGS="-march=native -mtune=native"` before configuring a fresh build directory. These flags can make the binaries incompatible with other processors.
 
@@ -114,6 +118,8 @@ exec ./build/server/shadow/cli/freerdp-shadow-cli \
   "/bind-address:$ip4" /port:3389 /monitors:0 /sec:nla +auth \
   "/sam-file:$sam" +may-view +may-interact /max-connections:1
 ```
+
+For a Wayland build, install [the hidden desktop entry](packaging/console-rdp/runtime/io.github.alfanick.ConsoleRDP.desktop) in your applications directory with its original name. Run `./build/server/shadow/cli/freerdp-shadow-cli /portal-monitors` to list connectors. Use `/subsystem:portal` in place of `/monitors:0`. Before launching, create a private mode-0700 directory for `FREERDP_SHADOW_PORTAL_STATE`, set `FREERDP_SHADOW_PORTAL_MONITOR` to a connector such as `DP-1` and follow the [approval instructions](docs/console-rdp/install.md#wayland-approval). Use `auto` only with a single output. The packaged launcher handles this automatically.
 
 In Windows App, add the selected address as a PC. Enable the desired devices and folders in its connection settings. Select the forwarded camera or microphone in the Linux application after connecting. PipeWire camera discovery depends on application and portal support.
 
@@ -177,9 +183,10 @@ Only enable features for clients you trust. Desktop sound and selected clipboard
 
 | Environment variable | Effect |
 | --- | --- |
-| `FREERDP_SHADOW_CLIPBOARD=1` | Share the X11 CLIPBOARD selection as text, up to 64 KiB of UTF-8. |
+| `FREERDP_SHADOW_CLIPBOARD=1` | Share text through the Wayland Clipboard portal or the X11 CLIPBOARD selection. |
 | `FREERDP_SHADOW_CLIPBOARD=rich` | Add HTML, RTF and PNG or uncompressed DIB images on demand. Markup is limited to 1 MiB and PNG to 32 MiB. |
-| `FREERDP_SHADOW_TOUCH=1` | Enable up to 16 concurrent contacts and one pen when the client offers RDPEI and the desktop user can write `/dev/uinput`. This grants remote input to the existing session. The normal pointer and keyboard remain available. |
+| `FREERDP_SHADOW_TOUCH=1` | Request RDPEI touch. Wayland requires a touch grant from the portal. X11 uses `/dev/uinput` for touch and pen. |
+| `FREERDP_SHADOW_PEN=1` | On Wayland, additionally opt into pen input for one connected monitor. Requires touch enabled, a portal touch grant and write access to `/dev/uinput`. |
 | `FREERDP_SHADOW_DRIVES=1` | Mount client drives read-only under `$XDG_RUNTIME_DIR/rdp-drives-XXXXXX/<label>-<id>`. |
 | `FREERDP_SHADOW_DRIVES=rw` | Enable creating, editing, moving and deleting client files. Changes affect the original client files. Close files before disconnecting. |
 | `FREERDP_SHADOW_DRIVE_LINK=1` | For a single connection, maintain a stable `$XDG_RUNTIME_DIR/rdp-drives` symlink while mounted. A home-directory shortcut can point to this path. |
@@ -257,6 +264,6 @@ The benchmark draws at 60 Hz and counts distinct frame markers on the viewer. Wi
 
 ## Source and licensing
 
-This README and the X11 Shadow implementation were modified for Console RDP. FreeRDP and WinPR retain their [Apache 2.0 license](LICENSE) and contributors' notices. The [package notices](packaging/console-rdp/NOTICE) cover third-party components and applicable GPL terms for binaries linked against GPL-enabled system FFmpeg. See [website credits](web/assets/CREDITS.txt) for the GPT Printer design, Manrope font and icons.
+This README and the Linux Shadow implementation were modified for Console RDP. FreeRDP and WinPR retain their [Apache 2.0 license](LICENSE) and contributors' notices. The [package notices](packaging/console-rdp/NOTICE) cover third-party components and applicable GPL terms for binaries linked against GPL-enabled system FFmpeg. See [website credits](web/assets/CREDITS.txt) for the GPT Printer design, Manrope font and icons.
 
 [Product releases](https://github.com/alfanick/FreeRDP/releases) carry the corresponding source and build information. The product version is separate from the underlying FreeRDP library version. See the [upstream project](https://github.com/FreeRDP/FreeRDP) for the original client, library and cross-platform build documentation.

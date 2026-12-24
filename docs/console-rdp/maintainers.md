@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.2.1 targets X11 Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.3.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -23,8 +23,16 @@ Use a native ARM64 or x86-64 host. Mint follows its Ubuntu base. The
 x86-64 package contains a portable build and glibc-selected x86-64-v4
 libraries. Do not pass host-native CPU flags to distribution builds.
 
-The package contains six private libraries with renamed SONAMEs, a private
-Shadow executable and the user-facing tools and service. Check both the
+A single native package contains the tools, user service and two independent
+runtime trees under `/usr/lib/console-rdp/{x11,portal}/`. Each tree includes a
+private Shadow executable and six libraries with renamed SONAMEs. The X11
+build disables the portal. The portal build disables X11 and the RDP client.
+[backend-deps.py](../../packaging/console-rdp/backend-deps.py) combines
+the two native linker reports into mandatory common libraries plus a choice of
+one complete backend. DEB uses pairwise alternatives and RPM uses a grouped
+rich dependency. The installer asks for the libraries of the running desktop.
+CI tries both installation orders in clean containers and checks coexistence
+with the distribution’s FreeRDP or Remmina. Check both the
 package file list and runtime dependencies when adding a new library.
 The release's CycloneDX files record the actual dynamic loader closure
 and distribution source package versions. System codecs and GPU drivers
@@ -40,6 +48,20 @@ unshare -Urn python3 -B packaging/console-rdp/test_setup_native.py build/native-
 ```
 
 ## Integration tests
+
+The baseline portal build runs the [isolated session tests](../../server/shadow/Portal/test/run.sh)
+with a private D-Bus, mock portal and mock compositor. To repeat these tests,
+pass the portal CMake build directory to that script. The same directory is
+the argument for [portal input tests](../../server/shadow/test/TestPortalInput.sh)
+and [VAAPI fallback tests](../../libfreerdp/codec/test/TestVaapiFallback.sh).
+The input tests use libeis in the builder. Packaged clients never need libeis.
+The fallback test skips when the distribution’s FFmpeg lacks libx264 or
+h264_vaapi and otherwise runs without requiring a GPU. For release testing,
+use real KDE Plasma and GNOME Wayland sessions as well. Verify the chosen
+monitor and scale, keyboard and pointer, revocation, lock and unlock, restore
+after restart and the older-portal prompt. Check clipboard and touch grants
+separately. Test media and a disposable drive over an authenticated session.
+Do not archive credentials or portal tokens with test reports.
 
 The package build compiles a private test client. It does not replace a
 distribution client. Build a second client with the movie camera backend
@@ -137,7 +159,7 @@ before retiring a backport.
 
 For each upstream refresh, update `UPSTREAM` and the package notice,
 check the pinned commit is an ancestor of the release, and review the
-X11, codec, channel and transport changes together. Preserve upstream’s
+X11, portal, codec, channel and transport changes together. Preserve upstream’s
 reliable tunnel and Soft-Sync state machines. Check the fork’s interface
 binding, peer address check, channel allowlist, retry window and counters
 against both initial and late channel opens. Update the comparison and

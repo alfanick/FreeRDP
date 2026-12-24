@@ -32,15 +32,21 @@ def package(path):
     raise ValueError(f"No system library owner for {path}")
 
 
-for row in output("ldd", app / "shadow").splitlines():
-    parts = row.split()
-    if len(parts) < 3 or parts[1] != "=>":
-        continue
-    path = Path(parts[2]).resolve(strict=True)
-    if path.is_relative_to(app):
-        continue
+closures = {
+    backend: output("ldd", app / backend / "shadow").splitlines()
+    for backend in ("x11", "portal")
+}
+owners = {}
+for backend, rows in closures.items():
+    for row in rows:
+        parts = row.split()
+        if len(parts) >= 3 and parts[1] == "=>":
+            path = Path(parts[2]).resolve(strict=True)
+            if not path.is_relative_to(app):
+                owners.setdefault(path, set()).add(backend)
+for path, backends in owners.items():
     name, version, src, license_name = package(path)
-    item = {"type": "library", "name": name, "version": version, "scope": "required",
+    item = {"type": "library", "name": name, "version": version, "scope": "required" if len(backends) == 2 else "optional",
             "properties": [{"name": "console-rdp:distribution-source", "value": src}]}
     if license_name:
         item["licenses"] = [{"license": {"name": license_name}}]
@@ -49,7 +55,7 @@ if not any(n.startswith("libavcodec") for n in components):
     raise ValueError("Missing FFmpeg library in dependency inventory")
 if not any(n.startswith("libaom") for n in components):
     raise ValueError("Missing libaom library in dependency inventory")
-for path in sorted((app / "lib").rglob("*.so.3")):
+for path in sorted(app.rglob("*.so.3")):
     name = str(path.relative_to(app))
     components[name] = {"type": "library", "name": name, "version": upstream + "+console." + product,
                         "properties": [{"name": "console-rdp:upstream-commit", "value": revision}],

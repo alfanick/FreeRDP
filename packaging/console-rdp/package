@@ -15,21 +15,24 @@ read -r upstream revision < "$base/UPSTREAM"
 [[ $upstream =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?$ && $revision =~ ^[0-9a-f]{40}$ ]]
 grep -Fq "FreeRDP $upstream ($revision)" "$base/NOTICE"
 source /etc/os-release
-mkdir -p "$app/lib" "$root/usr/bin" "$doc" "$dist"
+mkdir -p "$app" "$root/usr/bin" "$doc" "$dist"
 install -m755 "$base/runtime/console-rdp" server/shadow/tools/{rdpctl,rdp-location} "$root/usr/bin/"
 install -m644 "$base/runtime/"{console-rdp-setup,geoclue}.py server/shadow/tools/rdp-geoclue "$app/"
+install -Dm644 "$base/runtime/io.github.alfanick.ConsoleRDP.desktop" \
+  "$root/usr/share/applications/io.github.alfanick.ConsoleRDP.desktop"
 install -Dm644 "$base/runtime/console-rdp.service" "$root/usr/lib/systemd/user/console-rdp.service"
 install -m644 LICENSE "$base/"{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1,UPSTREAM} "$doc/"
 install -m644 "$base/NOTICE" "$doc/copyright"
 
 # Stage only the fork-owned dependencies in the Shadow executable's loader closure.
 stage() {
-  local build=$out/$1 dir=$app/lib target bin source soname new
+  local build=$1/$2 dir=$3/lib target bin source soname new
+  mkdir -p "$dir"
   bin=$build/server/shadow/cli/freerdp-shadow-cli
-  if [[ $1 == baseline ]]; then
-    install -m755 "$bin" "$app/shadow"
+  if [[ $2 == baseline ]]; then
+    install -m755 "$bin" "$3/shadow"
   else
-    dir=$dir/glibc-hwcaps/$1
+    dir=$dir/glibc-hwcaps/$2
     mkdir -p "$dir"
   fi
   local -a changes=() libs=()
@@ -46,19 +49,24 @@ stage() {
   for target in "${libs[@]}"; do
     patchelf "${changes[@]}" --set-rpath '$ORIGIN' "$target"
   done
-  if [[ $1 == baseline ]]; then
-    strip --strip-unneeded "$app/shadow"
-    patchelf "${changes[@]}" --set-rpath '$ORIGIN/lib' "$app/shadow"
+  if [[ $2 == baseline ]]; then
+    strip --strip-unneeded "$3/shadow"
+    patchelf "${changes[@]}" --set-rpath '$ORIGIN/lib' "$3/shadow"
   fi
 }
-stage baseline
-if [[ -d $out/x86-64-v4 ]]; then stage x86-64-v4; fi
-ldd "$app/shadow" > "$work/ldd"
-if grep -E 'not found|lib(freerdp|winpr)|/tmp/console-build|/result/' "$work/ldd"; then exit 1; fi
-[[ $(grep -c "=> $app/lib/" "$work/ldd") == 6 ]]
-reported=$("$app/shadow" /version 2>&1 || :)
-[[ $reported == *"FreeRDP version $upstream "* ]]
-grep -Fq 'libaom.so.' "$work/ldd"
+for backend in x11 portal; do
+  build=$out
+  if [[ $backend == portal ]]; then build=$out/portal; fi
+  dir=$app/$backend
+  stage "$build" baseline "$dir"
+  if [[ -d $out/x86-64-v4 ]]; then stage "$build" x86-64-v4 "$dir"; fi
+  ldd "$dir/shadow" > "$work/ldd"
+  if grep -E 'not found|lib(freerdp|winpr)|/tmp/console-build|/result/' "$work/ldd"; then exit 1; fi
+  [[ $(grep -c "=> $dir/lib/" "$work/ldd") == 6 ]]
+  reported=$("$dir/shadow" /version 2>&1 || :)
+  [[ $reported == *"FreeRDP version $upstream "* ]]
+  grep -Fq 'libaom.so.' "$work/ldd"
+done
 if [[ $ID == ubuntu || $ID == debian ]]; then
   arch=$(dpkg --print-architecture)
   version="$version-1.$VERSION_CODENAME"
@@ -73,15 +81,19 @@ Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
 
 Package: console-rdp
 Architecture: any
-Description: Native RDP sharing for an existing Linux X11 desktop
+Description: Native RDP sharing for an existing Linux X11 or Wayland desktop
 CONTROL
   # Local overrides only, never install an ldconfig entry or a public shlibs file.
-  for f in "$app"/lib/*.so.3; do
+  for f in "$app"/x11/lib/*.so.3; do
     name=${f##*/}
     echo "${name%.so.3} 3 console-rdp"
   done > "$work/debian/shlibs.local"
-  deps=$(cd "$work" && dpkg-shlibdeps -O "-l$app/lib" -xconsole-rdp "$app/shadow" "$app"/lib/*.so.3)
-  [[ $deps == shlibs:Depends=* && $deps != *libfreerdp* && $deps != *libwinpr* ]]
+  for backend in x11 portal; do
+    dir=$app/$backend
+    (cd "$work" && dpkg-shlibdeps -O "-l$dir/lib" -xconsole-rdp \
+      "$dir/shadow" "$dir"/lib/*.so.3) > "$work/$backend.deps"
+  done
+  deps=$(python3 "$base/backend-deps.py" deb "$work")
   cat > "$root/DEBIAN/control" <<CONTROL
 Package: console-rdp
 Version: $version
@@ -90,15 +102,21 @@ Section: net
 Priority: optional
 Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
 Homepage: https://alfanick.github.io/FreeRDP/
-Depends: python3, openssl, systemd, iproute2, coreutils, fuse3, libx11-6, ${deps#shlibs:Depends=}
-Description: Native RDP sharing for an existing Linux X11 desktop
+Depends: python3, openssl, systemd, iproute2, coreutils, fuse3, $deps
+Description: Native RDP sharing for an existing Linux X11 or Wayland desktop
  Run console-rdp setup from your desktop terminal to get started.
  Upgrades restart running Console RDP services. Remote clients must reconnect.
 CONTROL
   dpkg-deb --root-owner-group --build "$root" "$dist/"
 else
   [[ $ID == fedora ]]
+  for backend in x11 portal; do
+    dir=$app/$backend
+    /usr/lib/rpm/elfdeps --requires "$dir/shadow" "$dir"/lib/*.so.3 > "$work/$backend.deps"
+  done
+  deps=$(python3 "$base/backend-deps.py" rpm "$work")
   rpmbuild -bb --define "_topdir $work/rpm" --define "stage $root" \
+    --define "backend_requires $deps" \
     --define "product_version $version" --define "dist .fc$VERSION_ID" "$base/console-rdp.spec"
   pkg=$(find "$work/rpm/RPMS" -name 'console-rdp-*.rpm')
   rpm -qp --provides "$pkg" > "$work/provides"

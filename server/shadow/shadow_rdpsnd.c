@@ -79,7 +79,7 @@ static BOOL rdpsnd_select_next(RdpsndServerContext* context)
 				continue;
 
 			rdpShadowClient* client = playback->client;
-			InterlockedExchange(&client->encoder->perf.speaker, format->wFormatTag);
+			(void)InterlockedExchange(&client->encoder->perf.speaker, format->wFormatTag);
 #ifdef WITH_SHADOW_PULSE
 			/* Subscribe only after the authenticated, viewable desktop has
 			 * negotiated a usable audio channel and a supported codec. */
@@ -185,7 +185,7 @@ void shadow_client_rdpsnd_uninit(rdpShadowClient* client)
 			x11_audio_stop(playback->audio);
 #endif
 		client->rdpsnd = nullptr;
-		InterlockedExchange(&client->encoder->perf.speaker, 0);
+		(void)InterlockedExchange(&client->encoder->perf.speaker, 0);
 		free(context->data);
 		audio_formats_free(context->server_formats, context->num_server_formats);
 		context->server_formats = nullptr;

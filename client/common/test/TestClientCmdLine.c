@@ -119,6 +119,28 @@ static BOOL check_settings_gateway_response_timeout_custom(rdpSettings* settings
 	return check_settings_gateway_response_timeout(settings, 120000);
 }
 
+static BOOL check_settings_gateway_same_credentials(rdpSettings* settings)
+{
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayUseSameCredentials))
+	{
+		TEST_FAILURE("Expected GatewayUseSameCredentials = TRUE, but got FALSE!\n");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+static BOOL check_settings_gateway_separate_credentials(rdpSettings* settings)
+{
+	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayUseSameCredentials))
+	{
+		TEST_FAILURE("Expected GatewayUseSameCredentials = FALSE, but got TRUE!\n");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 static const char test_aad_user_agent[] = "TestAgent/1.0 (KHTML, like Gecko)";
 
 static BOOL check_settings_aad_user_agent(rdpSettings* settings)
@@ -156,6 +178,43 @@ static BOOL check_settings_smartcard_no_redirection(rdpSettings* settings)
 #error "TEST_SOURCE_DIR must be defined to the test source directory"
 #endif
 #define DISABLED_DISPLAY_OPTIONS_RDP TEST_SOURCE_DIR "/rdp-cmdline/disabled-display-options.rdp"
+
+#if defined(WITH_LIBSMB2)
+static BOOL check_settings_shadow(rdpSettings* settings, UINT32 id, BOOL control, BOOL noConsent)
+{
+	if (!freerdp_settings_get_bool(settings, FreeRDP_RemoteShadowMode) ||
+	    (freerdp_settings_get_uint32(settings, FreeRDP_RemoteShadowSessionId) != id) ||
+	    (freerdp_settings_get_bool(settings, FreeRDP_RemoteShadowControl) != control) ||
+	    (freerdp_settings_get_bool(settings, FreeRDP_RemoteShadowNoConsentPrompt) != noConsent))
+	{
+		TEST_FAILURE("Expected shadow session %" PRIu32 ", control %d, noconsent %d!\n", id,
+		             control, noConsent);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_settings_shadow_view(rdpSettings* settings)
+{
+	return check_settings_shadow(settings, 2, FALSE, FALSE);
+}
+
+static BOOL check_settings_shadow_control_noconsent(rdpSettings* settings)
+{
+	return check_settings_shadow(settings, UINT32_MAX, TRUE, TRUE);
+}
+
+static BOOL check_settings_shadow_control(rdpSettings* settings)
+{
+	return check_settings_shadow(settings, 2, TRUE, FALSE);
+}
+
+/* a leading zero is decimal, not octal */
+static BOOL check_settings_shadow_decimal_noconsent(rdpSettings* settings)
+{
+	return check_settings_shadow(settings, 10, FALSE, TRUE);
+}
+#endif
 
 static BOOL check_settings_multimon_disabled(rdpSettings* settings)
 {
@@ -221,6 +280,26 @@ static BOOL check_settings_multimon_enabled(rdpSettings* settings)
 	return result;
 }
 
+static BOOL check_settings_gateway_udp_enabled(rdpSettings* settings)
+{
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayUdpTransport))
+	{
+		TEST_FAILURE("Expected GatewayUdpTransport = TRUE, but GatewayUdpTransport = FALSE!\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL check_settings_gateway_udp_disabled(rdpSettings* settings)
+{
+	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayUdpTransport))
+	{
+		TEST_FAILURE("Expected GatewayUdpTransport = FALSE, but GatewayUdpTransport = TRUE!\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static void setup_settings_multimon_force(rdpSettings* settings)
 {
 	(void)freerdp_settings_set_bool(settings, FreeRDP_ForceMultimon, TRUE);
@@ -272,18 +351,149 @@ static BOOL check_settings_smart_sizing_size(rdpSettings* settings)
 	return result;
 }
 
-#if defined(WITH_GFX_AV1)
-static BOOL check_settings_gfx_av1(rdpSettings* settings)
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+/* a pick: the AV codecs as given, and the codecs not picked are off */
+static BOOL check_gfx_codecs(const rdpSettings* settings, BOOL av1, BOOL av2)
 {
 	BOOL result = TRUE;
+	const FreeRDP_Settings_Keys_Bool off[] = { FreeRDP_GfxH264, FreeRDP_GfxAVC444,
+		                                       FreeRDP_GfxAVC444v2, FreeRDP_RemoteFxCodec,
+		                                       FreeRDP_GfxProgressive };
 
-	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1))
+	for (size_t x = 0; x < ARRAYSIZE(off); x++)
 	{
-		TEST_FAILURE("Expected GfxCodecAV1 = TRUE, but GfxCodecAV1 = FALSE!\n");
+		if (freerdp_settings_get_bool(settings, off[x]))
+		{
+			TEST_FAILURE("Expected %s = FALSE, the codec was not picked!\n",
+			             freerdp_settings_get_name_for_key(off[x]));
+			result = FALSE;
+		}
+	}
+#if defined(WITH_GFX_AV1)
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1) != av1)
+	{
+		TEST_FAILURE("Expected GfxCodecAV1 = %d!\n", av1);
 		result = FALSE;
 	}
-
+#else
+	WINPR_UNUSED(av1);
+#endif
+#if defined(WITH_GFX_AV2)
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2) != av2)
+	{
+		TEST_FAILURE("Expected GfxCodecAV2 = %d!\n", av2);
+		result = FALSE;
+	}
+#else
+	WINPR_UNUSED(av2);
+#endif
 	return result;
+}
+
+/* the default: no codec picked, both AV codecs offered and the server chooses */
+static BOOL check_settings_gfx_av_default(rdpSettings* settings)
+{
+	BOOL result = TRUE;
+#if defined(WITH_GFX_AV1)
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1))
+	{
+		TEST_FAILURE("Expected GfxCodecAV1 = TRUE without a pick, but it is FALSE!\n");
+		result = FALSE;
+	}
+#endif
+#if defined(WITH_GFX_AV2)
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2))
+	{
+		TEST_FAILURE("Expected GfxCodecAV2 = TRUE without a pick, but it is FALSE!\n");
+		result = FALSE;
+	}
+#endif
+	return result;
+}
+
+#if defined(WITH_GFX_H264)
+/* AVC420 picked: the AV codecs are not picked, so they are not offered */
+static BOOL check_settings_gfx_avc420_only(rdpSettings* settings)
+{
+	BOOL result = TRUE;
+	const FreeRDP_Settings_Keys_Bool off[] = {
+#if defined(WITH_GFX_AV1)
+		FreeRDP_GfxCodecAV1,
+#endif
+#if defined(WITH_GFX_AV2)
+		FreeRDP_GfxCodecAV2,
+#endif
+		FreeRDP_GfxAVC444, FreeRDP_RemoteFxCodec, FreeRDP_GfxProgressive
+	};
+	for (size_t x = 0; x < ARRAYSIZE(off); x++)
+	{
+		if (freerdp_settings_get_bool(settings, off[x]))
+		{
+			TEST_FAILURE("Expected %s = FALSE with /gfx:AVC420, but it is TRUE!\n",
+			             freerdp_settings_get_name_for_key(off[x]));
+			result = FALSE;
+		}
+	}
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxH264))
+	{
+		TEST_FAILURE("Expected GfxH264 = TRUE, but GfxH264 = FALSE!\n");
+		result = FALSE;
+	}
+	return result;
+}
+#endif
+#endif
+
+#if defined(WITH_GFX_AV1)
+/* AV1 picked: AV1 alone is offered, AV2 and the other codecs are not */
+static BOOL check_settings_gfx_av1(rdpSettings* settings)
+{
+	return check_gfx_codecs(settings, TRUE, FALSE);
+}
+
+static BOOL check_settings_gfx_av1_i420(rdpSettings* settings)
+{
+	BOOL result = check_gfx_codecs(settings, TRUE, FALSE);
+	if (freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV1Profile) != 0)
+	{
+		TEST_FAILURE("Expected GfxCodecAV1Profile = 0 for AV1:i420!\n");
+		result = FALSE;
+	}
+	return result;
+}
+#endif
+
+#if defined(WITH_GFX_AV2)
+/* AV2 picked: AV2 alone is offered */
+static BOOL check_settings_gfx_av2(rdpSettings* settings)
+{
+	return check_gfx_codecs(settings, FALSE, TRUE);
+}
+
+/* AV2:off picks nothing: only AV2 goes, AV1 stays as it was */
+static BOOL check_settings_gfx_av2_off(rdpSettings* settings)
+{
+	BOOL result = TRUE;
+#if defined(WITH_GFX_AV1)
+	if (!freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1))
+	{
+		TEST_FAILURE("Expected GfxCodecAV1 = TRUE after AV2:off, but it is FALSE!\n");
+		result = FALSE;
+	}
+#endif
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2))
+	{
+		TEST_FAILURE("Expected GfxCodecAV2 = FALSE after AV2:off, but it is TRUE!\n");
+		result = FALSE;
+	}
+	return result;
+}
+#endif
+
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
+static BOOL check_settings_gfx_av1_av2(rdpSettings* settings)
+{
+	return check_gfx_codecs(settings, TRUE, TRUE);
 }
 #endif
 
@@ -510,6 +720,27 @@ static const test tests[] = {
 	  { "testfreerdp", "/gateway:type:http,g:gw.contoso.com,timeout:120000", "/v:test.freerdp.com",
 	    nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_udp_disabled,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com,udp:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_udp_enabled,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com,udp:off,udp", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_udp_enabled,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com,udp:off,udp:on", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_udp_disabled,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com,type:http,udp:off,no-websockets",
+	    "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR,
+	  check_settings_gateway_udp_enabled,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com,udp:invalid", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
 	{ COMMAND_LINE_ERROR,
 	  check_settings_gateway_response_timeout_default,
 	  { "testfreerdp", "/gateway:type:arm,g:gw.contoso.com,timeout:0", "/v:test.freerdp.com",
@@ -519,6 +750,14 @@ static const test tests[] = {
 	  check_settings_gateway_response_timeout_default,
 	  { "testfreerdp", "/gateway:type:arm,g:gw.contoso.com,timeout:abc", "/v:test.freerdp.com",
 	    nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_same_credentials,
+	  { "testfreerdp", "/gateway:g:gw.contoso.com", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gateway_separate_credentials,
+	  { "testfreerdp", "/gateway:u:test,g:gw.contoso.com", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 	{ 0,
 	  check_settings_aad_user_agent,
@@ -571,6 +810,44 @@ static const test tests[] = {
 	  check_settings_multimon_enabled,
 	  { "testfreerdp", "+multimon", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_LIBSMB2)
+	{ 0,
+	  check_settings_shadow_view,
+	  { "testfreerdp", "/shadow:2", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_shadow_control,
+	  { "testfreerdp", "/shadow:2,control", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_shadow_decimal_noconsent,
+	  { "testfreerdp", "/shadow:010,noconsent", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_shadow_control_noconsent,
+	  { "testfreerdp", "/shadow:4294967295,noconsent,control", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/shadow:4294967296", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/shadow:abc", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/shadow:1x", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/shadow:-1", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ COMMAND_LINE_ERROR_UNEXPECTED_VALUE,
+	  nullptr,
+	  { "testfreerdp", "/shadow:1,bogus", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
 #if defined(WITH_GFX_H264)
 	{ 0,
 	  check_settings_gfx_without_h264,
@@ -587,6 +864,18 @@ static const test tests[] = {
 	  { "testfreerdp", "/network:auto", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+	{ 0,
+	  check_settings_gfx_av_default,
+	  { "testfreerdp", "/gfx", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#if defined(WITH_GFX_H264)
+	{ 0,
+	  check_settings_gfx_avc420_only,
+	  { "testfreerdp", "/gfx:AVC420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#endif
 #if defined(WITH_GFX_AV1)
 	{ 0,
 	  check_settings_gfx_av1,
@@ -595,6 +884,34 @@ static const test tests[] = {
 	{ 0,
 	  check_settings_gfx_av1,
 	  { "testfreerdp", "/gfx:AV1:on", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av1,
+	  { "testfreerdp", "/gfx:AV1:i444", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av1_i420,
+	  { "testfreerdp", "/gfx:AV1:i420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_GFX_AV2)
+	{ 0,
+	  check_settings_gfx_av2,
+	  { "testfreerdp", "/gfx:AV2", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av2,
+	  { "testfreerdp", "/gfx:AV2:i420", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+	{ 0,
+	  check_settings_gfx_av2_off,
+	  { "testfreerdp", "/gfx:AV2:off", "/v:test.freerdp.com", nullptr },
+	  { WINPR_C_ARRAY_INIT } },
+#endif
+#if defined(WITH_GFX_AV1) && defined(WITH_GFX_AV2)
+	{ 0,
+	  check_settings_gfx_av1_av2,
+	  { "testfreerdp", "/gfx:AV1,AV2", "/v:test.freerdp.com", nullptr },
 	  { WINPR_C_ARRAY_INIT } },
 #endif
 	{ 0,

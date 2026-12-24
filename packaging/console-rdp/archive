@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# .gitattributes excludes .github. Include the actual CI recipe alongside
+# the source and verify the contents before signing the release.
+set -euo pipefail
+prefix="console-rdp-$(cat packaging/console-rdp/VERSION)/"
+workflow=.github/workflows/console-rdp.yml
+git diff --quiet HEAD -- "$workflow"
+git archive --prefix="$prefix.github/workflows/" --add-file="$workflow" \
+  --prefix="$prefix" --format=tar.gz -o "$1" HEAD
+python3 - "$1" "$prefix" "$workflow" <<'PY'
+import subprocess
+import sys
+import tarfile
+
+archive, prefix, workflow = sys.argv[1:]
+paths = subprocess.check_output(["git", "ls-tree", "--name-only", "-rz", "HEAD"]).decode().split("\0")
+expected = {
+    prefix + path for path in paths
+    if path and not path.startswith(".github/") and path.split("/")[-1] not in (".gitattributes", ".gitignore")
+}
+expected.add(prefix + workflow)
+with tarfile.open(archive, "r:gz") as src:
+    actual = {member.name for member in src if not member.isdir()}
+if actual != expected:
+    raise SystemExit(f"Unexpected source archive contents: {sorted(actual ^ expected)[:10]}")
+for name in ("setup.sh", "packaging/console-rdp/package", "server/shadow/shadow_server.c",
+             "docs/console-rdp/install.md", "web/index.html"):
+    if prefix + name not in actual:
+        raise SystemExit(f"Source archive missing {name}")
+PY

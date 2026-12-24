@@ -53,6 +53,7 @@
 #define BIO_C_WAIT_READ 1107
 #define BIO_C_WAIT_WRITE 1108
 #define BIO_C_SET_HANDLE 1109
+#define BIO_C_SET_REPLYING 1110
 
 WINPR_ATTR_NODISCARD
 static inline long BIO_set_socket(BIO* b, SOCKET s, long c)
@@ -103,11 +104,18 @@ static inline long BIO_wait_write(BIO* b, long c)
 	return BIO_ctrl(b, BIO_C_WAIT_WRITE, c, nullptr);
 }
 
-WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BIO_METHOD* BIO_s_simple_socket(void);
+/* Tell the buffered socket BIO that the writes that follow are replies to what is being read,
+ * which no writer waits for: it bounds what of them is pending for a peer that does not read. */
+static inline long BIO_set_replying(BIO* b, long c)
+{
+	return BIO_ctrl(b, BIO_C_SET_REPLYING, c, nullptr);
+}
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BIO_METHOD* BIO_s_buffered_socket(void);
+FREERDP_LOCAL const BIO_METHOD* BIO_s_simple_socket(void);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const BIO_METHOD* BIO_s_buffered_socket(void);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL freerdp_tcp_set_keep_alive_mode(const rdpSettings* settings, int sockfd);
@@ -133,7 +141,8 @@ FREERDP_LOCAL struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, in
                                                         int ai_flags);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* pIPv6);
+FREERDP_LOCAL char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* pIPv6,
+                                                  char* buffer, size_t len);
 
 FREERDP_LOCAL BOOL freerdp_tcp_set_nodelay(wLog* log, DWORD level, int sockfd);
 

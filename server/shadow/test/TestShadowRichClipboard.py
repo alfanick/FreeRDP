@@ -25,7 +25,9 @@ sys.dont_write_bytecode = True
 from TestShadowMicrophone import await_ready, run, stop
 
 
-def check(build, work, stack, text_only):
+def check(build, work, stack, mode):
+    text_only = mode == "text-only"
+    disabled = mode in ("disabled", "view-only", "no-client-clipboard")
     for key in tuple(os.environ):
         if key.startswith("FREERDP_SHADOW_") or key in ("DISPLAY", "WAYLAND_DISPLAY"):
             del os.environ[key]
@@ -37,7 +39,7 @@ def check(build, work, stack, text_only):
         DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
         DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
     )
-    if not text_only:
+    if mode == "rich":
         src = Path(__file__).resolve().parents[3]
         lib = build / "winpr/libwinpr"
         run(os.environ.get("CC", "cc"), "-std=gnu11", f"-I{build}/include",
@@ -71,14 +73,17 @@ def check(build, work, stack, text_only):
         await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
         displays.append(display)
 
+    server_env = dict(os.environ, DISPLAY=displays[0])
+    if mode != "disabled":
+        server_env["FREERDP_SHADOW_CLIPBOARD"] = "1" if text_only else "rich"
     shadow = start(build / "server/shadow/cli/freerdp-shadow-cli", f"/bind-address:{ip}",
                    "/port:39382", "/monitors:0", "/sec:nla", f"/sam-file:{sam}",
-                   "+auth", "+may-view", "+may-interact",
-                   env=dict(os.environ, DISPLAY=displays[0],
-                            FREERDP_SHADOW_CLIPBOARD="1" if text_only else "rich"))
+                   "+auth", "+may-view", "-may-interact" if mode == "view-only" else "+may-interact",
+                   env=server_env)
     await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
-                   "/from-stdin", "/cert:ignore", "/sec:nla", "/size:1280x720", "+clipboard",
+                   "/from-stdin", "/cert:ignore", "/sec:nla", "/size:1280x720",
+                   "-clipboard" if mode == "no-client-clipboard" else "+clipboard",
                    stdin=subprocess.PIPE, env=dict(os.environ, DISPLAY=displays[1]))
     with client.stdin:
         client.stdin.write((password + "\n").encode())
@@ -108,7 +113,7 @@ def check(build, work, stack, text_only):
                     return
             if not blocked:
                 raise RuntimeError(f"Paste failed for {target}, direction {direction}")
-            print(f"PASS filtered {target} in {'Unicode' if text_only else 'rich'} mode")
+            print(f"PASS filtered {target} in {mode} mode", flush=True)
         finally:
             stop(owner)
 
@@ -116,7 +121,9 @@ def check(build, work, stack, text_only):
     time.sleep(1)
     for direction in (0, 1):
         text = f"Cześć 🌍\nMünchen {direction} 你好".encode()
-        transfer(direction, "UTF8_STRING", text, lambda pasted: pasted == text)
+        transfer(direction, "UTF8_STRING", text, lambda pasted: pasted == text, blocked=disabled)
+    if disabled:
+        return
     transfer(0, "text/uri-list", b"file:///test-only", lambda _: True, blocked=True)
     for direction in (0, 1):
         fragment = f"<b>Bold {direction}</b> 🌍".encode()
@@ -142,7 +149,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
-    parser.add_argument("--text-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    for mode in ("text-only", "disabled", "view-only", "no-client-clipboard"):
+        modes.add_argument("--" + mode, action="store_const", dest="mode", const=mode)
+    parser.set_defaults(mode="rich")
     args = parser.parse_args()
     ns = os.readlink("/proc/self/ns/net")
     if not args.parent_net:
@@ -151,4 +161,4 @@ if __name__ == "__main__":
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("The clipboard test requires its own network namespace")
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-        check(args.build.resolve(), Path(tmp), stack, args.text_only)
+        check(args.build.resolve(), Path(tmp), stack, args.mode)

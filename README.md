@@ -1,4 +1,4 @@
-<!-- Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. -->
+<!-- Modified by the Console RDP project, 2026. -->
 # Console RDP
 
 **Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor in a running X11 session over native RDP. You and anyone at the computer see and control the same windows.
@@ -35,26 +35,26 @@ console-rdp password    # Change the separate RDP password
 rdpctl status           # Inspect the active RDP session
 ```
 
-Preferences and credentials live under `~/.config/console-rdp/`. APT or DNF handles updates. See [troubleshooting and removal](docs/console-rdp/install.md#troubleshooting) for service, log and uninstall instructions.
+Preferences and credentials live under `~/.config/console-rdp/`. **Finish file transfers before an upgrade.** Starting with [0.2.0](docs/console-rdp/releases/console-rdp-v0.2.0.md), APT and DNF restart running Console RDP user services during the upgrade. Reconnect to the same desktop afterward. Stopped services stay stopped. See [updates and troubleshooting](docs/console-rdp/install.md#settings-and-updates).
 
 ## Why RDP on Linux?
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-This independent fork of [FreeRDP 3.33.1](https://github.com/FreeRDP/FreeRDP/tree/3.33.1) adds depth-30 capture, adaptive graphics, live controls and X11 device bridges. The [comparison with upstream 3.35.0](docs/console-rdp/compare.md#what-the-fork-adds) distinguishes later upstream features from the changes below. The package isolates its own FreeRDP and WinPR libraries under `/usr/lib/console-rdp/` so distribution tools such as Remmina can keep using their own libraries.
+Console RDP 0.2.0 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds depth-30 capture, adaptive graphics, live controls and X11 device bridges. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 
-This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP already implements many of these protocols elsewhere in the project.
+The comparison covers the [X11 Shadow server](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow) at that commit. Other FreeRDP backends and clients have their own capabilities. See the [implementation comparison](docs/console-rdp/compare.md#what-the-fork-adds) for source links.
 
 | Area | Upstream X11 Shadow | This branch |
 | --- | --- | --- |
-| Capture | X11 depths 24 and 32 | Adds little-endian XRGB2101010 at depth 30. Converts a private capture to 8 bits per channel and leaves the local display unchanged. Uses MIT-SHM when available. |
-| Display and input | Shares the X11 desktop, handles scan codes | Adds optional aspect padding, downscaling, a pointer drawn into the stream, Unicode keyboard input and touch coordinate correction after a desktop resize. |
-| Compression | Includes AVC, RemoteFX and Progressive support | Adapts frame pacing, bitrate and tile quality to delivery feedback. Adds progressive first passes, tile differences, idle upgrades, lossless UI patches, scrolling copies, solid fills, a bounded tile cache and selective ZGFX compression. |
-| Transport | Client-side UDP support | Adds authenticated reliable RDP-UDP and RDP-UDP2 on the server, with dynamic channel migration and TCP fallback. |
-| Hardware | FFmpeg backend | Adds low-latency VAAPI AVC420 upload, live rate changes and software fallback. Can decode redirected H.264 and MJPEG camera frames via VAAPI. |
-| Live controls | Startup settings | [rdpctl](server/shadow/tools/rdpctl) inspects a session and changes its quality, bandwidth budget and frame rate. |
+| Capture | X11 depths 24 and 32 with shared-memory capture | Adds little-endian XRGB2101010 at depth 30. Converts a private copy to 8 bits per channel and leaves the local display unchanged. |
+| Display and input | X11 desktop sharing, keyboard scan codes, Unicode and pointer events | Adds optional aspect padding, downscaling, a composited cursor and client coordinate correction for tablets. |
+| Compression | AVC, RemoteFX, Progressive and ZGFX, with optional HEVC and AV1 support | Adapts frame pacing, bitrate and tile quality to delivery feedback. Adds tile differences, idle upgrades, lossless UI patches, scrolling copies, solid fills and a bounded tile cache. |
+| Transport | Experimental server UDP, Soft-Sync and network measurements | Pins UDP to the TCP listener’s interface and the client’s IP. Moves graphics and eligible media channels, reports traffic by channel and uses TCP on a quick retry after tunnel loss. |
+| Hardware | FFmpeg and optional hardware acceleration | Adds low-latency VAAPI upload and bitrate control for compatible AVC420 and HEVC420 encoders. Can decode redirected H.264 and MJPEG camera frames via VAAPI. |
+| Live controls | Startup settings | [rdpctl](server/shadow/tools/rdpctl) shows negotiated codecs, changes quality, bandwidth and frame rate during a session, and sets the next connection’s codec preference. |
 | Touch and pen | Pointer and keyboard control | Adds optional RDPEI multitouch and pen input through Linux uinput. |
 | Clipboard | No X11 text bridge | Bidirectional CLIPRDR Unicode text, with opt-in HTML, RTF and PNG or DIB images. The X11 PRIMARY selection and file lists stay separate. |
 | Client files | No X11 drive mount | RDPDR drives mounted through FUSE 3 for the connection, with separate read-only and read/write modes. |
@@ -64,19 +64,25 @@ This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP 
 | Multiple cameras | No X11 camera selection | Can list client cameras separately, including front and rear lenses, with a 1920×1080 output option. |
 | Location | No X11 location provider | Requests one MS-RDPEL fix on demand. Includes a command-line reader and an optional GeoClue adapter. Requires a client that accepts the location channel. |
 
-This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
+Shadow on this branch does not redirect smart cards, YubiKeys, WebAuthn or general USB devices. The project reviews upstream updates against the pinned revision before release.
 
 ## Build from source on Linux
 
 See [Maintaining Console RDP](docs/console-rdp/maintainers.md) for reproducible package builds, security review and signed releases.
 
-Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavutil, libswscale, libswresample, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
+Use the [native package recipe](packaging/console-rdp/dependencies) as a reference for distribution-specific package names. Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavformat, libavutil, libswscale, libswresample, libaom, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DWITH_SERVER=ON -DWITH_SHADOW=ON -DWITH_X11=ON \
+  -DUSE_VERSION_FROM_GIT_TAG=OFF -DUSE_GIT_FOR_REVISION=OFF \
+  -DWITH_SERVER=ON -DWITH_SHADOW=ON -DWITH_X11=ON -DWITH_CLIENT=ON \
+  -DWITH_PCSC=OFF -DWITH_CUPS=OFF -DWITH_ALSA=OFF -DWITH_WAYLAND=OFF \
+  -DWITH_PLATFORM_SERVER=OFF -DWITH_SERVER_INTERFACE=OFF -DWITH_PROXY=OFF \
+  -DWITH_SAMPLE=OFF -DWITH_KRB5=OFF -DWITH_LAME=OFF -DWITH_MANPAGES=OFF \
+  -DWITH_URBDRC=OFF -DCHANNEL_URBDRC=OFF -DCHANNEL_RDPECAM_CLIENT=OFF \
   -DWITH_FFMPEG=ON -DWITH_VIDEO_FFMPEG=ON -DWITH_SWSCALE=ON \
-  -DWITH_RDPEUDP=ON -DWITH_OPENSSL=ON -DWITH_FFMPEG_HWACCEL=ON \
+  -DWITH_RDPEUDP=ON -DWITH_RDPEUDP_SERVER=ON -DWITH_OPENSSL=ON \
+  -DWITH_FFMPEG_HWACCEL=ON -DWITH_GFX_AZURE=ON -DWITH_GFX_AV1=ON -DWITH_AOM=ON \
   -DWITH_DSP_FFMPEG=ON -DWITH_OPUS=ON -DWINPR_UTILS_IMAGE_PNG=ON \
   -DCHANNEL_RDPEI_SERVER=ON -DCHANNEL_RDPEI_CLIENT=ON \
   -DWITH_OPENH264=OFF -DWITH_PULSE=ON -DCMAKE_DISABLE_FIND_PACKAGE_PAM=ON \
@@ -115,9 +121,9 @@ In Windows App, add the selected address as a PC. Enable the desired devices and
 
 Adaptive mode keeps the monitor geometry fixed. The server respects the selected [RDP graphics capability set](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/487e57cc-cd16-44c4-add8-60b84bf6d9e4). A client can send H.264 camera frames while explicitly disabling AVC desktop graphics. On a capable client, sustained scrolling can switch from video to surface copies and tile corrections. The server restarts AVC with a keyframe when the scrolling stops and other motion resumes.
 
-The controller samples local send queues, frame acknowledgements and client queue depth, UDP delivery statistics and negotiated RDP network measurements. It uses existing session traffic for bandwidth sampling. It coalesces pending changes when the peer falls behind. Normal mode starts restoring detail after 350 ms of stillness. Fresh damage takes priority. A 30 fps target allows faster delivery up to 60 fps when motion, encoding time and available bandwidth permit. Large repaints can briefly exceed the configured budget.
+The controller samples local send queues, frame acknowledgements and client queue depth, UDP delivery statistics and negotiated RDP network measurements. It combines negotiated network measurements with traffic from the session. It coalesces pending changes when the peer falls behind. Normal mode starts restoring detail after 350 ms of stillness. Fresh damage takes priority. A 30 fps target allows faster delivery up to 60 fps when motion, encoding time and available bandwidth permit. Large repaints can briefly exceed the configured budget.
 
-The [sample configuration](server/shadow/tools/console-rdp-performance.conf) illustrates environment settings for manual builds. The packaged launcher reads its own validated configuration. Set environment options before launching the source build. With adaptive mode and control enabled, an authenticated session provides a mode-0600 local socket in the user's private `XDG_RUNTIME_DIR`. It accepts no network connections. Live overrides last until reset or disconnect.
+The [sample configuration](server/shadow/tools/console-rdp-performance.conf) illustrates environment settings for manual builds. The packaged launcher reads its own validated configuration. Set environment options before launching the source build. With adaptive mode and control enabled, an authenticated session provides a mode-0600 local socket in the user's private `XDG_RUNTIME_DIR`. It accepts no network connections. Quality, bandwidth and frame rate overrides last until reset or disconnect.
 
 ```sh
 rdpctl status
@@ -132,11 +138,19 @@ rdpctl reset
 
 `quality` accepts `auto`, `responsive` or `sharp`. The last mode adds lossless detail for text-like areas. `bandwidth` takes 500 to 100000 kbit/s. A numeric `fps` sets a fixed pacing target from 1 to 60. Use `fps auto` to restore the configured range. The reported fps counts server motion frames, excluding idle repairs. It cannot measure the final display rate on a remote tablet. JSON statistics include separate TCP and UDP counters, frame ACK timing, the current graphics codec, hardware use, cache hits, upgrades and redirected media bytes. Audio format IDs are WAVE format tags.
 
+### Experimental desktop codecs
+
+HEVC and AV1 are **off by default**. To try them without changing your saved settings, run `rdpctl codec auto` on Linux, then reconnect. The server prefers HEVC420, then AV1, then the usual AVC or tile codecs, depending on what both ends support. Use `rdpctl codec hevc` or `rdpctl codec av1` to try one experimental codec. Use `rdpctl codec off` to stay with the standard choices.
+
+This override belongs to the local Linux user session. It applies to **new connections** until logout or `rdpctl codec default`. That command restores the saved preference for the next connection. For a lasting change, use `console-rdp setup` to set `FREERDP_SHADOW_EXPERIMENTAL_CODEC` in `~/.config/console-rdp/performance.conf`.
+
+Run `rdpctl status --json` during motion to compare `requested_codec`, `negotiated_codec`, `encoder` and `fallback_reason`. A compatible Linux FreeRDP client was used to test VAAPI HEVC encoding and software AV1 with libaom. In a direct PC test with both experiments enabled, Windows App on iPad offered neither codec and used Progressive over TCP. Camera compression is negotiated separately.
+
 ### Reliable UDP
 
 With `FREERDP_SHADOW_UDP=1`, Shadow attempts a TLS-protected reliable tunnel when both endpoints support [RDP multitransport](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/) and channel synchronization. TCP remains responsible for the main RDP connection. The UDP socket uses the same local address, interface and port as the accepted TCP socket. A client must also enable UDP. The server validates the peer, request ID and connection cookie before moving channels. GFX and eligible dynamic audio, microphone and camera data can migrate after Soft-Sync. The lossy transport is disabled.
 
-One peer can own the UDP port at a time. Unsupported clients, unavailable UDP, failed setup and an explicit migration refusal leave the session on TCP. An established tunnel failure can require reconnecting to the same desktop. The server suppresses a new UDP attempt from that peer for 30 seconds after a failed migration or tunnel loss. A ready UDP tunnel can have zero graphics bytes until the next repaint. Check `udp_gfx` while moving a window to verify delivery.
+Setup allows one connected client. Unsupported clients, an unavailable UDP socket or failed tunnel setup leave the session on TCP. Once channels have moved, losing their tunnel can require reconnecting to the same desktop. The server suppresses a new UDP attempt from that peer for 30 seconds after a failed migration or tunnel loss. A ready UDP tunnel can have zero graphics bytes until the next repaint. Check `udp_gfx` while moving a window to verify delivery.
 
 ### Display options
 
@@ -147,7 +161,8 @@ One peer can own the UDP port at a time. Unsupported clients, unavailable UDP, f
 | `FREERDP_SHADOW_QUALITY=auto` | Set the initial quality preference. |
 | `FREERDP_SHADOW_CONTROL=1` | Enable the local `rdpctl` interface for a single authenticated viewer. |
 | `FREERDP_SHADOW_UDP=1` | Prefer reliable RDP-UDP if offered. Set to `0` for TCP only. |
-| `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420 and compatible camera streams, including on supported AMD GPUs. Set to `0` for software processing. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |
+| `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420, supported HEVC420 and compatible camera streams, including on supported AMD GPUs. Set to `0` for software processing. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |
+| `FREERDP_SHADOW_EXPERIMENTAL_CODEC=off` | Set the desktop codec preference to `off`, `hevc`, `av1` or `auto`. The default keeps experimental codecs disabled. |
 | `FREERDP_SHADOW_AVC444=1` | Allow optional software AVC444 or AVC444v2 on compatible clients. The default adaptive profile prefers AVC420 and lossless detail for text. |
 | `FREERDP_SHADOW_KBPS` | Target budget in kbit/s, from 500 to 100000. The default is 10000. Frame complexity, protocol overhead and redirected data can push traffic above the target. |
 | `FREERDP_SHADOW_ASPECT=2752x1976` | Center the depth-30 picture with black bars matching the requested aspect. For a 3840×2160 desktop this example sends 3840×2756 with 298 pixels above and below. |
@@ -218,7 +233,7 @@ Run `python3 server/shadow/test/TestShadowGeoClue.py` to check synthetic fixes, 
 
 The [Shadow tests](server/shadow/test/) include a disposable X11 clipboard test, a read/write drive fixture and a [motion benchmark](server/shadow/test/TestShadowMotion.py). The [camera test](server/shadow/test/TestShadowCamera.py) uses a synthetic movie to check idle behavior, reopening and recovery after pausing the client. The [speaker test](server/shadow/test/TestShadowSpeaker.py) compares compressed and PCM playback through private audio sinks. The [microphone test](server/shadow/test/TestShadowMicrophone.py) uses a private test tone and checks capture from the first reader to the last. Each script describes its prerequisites. Use isolated test displays and disposable files.
 
-[TestShadowPerformance.py](server/shadow/test/TestShadowPerformance.py) builds a disposable 3840×2160 depth-30 X11 session and a separate client display, with tablet padding, temporary credentials and an isolated network namespace. It verifies mode changes, idle queue drain and actual graphics traffic. The blocked case uses nftables inside the disposable namespace. The delayed case uses netem with a one-way delay. These tests need a separate capable client build. They leave installed RDP clients untouched.
+[TestShadowPerformance.py](server/shadow/test/TestShadowPerformance.py) builds a disposable 3840×2160 depth-30 X11 session and a separate client display, with tablet padding, temporary credentials and an isolated network namespace. It verifies mode changes, idle queue drain and actual graphics traffic. The blocked case uses nftables inside the disposable namespace. The delayed case uses netem with a one-way delay. Use the [isolated client build and test matrix](docs/console-rdp/maintainers.md#integration-tests) for these tests. They leave installed RDP clients untouched.
 
 ```sh
 cmake --build build --parallel --target freerdp-shadow-cli xfreerdp winpr-hash
@@ -227,9 +242,11 @@ python3 server/shadow/test/TestShadowPerformance.py build --transport blocked
 python3 server/shadow/test/TestShadowPerformance.py build --transport udp --rate 30 --delay 55
 python3 server/shadow/test/TestShadowPerformance.py build --codec 420 --vaapi
 python3 server/shadow/test/TestShadowPerformance.py build --codec 444
+python3 server/shadow/test/TestShadowPerformance.py build --codec hevc --vaapi
+python3 server/shadow/test/TestShadowPerformance.py build --codec av1
 ```
 
-In one six-second run per scene on a Ryzen 7 9700X with a 26 Mbps budget, the private xfreerdp client disabled AVC and used Progressive over reliable UDP. The delayed link used a 30 Mbps netem rate and 55 ms of delay each way. These are motion averages, excluding the idle detail pass.
+**Historical benchmark from Console RDP 0.1.0.** In one six-second run per scene on a Ryzen 7 9700X with a 26 Mbps budget, the private xfreerdp client disabled AVC and used Progressive over reliable UDP. The delayed link used a 30 Mbps netem rate and 55 ms of delay each way. These are motion averages, excluding the idle detail pass.
 
 | Test link | Scrolling text | Panning texture |
 | --- | --- | --- |

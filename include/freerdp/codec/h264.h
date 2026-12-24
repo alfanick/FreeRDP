@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * H.264 Bitmap Compression
@@ -26,6 +26,7 @@
 #include <freerdp/api.h>
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
+#include <freerdp/codec/decode_result.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -66,6 +67,12 @@ extern "C"
 		                                  Apple VideoToolbox ignores set and reports get when the
 		                                  system supports querying it (otherwise FALSE),
 		                                  @since version 3.11.0 */
+		H264_CONTEXT_OPTION_HEVC,      /** set to decode H.265/HEVC (Annex B) instead of H.264 with
+		                                  avc420_decompress, fails if no subsystem supports it,
+		                                  decoder only */
+		H264_CONTEXT_OPTION_HEVC444,   /** with H264_CONTEXT_OPTION_HEVC: the stream is HEVC 4:4:4
+		                                  (Range Extensions), select a subsystem that can decode it,
+		                                  fails if none can, decoder only */
 		H264_CONTEXT_OPTION_LOW_LATENCY_VBR, /** Limit bursts and allow live bitrate changes. */
 	} H264_CONTEXT_OPTION;
 
@@ -78,6 +85,13 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option);
 
+	/** Compress an image region as AVC420.
+	 *
+	 *  @return \b <0 for an error, \b 0 when there is no output, \b 1 when output was
+	 *  produced, or \b 2 when rate control dropped the input. For \b 2 no output was
+	 *  produced and the encoder reference frame did not advance; callers must keep or
+	 *  requeue the damage so a later input can carry the pending image change.
+	 */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	                                  UINT32 nSrcStep, UINT32 nSrcWidth, UINT32 nSrcHeight,
@@ -136,6 +150,18 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height);
+
+	/** @brief Get the result of the last avc420_decompress() or avc444_decompress()
+	 *
+	 *  @param h264 The decoder context
+	 *  @param result Where to store the result
+	 *
+	 *  @return \b TRUE if the result was stored, \b FALSE for invalid arguments
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL h264_context_get_last_decode(const H264_CONTEXT* h264,
+	                                              FREERDP_DECODE_RESULT* result);
 
 	FREERDP_API void h264_context_free(H264_CONTEXT* h264);
 

@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Progressive Codec Bitmap Compression
@@ -96,48 +96,37 @@ static inline void progressive_rfx_quant_add(const RFX_COMPONENT_CODEC_QUANT* WI
 }
 
 WINPR_ATTR_NODISCARD
+static inline BOOL progressive_rfx_quant_lsub_val(BYTE* WINPR_RESTRICT q, int val)
+{
+	WINPR_ASSERT(q);
+	if ((val < 0) || (*q < val))
+		return FALSE;
+	*q = WINPR_ASSERTING_INT_CAST(BYTE, *q - val);
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static inline BOOL progressive_rfx_quant_lsub(RFX_COMPONENT_CODEC_QUANT* WINPR_RESTRICT q, int val)
 {
-	if (q->HL1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL1, val)) /* HL1 */
 		return FALSE;
-	q->HL1 -= val; /* HL1 */
-
-	if (q->LH1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH1, val)) /* LH1 */
 		return FALSE;
-	q->LH1 -= val; /* LH1 */
-
-	if (q->HH1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH1, val)) /* HH1 */
 		return FALSE;
-	q->HH1 -= val; /* HH1 */
-
-	if (q->HL2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL2, val)) /* HL2 */
 		return FALSE;
-	q->HL2 -= val; /* HL2 */
-
-	if (q->LH2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH2, val)) /* LH2 */
 		return FALSE;
-	q->LH2 -= val; /* LH2 */
-
-	if (q->HH2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH2, val)) /* HH2 */
 		return FALSE;
-	q->HH2 -= val; /* HH2 */
-
-	if (q->HL3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL3, val)) /* HL3 */
 		return FALSE;
-	q->HL3 -= val; /* HL3 */
-
-	if (q->LH3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH3, val)) /* LH3 */
 		return FALSE;
-	q->LH3 -= val; /* LH3 */
-
-	if (q->HH3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH3, val)) /* HH3 */
 		return FALSE;
-	q->HH3 -= val; /* HH3 */
-
-	if (q->LL3 < val)
-		return FALSE;
-	q->LL3 -= val; /* LL3 */
-	return TRUE;
+	return progressive_rfx_quant_lsub_val(&q->LL3, val); /* LL3 */
 }
 
 WINPR_ATTR_NODISCARD
@@ -402,6 +391,17 @@ progressive_allocate_tile_cache(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surf
 	WINPR_ASSERT(surface);
 	WINPR_ASSERT(surface->gridSize > 0);
 
+	/* Limit grid size to a reasonable amount.
+	 * the minimum is width/64 * height/64, allow 8 times as many tiles before
+	 * rejecting
+	 */
+	const size_t limit = 8ull * surface->gridWidth * surface->gridHeight;
+	if (min > limit)
+	{
+		WLog_ERR(TAG, "tile cache limit %" PRIuz " reached, aborting", limit);
+		return FALSE;
+	}
+
 	UINT32 gridSize = surface->gridSize;
 	if (surface->tiles)
 	{
@@ -473,6 +473,13 @@ progressive_surface_tile_replace(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT sur
 	size_t zIdx = 0;
 	if (!surface || !tile)
 		return FALSE;
+
+	if ((tile->xIdx >= surface->gridWidth) || (tile->yIdx >= surface->gridHeight))
+	{
+		WLog_ERR(TAG, "Invalid tile index %" PRIu16 "x%" PRIu16 " for grid %" PRIu32 "x%" PRIu32,
+		         tile->xIdx, tile->yIdx, surface->gridWidth, surface->gridHeight);
+		return FALSE;
+	}
 
 	zIdx = (tile->yIdx * surface->gridWidth) + tile->xIdx;
 
@@ -835,10 +842,7 @@ static inline int progressive_rfx_dwt_2d_decode(PROGRESSIVE_CONTEXT* WINPR_RESTR
 			return -1;
 	}
 
-	INT16* temp = (INT16*)BufferPool_Take(progressive->bufferPool, -1); /* DWT buffer */
-
-	if (!temp)
-		return -2;
+	DECLSPEC_ALIGN(16) INT16 temp[64 * 64]; /* DWT buffer */
 
 	if (!extrapolate)
 	{
@@ -849,7 +853,6 @@ static inline int progressive_rfx_dwt_2d_decode(PROGRESSIVE_CONTEXT* WINPR_RESTR
 		WINPR_ASSERT(progressive->rfx_context->dwt_2d_extrapolate_decode);
 		progressive->rfx_context->dwt_2d_extrapolate_decode(buffer, temp);
 	}
-	BufferPool_Return(progressive->bufferPool, temp);
 	return 1;
 }
 
@@ -944,7 +947,7 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
 	BOOL diff = 0;
 	BOOL sub = 0;
 	BOOL extrapolate = 0;
-	BYTE* pBuffer = nullptr;
+	DECLSPEC_ALIGN(16) BYTE pBuffer[(8192 + 32) * 3];
 	INT16* pSign[3];
 	INT16* pSrcDst[3];
 	INT16* pCurrent[3];
@@ -1056,7 +1059,6 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
 	pCurrent[2] =
 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
 
-	pBuffer = (BYTE*)BufferPool_Take(progressive->bufferPool, -1);
 	pSrcDst[0] =
 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&pBuffer[((8192 + 32) * 0) + 16])); /* Y/R buffer */
 	pSrcDst[1] =
@@ -1085,7 +1087,6 @@ progressive_decompress_tile_first(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressiv
 		                                    progressive->format, &roi_64x64);
 	}
 fail:
-	BufferPool_Return(progressive->bufferPool, pBuffer);
 	return rc;
 }
 
@@ -1226,6 +1227,22 @@ static inline int16_t rawShift(wBitStream* raw, UINT32 numBits)
 	return input;
 }
 
+WINPR_ATTR_NODISCARD
+static inline BOOL progressive_rfx_upgrade_coefficient(INT16* WINPR_RESTRICT coefficient,
+                                                       int32_t input, UINT32 shift)
+{
+	/* input, shift and the coefficient all originate from the peer,
+	 * the upgraded value might not fit the coefficient range. */
+	const int64_t val = *coefficient + input * (1LL << shift);
+	if ((val > INT16_MAX) || (val < INT16_MIN))
+	{
+		WLog_ERR(TAG, "upgrade: %d <= %" PRId64 " <= %d", INT16_MIN, val, INT16_MAX);
+		return FALSE;
+	}
+	*coefficient = WINPR_ASSERTING_INT_CAST(INT16, val);
+	return TRUE;
+}
+
 static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* WINPR_RESTRICT state,
                                                 INT16* WINPR_RESTRICT buffer,
                                                 INT16* WINPR_RESTRICT sign, UINT32 length,
@@ -1244,10 +1261,8 @@ static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* W
 		{
 			input = rawShift(raw, numBits);
 
-			const int32_t shifted = input << shift;
-			const int32_t val = buffer[index] + shifted;
-			const int16_t ival = WINPR_ASSERTING_INT_CAST(int16_t, val);
-			buffer[index] = ival;
+			if (!progressive_rfx_upgrade_coefficient(&buffer[index], input, shift))
+				return -1;
 		}
 
 		return 1;
@@ -1273,9 +1288,8 @@ static inline int progressive_rfx_upgrade_block(RFX_PROGRESSIVE_UPGRADE_STATE* W
 			sign[index] = WINPR_ASSERTING_INT_CAST(int16_t, input);
 		}
 
-		const int32_t val = input << shift;
-		const int32_t ival = buffer[index] + val;
-		buffer[index] = WINPR_ASSERTING_INT_CAST(INT16, ival);
+		if (!progressive_rfx_upgrade_coefficient(&buffer[index], input, shift))
+			return -1;
 	}
 
 	return 1;
@@ -1364,7 +1378,7 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
 	BOOL coeffDiff = 0;
 	BOOL sub = 0;
 	BOOL extrapolate = 0;
-	BYTE* pBuffer = nullptr;
+	DECLSPEC_ALIGN(16) BYTE pBuffer[(8192 + 32) * 3];
 	INT16* pSign[3] = WINPR_C_ARRAY_INIT;
 	INT16* pSrcDst[3] = WINPR_C_ARRAY_INIT;
 	INT16* pCurrent[3] = WINPR_C_ARRAY_INIT;
@@ -1505,7 +1519,6 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
 	pCurrent[2] =
 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&tile->current[((8192 + 32) * 2) + 16])); /* Cr/B buffer */
 
-	pBuffer = (BYTE*)BufferPool_Take(progressive->bufferPool, -1);
 	pSrcDst[0] =
 	    WINPR_PACKED_ALIGN_CAST(INT16*, (&pBuffer[((8192 + 32) * 0) + 16])); /* Y/R buffer */
 	pSrcDst[1] =
@@ -1543,7 +1556,6 @@ progressive_decompress_tile_upgrade(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progress
 		                                        progressive->format, &roi_64x64);
 	}
 fail:
-	BufferPool_Return(progressive->bufferPool, pBuffer);
 	return status;
 }
 
@@ -2351,6 +2363,31 @@ static inline SSIZE_T progressive_parse_block(PROGRESSIVE_CONTEXT* WINPR_RESTRIC
 	return rc;
 }
 
+/**
+ * [MS-RDPEGFX] 2.2.4.2.1.5: RFX_PROGRESSIVE_REGION entries of the same frame can share tiles,
+ * where the frame is bracketed by RDPGFX_START_FRAME_PDU / RDPGFX_END_FRAME_PDU and may span
+ * multiple RDPGFX_WIRE_TO_SURFACE_PDU_2. The list of updated tiles therefore lives for one
+ * RDPGFX frame. A tile is marked dirty while it is on the list, so it is listed only once.
+ */
+static void
+progressive_surface_clear_updated_tiles(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface)
+{
+	WINPR_ASSERT(surface);
+
+	for (UINT32 i = 0; i < surface->numUpdatedTiles; i++)
+	{
+		WINPR_ASSERT(surface->updatedTileIndices);
+		const UINT32 index = surface->updatedTileIndices[i];
+
+		WINPR_ASSERT(index < surface->tilesSize);
+		RFX_PROGRESSIVE_TILE* tile = surface->tiles[index];
+		if (tile)
+			tile->dirty = FALSE;
+	}
+
+	surface->numUpdatedTiles = 0;
+}
+
 WINPR_ATTR_NODISCARD
 static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
@@ -2450,7 +2487,6 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 			}
 		}
 
-		tile->dirty = FALSE;
 		success = TRUE;
 
 	loop_end:
@@ -2490,7 +2526,7 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 	if (surface->frameId != frameId)
 	{
 		surface->frameId = frameId;
-		surface->numUpdatedTiles = 0;
+		progressive_surface_clear_updated_tiles(surface);
 	}
 
 	wStream ss = WINPR_C_ARRAY_INIT;
@@ -2719,8 +2755,13 @@ fail:
 
 BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
 {
+	if (!progressive)
+		return FALSE;
+
 	progressive_invalidate(progressive, nullptr);
-	return (progressive != nullptr);
+	RFX_CONTEXT* rfx = progressive->rfx_context;
+	WINPR_ASSERT(rfx);
+	return rfx_context_reset(rfx, rfx->width, rfx->height);
 }
 
 BOOL progressive_context_set_compression(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
@@ -2759,9 +2800,12 @@ PROGRESSIVE_CONTEXT* progressive_context_new_ex(BOOL Compressor, UINT32 Threadin
 	progressive->rects = Stream_New(nullptr, 1024);
 	if (!progressive->rects)
 		goto fail;
-	progressive->bufferPool = BufferPool_New(TRUE, Compressor ? PROGRESSIVE_ENCODE_BUFFER_SIZE : (8192LL + 32LL) * 3LL, 16);
-	if (!progressive->bufferPool)
-		goto fail;
+	if (Compressor)
+	{
+		progressive->bufferPool = BufferPool_New(TRUE, PROGRESSIVE_ENCODE_BUFFER_SIZE, 16);
+		if (!progressive->bufferPool)
+			goto fail;
+	}
 	progressive->SurfaceContexts = HashTable_New(TRUE);
 	if (!progressive->SurfaceContexts)
 		goto fail;
@@ -2788,9 +2832,9 @@ void progressive_context_free(PROGRESSIVE_CONTEXT* progressive)
 	progressive_invalidate(progressive, nullptr);
 	Stream_Free(progressive->buffer, TRUE);
 	Stream_Free(progressive->rects, TRUE);
+	BufferPool_Free(progressive->bufferPool);
 	rfx_context_free(progressive->rfx_context);
 
-	BufferPool_Free(progressive->bufferPool);
 	HashTable_Free(progressive->SurfaceContexts);
 
 	winpr_aligned_free(progressive);

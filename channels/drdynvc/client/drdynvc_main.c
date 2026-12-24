@@ -53,6 +53,9 @@ typedef enum WINPR_C23_ENUM_TYPE(uint32_t)
 /* Distinct tunnel types a Soft-Sync Response can name */
 #define DRDYNVC_MAX_SOFT_SYNC_TUNNELS 8
 
+/* [MS-RDPEDYC] 1.7: versions 1, 2 and 3 exist; this client supports all three. */
+#define DRDYNVC_CLIENT_MAX_VERSION 3
+
 WINPR_ATTR_NODISCARD
 static const char* channel_state2str(DVC_CHANNEL_STATE state)
 {
@@ -942,8 +945,9 @@ static void dvcman_static_bridge_deliver(DVCMAN_STATIC_BRIDGE* bridge, const BYT
 {
 	WINPR_ASSERT(bridge);
 
-	if ((length > 0) && !freerdp_channels_data(bridge->instance, bridge->staticChannelId, data,
-	                                           length, flags, totalLength))
+	if ((length > 0) &&
+	    !freerdp_channels_data_bridge(bridge->instance, bridge->staticChannelId, data, length, flags,
+	                                  totalLength))
 		WLog_DBG(TAG, "static channel %" PRIu16 " took no data, %" PRIuz " bytes discarded",
 		         bridge->staticChannelId, length);
 }
@@ -1009,8 +1013,8 @@ static UINT dvcman_static_bridge_on_close(IWTSVirtualChannelCallback* pChannelCa
 	DVCMAN_STATIC_BRIDGE* bridge = (DVCMAN_STATIC_BRIDGE*)pChannelCallback;
 	WINPR_ASSERT(bridge);
 
-	/* the static channel sends on itself again (3.1.5.4.5), unless it is gone already or another
-	 * dynamic channel carries it since */
+	/* Remove this bridge without restoring the original static transport.  Once Soft-Sync has
+	 * moved a channel, [MS-RDPEDYC] 3.1.5.4.1 forbids using that static transport again. */
 	if (bridge->target &&
 	    !freerdp_channels_set_static_bridge(bridge->instance, bridge->staticChannelName, nullptr,
 	                                        nullptr, bridge->target))
@@ -1148,6 +1152,14 @@ static DVCMAN_CHANNEL* dvcman_create_channel(drdynvcPlugin* drdynvc,
 	else
 	{
 		HashTable_Lock(dvcman->channelsById);
+		if (HashTable_Count(dvcman->channelsById) >= DRDYNVC_MAX_CHANNELS)
+		{
+			WLog_Print(drdynvc->log, WLOG_ERROR,
+			           "Too many open channels (%d), refusing ChannelId %" PRIu32 " (%s)!",
+			           DRDYNVC_MAX_CHANNELS, ChannelId, ChannelName);
+			*res = CHANNEL_RC_TOO_MANY_CHANNELS;
+			goto out;
+		}
 		channel = dvcman_channel_new(drdynvc, pChannelMgr, ChannelId, ChannelName);
 		if (!channel)
 		{
@@ -1710,12 +1722,23 @@ static UINT drdynvc_process_capability_request(drdynvcPlugin* drdynvc, int Sp, i
 
 	WLog_Print(drdynvc->log, WLOG_TRACE, "capability_request Sp=%d cbChId=%d", Sp, cbChId);
 	Stream_Seek(s, 1); /* pad */
-	Stream_Read_UINT16(s, drdynvc->version);
+	const UINT16 version = Stream_Get_UINT16(s);
+	if (version == 0)
+	{
+		WLog_Print(drdynvc->log, WLOG_ERROR, "capability request with version 0");
+		return ERROR_INVALID_DATA;
+	}
+
+	/* The server names its maximum, the answer must not exceed what this client
+	 * supports ([MS-RDPEDYC] 1.7). A newer server can still use version 3. */
+	drdynvc->version = version;
+	if (drdynvc->version > DRDYNVC_CLIENT_MAX_VERSION)
+		drdynvc->version = DRDYNVC_CLIENT_MAX_VERSION;
 
 	/* RDP8 servers offer version 3, though Microsoft forgot to document it
 	 * in their early documents.  It behaves the same as version 2.
 	 */
-	if ((drdynvc->version == 2) || (drdynvc->version == 3))
+	if ((version == 2) || (version == 3))
 	{
 		if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 			return ERROR_INVALID_DATA;
@@ -2486,6 +2509,13 @@ static UINT drdynvc_order_recv(drdynvcPlugin* drdynvc, wStream* s, UINT32 Thread
 			return drdynvc_process_close_request(drdynvc, Sp, cbChId, s, tunnelType);
 
 		case SOFT_SYNC_REQUEST_PDU:
+			/* Only valid once both ends advertised SOFTSYNC_TCP_TO_UDP */
+			if (!drdynvc_soft_sync_negotiated(drdynvc))
+			{
+				WLog_Print(drdynvc->log, WLOG_WARN, "%s was not negotiated, ignoring",
+				           drdynvc_get_packet_type(Cmd));
+				return CHANNEL_RC_OK;
+			}
 			return drdynvc_process_soft_sync_request(drdynvc, s);
 
 		case SOFT_SYNC_RESPONSE_PDU:

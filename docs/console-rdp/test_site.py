@@ -102,6 +102,24 @@ def check_site(folder, source=False):
 def main():
     check_site(ROOT / "web", source=True)
     bootstrap = (ROOT / "setup.sh").read_text()
+    version = (ROOT / "packaging/console-rdp/VERSION").read_text().strip()
+    release = DOCS / "releases" / f"console-rdp-v{version}.md"
+    require(release.is_file(), f"Missing release notes for {version}")
+    require(f"readonly version={version}\n" in bootstrap, "Installer version mismatch")
+    _, revision = (ROOT / "packaging/console-rdp/UPSTREAM").read_text().split()
+    # Historical release notes keep the upstream revision they were built from.
+    for page in (
+        ROOT / "README.md",
+        DOCS / "compare.md",
+        DOCS / "maintainers.md",
+        release,
+        ROOT / "web/index.html",
+    ):
+        pins = re.findall(
+            r"github\.com/FreeRDP/FreeRDP/(?:tree|blob)/([0-9a-f]{40})",
+            page.read_text(),
+        )
+        require(set(pins) == {revision}, f"{page}: check the upstream reference")
     fingerprint = re.search(r"readonly fingerprint=([A-F0-9]{40})", bootstrap)
     require(
         fingerprint and fingerprint[1] in (DOCS / "repositories.md").read_text(),

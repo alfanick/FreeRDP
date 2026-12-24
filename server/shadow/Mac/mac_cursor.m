@@ -24,7 +24,7 @@
 
 #include "mac_cursor.h"
 
-BOOL mac_cursor_get(macCursorImage *image, UINT32 maxSize)
+BOOL mac_cursor_get(macCursorImage *image, double scale, UINT32 maxSize)
 {
 	WINPR_ASSERT(image);
 	memset(image, 0, sizeof(*image));
@@ -39,13 +39,19 @@ BOOL mac_cursor_get(macCursorImage *image, UINT32 maxSize)
 
 		const NSSize size = picture.size;
 		const NSPoint hot = cursor.hotSpot;
-		const double width = ceil(size.width);
-		const double height = ceil(size.height);
-		if ((width < 1.0) || (height < 1.0) || (width > maxSize) || (height > maxSize))
+		if ((size.width < 1.0) || (size.height < 1.0) || (maxSize < 1))
 			return FALSE;
 
-		/* the representation drawn at the size in points: on a Retina display
-		 * that is the 2x one, scaled down like the screen itself */
+		/* the image has the cursor's size at a pointer size of 1: WindowServer
+		 * draws it larger itself. The clients get it as large as it is shown,
+		 * or as large as they can take. */
+		const double fit = (double)maxSize / fmax(size.width, size.height);
+		scale = fmin(fmax(scale, 1.0), fit);
+		const double width = fmin(fmax(ceil(size.width * scale), 1.0), (double)maxSize);
+		const double height = fmin(fmax(ceil(size.height * scale), 1.0), (double)maxSize);
+
+		/* the representation that suits the size drawn: on a Retina display or
+		 * for a larger pointer that is a 2x or larger one, scaled down to it */
 		NSRect rect = NSMakeRect(0, 0, width, height);
 		CGImageRef cgImage = [picture CGImageForProposedRect:&rect context:nil hints:nil];
 		if (!cgImage)
@@ -59,9 +65,9 @@ BOOL mac_cursor_get(macCursorImage *image, UINT32 maxSize)
 
 		/* premultiplied ARGB in a little-endian word: B, G, R, A in memory */
 		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-		CGContextRef context =
-		    CGBitmapContextCreate(pixels, w, h, 8, w * 4, space,
-		                          kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+		const CGBitmapInfo bitmapInfo = (CGBitmapInfo)((uint32_t)kCGImageAlphaPremultipliedFirst |
+		                                               (uint32_t)kCGBitmapByteOrder32Little);
+		CGContextRef context = CGBitmapContextCreate(pixels, w, h, 8, w * 4, space, bitmapInfo);
 		CGColorSpaceRelease(space);
 		if (!context)
 		{
@@ -73,11 +79,36 @@ BOOL mac_cursor_get(macCursorImage *image, UINT32 maxSize)
 
 		image->width = (UINT32)w;
 		image->height = (UINT32)h;
-		image->xHot = (UINT32)MIN(MAX(hot.x, 0.0), width - 1.0);
-		image->yHot = (UINT32)MIN(MAX(hot.y, 0.0), height - 1.0);
+		const double xHot = fmin(fmax(hot.x * scale, 0.0), width - 1.0);
+		const double yHot = fmin(fmax(hot.y * scale, 0.0), height - 1.0);
+		image->xHot = (UINT32)xHot;
+		image->yHot = (UINT32)yHot;
 		image->pixels = pixels;
 	}
 	return TRUE;
+}
+
+double mac_cursor_scale(void)
+{
+	CFStringRef domain = CFSTR("com.apple.universalaccess");
+
+	/* System Settings writes it: read what is stored now, not what this
+	 * process read before */
+	(void)CFPreferencesAppSynchronize(domain);
+
+	double scale = 1.0;
+	CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("mouseDriverCursorSize"), domain);
+	if (value)
+	{
+		if ((CFGetTypeID(value) != CFNumberGetTypeID()) ||
+		    !CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &scale))
+			scale = 1.0;
+		CFRelease(value);
+	}
+
+	if (!isfinite(scale) || (scale < 1.0))
+		return 1.0;
+	return fmin(scale, 4.0);
 }
 
 void mac_cursor_image_free(macCursorImage *image)

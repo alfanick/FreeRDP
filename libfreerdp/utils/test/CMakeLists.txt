@@ -5,8 +5,14 @@ disable_warnings_for_directory(${CMAKE_CURRENT_BINARY_DIR})
 
 set(${MODULE_PREFIX}_DRIVER ${MODULE_NAME}.c)
 
-set(${MODULE_PREFIX}_TESTS TestRingBuffer.c TestPodArrays.c TestEncodedTypes.c TestSmartcardPack.c
-                           TestSmartcardOperations.c
+set(${MODULE_PREFIX}_TESTS
+    TestRingBuffer.c
+    TestPodArrays.c
+    TestEncodedTypes.c
+    TestSmartcardPack.c
+    TestSmartcardOperations.c
+    TestSignalCleanupHandlers.c
+    TestSignalEarlyTerm.c
 )
 
 set(FUZZERS TestFuzzSmartcardOperations.c)
@@ -29,5 +35,6 @@ foreach(test ${${MODULE_PREFIX}_TESTS})
   get_filename_component(TestName ${test} NAME_WE)
   add_test(NAME ${TestName} COMMAND ${MODULE_NAME} ${TestName})
 endforeach()
+set_tests_properties(TestSmartcardOperations PROPERTIES TIMEOUT 30)
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")

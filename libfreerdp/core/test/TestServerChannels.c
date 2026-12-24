@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server side virtual channel unit test
@@ -18,6 +17,10 @@
  * limitations under the License.
  */
 
+#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+
 #include <winpr/crt.h>
 #include <winpr/wtsapi.h>
 
@@ -28,8 +31,6 @@
 
 #include "../mcs.h"
 #include "../rdp.h"
-#include "../server.h"
-#include <freerdp/channels/rdpgfx.h>
 
 #define TEST_SVC_CHANNEL_ID 1004
 
@@ -39,97 +40,9 @@ static BOOL recv_pdu(freerdp_peer* client, const BYTE* data, size_t size)
 	                                  CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, size);
 }
 
-static BOOL expect_message(HANDLE dvc, const char* expected)
-{
-	ULONG length = 0;
-	char buffer[32] = { 0 };
-	const BOOL ok = WTSVirtualChannelRead(dvc, 0, buffer, sizeof(buffer), &length);
-	if (!expected)
-		return !ok && GetLastError() == ERROR_NO_DATA;
-	return ok && length == strlen(expected) && memcmp(buffer, expected, length) == 0;
-}
-
-/* ChannelId 1, one-byte length and channel ID fields. Each complete message
- * must be readable independently of the following DATA PDU. */
-static BOOL test_dynvc_data(freerdp_peer* client, HANDLE dvc)
-{
-	const BYTE complete[] = { 0x20, 0x01, 0x03, 'a', 'b', 'c' };
-	const BYTE first[] = { 0x20, 0x01, 0x06, 'a', 'b' };
-	const BYTE middle[] = { 0x30, 0x01, 'c', 'd' };
-	const BYTE last[] = { 0x30, 0x01, 'e', 'f' };
-	const BYTE next[] = { 0x30, 0x01, 'x', 'y' };
-
-	if (!recv_pdu(client, first, sizeof(first)) || !expect_message(dvc, nullptr) ||
-	    !recv_pdu(client, middle, sizeof(middle)) || !expect_message(dvc, nullptr) ||
-	    !recv_pdu(client, last, sizeof(last)) || !recv_pdu(client, next, sizeof(next)) ||
-	    !expect_message(dvc, "abcdef") || !expect_message(dvc, "xy") ||
-	    !expect_message(dvc, nullptr))
-	{
-		(void)fprintf(stderr, "fragmented DYNVC message or following DATA delivered incorrectly\n");
-		return FALSE;
-	}
-
-	/* Peek before the next PDU arrives, then read both queued messages. */
-	ULONG length = 0;
-	if (!recv_pdu(client, complete, sizeof(complete)) ||
-	    !WTSVirtualChannelRead(dvc, 0, nullptr, 0, &length) || length != 3 ||
-	    !recv_pdu(client, next, sizeof(next)) || !expect_message(dvc, "abc") ||
-	    !expect_message(dvc, "xy") || !expect_message(dvc, nullptr))
-	{
-		(void)fprintf(stderr, "complete DATA_FIRST or following DATA delivered incorrectly\n");
-		return FALSE;
-	}
-	return TRUE;
-}
-
-static size_t syncRequests;
-static size_t fragments;
-
-static BOOL tcp_send(freerdp_peer* client, UINT16 channelId, const BYTE* data, size_t length)
-{
-	WINPR_UNUSED(client);
-	if (!length || channelId != TEST_SVC_CHANNEL_ID)
-		return FALSE;
-	if (data[0] == 0x80)
-	{
-		/* Only channel 2, the graphics DVC, is eligible. */
-		const BYTE expected[] = { 0x80, 0, 18, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0 };
-		if (length != sizeof(expected) || memcmp(data, expected, length))
-			return FALSE;
-		syncRequests++;
-	}
-	if ((data[0] >> 4) == DATA_FIRST_PDU || (data[0] >> 4) == DATA_PDU)
-		fragments++;
-	return TRUE;
-}
-
-static BOOL test_sync(freerdp_peer* client, WTSVirtualChannelManager* vcm)
-{
-	client->SendChannelData = tcp_send;
-	HANDLE gfx = WTSVirtualChannelOpenEx(vcm->SessionId, RDPGFX_DVC_CHANNEL_NAME,
-	                                     WTS_CHANNEL_OPTION_DYNAMIC);
-	const BYTE open[] = { 0x10, 2, 0, 0, 0, 0 };
-	if (!gfx || !recv_pdu(client, open, sizeof(open)))
-		return FALSE;
-	vcm->tunnelReady = TRUE;
-	if (!WTSVirtualChannelManagerCheckFileDescriptor(vcm) ||
-	    !WTSVirtualChannelManagerCheckFileDescriptor(vcm) || syncRequests != 1)
-		return FALSE;
-
-	/* The complete fragmented message must stay behind the barrier. */
-	char frame[4200] = WINPR_C_ARRAY_INIT;
-	ULONG written = 0;
-	if (!WTSVirtualChannelWrite(gfx, frame, sizeof(frame), &written) || written != sizeof(frame) ||
-	    !WTSVirtualChannelManagerCheckFileDescriptor(vcm) || fragments != 0)
-		return FALSE;
-	const BYTE invalid[] = { 0x90, 0, 1, 0, 0, 0, 3, 0, 0, 0 };
-	const BYTE decline[] = { 0x90, 0, 0, 0, 0, 0 };
-	return !recv_pdu(client, invalid, sizeof(invalid)) &&
-	       recv_pdu(client, decline, sizeof(decline)) && fragments == 3 &&
-	       WTSVirtualChannelManagerCheckFileDescriptor(vcm) && syncRequests == 1;
-}
-
-static BOOL test_dynvc_pdus(void)
+/* A DYNVC PDU that ends before its ChannelId field must be rejected, see
+ * [MS-RDPEDYC] 2.2.2. */
+static BOOL test_truncated_dynvc_pdu(void)
 {
 	BOOL rc = FALSE;
 	HANDLE vcm = INVALID_HANDLE_VALUE;
@@ -169,11 +82,8 @@ static BOOL test_dynvc_pdus(void)
 	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
 		goto fail;
 
-	if (!test_dynvc_data(client, dvc) || !test_sync(client, vcm))
-		goto fail;
-
-	/* A DYNVC PDU truncated to its header byte lacks the required ChannelId
-	 * field and must be rejected, see [MS-RDPEDYC] 2.2.2. */
+	/* Same PDU truncated to its header byte: the ChannelId is no longer part of
+	 * the received data. */
 	const BYTE truncated[] = { 0x10 };
 	if (recv_pdu(client, truncated, sizeof(truncated)))
 	{
@@ -190,12 +100,203 @@ fail:
 	return rc;
 }
 
+/* A server that fails to set up a peer frees a context that never got a channel
+ * manager, closing that handle must be a no-op. */
+static BOOL test_close_unopened_handle(void)
+{
+	WTSCloseServer(nullptr);
+	WTSCloseServer(INVALID_HANDLE_VALUE);
+	return TRUE;
+}
+
+typedef struct
+{
+	freerdp_peer* client;
+	HANDLE vcm;
+	HANDLE dvc;
+} test_dvc_fixture;
+
+static void test_dvc_fixture_free(test_dvc_fixture* fixture)
+{
+	if (!fixture)
+		return;
+	if (fixture->vcm && (fixture->vcm != INVALID_HANDLE_VALUE))
+		WTSCloseServer(fixture->vcm);
+	if (fixture->client)
+	{
+		freerdp_peer_context_free(fixture->client);
+		free(fixture->client);
+	}
+	fixture->client = nullptr;
+	fixture->vcm = INVALID_HANDLE_VALUE;
+	fixture->dvc = nullptr;
+}
+
+/* Set up a peer with a ready drdynvc channel and one successfully created dynamic
+ * channel (ChannelId 1). */
+static BOOL test_dvc_fixture_new(test_dvc_fixture* fixture)
+{
+	if (!fixture)
+		return FALSE;
+	fixture->client = nullptr;
+	fixture->vcm = INVALID_HANDLE_VALUE;
+	fixture->dvc = nullptr;
+
+	freerdp_peer* client = calloc(1, sizeof(freerdp_peer));
+	if (!client)
+		return FALSE;
+	fixture->client = client;
+
+	client->ContextSize = sizeof(rdpContext);
+	if (!freerdp_peer_context_new(client))
+		goto fail;
+
+	rdpMcs* mcs = client->context->rdp->mcs;
+	mcs->channelCount = 1;
+	(void)strncpy(mcs->channels[0].Name, DRDYNVC_SVC_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[0].ChannelId = TEST_SVC_CHANNEL_ID;
+	mcs->channels[0].joined = TRUE;
+
+	fixture->vcm = WTSOpenServerA((LPSTR)client->context);
+	if (!fixture->vcm || (fixture->vcm == INVALID_HANDLE_VALUE))
+		goto fail;
+
+	if (!WTSVirtualChannelManagerOpen(fixture->vcm))
+		goto fail;
+
+	/* DYNVC_CAPS_RSP, moves the drdynvc channel to DRDYNVC_STATE_READY */
+	const BYTE capsRsp[] = { 0x50, 0x00, 0x01, 0x00 };
+	if (!recv_pdu(client, capsRsp, sizeof(capsRsp)))
+		goto fail;
+
+	/* The session id counts up with every server opened in this process. */
+	LPSTR sessionBuffer = nullptr;
+	DWORD sessionBytes = 0;
+	if (!WTSQuerySessionInformationA(fixture->vcm, 0, WTSSessionId, &sessionBuffer, &sessionBytes))
+		goto fail;
+	DWORD sessionId = 0;
+	if (sessionBytes == sizeof(DWORD))
+		sessionId = *(const DWORD*)sessionBuffer;
+	WTSFreeMemory(sessionBuffer);
+	if (sessionId == 0)
+		goto fail;
+
+	fixture->dvc = WTSVirtualChannelOpenEx(sessionId, "testdvc", WTS_CHANNEL_OPTION_DYNAMIC);
+	if (!fixture->dvc)
+		goto fail;
+
+	/* DYNVC_CREATE_RSP for ChannelId 1, HRESULT 0 */
+	const BYTE createRsp[] = { 0x10, 0x01, 0x00, 0x00, 0x00, 0x00 };
+	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
+		goto fail;
+
+	return TRUE;
+fail:
+	test_dvc_fixture_free(fixture);
+	return FALSE;
+}
+
+/* Read exactly what the application would see, requiring the full message in one go. */
+static BOOL read_full_message(HANDLE dvc, const BYTE* expected, size_t length)
+{
+	BYTE buffer[256] = WINPR_C_ARRAY_INIT;
+	ULONG bytesRead = 0;
+	if (!WTSVirtualChannelRead(dvc, 0, (PCHAR)buffer, sizeof(buffer), &bytesRead))
+	{
+		(void)fprintf(stderr, "WTSVirtualChannelRead failed, no data to read\n");
+		return FALSE;
+	}
+	if (bytesRead != length)
+	{
+		(void)fprintf(stderr, "read %lu bytes, expected %" PRIuz "\n", (unsigned long)bytesRead,
+		              length);
+		return FALSE;
+	}
+	if (memcmp(buffer, expected, length) != 0)
+	{
+		(void)fprintf(stderr, "message content mismatch\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* A fragmented message must be reassembled: DYNVC_DATA_FIRST carries the first
+ * fragment, consecutive DYNVC_DATA PDUs the rest ([MS-RDPEDYC] 3.1.5.2). */
+static BOOL test_fragmented_message(void)
+{
+	test_dvc_fixture fixture = WINPR_C_ARRAY_INIT;
+	if (!test_dvc_fixture_new(&fixture))
+		return FALSE;
+
+	BOOL rc = FALSE;
+	/* DYNVC_DATA_FIRST, ChannelId 1, total length 10, first fragment "ABCD" */
+	const BYTE dataFirst[] = { 0x20, 0x01, 0x0A, 'A', 'B', 'C', 'D' };
+	if (!recv_pdu(fixture.client, dataFirst, sizeof(dataFirst)))
+		goto fail;
+	/* DYNVC_DATA, ChannelId 1, fragments "EFGH" and "IJ" */
+	const BYTE data1[] = { 0x30, 0x01, 'E', 'F', 'G', 'H' };
+	if (!recv_pdu(fixture.client, data1, sizeof(data1)))
+		goto fail;
+	const BYTE data2[] = { 0x30, 0x01, 'I', 'J' };
+	if (!recv_pdu(fixture.client, data2, sizeof(data2)))
+		goto fail;
+
+	rc = read_full_message(fixture.dvc, (const BYTE*)"ABCDEFGHIJ", 10);
+fail:
+	test_dvc_fixture_free(&fixture);
+	return rc;
+}
+
+/* [MS-RDPEDYC] 3.1.5.2: the sequence of DYNVC_DATA PDUs after a DYNVC_DATA_FIRST is
+ * optional, so the first fragment may already complete the message. The message must
+ * be delivered in that case as well, and the channel must stay consistent for the
+ * next message. */
+static BOOL test_data_first_complete_message(void)
+{
+	test_dvc_fixture fixture = WINPR_C_ARRAY_INIT;
+	if (!test_dvc_fixture_new(&fixture))
+		return FALSE;
+
+	BOOL rc = FALSE;
+	/* DYNVC_DATA_FIRST, ChannelId 1, total length 4, the whole message "ABCD" */
+	const BYTE dataFirst[] = { 0x20, 0x01, 0x04, 'A', 'B', 'C', 'D' };
+	if (!recv_pdu(fixture.client, dataFirst, sizeof(dataFirst)))
+		goto fail;
+
+	if (!read_full_message(fixture.dvc, (const BYTE*)"ABCD", 4))
+		goto fail;
+
+	/* The next unfragmented message must not be mistaken for a fragment of the
+	 * previous one. */
+	const BYTE data[] = { 0x30, 0x01, 'W', 'X', 'Y', 'Z' };
+	if (!recv_pdu(fixture.client, data, sizeof(data)))
+	{
+		(void)fprintf(stderr, "unfragmented message after complete DATA_FIRST rejected\n");
+		goto fail;
+	}
+
+	rc = read_full_message(fixture.dvc, (const BYTE*)"WXYZ", 4);
+fail:
+	test_dvc_fixture_free(&fixture);
+	return rc;
+}
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
 		return -1;
 
-	if (!test_dynvc_pdus())
+	/* Must run first: no handle was opened yet. */
+	if (!test_close_unopened_handle())
+		return -1;
+
+	if (!test_truncated_dynvc_pdu())
+		return -1;
+
+	if (!test_fragmented_message())
+		return -1;
+
+	if (!test_data_first_complete_message())
 		return -1;
 
 	return 0;

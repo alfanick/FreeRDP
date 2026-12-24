@@ -29,6 +29,7 @@
 #include <winpr/error.h>
 #include <winpr/print.h>
 #include <winpr/endian.h>
+#include <winpr/string.h>
 
 #ifndef _WIN32
 
@@ -378,6 +379,8 @@ SSIZE_T ConvertWCharToUtf8(const WCHAR* wstr, char* str, size_t len)
 	}
 
 	const size_t wlen = _wcslen(wstr);
+	if (wlen == SIZE_MAX)
+		return -1;
 	return ConvertWCharNToUtf8(wstr, wlen + 1, str, len);
 }
 
@@ -456,6 +459,8 @@ SSIZE_T ConvertUtf8ToWChar(const char* str, WCHAR* wstr, size_t wlen)
 	}
 
 	const size_t len = strlen(str);
+	if (len == SIZE_MAX)
+		return -1;
 	return ConvertUtf8NToWChar(str, len + 1, wstr, wlen);
 }
 
@@ -729,15 +734,19 @@ SSIZE_T winpr_utfEscapedStringToUtf8(char* str, size_t len)
 		WCHAR wc[2] = WINPR_C_ARRAY_INIT;
 		winpr_Data_Write_UINT16(&wc[0], (WCHAR)code);
 
+		// A low surrogate is only valid as the second half of a pair.
+		if ((code >= 0xdc00) && (code <= 0xdfff))
+			return -1;
+
 		// Check for high surrogate
-		if ((code & 0xd800) == 0xd800)
+		if ((code >= 0xd800) && (code <= 0xdbff))
 		{
 			const INT32 code2 = escapeToNumber(next, &next);
 			if (code2 < 0)
 				return -1;
 
 			// low surrogate check. must match
-			if ((code2 & 0xdc00) != 0xdc00)
+			if ((code2 < 0xdc00) || (code2 > 0xdfff))
 				return -1;
 
 			winpr_Data_Write_UINT16(&wc[1], (WCHAR)code2);

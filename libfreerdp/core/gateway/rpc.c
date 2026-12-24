@@ -529,12 +529,10 @@ static int rpc_channel_rpch_init(RpcClient* client, RpcChannel* channel, const c
 	if (!channel->auth)
 		return -1;
 
-	channel->http = http_context_new();
-
-	if (!channel->http)
+	if (!client->http)
 		return -1;
 
-	http = channel->http;
+	http = client->http;
 
 	{
 		if (!http_context_set_pragma(http, "ResourceTypeUuid=44e265dd-7daf-42cd-8560-3cdb6e7a2729"))
@@ -543,8 +541,8 @@ static int rpc_channel_rpch_init(RpcClient* client, RpcChannel* channel, const c
 		if (guid)
 		{
 			char buffer[64] = WINPR_C_ARRAY_INIT;
-			const BOOL rc = http_context_append_pragma(http, "SessionId=%s",
-			                                           guid2str(guid, buffer, sizeof(buffer)));
+			const BOOL rc = http_context_append_pragma(
+			    http, "SessionId=%s", freerdp_guid2str(guid, buffer, sizeof(buffer)));
 			if (!rc)
 				return -1;
 		}
@@ -608,7 +606,6 @@ void rpc_channel_free(RpcChannel* channel)
 		return;
 
 	credssp_auth_free(channel->auth);
-	http_context_free(channel->http);
 	freerdp_tls_free(channel->tls);
 	free(channel);
 }
@@ -723,76 +720,24 @@ static BOOL rpc_channel_tls_connect(RpcChannel* channel, UINT32 timeout)
 	rdpSettings* settings = context->settings;
 	WINPR_ASSERT(settings);
 
-	const char* proxyUsername = freerdp_settings_get_string(settings, FreeRDP_ProxyUsername);
-	const char* proxyPassword = freerdp_settings_get_string(settings, FreeRDP_ProxyPassword);
-
-	rdpTransport* transport = freerdp_get_transport(context);
-	rdpTransportLayer* layer =
-	    transport_connect_layer(transport, channel->client->host, channel->client->port, timeout);
-
-	if (!layer)
+	const char* host = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
+	const UINT32 port = freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort);
+	if (port > UINT16_MAX)
 		return FALSE;
 
-	BIO* layerBio = BIO_new(BIO_s_transport_layer());
-	if (!layerBio)
-	{
-		transport_layer_free(layer);
+	if (channel->tls)
 		return FALSE;
-	}
-	BIO_set_data(layerBio, layer);
 
-	BIO* bufferedBio = BIO_new(BIO_s_buffered_socket());
-	if (!bufferedBio)
-	{
-		BIO_free_all(layerBio);
-		return FALSE;
-	}
-
-	bufferedBio = BIO_push(bufferedBio, layerBio);
-
-	if (!BIO_set_nonblock(bufferedBio, TRUE))
-	{
-		BIO_free_all(bufferedBio);
-		return FALSE;
-	}
-
-	if (channel->client->isProxy)
-	{
-		WINPR_ASSERT(settings->GatewayPort <= UINT16_MAX);
-		if (!proxy_connect(context, bufferedBio, proxyUsername, proxyPassword,
-		                   settings->GatewayHostname, (UINT16)settings->GatewayPort))
-		{
-			BIO_free_all(bufferedBio);
-			return FALSE;
-		}
-	}
-
-	channel->bio = bufferedBio;
 	rdpTls* tls = channel->tls = freerdp_tls_new(context);
 
 	if (!tls)
 		return FALSE;
 
-	tls->hostname = settings->GatewayHostname;
-	tls->port = WINPR_ASSERTING_INT_CAST(int32_t, MIN(UINT16_MAX, settings->GatewayPort));
+	tls->hostname = host;
+	tls->port = WINPR_ASSERTING_INT_CAST(UINT16, port);
 	tls->isGatewayTransport = TRUE;
-	int tlsStatus = freerdp_tls_connect(tls, bufferedBio);
-
-	if (tlsStatus < 1)
-	{
-		if (tlsStatus < 0)
-		{
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_TLS_CONNECT_FAILED);
-		}
-		else
-		{
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_CANCELLED);
-		}
-
-		return FALSE;
-	}
-
-	return TRUE;
+	return utils_tls_connect(context, channel->tls, channel->rpc->log, channel->client->host,
+	                         channel->client->port, TRUE, timeout);
 }
 
 static int rpc_in_channel_connect(RpcInChannel* inChannel, UINT32 timeout)
@@ -861,23 +806,21 @@ static int rpc_out_channel_connect(RpcOutChannel* outChannel, UINT32 timeout)
 	return 1;
 }
 
-int rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t timeout)
+BOOL rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t timeout)
 {
-	rdpContext* context = nullptr;
-
 	if (!outChannel || !outChannel->common.client || !outChannel->common.client->context)
-		return -1;
+		return FALSE;
 
-	context = outChannel->common.client->context;
+	rdpContext* context = outChannel->common.client->context;
 
 	/* Connect OUT Channel */
 
 	if (!rpc_channel_tls_connect(&outChannel->common, timeout))
-		return -1;
+		return FALSE;
 
 	rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_CONNECTED);
 
-	if (!rpc_ncacn_http_auth_init(context, (RpcChannel*)outChannel))
+	if (!rpc_ncacn_http_auth_init(context, &outChannel->common))
 		return FALSE;
 
 	/* Send OUT Channel Request */
@@ -889,8 +832,7 @@ int rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t time
 		return FALSE;
 	}
 
-	rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_SECURITY);
-	return 1;
+	return rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_SECURITY);
 }
 
 BOOL rpc_connect(rdpRpc* rpc, UINT32 timeout)
@@ -979,4 +921,24 @@ void rpc_free(rdpRpc* rpc)
 		rpc_virtual_connection_free(rpc->VirtualConnection);
 		free(rpc);
 	}
+}
+
+const char* rpc_client_call_state_str(uint32_t state)
+{
+#define EVCASE(x) \
+	case x:       \
+		return #x
+	switch (state)
+	{
+		EVCASE(RPC_CLIENT_CALL_STATE_INITIAL);
+		EVCASE(RPC_CLIENT_CALL_STATE_SEND_PDUS);
+		EVCASE(RPC_CLIENT_CALL_STATE_DISPATCHED);
+		EVCASE(RPC_CLIENT_CALL_STATE_RECEIVE_PDU);
+		EVCASE(RPC_CLIENT_CALL_STATE_COMPLETE);
+		EVCASE(RPC_CLIENT_CALL_STATE_FAULT);
+		EVCASE(RPC_CLIENT_CALL_STATE_FINAL);
+		default:
+			return "RPC_CLIENT_CALL_STATE_UNKNOWN";
+	}
+#undef EVCASE
 }

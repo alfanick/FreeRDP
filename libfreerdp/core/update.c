@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Update Data PDUs
@@ -219,13 +218,15 @@ static BOOL update_read_bitmap_data(rdpUpdate* update, wStream* s, BITMAP_DATA* 
 		         bitmapData->height);
 		return FALSE;
 	}
-	if (bitmapData->destLeft > bitmapData->destRight)
+	if ((bitmapData->destLeft > bitmapData->destRight) ||
+	    (bitmapData->destRight < bitmapData->destLeft))
 	{
 		WLog_ERR(TAG, "Invalid BITMAP_DATA: left=%" PRIu16 " > right=%" PRIu16,
 		         bitmapData->destLeft, bitmapData->destRight);
 		return FALSE;
 	}
-	if (bitmapData->destTop > bitmapData->destBottom)
+	if ((bitmapData->destTop > bitmapData->destBottom) ||
+	    (bitmapData->destBottom < bitmapData->destTop))
 	{
 		WLog_ERR(TAG, "Invalid BITMAP_DATA: top=%" PRIu16 " > bottom=%" PRIu16, bitmapData->destTop,
 		         bitmapData->destBottom);
@@ -717,6 +718,12 @@ WINPR_ATTR_NODISCARD static BOOL s_update_read_pointer_large(wStream* s,
 		goto fail;
 
 	Stream_Read_UINT16(s, pointer->xorBpp);
+	if ((pointer->xorBpp < 1) || (pointer->xorBpp > 32))
+	{
+		WLog_ERR(TAG, "invalid xorBpp %" PRIu32 "", pointer->xorBpp);
+		goto fail;
+	}
+
 	Stream_Read_UINT16(s, pointer->cacheIndex); /* cacheIndex (2 bytes) */
 	Stream_Read_UINT16(s, pointer->hotSpotX);   /* hotSpot.xPos (2 bytes) */
 	Stream_Read_UINT16(s, pointer->hotSpotY);   /* hotSpot.yPos (2 bytes) */
@@ -1126,8 +1133,12 @@ void update_reset_state(rdpUpdate* update)
 		altsec->switch_surface.bitmapId = SCREEN_BITMAP_SURFACE;
 		if (altsec->common.SwitchSurface)
 		{
+			/* Not within BeginPaint/EndPaint here: take the update lock like a switch surface
+			 * order does, a channel thread might be replacing the primary surface (resize) */
+			rdp_update_lock(update);
 			if (!altsec->common.SwitchSurface(update->context, &(altsec->switch_surface)))
 				WLog_Print(up->log, WLOG_WARN, "altsec->common.SwitchSurface failed");
+			rdp_update_unlock(update);
 		}
 	}
 }
@@ -1153,8 +1164,12 @@ BOOL update_post_connect(rdpUpdate* update)
 	}
 
 	altsec->switch_surface.bitmapId = SCREEN_BITMAP_SURFACE;
+
+	/* Channel threads are already running, see update_reset_state */
+	rdp_update_lock(update);
 	const BOOL rc = IFCALLRESULT(TRUE, update->altsec->SwitchSurface, update->context,
 	                             &(altsec->switch_surface));
+	rdp_update_unlock(update);
 	up->initialState = FALSE;
 	return rc;
 }
@@ -2725,14 +2740,15 @@ WINPR_ATTR_NODISCARD static BOOL update_send_set_keyboard_ime_status(rdpContext*
 	                         sec_flags);
 }
 
-WINPR_ATTR_NODISCARD static UINT16
+WINPR_ATTR_NODISCARD static BOOL
 update_calculate_new_or_existing_window(const WINDOW_ORDER_INFO* orderInfo,
-                                        const WINDOW_STATE_ORDER* stateOrder)
+                                        const WINDOW_STATE_ORDER* stateOrder, UINT16* pOrderSize)
 {
 	size_t orderSize = 11;
 
 	WINPR_ASSERT(orderInfo);
 	WINPR_ASSERT(stateOrder);
+	WINPR_ASSERT(pOrderSize);
 
 	if ((orderInfo->fieldFlags & WINDOW_ORDER_FIELD_OWNER) != 0)
 		orderSize += 4;
@@ -2775,6 +2791,9 @@ update_calculate_new_or_existing_window(const WINDOW_ORDER_INFO* orderInfo,
 
 	if ((orderInfo->fieldFlags & WINDOW_ORDER_FIELD_WND_RECTS) != 0)
 	{
+		if (stateOrder->numWindowRects > (UINT16_MAX - 2) / sizeof(RECTANGLE_16))
+			return FALSE;
+
 		const size_t len = 2ULL + stateOrder->numWindowRects * sizeof(RECTANGLE_16);
 		orderSize += len;
 	}
@@ -2784,6 +2803,8 @@ update_calculate_new_or_existing_window(const WINDOW_ORDER_INFO* orderInfo,
 
 	if ((orderInfo->fieldFlags & WINDOW_ORDER_FIELD_VISIBILITY) != 0)
 	{
+		if (stateOrder->numVisibilityRects > (UINT16_MAX - 2) / sizeof(RECTANGLE_16))
+			return FALSE;
 
 		const size_t len = 2ULL + stateOrder->numVisibilityRects * sizeof(RECTANGLE_16);
 		orderSize += len;
@@ -2804,7 +2825,11 @@ update_calculate_new_or_existing_window(const WINDOW_ORDER_INFO* orderInfo,
 	if ((orderInfo->fieldFlags & WINDOW_ORDER_FIELD_APPBAR_EDGE) != 0)
 		orderSize += 1;
 
-	return WINPR_ASSERTING_INT_CAST(uint16_t, orderSize);
+	if (orderSize > UINT16_MAX)
+		return FALSE;
+
+	*pOrderSize = WINPR_ASSERTING_INT_CAST(uint16_t, orderSize);
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD static BOOL
@@ -2937,7 +2962,9 @@ update_send_new_or_existing_window(rdpContext* context, const WINDOW_ORDER_INFO*
                                    const WINDOW_STATE_ORDER* stateOrder)
 {
 	BYTE controlFlags = ORDER_SECONDARY | (ORDER_TYPE_WINDOW << 2);
-	UINT16 orderSize = update_calculate_new_or_existing_window(orderInfo, stateOrder);
+	UINT16 orderSize = 0;
+	if (!update_calculate_new_or_existing_window(orderInfo, stateOrder, &orderSize))
+		return FALSE;
 
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(orderInfo);
@@ -2999,18 +3026,18 @@ update_calculate_window_icon_order(WINPR_ATTR_UNUSED const WINDOW_ORDER_INFO* or
 	if (iconInfo->cbBitsColor > 1ul * UINT16_MAX - orderSize)
 		return FALSE;
 
-	orderSize += iconInfo->cbBitsColor;
+	orderSize += (UINT16)iconInfo->cbBitsColor;
 
 	if (iconInfo->cbBitsMask > 1ul * UINT16_MAX - orderSize)
 		return FALSE;
 
-	orderSize += iconInfo->cbBitsMask;
+	orderSize += (UINT16)iconInfo->cbBitsMask;
 
 	if (iconInfo->bpp <= 8)
 	{
 		if (iconInfo->cbColorTable > 1ul * UINT16_MAX - orderSize)
 			return FALSE;
-		orderSize += iconInfo->cbColorTable;
+		orderSize += (UINT16)iconInfo->cbColorTable;
 
 		if (2 > UINT16_MAX - orderSize)
 			return FALSE;
@@ -3409,7 +3436,7 @@ update_calculate_monitored_desktop(const WINDOW_ORDER_INFO* orderInfo,
 
 	if (orderInfo->fieldFlags & WINDOW_ORDER_FIELD_DESKTOP_ZORDER)
 	{
-		orderSize += 1 + (4 * monitoredDesktop->numWindowIds);
+		orderSize += WINPR_ASSERTING_INT_CAST(UINT16, 1 + (4 * monitoredDesktop->numWindowIds));
 	}
 
 	return orderSize;
@@ -3659,11 +3686,6 @@ void update_free(rdpUpdate* update)
 	if (update != nullptr)
 	{
 		rdp_update_internal* up = update_cast(update);
-		rdp_altsec_update_internal* altsec = altsec_update_cast(update->altsec);
-		OFFSCREEN_DELETE_LIST* deleteList = &(altsec->create_offscreen_bitmap.deleteList);
-
-		if (deleteList)
-			free(deleteList->indices);
 
 		free(update->pointer);
 
@@ -3679,7 +3701,14 @@ void update_free(rdpUpdate* update)
 		}
 
 		free(update->secondary);
-		free(altsec);
+
+		if (update->altsec)
+		{
+			rdp_altsec_update_internal* altsec = altsec_update_cast(update->altsec);
+
+			free(altsec->create_offscreen_bitmap.deleteList.indices);
+			free(altsec);
+		}
 
 		if (update->window)
 			free(update->window);

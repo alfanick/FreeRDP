@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -60,6 +60,12 @@ struct rdp_shadow_encoder
 #if defined(WITH_GFX_AV1)
 	FREERDP_AV1_CONTEXT* av1;
 #endif
+#if defined(WITH_GFX_AV2)
+	FREERDP_AV2_CONTEXT* av2;
+#endif
+#if defined(WITH_GFX_AZURE)
+	FREERDP_HEVC_CONTEXT* hevc;
+#endif
 	UINT32 fps;
 	UINT32 maxFps;
 	UINT32 inputWidth;
@@ -68,6 +74,7 @@ struct rdp_shadow_encoder
 	BOOL tileLogged;
 	UINT32 tileLevel;
 	ShadowPerformance perf;
+	BOOL audioFailed;
 	UINT32 targetBitrate;
 	BOOL frameAck;
 	UINT32 frameId;
@@ -75,7 +82,8 @@ struct rdp_shadow_encoder
 	UINT32 queueDepth;
 
 	/* GFX flow control (shadow_client.c): no new frame while maxInFlight frames are not
-	 * acknowledged (0: no limit). gfxHeld: a round's damage waits in the client's region. */
+	 * acknowledged (0: no limit). gfxHeld: a round's damage waits in the client's region, for
+	 * an acknowledgement or, with any client, for its output to drain. */
 	UINT32 maxInFlight;
 	UINT64 lastAckTick;
 	BOOL gfxHeld;

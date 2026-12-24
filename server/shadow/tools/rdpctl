@@ -11,11 +11,29 @@ import tempfile
 import time
 
 
-def request(command):
+def runtime_dir():
     base = Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"))
     info = base.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SystemExit("A private XDG_RUNTIME_DIR is required")
+    return base
+
+
+def codec(value):
+    base = runtime_dir()
+    path = base / "console-rdp-codec"
+    if value == "default":
+        path.unlink(missing_ok=True)
+    else:
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            candidate = Path(tmp) / "codec"
+            candidate.write_text(value, encoding="ascii")
+            candidate.chmod(0o600)
+            candidate.replace(path)
+
+
+def request(command):
+    base = runtime_dir()
     path = base / "freerdp-shadow-control.sock"
     info = path.lstat()
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -37,6 +55,11 @@ def show(d):
           f'{d["quality"]}   {d["sent_kbps"]:,} kbps sent   {d["target_kbps"]:,}/{d["limit_kbps"]:,} kbps target/limit')
     print(f'RTT {d["rtt_ms"]} ms   frame ACK {d["ack_ms"]} ms   {d["pending_frames"]} in flight   '
           f'{d["queued_bytes"]:,} bytes queued   {d["pending_tiles"]} tiles to refine')
+    if "requested_codec" in d:
+        print(f'Video preference {d["requested_codec"]}   GFX 0x{d["gfx_version"]:08x}   '
+              f'wire codec 0x{d["wire_codec_id"]:04x}   {d["encoder"]}')
+        if d["fallback_reason"]:
+            print(d["fallback_reason"])
     fmt = {0: "idle", 1: "PCM", 0xA106: "AAC", 0x704F: "Opus"}
     print("Speakers", fmt.get(d["speaker_format"], hex(d["speaker_format"])),
           "  Microphone", fmt.get(d["mic_format"], hex(d["mic_format"])),
@@ -49,6 +72,9 @@ def main():
     sub = parser.add_subparsers(dest="action")
     for name in ("status", "watch", "reset"):
         sub.add_parser(name)
+    sub.add_parser("codec", help="Set the codec for new connections until logout").add_argument(
+        "value", choices=["auto", "hevc", "av1", "off", "default"],
+        help="default clears the override and restores performance.conf")
     sub.add_parser("quality").add_argument("value", choices=["auto", "responsive", "sharp"])
     sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 100000")
     sub.add_parser("fps").add_argument("value", metavar="FPS", help="auto or a fixed target of 1 to 60")
@@ -58,6 +84,14 @@ def main():
         argv.insert(0, "--json")
     args = parser.parse_args(argv)
     action = args.action or "status"
+    if action == "codec":
+        try:
+            codec(args.value)
+        except OSError as error:
+            raise SystemExit(str(error)) from None
+        print(json.dumps({"next_codec": args.value}) if args.json else
+              f"Codec preference for new connections set to {args.value}. Reconnect to renegotiate.")
+        return
     if hasattr(args, "value"):
         action += f" {args.value}"
     while True:

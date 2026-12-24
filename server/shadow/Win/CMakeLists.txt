@@ -15,18 +15,33 @@ set(SRCS
     win_sas.h
     win_shadow.c
     win_shadow.h
+    win_shadow_cliprdr.c
+    win_shadow_cliprdr.h
+    win_shadow_cliprdr_backing.c
+    win_shadow_cliprdr_backing.h
+    win_shadow_cliprdr_range.h
     win_wasapi.c
     win_wasapi.h
     win_wds.h
+    win_wds_port.h
 )
 if(WITH_SHADOW_WIN_DXGI)
   add_compile_definitions(WITH_DXGI_1_2)
   list(APPEND SRCS win_dxgi.c)
 else()
+  # win_shadow.h gates the loopback client members on WITH_WDS_API, and
+  # win_wds.h defines it only for the translation unit that includes it
+  # first: the backend needs it for all of them or it does not compile.
+  add_compile_definitions(WITH_WDS_API)
   list(APPEND SRCS win_rdp.c win_wds.c)
 endif()
 add_library(freerdp-shadow-subsystem-impl STATIC ${SRCS})
-target_link_libraries(freerdp-shadow-subsystem-impl PRIVATE freerdp-client freerdp winpr ole32)
+# advapi32: the startup integrity level check (OpenProcessToken, GetSidSubAuthority)
+target_link_libraries(freerdp-shadow-subsystem-impl PRIVATE freerdp-client freerdp winpr ole32 advapi32)
+if(CHANNEL_CLIPRDR_SERVER)
+  # iphlpapi/ws2_32: local-client detection (GetAdaptersAddresses/inet_pton)
+  target_link_libraries(freerdp-shadow-subsystem-impl PRIVATE freerdp-server shell32 iphlpapi ws2_32)
+endif()
 
 # freerdp-shadow-service: runs freerdp-shadow-cli as SYSTEM on the console
 # session (logon and lock screens, UAC prompts; DXGI capture needed)

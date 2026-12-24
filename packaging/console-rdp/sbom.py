@@ -11,6 +11,7 @@ import sys
 app, dest = map(Path, sys.argv[1:])
 release = platform.freedesktop_os_release()
 product = Path(__file__).with_name("VERSION").read_text().strip()
+upstream, revision = Path(__file__).with_name("UPSTREAM").read_text().split()
 components = {}
 debian = release["ID"] in ("ubuntu", "debian")
 
@@ -46,9 +47,12 @@ for row in output("ldd", app / "shadow").splitlines():
     components[name] = item
 if not any(n.startswith("libavcodec") for n in components):
     raise ValueError("Missing FFmpeg library in dependency inventory")
+if not any(n.startswith("libaom") for n in components):
+    raise ValueError("Missing libaom library in dependency inventory")
 for path in sorted((app / "lib").rglob("*.so.3")):
     name = str(path.relative_to(app))
-    components[name] = {"type": "library", "name": name, "version": "3.33.1+console." + product,
+    components[name] = {"type": "library", "name": name, "version": upstream + "+console." + product,
+                        "properties": [{"name": "console-rdp:upstream-commit", "value": revision}],
                         "hashes": [{"alg": "SHA-256", "content": sha256(path.read_bytes()).hexdigest()}]}
 doc = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
        "metadata": {"component": {"type": "application", "name": "console-rdp", "version": product}},

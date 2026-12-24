@@ -126,6 +126,8 @@ set(SRCS
     Controllers/ScreenSelectionController.m
     FreeRDP/ios_cliprdr.h
     FreeRDP/ios_cliprdr.m
+    FreeRDP/ios_disp.h
+    FreeRDP/ios_disp.m
     FreeRDP/ios_freerdp_events.h
     FreeRDP/ios_freerdp_events.m
     FreeRDP/ios_freerdp.h
@@ -256,6 +258,7 @@ find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
 find_library(WEBKIT_FRAMEWORK WebKit REQUIRED)
 find_library(GAMECONTROLLER_FRAMEWORK GameController REQUIRED)
+find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
 
 set(EXTRA_LIBS
     ${FOUNDATION_FRAMEWORK}
@@ -267,6 +270,7 @@ set(EXTRA_LIBS
     ${SYSTEMCONFIGURATION_FRAMEWORK}
     ${WEBKIT_FRAMEWORK}
     ${GAMECONTROLLER_FRAMEWORK}
+    ${AVFOUNDATION_FRAMEWORK}
 )
 
 set(IOS_CLIENT_ICON_FILES "")

@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * MULTITRANSPORT PDUs
@@ -19,8 +18,6 @@
  */
 
 #include <winpr/assert.h>
-#include <winpr/atexit.h>
-#include <winpr/sysinfo.h>
 #include <winpr/collections.h>
 #include <winpr/synch.h>
 #include <winpr/winsock.h>
@@ -28,7 +25,6 @@
 
 #if !defined(_WIN32)
 #include <netdb.h>
-#include <arpa/inet.h>
 #include <sys/socket.h>
 #endif
 #include <freerdp/log.h>
@@ -40,75 +36,7 @@
 #include "transport.h"
 #include "rdpemt.h"
 #include "multitransport.h"
-
-typedef enum
-{
-	MT_EVENT_READY,
-	MT_EVENT_FAILED,
-	MT_EVENT_DATA,
-	MT_EVENT_AUTODETECT_REQUEST
-} MT_EVENT_TYPE;
-
-/* Tunnel events travel from the tunnel thread to the thread that runs the main loop, which is
- * where the Initiate Multitransport Response goes out and where the dynamic channel code is
- * called. */
-typedef struct
-{
-	MT_EVENT_TYPE type;
-	wStream* s; /* sealed, at position 0 */
-	size_t length;
-} mt_event;
-
-/* A failed migrated session cannot resume its DVC stream on TCP. Keep
- * reconnects on TCP briefly, scoped to this process and endpoint pair.
- * No client source ports, account names, cookies or persistent state. */
-typedef struct
-{
-	struct sockaddr_storage local;
-	struct sockaddr_storage peer;
-	UINT64 until;
-} mt_retry;
-
-struct rdp_multitransport
-{
-	rdpRdp* rdp;
-
-	MultiTransportRequestCb MtRequest;
-	MultiTransportResponseCb MtResponse;
-
-	/* server-side data */
-	UINT32 reliableReqId;
-	SOCKET listener;
-	mt_retry endpoint;
-	BOOL media;
-	BOOL created;
-	BOOL accepted;
-	BOOL switching;
-	UINT64 syncDeadline;
-	FreeRDP_MultitransportStats stats;
-
-	/* client-side data */
-	CRITICAL_SECTION lock;
-	HANDLE event;
-	wQueue* events;
-	rdpEmt* reliable;
-	FreeRDP_MultitransportTunnelState reliableState;
-	BOOL reliableResponseSent;
-
-	/* Written on the thread that runs the main loop, which reads them there without locking:
-	 * receiving tunnel data must not wait for a sender, which holds lock while it writes to the
-	 * tunnel. The tunnel thread reads them only while it hands data on directly, see
-	 * multitransport_direct. */
-	FreeRDP_MultitransportDvcCallbacks callbacks;
-	void* custom;
-
-	/* Main loop thread only: the connection was ended because its tunnel broke down. */
-	BOOL endedConnection;
-
-	/* Set by the tunnel thread when it could not queue an event, received data that was
-	 * acknowledged to the server already among them. Accessed with Interlocked functions. */
-	LONG tunnelEventLost;
-};
+#include "multitransport_internal.h"
 
 enum
 {
@@ -118,94 +46,6 @@ enum
 };
 
 #define TAG FREERDP_TAG("core.multitransport")
-
-#if defined(WITH_RDPEUDP)
-static INIT_ONCE retryOnce = INIT_ONCE_STATIC_INIT;
-static CRITICAL_SECTION retryLock;
-static mt_retry retryTable[16];
-
-static void retry_free(void)
-{
-	DeleteCriticalSection(&retryLock);
-}
-
-static BOOL CALLBACK retry_init(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
-                                WINPR_ATTR_UNUSED PVOID* context)
-{
-	if (!InitializeCriticalSectionAndSpinCount(&retryLock, 4000))
-		return FALSE;
-	(void)winpr_atexit(retry_free);
-	return TRUE;
-}
-
-static BOOL retry_match(const mt_retry* a, const mt_retry* b)
-{
-	if (a->local.ss_family != b->local.ss_family)
-		return FALSE;
-	if (a->local.ss_family == AF_INET)
-	{
-		const struct sockaddr_in* x = (const struct sockaddr_in*)&a->local;
-		const struct sockaddr_in* y = (const struct sockaddr_in*)&b->local;
-		const struct sockaddr_in* p = (const struct sockaddr_in*)&a->peer;
-		const struct sockaddr_in* q = (const struct sockaddr_in*)&b->peer;
-		return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr &&
-		       p->sin_addr.s_addr == q->sin_addr.s_addr;
-	}
-	if (a->local.ss_family == AF_INET6)
-	{
-		const struct sockaddr_in6* x = (const struct sockaddr_in6*)&a->local;
-		const struct sockaddr_in6* y = (const struct sockaddr_in6*)&b->local;
-		const struct sockaddr_in6* p = (const struct sockaddr_in6*)&a->peer;
-		const struct sockaddr_in6* q = (const struct sockaddr_in6*)&b->peer;
-		return x->sin6_port == y->sin6_port && x->sin6_scope_id == y->sin6_scope_id &&
-		       !memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) &&
-		       !memcmp(&p->sin6_addr, &q->sin6_addr, sizeof(p->sin6_addr));
-	}
-	return FALSE;
-}
-
-static BOOL server_cooldown(const mt_retry* endpoint, BOOL failed)
-{
-	if (!InitOnceExecuteOnce(&retryOnce, retry_init, nullptr, nullptr))
-		return TRUE;
-	const UINT64 now = GetTickCount64();
-	BOOL blocked = FALSE;
-	EnterCriticalSection(&retryLock);
-	mt_retry* oldest = &retryTable[0];
-	for (size_t i = 0; i < ARRAYSIZE(retryTable); i++)
-	{
-		mt_retry* entry = &retryTable[i];
-		if (entry->until <= now)
-			memset(entry, 0, sizeof(*entry));
-		else if (retry_match(entry, endpoint))
-		{
-			blocked = TRUE;
-			oldest = entry;
-			break;
-		}
-		if (entry->until < oldest->until)
-			oldest = entry;
-	}
-	if (failed)
-	{
-		*oldest = *endpoint;
-		oldest->until = now + 30000;
-	}
-	LeaveCriticalSection(&retryLock);
-	return blocked;
-}
-#endif
-
-void multitransport_server_failed(rdpMultitransport* multi)
-{
-#if defined(WITH_RDPEUDP)
-	if (multi->switching && multi->endpoint.local.ss_family &&
-	    !server_cooldown(&multi->endpoint, TRUE))
-		WLog_WARN(TAG, "UDP stream lost, reconnects from this peer use TCP for 30 seconds");
-#else
-	WINPR_UNUSED(multi);
-#endif
-}
 
 state_run_t multitransport_recv_request(rdpMultitransport* multi, wStream* s)
 {
@@ -277,68 +117,33 @@ static BOOL multitransport_request_send(rdpMultitransport* multi, UINT32 reqId, 
 	return rdp_send_message_channel_pdu(multi->rdp, s, sec_flags | SEC_TRANSPORT_REQ);
 }
 
-static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT event,
-                                        const BYTE* data, size_t length);
-
-static void close_listener(rdpMultitransport* multi)
-{
-	if (multi->listener != INVALID_SOCKET)
-	{
-		closesocket(multi->listener);
-		multi->listener = INVALID_SOCKET;
-	}
-}
-
 state_run_t multitransport_server_request(rdpMultitransport* multi, UINT16 reqProto)
 {
 	WINPR_ASSERT(multi);
-#if defined(WITH_RDPEUDP)
-	if (multi->listener == INVALID_SOCKET)
-		return STATE_RUN_CONTINUE;
 
-	rdpRdp* rdp = multi->rdp;
-	const UINT32 required = TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP;
-	const UINT32 flags = freerdp_settings_get_uint32(rdp->settings, FreeRDP_MultitransportFlags);
-	rdpTls* tls = transport_get_tls(rdp->transport);
-	if (reqProto != INITIATE_REQUEST_PROTOCOL_UDPFECR || !rdp->mcs->messageChannelId ||
-	    !freerdp_settings_get_bool(rdp->settings, FreeRDP_SupportMultitransport) ||
-	    (flags & required) != required || !tls || !tls->ssl || !SSL_is_init_finished(tls->ssl))
+	/* TODO: move this static variable to the listener */
+	static UINT32 reqId = 0;
+
+	if (reqProto == INITIATE_REQUEST_PROTOCOL_UDPFECR)
 	{
-		WLog_INFO(TAG, "Using TCP (negotiated flags 0x%08" PRIx32 ")", flags);
-		close_listener(multi);
-		return STATE_RUN_CONTINUE;
+		multi->reliableReqId = reqId++;
+		if (winpr_RAND(multi->reliableCookie, sizeof(multi->reliableCookie)) < 0)
+			return STATE_RUN_FAILED;
+
+		const MT_REQUEST_MODE mode = multitransport_server_request_mode(multi);
+		if (mode == MT_REQUEST_NONE)
+			return STATE_RUN_CONTINUE;
+
+		const state_run_t sent =
+		    (mode == MT_REQUEST_TUNNEL) ? STATE_RUN_CONTINUE : STATE_RUN_SUCCESS;
+		return multitransport_request_send(multi, multi->reliableReqId, reqProto,
+		                                   multi->reliableCookie)
+		           ? sent
+		           : STATE_RUN_FAILED;
 	}
 
-	BYTE cookie[RDPUDP_COOKIE_LEN] = WINPR_C_ARRAY_INIT;
-	if (winpr_RAND(&multi->reliableReqId, sizeof(multi->reliableReqId)) < 0 ||
-	    winpr_RAND(cookie, sizeof(cookie)) < 0)
-	{
-		close_listener(multi);
-		return STATE_RUN_CONTINUE;
-	}
-	rdpEmt* emt =
-	    rdpemt_accept(WLog_Get(TAG), multi->reliableReqId, cookie, multi->listener,
-	                  &multi->endpoint.peer, tls->ssl, multitransport_tunnel_event, multi);
-	multi->listener = INVALID_SOCKET;
-	if (!emt)
-	{
-		OPENSSL_cleanse(cookie, sizeof(cookie));
-		WLog_WARN(TAG, "UDP listener setup failed, continuing on TCP");
-		return STATE_RUN_CONTINUE;
-	}
-	EnterCriticalSection(&multi->lock);
-	multi->reliable = emt;
-	multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_PENDING;
-	LeaveCriticalSection(&multi->lock);
-	WLog_INFO(TAG, "Requesting reliable UDP over TLS with Soft-Sync");
-	const BOOL sent = multitransport_request_send(multi, multi->reliableReqId, reqProto, cookie);
-	OPENSSL_cleanse(cookie, sizeof(cookie));
-	return sent ? STATE_RUN_CONTINUE : STATE_RUN_FAILED;
-#else
-	WINPR_UNUSED(reqProto);
-	WINPR_UNUSED(multitransport_request_send);
+	WLog_ERR(TAG, "only reliable transport is supported");
 	return STATE_RUN_CONTINUE;
-#endif
 }
 
 BOOL multitransport_client_send_response(rdpMultitransport* multi, UINT32 reqId, HRESULT hr)
@@ -430,20 +235,17 @@ static BOOL multitransport_direct_data(void* custom, wStream* s)
 	return multi->callbacks.TunnelDataReceived(multi->custom, TUNNELTYPE_UDPFECR, s);
 }
 
-/* Runs on the tunnel thread. */
-static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT event,
-                                        const BYTE* data, size_t length)
+MT_SHARED void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT event,
+                                           const BYTE* data, size_t length)
 {
 	rdpMultitransport* multi = custom;
 	WINPR_ASSERT(multi);
-	WINPR_UNUSED(emt);
+	WINPR_ASSERT(emt);
 
-	mt_event* ev = nullptr;
-	if (Queue_Count(multi->events) > 4096)
-		goto fail;
-	ev = calloc(1, sizeof(mt_event));
+	mt_event* ev = calloc(1, sizeof(mt_event));
 	if (!ev)
 		goto fail;
+	ev->tunnel = rdpemt_get_serial(emt);
 
 	switch (event)
 	{
@@ -453,11 +255,10 @@ static void multitransport_tunnel_event(void* custom, rdpEmt* emt, RDPEMT_EVENT 
 		case RDPEMT_EVENT_FAILED:
 			ev->type = MT_EVENT_FAILED;
 			break;
-		case RDPEMT_EVENT_AUTODETECT_REQUEST:
+		case RDPEMT_EVENT_AUTODETECT:
 		case RDPEMT_EVENT_DATA:
 		default:
-			ev->type = (event == RDPEMT_EVENT_AUTODETECT_REQUEST) ? MT_EVENT_AUTODETECT_REQUEST
-			                                                      : MT_EVENT_DATA;
+			ev->type = (event == RDPEMT_EVENT_AUTODETECT) ? MT_EVENT_AUTODETECT : MT_EVENT_DATA;
 			if (length == 0)
 				break; /* nothing to hand up, malloc(0) may return nullptr */
 			WINPR_ASSERT(data);
@@ -578,14 +379,6 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 		return multitransport_decline(multi, reqId);
 	}
 
-	/* The transport says whether the gateway is used: with /gateway:usage-method:detect the
-	 * connection can go to the server directly while FreeRDP_GatewayEnabled stays set. */
-	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
-	if ((layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS))
-	{
-		WLog_INFO(TAG, "declining UDP, the main connection goes through a gateway");
-		return multitransport_decline(multi, reqId);
-	}
 	if (freerdp_settings_get_uint32(settings, FreeRDP_ProxyType) != PROXY_TYPE_NONE)
 	{
 		/* the TCP peer is the proxy, the server's UDP port is not reachable through it */
@@ -593,10 +386,32 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 		return multitransport_decline(multi, reqId);
 	}
 
+	/* The transport says whether the gateway is used: with /gateway:usage-method:detect the
+	 * connection can go to the server directly while FreeRDP_GatewayEnabled stays set. */
+	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
+	const BOOL viaGateway = (layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS);
+	rdpGatewayUdpInfo gatewayUdp = WINPR_C_ARRAY_INIT;
 	struct sockaddr_storage address = WINPR_C_ARRAY_INIT;
 	size_t addressLength = 0;
-	if (!transport_get_peer_address(rdp->transport, &address, &addressLength) &&
-	    !multitransport_resolve_server(settings, &address, &addressLength))
+
+	if (viaGateway)
+	{
+		if (!freerdp_settings_get_bool(settings, FreeRDP_GatewayUdpTransport))
+		{
+			WLog_INFO(TAG,
+			          "declining UDP, gateway UDP transport is disabled (/gateway:...,udp:off)");
+			return multitransport_decline(multi, reqId);
+		}
+		if (!transport_get_gateway_udp_info(rdp->transport, &gatewayUdp))
+		{
+			WLog_INFO(TAG,
+			          "declining UDP, the gateway does not support UDP transport or provided no "
+			          "UDP port/cookie");
+			return multitransport_decline(multi, reqId);
+		}
+	}
+	else if (!transport_get_peer_address(rdp->transport, &address, &addressLength) &&
+	         !multitransport_resolve_server(settings, &address, &addressLength))
 	{
 		WLog_INFO(TAG, "declining UDP, the server address is unknown");
 		return multitransport_decline(multi, reqId);
@@ -614,7 +429,10 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	multi->reliableResponseSent = FALSE;
 	LeaveCriticalSection(&multi->lock);
 
-	if (!rdpemt_start(emt, (const struct sockaddr*)&address, addressLength))
+	const BOOL started = viaGateway
+	                         ? rdpemt_start_gateway(emt, &gatewayUdp)
+	                         : rdpemt_start(emt, (const struct sockaddr*)&address, addressLength);
+	if (!started)
 	{
 		EnterCriticalSection(&multi->lock);
 		multi->reliable = nullptr;
@@ -626,7 +444,13 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 
 	/* The response goes out once the tunnel is up, or has failed. Answering before the server
 	 * has accepted the tunnel makes it drop the session. */
-	WLog_INFO(TAG, "setting up a reliable UDP tunnel for request %" PRIu32, reqId);
+	if (viaGateway)
+		WLog_INFO(TAG,
+		          "setting up a reliable UDP tunnel via RD Gateway (UDP port %" PRIu16
+		          ") for request %" PRIu32,
+		          gatewayUdp.udpPort, reqId);
+	else
+		WLog_INFO(TAG, "setting up a reliable UDP tunnel for request %" PRIu32, reqId);
 	return STATE_RUN_SUCCESS;
 }
 
@@ -638,41 +462,24 @@ static BOOL multitransport_callback_failed(rdpMultitransport* multi, const char*
 	WINPR_ASSERT(multi->rdp);
 	WINPR_ASSERT(what);
 
-	multitransport_server_failed(multi);
 	WLog_ERR(TAG, "the dynamic channel code failed to handle %s, ending the connection", what);
 	freerdp_set_last_error_if_not(multi->rdp->context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 	return FALSE;
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL multitransport_notify_state(rdpMultitransport* multi,
-                                        FreeRDP_MultitransportTunnelState state)
+MT_SHARED BOOL multitransport_notify_state(rdpMultitransport* multi,
+                                           FreeRDP_MultitransportTunnelState state)
 {
 	WINPR_ASSERT(multi);
 
-	if (!multi->callbacks.TunnelStateChanged)
-		return TRUE;
-	if (!multi->callbacks.TunnelStateChanged(multi->custom, TUNNELTYPE_UDPFECR, state))
+	EnterCriticalSection(&multi->hooksLock);
+	const BOOL ok = !multi->callbacks.TunnelStateChanged ||
+	                multi->callbacks.TunnelStateChanged(multi->custom, TUNNELTYPE_UDPFECR, state);
+	LeaveCriticalSection(&multi->hooksLock);
+	if (!ok)
 		return multitransport_callback_failed(multi, "a tunnel state change");
 	return TRUE;
-}
-
-/* READY may arrive on either socket first. Neither one alone authorizes DVC traffic. */
-static BOOL server_ready(rdpMultitransport* multi)
-{
-	if (!multi->created || !multi->accepted || !multi->reliable ||
-	    multi->reliableState != FREERDP_MULTITRANSPORT_TUNNEL_PENDING)
-		return TRUE;
-#if defined(WITH_RDPEUDP)
-	/* A late TCP accept must never resurrect an expired tunnel. */
-	if (!rdpemt_set_deadline(multi->reliable, 0))
-		return TRUE;
-#endif
-	EnterCriticalSection(&multi->lock);
-	multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_READY;
-	LeaveCriticalSection(&multi->lock);
-	WLog_INFO(TAG, "Authenticated reliable UDP tunnel ready");
-	return multitransport_notify_state(multi, FREERDP_MULTITRANSPORT_TUNNEL_READY);
 }
 
 WINPR_ATTR_NODISCARD
@@ -687,15 +494,19 @@ static BOOL multitransport_deliver_data(rdpMultitransport* multi, mt_event* ev)
 	if (autodetect && autodetect->bandwidthMeasureStarted)
 		autodetect->bandwidthMeasureByteCount += WINPR_ASSERTING_INT_CAST(UINT32, ev->length);
 
+	EnterCriticalSection(&multi->hooksLock);
 	if (!multi->callbacks.TunnelDataReceived || !ev->s)
 	{
+		LeaveCriticalSection(&multi->hooksLock);
 		WLog_DBG(TAG, "dropping %" PRIuz " bytes of tunnel data, no receiver", ev->length);
 		return TRUE;
 	}
 	/* The data was acknowledged to the server, losing it leaves a hole in the channel stream. */
 	wStream* s = ev->s;
 	ev->s = nullptr; /* the callback owns it now */
-	if (!multi->callbacks.TunnelDataReceived(multi->custom, TUNNELTYPE_UDPFECR, s))
+	const BOOL ok = multi->callbacks.TunnelDataReceived(multi->custom, TUNNELTYPE_UDPFECR, s);
+	LeaveCriticalSection(&multi->hooksLock);
+	if (!ok)
 		return multitransport_callback_failed(multi, "tunnel data");
 	return TRUE;
 }
@@ -709,6 +520,9 @@ static BOOL multitransport_deliver_autodetect(rdpMultitransport* multi, const mt
 
 	if (!ev->s)
 		return TRUE;
+	if (multitransport_is_server(multi))
+		return !state_run_failed(
+		    autodetect_recv_tunnel_response(multi->rdp->autodetect, RDP_TRANSPORT_UDP_R, ev->s));
 	return !state_run_failed(
 	    autodetect_recv_tunnel_request(multi->rdp->autodetect, RDP_TRANSPORT_UDP_R, ev->s));
 }
@@ -719,15 +533,25 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 	WINPR_ASSERT(multi);
 	WINPR_ASSERT(ev);
 
+	/* Events for a freed tunnel may remain queued. Since the handlers below operate on
+	 * multi->reliable, they must not process events from a previous tunnel. */
+	EnterCriticalSection(&multi->lock);
+	const BOOL current = multi->reliable && (rdpemt_get_serial(multi->reliable) == ev->tunnel);
+	LeaveCriticalSection(&multi->lock);
+	if (!current)
+	{
+		WLog_DBG(TAG, "dropping an event of a UDP tunnel that is gone");
+		return TRUE;
+	}
+
+	BOOL rc = TRUE;
+	if ((ev->type == MT_EVENT_READY) && multitransport_server_tunnel_ready(multi, &rc))
+		return rc;
+
 	switch (ev->type)
 	{
 		case MT_EVENT_READY:
 		{
-			if (multi->rdp->context->ServerMode)
-			{
-				multi->created = TRUE;
-				return server_ready(multi);
-			}
 			EnterCriticalSection(&multi->lock);
 			const UINT32 reqId = multi->reliable ? rdpemt_get_request_id(multi->reliable) : 0;
 			const BOOL haveTunnel = multi->reliable != nullptr;
@@ -765,28 +589,37 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 				return TRUE;
 
 			const UINT32 reqId = rdpemt_get_request_id(emt);
+			/* Ensure the application stops using the flow before it is freed. */
+			multitransport_server_tunnel_closed(multi);
 			rdpemt_free(emt);
-
-			if (multi->rdp->context->ServerMode && !multi->switching)
-			{
-				WLog_INFO(TAG, "UDP setup did not complete, continuing on TCP");
-				return multitransport_notify_state(multi, FREERDP_MULTITRANSPORT_TUNNEL_NONE);
-			}
 
 			/* Soft-Sync only moves channels from TCP to UDP ([MS-RDPEDYC] 3.1.5.3), there is no
 			 * way back. What was in flight on the tunnel is lost in both directions, so the
 			 * channels on it cannot carry on over TCP: the connection ends like a broken main
 			 * transport, and the client reconnects. */
-			if (wasReady || multi->switching)
+			/* If no channels moved to the tunnel, the session continues on TCP; otherwise,
+			 * the state callback terminates the connection. */
+			if (wasReady && multitransport_is_server(multi))
 			{
-				multitransport_server_failed(multi);
+				if (multitransport_notify_state(multi, FREERDP_MULTITRANSPORT_TUNNEL_NONE))
+				{
+					WLog_INFO(TAG, "UDP tunnel failed, continuing session on TCP");
+					return TRUE;
+				}
+				multi->endedConnection = TRUE;
+				freerdp_set_last_error_if_not(multi->rdp->context,
+				                              FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+				return FALSE;
+			}
+			if (wasReady)
+			{
 				WLog_WARN(TAG, "the UDP tunnel broke down, ending the connection");
 				multi->endedConnection = TRUE;
 				freerdp_set_last_error_if_not(multi->rdp->context,
 				                              FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 				return FALSE;
 			}
-			if (!responseSent)
+			if (!responseSent && !multitransport_is_server(multi))
 			{
 				if (!multitransport_client_send_response(multi, reqId, E_ABORT))
 					return FALSE;
@@ -796,7 +629,7 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 		}
 		break;
 
-		case MT_EVENT_AUTODETECT_REQUEST:
+		case MT_EVENT_AUTODETECT:
 			return multitransport_deliver_autodetect(multi, ev);
 
 		case MT_EVENT_DATA:
@@ -806,19 +639,22 @@ static BOOL multitransport_handle_event(rdpMultitransport* multi, mt_event* ev)
 	return TRUE;
 }
 
-/* Main loop thread. Once the channels know the tunnel is ready and no data waits in events, a
- * channel plugin with its own thread gets tunnel data on the tunnel thread, without the way
- * through the main loop. */
+/* Once channels are notified that the tunnel is ready and no events are pending, channel
+ * plugins with their own threads receive data directly on the tunnel thread, bypassing
+ * the main loop.
+ * Lock order: hooksLock, multi->lock, tunnel lock. */
 static void multitransport_direct(rdpMultitransport* multi)
 {
 	WINPR_ASSERT(multi);
 
-	/* reliable and reliableState change on this thread only */
-	if (!multi->reliable || (multi->reliableState != FREERDP_MULTITRANSPORT_TUNNEL_READY) ||
-	    !multi->callbacks.DataOnTunnelThread || !multi->callbacks.TunnelDataReceived)
-		return;
-	if (!rdpemt_set_receiver(multi->reliable, multitransport_direct_data, multi, multi->events))
+	EnterCriticalSection(&multi->hooksLock);
+	EnterCriticalSection(&multi->lock);
+	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY) &&
+	    multi->callbacks.DataOnTunnelThread && multi->callbacks.TunnelDataReceived &&
+	    !rdpemt_set_receiver(multi->reliable, multitransport_direct_data, multi, multi->events))
 		WLog_DBG(TAG, "tunnel data still waits in events, the main loop comes back for it");
+	LeaveCriticalSection(&multi->lock);
+	LeaveCriticalSection(&multi->hooksLock);
 }
 
 BOOL multitransport_check(rdpMultitransport* multi)
@@ -828,40 +664,25 @@ BOOL multitransport_check(rdpMultitransport* multi)
 	(void)ResetEvent(multi->event);
 	if (InterlockedCompareExchange(&multi->tunnelEventLost, 0, 0) != 0)
 	{
-		multitransport_server_failed(multi);
 		WLog_ERR(TAG, "out of memory queueing UDP tunnel events, ending the connection");
 		freerdp_set_last_error_if_not(multi->rdp->context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 		return FALSE;
 	}
-#if defined(WITH_RDPEUDP)
-	/* [MS-RDPBCGR] 3.2.5.17: tunnel data that went to the channels directly counts as the main
-	 * loop gets here, like the data it hands on below */
-	if (multi->reliable)
-	{
-		const UINT32 direct = rdpemt_take_direct_bytes(multi->reliable);
-		rdpAutoDetect* autodetect = multi->rdp->autodetect;
-		if (autodetect && autodetect->bandwidthMeasureStarted)
-			autodetect->bandwidthMeasureByteCount += direct;
-	}
-#endif
+	multitransport_tunnel_check(multi);
 
 	BOOL handled = FALSE;
-	/* Do not starve TCP input handling when receiving large camera frames. */
-	for (size_t n = 0; n < 512 && Queue_Count(multi->events) > 0; n++)
+	while (Queue_Count(multi->events) > 0)
 	{
 		mt_event* ev = Queue_Dequeue(multi->events);
 		if (!ev)
 			break;
+		multitransport_server_event_taken(multi, ev);
 		const BOOL rc = multitransport_handle_event(multi, ev);
 		mt_event_free(ev);
 		if (!rc)
 			return FALSE;
 		handled = TRUE;
 	}
-	if (Queue_Count(multi->events) > 0)
-		(void)SetEvent(multi->event);
-	if (multi->syncDeadline && GetTickCount64() > multi->syncDeadline)
-		return multitransport_callback_failed(multi, "the pending Soft-Sync response");
 	if (handled)
 		multitransport_direct(multi);
 	return TRUE;
@@ -899,19 +720,9 @@ void multitransport_reset(rdpMultitransport* multi)
 
 	EnterCriticalSection(&multi->lock);
 	rdpEmt* emt = multi->reliable;
-#if defined(WITH_RDPEUDP)
-	if (emt && multi->switching && rdpemt_is_failed(emt))
-		multitransport_server_failed(multi);
-#endif
 	multi->reliable = nullptr;
 	multi->reliableState = FREERDP_MULTITRANSPORT_TUNNEL_NONE;
 	multi->reliableResponseSent = FALSE;
-	close_listener(multi);
-	multi->created = FALSE;
-	multi->accepted = FALSE;
-	multi->switching = FALSE;
-	multi->syncDeadline = 0;
-	memset(&multi->stats, 0, sizeof(multi->stats));
 	LeaveCriticalSection(&multi->lock);
 	multi->endedConnection = FALSE;
 
@@ -921,7 +732,10 @@ void multitransport_reset(rdpMultitransport* multi)
 		/* not Queue_Clear(), it misses the events of a queue that is exactly full */
 		mt_event* ev = nullptr;
 		while ((ev = Queue_Dequeue(multi->events)))
+		{
+			multitransport_server_event_taken(multi, ev);
 			mt_event_free(ev);
+		}
 	}
 	if (InterlockedCompareExchange(&multi->tunnelEventLost, 0, 1) != 0)
 		WLog_DBG(TAG, "a lost UDP tunnel event no longer matters, the tunnel is gone");
@@ -930,21 +744,38 @@ void multitransport_reset(rdpMultitransport* multi)
 }
 
 WINPR_ATTR_NODISCARD
-static state_run_t multitransport_server_handle_response(rdpMultitransport* multi, UINT32 reqId,
-                                                         UINT32 hrResponse)
+static state_run_t multitransport_server_handle_response(rdpMultitransport* multi,
+                                                         WINPR_ATTR_UNUSED UINT32 reqId,
+                                                         WINPR_ATTR_UNUSED UINT32 hrResponse)
 {
-	/* Late responses, repeats and responses for another request never restart
-	 * the capability exchange. */
-	if (!multi->reliable || reqId != multi->reliableReqId || multi->accepted)
-		return STATE_RUN_SUCCESS;
-	if (hrResponse != S_OK)
+	WINPR_ASSERT(multi);
+	rdpRdp* rdp = multi->rdp;
+
+	if (multitransport_server_tunnel_offered(multi))
+		return multitransport_server_tunnel_response(multi, reqId, hrResponse);
+
+	/* Only the answer to the request sent in MULTITRANSPORT_BOOTSTRAPPING_REQUEST continues the
+	 * connection sequence. The message channel stays open for the whole session, a response in
+	 * any other state must not restart the capability exchange. */
+	if (rdp_get_state(rdp) != CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE)
 	{
-		WLog_INFO(TAG, "UDP declined (0x%08" PRIx32 "), continuing on TCP", hrResponse);
-		multitransport_reset(multi);
-		return STATE_RUN_SUCCESS;
+		WLog_WARN(TAG, "ignoring multi-transport response in state %s, expected %s",
+		          rdp_get_state_string(rdp),
+		          rdp_state_string(CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE));
+		return STATE_RUN_FAILED;
 	}
-	multi->accepted = TRUE;
-	return server_ready(multi) ? STATE_RUN_SUCCESS : STATE_RUN_FAILED;
+
+	if (reqId != multi->reliableReqId)
+	{
+		WLog_WARN(
+		    TAG, "multi-transport response for request %" PRIu32 ", expected %" PRIu32 ", ignoring",
+		    reqId, multi->reliableReqId);
+	}
+
+	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
+		return STATE_RUN_FAILED;
+
+	return STATE_RUN_CONTINUE;
 }
 
 rdpMultitransport* multitransport_new(rdpRdp* rdp, WINPR_ATTR_UNUSED UINT16 protocol)
@@ -963,9 +794,14 @@ rdpMultitransport* multitransport_new(rdpRdp* rdp, WINPR_ATTR_UNUSED UINT16 prot
 		free(multi);
 		return nullptr;
 	}
+	if (!InitializeCriticalSectionAndSpinCount(&multi->hooksLock, 4000))
+	{
+		DeleteCriticalSection(&multi->lock);
+		free(multi);
+		return nullptr;
+	}
 
 	multi->rdp = rdp;
-	multi->listener = INVALID_SOCKET;
 	multi->event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	multi->events = Queue_New(TRUE, -1, -1);
 	if (!multi->event || !multi->events)
@@ -998,10 +834,16 @@ void multitransport_free(rdpMultitransport* multitransport)
 	if (!multitransport)
 		return;
 
+	/* Application callbacks may have been removed, so LinkChanged is not called here
+	 * (udp.h requires Disconnect first). Settings may also be gone; the offer check
+	 * is used because only a server offers a tunnel. */
+	if (multitransport_server_tunnel_offered(multitransport) && multitransport->reliable)
+		WLog_WARN(TAG, "UDP tunnel peer was freed without calling Disconnect, see udp.h");
 	multitransport_reset(multitransport);
 	Queue_Free(multitransport->events);
 	if (multitransport->event)
 		(void)CloseHandle(multitransport->event);
+	DeleteCriticalSection(&multitransport->hooksLock);
 	DeleteCriticalSection(&multitransport->lock);
 	free(multitransport);
 }
@@ -1022,12 +864,14 @@ BOOL freerdp_multitransport_set_dvc_callbacks(rdpContext* context,
 	if (!multi)
 		return FALSE;
 
-	/* multitransport_check() reads the hooks without locking, it runs on this thread (channel
-	 * events come from freerdp_connect() and freerdp_disconnect(), tunnel events from
-	 * freerdp_check_event_handles()). The tunnel thread may be in the old TunnelDataReceived:
-	 * once it is back to raising events, it is out of it. */
+	/* The main loop invokes hooks while holding hooksLock, so we wait for any currently running
+	 * hook (which may be called from any thread, e.g., WTSCloseServer). rdpemt_clear_receiver()
+	 * is used to wait for the tunnel thread to return from TunnelDataReceived. */
+	EnterCriticalSection(&multi->hooksLock);
+	EnterCriticalSection(&multi->lock);
 	if (multi->reliable)
 		rdpemt_clear_receiver(multi->reliable);
+	LeaveCriticalSection(&multi->lock);
 	if (callbacks)
 		multi->callbacks = *callbacks;
 	else
@@ -1035,6 +879,7 @@ BOOL freerdp_multitransport_set_dvc_callbacks(rdpContext* context,
 	multi->custom = callbacks ? custom : nullptr;
 
 	multitransport_direct(multi);
+	LeaveCriticalSection(&multi->hooksLock);
 	return TRUE;
 }
 
@@ -1062,146 +907,9 @@ BOOL freerdp_multitransport_send_dvc(rdpContext* context, UINT32 tunnelType, con
 	EnterCriticalSection(&multi->lock);
 	if (multi->reliable && (multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY))
 		rc = rdpemt_send_data(multi->reliable, data, length);
+	/* Server batches sends; see multitransport_queue_dvc. */
+	if (rc && multitransport_is_server(multi))
+		rc = rdpemt_flush(multi->reliable);
 	LeaveCriticalSection(&multi->lock);
 	return rc;
-}
-
-BOOL freerdp_multitransport_server_enable(rdpContext* context, const char* bindAddress,
-                                          const char* interfaceName, BOOL media)
-{
-	rdpMultitransport* multi = multitransport_from_context(context);
-	if (!multi || !context->ServerMode || !context->peer || multi->reliable ||
-	    multi->listener != INVALID_SOCKET)
-		return FALSE;
-	rdpSettings* settings = context->settings;
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, FALSE) ||
-	    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, 0))
-		return FALSE;
-#if defined(WITH_RDPEUDP)
-	struct sockaddr_storage local = WINPR_C_ARRAY_INIT;
-	size_t length = 0;
-	size_t peerLength = 0;
-	if (!bindAddress || !transport_get_local_address(context->rdp->transport, &local, &length) ||
-	    !transport_get_peer_address(context->rdp->transport, &multi->endpoint.peer, &peerLength) ||
-	    local.ss_family != multi->endpoint.peer.ss_family)
-		return FALSE;
-	if (local.ss_family == AF_INET)
-	{
-		const struct sockaddr_in* a = (const struct sockaddr_in*)&local;
-		struct in_addr ip = WINPR_C_ARRAY_INIT;
-		if (!a->sin_port || inet_pton(AF_INET, bindAddress, &ip) != 1 || ip.s_addr == INADDR_ANY ||
-		    ip.s_addr != a->sin_addr.s_addr)
-			return FALSE;
-	}
-	else if (local.ss_family == AF_INET6)
-	{
-		const struct sockaddr_in6* a = (const struct sockaddr_in6*)&local;
-		struct in6_addr ip = WINPR_C_ARRAY_INIT;
-		if (!a->sin6_port || inet_pton(AF_INET6, bindAddress, &ip) != 1 ||
-		    IN6_IS_ADDR_UNSPECIFIED(&ip) || IN6_IS_ADDR_V4MAPPED(&ip) ||
-		    memcmp(&ip, &a->sin6_addr, sizeof(ip)) != 0)
-			return FALSE;
-	}
-	else
-		return FALSE;
-	multi->endpoint.local = local;
-	if (server_cooldown(&multi->endpoint, FALSE))
-	{
-		WLog_INFO(TAG, "Using TCP during this peer's UDP retry interval");
-		return FALSE;
-	}
-	/* Exclusive while this peer owns it. A concurrent connection stays on
-	 * TCP, never sharing an unauthenticated socket with another session. */
-	multi->listener = _socket(local.ss_family, SOCK_DGRAM, IPPROTO_UDP);
-	if (multi->listener == INVALID_SOCKET)
-		return FALSE;
-	if (interfaceName)
-	{
-#ifdef SO_BINDTODEVICE
-		const size_t n = strlen(interfaceName);
-		if (!n || n >= 16 ||
-		    _setsockopt(multi->listener, SOL_SOCKET, SO_BINDTODEVICE, interfaceName,
-		                WINPR_ASSERTING_INT_CAST(int, n + 1)) != 0)
-			goto fail;
-#else
-		goto fail;
-#endif
-	}
-	if (_bind(multi->listener, (struct sockaddr*)&local, WINPR_ASSERTING_INT_CAST(int, length)) ||
-	    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
-	                                 TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE) ||
-	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
-		goto fail;
-	multi->media = media;
-	multi->MtResponse = multitransport_server_handle_response;
-	return TRUE;
-fail:
-	close_listener(multi);
-#else
-	WINPR_UNUSED(bindAddress);
-	WINPR_UNUSED(interfaceName);
-	WINPR_UNUSED(media);
-#endif
-	return FALSE;
-}
-
-BOOL multitransport_server_media(const rdpMultitransport* multi)
-{
-	return multi && multi->media;
-}
-
-void multitransport_server_sync(rdpMultitransport* multi, BOOL pending, BOOL active)
-{
-	multi->switching = pending || active;
-	multi->syncDeadline = pending ? GetTickCount64() + 8000 : 0;
-#if defined(WITH_RDPEUDP)
-	if (multi->reliable)
-		(void)rdpemt_set_deadline(multi->reliable, multi->syncDeadline);
-#endif
-}
-
-void multitransport_server_route(rdpMultitransport* multi, mt_dvc_kind kind, size_t length)
-{
-	EnterCriticalSection(&multi->lock);
-	switch (kind)
-	{
-		case MT_DVC_GFX:
-			multi->stats.gfxBytes += length;
-			multi->stats.gfx = TRUE;
-			break;
-		case MT_DVC_CAMERA:
-			multi->stats.cameraBytes += length;
-			multi->stats.media = TRUE;
-			break;
-		case MT_DVC_AUDIO:
-			multi->stats.audioBytes += length;
-			multi->stats.media = TRUE;
-			break;
-		case MT_DVC_MICROPHONE:
-			multi->stats.microphoneBytes += length;
-			multi->stats.media = TRUE;
-			break;
-		default:
-			break;
-	}
-	LeaveCriticalSection(&multi->lock);
-}
-
-BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
-                                             FreeRDP_MultitransportStats* stats)
-{
-	rdpMultitransport* multi = multitransport_from_context(context);
-	if (!multi || !context->ServerMode || !stats)
-		return FALSE;
-	EnterCriticalSection(&multi->lock);
-	*stats = multi->stats;
-	stats->ready = multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY;
-#if defined(WITH_RDPEUDP)
-	if (multi->reliable)
-		rdpemt_get_stats(multi->reliable, stats);
-#endif
-	LeaveCriticalSection(&multi->lock);
-	return TRUE;
 }

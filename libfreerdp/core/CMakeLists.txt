@@ -28,10 +28,13 @@ freerdp_include_directory_add(${OPENSSL_INCLUDE_DIR})
 set(${MODULE_PREFIX}_GATEWAY_DIR "gateway")
 
 set(${MODULE_PREFIX}_GATEWAY_SRCS
+    ${${MODULE_PREFIX}_GATEWAY_DIR}/gateway.c
+    ${${MODULE_PREFIX}_GATEWAY_DIR}/gateway.h
     ${${MODULE_PREFIX}_GATEWAY_DIR}/tsg.c
     ${${MODULE_PREFIX}_GATEWAY_DIR}/tsg.h
     ${${MODULE_PREFIX}_GATEWAY_DIR}/rdg.c
     ${${MODULE_PREFIX}_GATEWAY_DIR}/rdg.h
+    ${${MODULE_PREFIX}_GATEWAY_DIR}/rdg_private.h
     ${${MODULE_PREFIX}_GATEWAY_DIR}/rpc.c
     ${${MODULE_PREFIX}_GATEWAY_DIR}/rpc.h
     ${${MODULE_PREFIX}_GATEWAY_DIR}/rpc_bind.c
@@ -91,6 +94,8 @@ set(${MODULE_PREFIX}_SRCS
     orders.c
     orders.h
     freerdp.c
+    plugin_services.c
+    plugin_services.h
     graphics.c
     client.c
     client.h
@@ -110,9 +115,12 @@ set(${MODULE_PREFIX}_SRCS
     heartbeat.h
     multitransport.c
     multitransport.h
+    multitransport_internal.h
     timezone.c
     timezone.h
     childsession.c
+    remote_shadow.c
+    remote_shadow.h
     rdp.c
     rdp.h
     tcp.c
@@ -145,10 +153,14 @@ set(${MODULE_PREFIX}_SRCS
     display.h
     credssp_auth.c
     credssp_auth.h
+    tsssp.c
+    tsssp.h
     rdstls.c
     rdstls.h
     aad.c
     aad.h
+    aad_cloud.c
+    aad_cloud.h
     timer.c
     timer.h
 )
@@ -161,10 +173,40 @@ if(WITH_RDPEUDP)
   endif()
   include(WarnExperimental)
   warn_experimental("UDP multitransport" "-DWITH_RDPEUDP=OFF")
-  list(APPEND ${MODULE_PREFIX}_SRCS rdpudp.c rdpudp.h rdpemt.c rdpemt.h)
+  list(
+    APPEND
+    ${MODULE_PREFIX}_SRCS
+    rdpudp.c
+    rdpudp.h
+    rdpemt.c
+    rdpemt.h
+    udplistener.h
+    gateway/rdgudp.c
+    gateway/rdgudp.h
+  )
+  if(WITH_RDPEUDP_SERVER)
+    list(
+      APPEND
+      ${MODULE_PREFIX}_SRCS
+      udplistener.c
+      udplistener_internal.h
+      udplistener_relay.c
+      udpflow.c
+      udpsocket.c
+      multitransport_server.c
+      server_tunnel.c
+      server_tunnel.h
+    )
+  endif()
 endif()
 
 freerdp_module_add(${${MODULE_PREFIX}_SRCS})
+
+if(WITH_LIBSMB2)
+  freerdp_module_add(remote_shadow_rpc.c)
+  freerdp_library_add(libsmb2)
+  freerdp_pc_add_requires_private("libsmb2")
+endif()
 
 if(WIN32)
   set(${MODULE_PREFIX}_LIBS ${${MODULE_PREFIX}_LIBS} ws2_32)

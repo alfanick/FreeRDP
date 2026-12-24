@@ -57,6 +57,11 @@
 
 #define TAG CHANNELS_TAG("drive.client")
 
+/* Upper limit for the buffer of a single read request.
+ * The Length sent by the server is only the maximum it accepts, a read may
+ * always return less. */
+#define PARALLEL_MAX_READ_LENGTH (64u * 1024u)
+
 typedef struct
 {
 	DEVICE device;
@@ -173,6 +178,9 @@ static UINT parallel_process_irp_read(PARALLEL_DEVICE* parallel, IRP* irp)
 		return ERROR_DEVICE_NOT_AVAILABLE;
 	}
 
+	if (Length > PARALLEL_MAX_READ_LENGTH)
+		Length = PARALLEL_MAX_READ_LENGTH;
+
 	buffer = (BYTE*)calloc(Length, sizeof(BYTE));
 
 	if (!buffer)
@@ -220,7 +228,6 @@ static UINT parallel_process_irp_read(PARALLEL_DEVICE* parallel, IRP* irp)
  */
 static UINT parallel_process_irp_write(PARALLEL_DEVICE* parallel, IRP* irp)
 {
-	UINT32 len = 0;
 	UINT32 Length = 0;
 	UINT64 Offset = 0;
 
@@ -239,26 +246,30 @@ static UINT parallel_process_irp_write(PARALLEL_DEVICE* parallel, IRP* irp)
 	const void* ptr = Stream_ConstPointer(irp->input);
 	if (!Stream_SafeSeek(irp->input, Length))
 		return ERROR_INVALID_DATA;
-	len = Length;
 
 	if (parallel->file < 0)
 	{
 		WLog_ERR(TAG, "Device not open, aborting");
 		return ERROR_DEVICE_NOT_AVAILABLE;
 	}
-	while (len > 0)
-	{
-		const ssize_t status = write(parallel->file, ptr, len);
 
-		if ((status < 0) || (status > len))
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* sub = Stream_StaticConstInit(&sbuffer, ptr, Length);
+	while (Stream_GetRemainingLength(sub) > 0)
+	{
+		const size_t len = Stream_GetRemainingLength(sub);
+		const void* cptr = Stream_Pointer(sub);
+		const ssize_t status = write(parallel->file, cptr, len);
+
+		if ((status < 0) || ((size_t)status > len))
 		{
 			irp->IoStatus = STATUS_UNSUCCESSFUL;
 			Length = 0;
 			break;
 		}
 
-		Stream_Seek(irp->input, WINPR_ASSERTING_INT_CAST(size_t, status));
-		len -= status;
+		if (!Stream_SafeSeek(irp->input, WINPR_ASSERTING_INT_CAST(size_t, status)))
+			return ERROR_INVALID_BLOCK_LENGTH;
 	}
 
 	Stream_Write_UINT32(irp->output, Length);
@@ -437,6 +448,7 @@ static UINT parallel_free_int(PARALLEL_DEVICE* parallel)
 		(void)CloseHandle(parallel->thread);
 		Stream_Free(parallel->device.data, TRUE);
 		MessageQueue_Free(parallel->queue);
+		free(parallel->path);
 	}
 	free(parallel);
 	return CHANNEL_RC_OK;
@@ -506,7 +518,6 @@ FREERDP_ENTRY_POINT(
 		parallel->file = -1;
 		parallel->log = log;
 		parallel->device.type = RDPDR_DTYP_PARALLEL;
-		parallel->device.name = name;
 		parallel->device.IRPRequest = parallel_irp_request;
 		parallel->device.Free = parallel_free;
 		parallel->rdpcontext = pEntryPoints->rdpcontext;
@@ -523,7 +534,9 @@ FREERDP_ENTRY_POINT(
 		for (size_t i = 0; i <= length; i++)
 			Stream_Write_INT8(parallel->device.data, name[i] < 0 ? '_' : name[i]);
 
-		parallel->path = path;
+		/* pEntryPoints->device is owned by the caller and may be freed once this function
+		 * returns, so do not keep references to its strings. */
+		parallel->device.name = Stream_BufferAs(parallel->device.data, char);
 		parallel->queue = MessageQueue_New(nullptr);
 
 		if (!parallel->queue)
@@ -536,6 +549,14 @@ FREERDP_ENTRY_POINT(
 		wObject* obj = MessageQueue_Object(parallel->queue);
 		WINPR_ASSERT(obj);
 		obj->fnObjectFree = parallel_message_free;
+
+		parallel->path = _strdup(path);
+		if (!parallel->path)
+		{
+			WLog_Print(parallel->log, WLOG_ERROR, "_strdup failed!");
+			error = CHANNEL_RC_NO_MEMORY;
+			goto error_out;
+		}
 
 		error = pEntryPoints->RegisterDevice(pEntryPoints->devman, &parallel->device);
 		if (error)

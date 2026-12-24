@@ -1,4 +1,4 @@
-# Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1.
+# Modified by the Console RDP project, 2026.
 # FreeRDP: A Remote Desktop Protocol Implementation
 # FreeRDP Shadow Server cmake build script
 #
@@ -23,6 +23,8 @@ set(MODULE_NAME "freerdp-shadow")
 set(SRCS
     shadow_client.c
     shadow_client.h
+    shadow_autodetect.c
+    shadow_autodetect.h
     shadow_lobby.c
     shadow_lobby.h
     shadow_input.c
@@ -37,6 +39,8 @@ set(SRCS
     shadow_performance.h
     shadow_encoder.c
     shadow_encoder.h
+    shadow_bind.c
+    shadow_bind.h
     shadow_rfx_dirty.c
     shadow_rfx_dirty.h
     shadow_capture.c
@@ -51,6 +55,10 @@ set(SRCS
     shadow_rdpsnd.h
     shadow_audin.c
     shadow_audin.h
+    shadow_cliprdr.c
+    shadow_cliprdr.h
+    shadow_disp.c
+    shadow_disp.h
     shadow_rdpgfx.c
     shadow_rdpgfx.h
     shadow_subsystem.c
@@ -163,29 +171,54 @@ set(MODULE_NAME "freerdp-shadow-subsystem")
 
 set(SRCS shadow_subsystem_builtin.c)
 
+# Each subsystem is a static library; the server picks one when it starts (/subsystem)
+set(SHADOW_SUBSYSTEM_LIBS "")
+set(SHADOW_SUBSYSTEM_DEFS "")
 if(WITH_SHADOW_SUBSYSTEM)
   if(WIN32)
     add_subdirectory(Win)
-  elseif(NOT APPLE)
-    add_subdirectory(X11)
-  elseif(APPLE AND NOT IOS)
-    add_subdirectory(Mac)
+    list(APPEND SHADOW_SUBSYSTEM_LIBS freerdp-shadow-subsystem-impl)
+  elseif(APPLE)
+    if(NOT IOS)
+      add_subdirectory(Mac)
+      list(APPEND SHADOW_SUBSYSTEM_LIBS freerdp-shadow-subsystem-impl)
+    endif()
+  else()
+    option(WITH_SHADOW_X11 "Share an X11 display" ON)
+    # GNOME, also on Wayland: Mutter's ScreenCast and RemoteDesktop APIs
+    option(WITH_SHADOW_MUTTER "Share a GNOME session through Mutter" OFF)
+    if(NOT WITH_SHADOW_X11 AND NOT WITH_SHADOW_MUTTER)
+      message(FATAL_ERROR "WITH_SHADOW_SUBSYSTEM needs WITH_SHADOW_X11 or WITH_SHADOW_MUTTER")
+    endif()
+    if(WITH_SHADOW_MUTTER)
+      add_subdirectory(Mutter)
+      list(APPEND SHADOW_SUBSYSTEM_LIBS freerdp-shadow-subsystem-mutter)
+      list(APPEND SHADOW_SUBSYSTEM_DEFS WITH_SHADOW_MUTTER)
+    endif()
+    if(WITH_SHADOW_X11)
+      add_subdirectory(X11)
+      list(APPEND SHADOW_SUBSYSTEM_LIBS freerdp-shadow-subsystem-impl)
+    endif()
   endif()
 else()
   add_subdirectory(Sample)
+  list(APPEND SHADOW_SUBSYSTEM_LIBS freerdp-shadow-subsystem-impl)
 endif()
 
 addtargetwithresourcefile(${MODULE_NAME} FALSE "${FREERDP_VERSION}" SRCS)
 
-list(APPEND LIBS freerdp-shadow-subsystem-impl freerdp-shadow freerdp winpr)
+if(TARGET freerdp-shadow-subsystem-impl)
+  list(APPEND SHADOW_SUBSYSTEM_DEFS WITH_SHADOW_PLATFORM)
+endif()
+target_compile_definitions(${MODULE_NAME} PRIVATE ${SHADOW_SUBSYSTEM_DEFS})
+
+list(APPEND LIBS ${SHADOW_SUBSYSTEM_LIBS} freerdp-shadow freerdp winpr)
 
 target_include_directories(${MODULE_NAME} INTERFACE $<INSTALL_INTERFACE:include/freerdp${FREERDP_VERSION_MAJOR}>)
 target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
 
-if(NOT BUILD_SHARED_LIBS)
-  installwithrpath(
-    TARGETS freerdp-shadow-subsystem-impl DESTINATION ${CMAKE_INSTALL_LIBDIR} EXPORT FreeRDP-ShadowTargets
-  )
+if(NOT BUILD_SHARED_LIBS AND SHADOW_SUBSYSTEM_LIBS)
+  installwithrpath(TARGETS ${SHADOW_SUBSYSTEM_LIBS} DESTINATION ${CMAKE_INSTALL_LIBDIR} EXPORT FreeRDP-ShadowTargets)
 endif()
 
 installwithrpath(

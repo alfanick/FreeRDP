@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing - FFMPEG backend
@@ -103,7 +103,7 @@ static enum AVCodecID ffmpeg_get_avcodec(const AUDIO_FORMAT* WINPR_RESTRICT form
 			switch (format->wBitsPerSample)
 			{
 				case 16:
-					return AV_CODEC_ID_PCM_U16LE;
+					return AV_CODEC_ID_PCM_S16LE;
 
 				case 8:
 					return AV_CODEC_ID_PCM_U8;
@@ -823,10 +823,10 @@ BOOL freerdp_dsp_ffmpeg_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 		return FALSE;
 
 	/* Create input frame */
-	if (!ffmpeg_fill_frame(context->frame, format, data, length))
+	if (!ffmpeg_fill_frame(context->frame, &fmt, data, length))
 		return FALSE;
 
-	ffmpeg_setup_resample_frame(context, format);
+	ffmpeg_setup_resample_frame(context, &fmt);
 	/* Resample to desired format. */
 	if (!ffmpeg_resample_frame(context->rcontext, context->frame, context->resampled))
 		return FALSE;

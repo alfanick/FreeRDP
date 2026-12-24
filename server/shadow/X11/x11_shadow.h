@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -57,6 +57,7 @@ struct x11_shadow_subsystem
 	rdpShadowSubsystem common;
 
 	HANDLE thread;
+	HANDLE stopEvent;
 
 	UINT32 bpp;
 	UINT32 scaleNum;
@@ -86,6 +87,8 @@ struct x11_shadow_subsystem
 	XImage* fb_image;
 	Window root_window;
 	XShmSegmentInfo fb_shm_info;
+	BOOL fb_shm_attached;
+	BOOL fb_shm_removed;
 
 	BOOL overlayCursor;
 	BOOL cursorOnMonitor;
@@ -109,6 +112,7 @@ struct x11_shadow_subsystem
 	int xfixes_cursor_notify_event;
 #endif
 	UINT32 format;
+	WCHAR surrogate;
 };
 
 #ifdef __cplusplus

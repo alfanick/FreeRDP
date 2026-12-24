@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Network Transport Layer
@@ -18,8 +17,7 @@
  * limitations under the License.
  */
 
-#ifndef FREERDP_LIB_CORE_TRANSPORT_H
-#define FREERDP_LIB_CORE_TRANSPORT_H
+#pragma once
 
 typedef enum
 {
@@ -33,9 +31,11 @@ typedef enum
 
 #include "tcp.h"
 #include "nla.h"
+#include "tsssp.h"
 #include "rdstls.h"
 
 #include "gateway/tsg.h"
+#include "gateway/gateway.h"
 
 #include <winpr/sspi.h>
 #include <winpr/wlog.h>
@@ -102,6 +102,19 @@ FREERDP_LOCAL BOOL transport_attach_layer(rdpTransport* transport, rdpTransportL
 
 FREERDP_LOCAL BOOL transport_disconnect(rdpTransport* transport);
 
+/** Take the gateway out of the transport so it survives a redirection, see gateway.h.
+ *  @return nullptr when there is no gateway or it cannot be reused; the transport keeps it then. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL rdpGateway* transport_take_gateway_for_redirect(rdpTransport* transport);
+
+/** Hand a gateway taken by transport_take_gateway_for_redirect to the next transport_connect,
+ *  which reuses it if the redirected connection goes through the same gateway. */
+FREERDP_LOCAL void transport_stage_gateway_redirect(rdpTransport* transport, rdpGateway* gateway);
+
+/** Whether the next transport_connect will reuse a staged gateway. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_has_gateway_redirect(const rdpTransport* transport);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_connect_rdp(rdpTransport* transport);
 
@@ -116,6 +129,14 @@ FREERDP_LOCAL BOOL transport_connect_rdstls(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_connect_aad(rdpTransport* transport);
+
+/** @brief Connect with Remote Credential Guard over PROTOCOL_HYBRID_EX.
+ *
+ * Performs FreeRDP's TLS handshake and starts the TSSSP exchange. The rest of
+ * the exchange runs in CONNECTION_STATE_NLA, as with NLA.
+ */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_connect_tsssp(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_accept_rdp(rdpTransport* transport);
@@ -139,14 +160,19 @@ WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_public_key(rdpTransport* transport, const BYTE** data,
                                             DWORD* length);
 
-WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BOOL transport_get_local_address(rdpTransport* transport,
-                                               struct sockaddr_storage* address, size_t* length);
-
 /** The address of the server when the main connection runs directly over TCP. */
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_peer_address(rdpTransport* transport,
                                               struct sockaddr_storage* address, size_t* length);
+
+/** Parameters for the [MS-TSGU] RDGUDP side channel when connected through an HTTP RD Gateway. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_gateway_udp_info(rdpTransport* transport, rdpGatewayUdpInfo* info);
+
+/** Local address of the main connection; only available for direct TCP. */
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL transport_get_local_address(rdpTransport* transport,
+                                               struct sockaddr_storage* address, size_t* length);
 
 #if defined(WITH_FREERDP_DEPRECATED)
 FREERDP_LOCAL void transport_get_fds(rdpTransport* transport, void** rfds, int* rcount);
@@ -195,6 +221,15 @@ FREERDP_LOCAL BOOL transport_set_tls(rdpTransport* transport, rdpTls* tls);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL rdpTls* transport_get_tls(rdpTransport* transport);
+
+/** @brief Attach the TSSSP context of a Remote Credential Guard connection
+ *
+ * The transport takes ownership of \b tsssp and frees any previous context.
+ */
+FREERDP_LOCAL BOOL transport_set_tsssp(rdpTransport* transport, rdpTsssp* tsssp);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL rdpTsssp* transport_get_tsssp(rdpTransport* transport);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_set_tsg(rdpTransport* transport, rdpTsg* tsg);
@@ -246,6 +281,4 @@ FREERDP_LOCAL rdpTransport* transport_new(rdpContext* context);
 FREERDP_LOCAL void transport_set_early_user_auth_mode(rdpTransport* transport, BOOL EUAMode);
 
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL BIO_METHOD* BIO_s_transport_layer(void);
-
-#endif /* FREERDP_LIB_CORE_TRANSPORT_H */
+FREERDP_LOCAL const BIO_METHOD* BIO_s_transport_layer(void);

@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The old version had no maintainer scripts. Only the incoming package can
+# handle the first upgrade. Never enable a service or configure a desktop.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ "${1:-}" != configure ] || [ -z "${2:-}" ] || [ -n "${DPKG_ROOT:-}" ] ||
+   [ ! -d /run/systemd/system ] || ! dpkg --compare-versions "$2" lt '@VERSION@'; then
+    exit 0
+fi
+unit=console-rdp.service
+if [ -x /usr/sbin/policy-rc.d ]; then
+    policy=0
+    /usr/sbin/policy-rc.d "$unit" restart || policy=$?
+    case "$policy" in
+        0|104) ;;
+        *) echo "Console RDP restart blocked by policy-rc.d." >&2; exit 0 ;;
+    esac
+fi
+
+# Use the user's existing manager and its graphical environment. Do not infer
+# the desktop from sudo's caller, open a new session or read user configuration.
+manager() {
+    timeout -k 1s 15s systemctl --no-ask-password --no-pager --user --machine="$uid@.host" "$@"
+}
+if ! managers=$(timeout -k 1s 10s systemctl --no-pager --no-legend --plain --full \
+        --state=running list-units 'user@*.service'); then
+    echo "Could not enumerate user managers. Console RDP will update at next login." >&2
+    exit 0
+fi
+printf '%s\n' "$managers" | sed -n 's/^user@\([0-9][0-9]*\)\.service[[:space:]].*/\1/p' |
+while read -r uid; do
+    [ "$uid" != 0 ] || continue
+    if ! manager daemon-reload; then
+        echo "Could not reload the user manager for UID $uid. Skipping Console RDP restart." >&2
+        continue
+    fi
+    # A user may have logged out, intentionally stopped the unit, or
+    # installed their own service by the same name. Leave those alone.
+    manager --quiet is-active "$unit" || continue
+    fragment=$(manager show --property=FragmentPath --value "$unit") || continue
+    [ "$fragment" = "/usr/lib/systemd/user/$unit" ] || continue
+    echo "Restarting Console RDP for UID $uid. Connected clients must reconnect."
+    manager try-restart "$unit" || echo "Could not restart Console RDP for UID $uid." >&2
+done
+exit 0

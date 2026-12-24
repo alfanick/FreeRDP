@@ -189,7 +189,7 @@ static char testRdpFileUTF8[] =
     "encode redirected video capture:i:1\n"
     "camerastoredirect:s:*,\\?\\usb#vid_0bda&pid_58b0&mi,-\\?\\usb#vid_0bdc&pid_58b1&mi\n"
     "usbdevicestoredirect:s:*,USBInstanceID:someid,{72631e54-78a4-11d0-bcf7-00aa00b7b32a}\n"
-    "selectedmonitors:s:3,2,42,23"
+    "selectedmonitors:s:3,2,42,23\n"
     "session bpp:i:32\n"
     "winposstr:s:0,1,553,211,1353,811\n"
     "compression:i:1\n"
@@ -355,6 +355,11 @@ fail:
 	return settings;
 }
 
+/* The JSON files beside this test are written only when asked (any argument: TestClientRdpFile
+ * create), never by a plain run: settings made here carry this computer's own names (host name,
+ * computer name), which must not reach the source tree. */
+static bool createFixtures = false;
+
 static rdpSettings* load_from(const void* data, size_t len, bool unchecked)
 {
 	BOOL rc = false;
@@ -363,10 +368,11 @@ static rdpSettings* load_from(const void* data, size_t len, bool unchecked)
 	if (!settings)
 	{
 		settings = freerdp_settings_new(0);
-		if (settings)
-		{
-			save_settings(settings, "default-settings.json");
-		}
+		if (settings && createFixtures)
+			(void)save_settings(settings, "default-settings.json");
+		else if (settings)
+			WLog_WARN(__func__, "default-settings.json can't be read in this build: the "
+			                    "defaults of freerdp_settings_new are used, the file is kept");
 	}
 	if (!file || !settings)
 		goto fail;
@@ -841,10 +847,89 @@ fail:
 	return rc;
 }
 
+WINPR_ATTR_NODISCARD
+static BOOL test_selectedmonitors_entry(const char* data, BOOL expectSuccess)
+{
+	BOOL rc = FALSE;
+	BOOL populated = FALSE;
+	rdpFile* file = freerdp_client_rdp_file_new();
+	rdpSettings* settings = freerdp_settings_new(0);
+	if (!file || !settings)
+		goto fail;
+
+	if (!freerdp_client_parse_rdp_file_buffer(file, (const BYTE*)data, strlen(data) + 1))
+		goto fail;
+
+	populated = freerdp_client_populate_settings_from_rdp_file(file, settings);
+	rc = populated == expectSuccess;
+	if (!rc)
+		printf("selectedmonitors test mismatch for '%s': got %d, expected %d\n", data, populated,
+		       expectSuccess);
+
+fail:
+	freerdp_client_rdp_file_free(file);
+	freerdp_settings_free(settings);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL test_selectedmonitors_serialization(void)
+{
+	BOOL rc = FALSE;
+	UINT32 ids[17] = WINPR_C_ARRAY_INIT;
+	rdpFile* file = freerdp_client_rdp_file_new();
+	rdpSettings* settings = freerdp_settings_new(0);
+	if (!file || !settings)
+		goto fail;
+
+	for (size_t x = 0; x < ARRAYSIZE(ids); x++)
+		ids[x] = WINPR_ASSERTING_INT_CAST(UINT32, x + 1);
+
+	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, ids, 16))
+		goto fail;
+	if (!freerdp_client_populate_rdp_file_from_settings(file, settings))
+		goto fail;
+	if (strcmp(freerdp_client_rdp_file_get_string_option(file, "selectedmonitors"),
+	           "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16") != 0)
+		goto fail;
+
+	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, ids, ARRAYSIZE(ids)))
+		goto fail;
+	if (freerdp_client_populate_rdp_file_from_settings(file, settings))
+		goto fail;
+
+	rc = TRUE;
+fail:
+	freerdp_client_rdp_file_free(file);
+	freerdp_settings_free(settings);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL test_selectedmonitors_validation(void)
+{
+	const char valid16[] = "selectedmonitors:s:1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\n";
+	const char validEmpty[] = "selectedmonitors:s:\n";
+	const char invalid17[] = "selectedmonitors:s:1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17\n";
+	const char invalidRange[] = "selectedmonitors:s:1,4294967296\n";
+	const char invalidTrailing[] = "selectedmonitors:s:1x\n";
+	const char invalidEmpty[] = "selectedmonitors:s:1,\n";
+
+	if (!test_selectedmonitors_entry(valid16, TRUE) ||
+	    !test_selectedmonitors_entry(validEmpty, TRUE))
+		return FALSE;
+	if (!test_selectedmonitors_entry(invalid17, FALSE) ||
+	    !test_selectedmonitors_entry(invalidRange, FALSE) ||
+	    !test_selectedmonitors_entry(invalidTrailing, FALSE) ||
+	    !test_selectedmonitors_entry(invalidEmpty, FALSE))
+		return FALSE;
+	return TRUE;
+}
+
 int TestClientRdpFile(int argc, char* argv[])
 {
-	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
+	createFixtures = argc > 1;
 
 	/* UTF8 */
 #if defined(CHANNEL_URBDRC_CLIENT) && defined(CHANNEL_RDPECAM_CLIENT)
@@ -865,7 +950,7 @@ int TestClientRdpFile(int argc, char* argv[])
 #endif
 
 #if defined(CHANNEL_URBDRC_CLIENT) && defined(CHANNEL_RDPECAM_CLIENT)
-	if (!test_rdp_files(argc > 1))
+	if (!test_rdp_files(createFixtures))
 		return -1;
 #endif
 
@@ -874,7 +959,11 @@ int TestClientRdpFile(int argc, char* argv[])
 		return -1;
 
 	int rc = 0;
-	if (!test_ascii(settings))
+	if (!test_selectedmonitors_validation())
+		rc = -1;
+	else if (!test_selectedmonitors_serialization())
+		rc = -1;
+	else if (!test_ascii(settings))
 		rc = -1;
 	else if (!test_foo(settings))
 		rc = -1;

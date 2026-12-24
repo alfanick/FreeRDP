@@ -17,6 +17,9 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <map>
 #include <string>
 #include <utility>
 
@@ -51,6 +54,9 @@ static void armDeadline(uint64_t& until, uint64_t ms)
 	if (!sdl_push_update_after(WINPR_ASSERTING_INT_CAST(Uint32, ms + 1)))
 		WLog_WARN(TAG, "SDL_AddTimer failed: %s", SDL_GetError());
 }
+
+/* SDL reports several displays in a row while a window maps or spans monitors. */
+static constexpr uint64_t kDisplaySettleMs = 500;
 
 /* A Wayland popup moved again within this time is still being dragged by its app. */
 static constexpr uint64_t kMoveActiveMs = 250;
@@ -119,6 +125,9 @@ void SdlRailWindow::updateWindowRect(const SDL_Rect& rect)
 	_awaitRestoreUntil = 0; /* Server geometry received. */
 	if (_localMoveActive)
 	{
+		if (!_localMoveIsResize &&
+		    (!_onDesktop || (rect.x != _onDesktopPos.x) || (rect.y != _onDesktopPos.y)))
+			_localMoveServerPos = { rect.x, rect.y };
 		/* Adopt server size change during local move. */
 		if (!_localMoveIsResize && ((rect.w != _windowRect.w) || (rect.h != _windowRect.h)))
 		{
@@ -130,6 +139,7 @@ void SdlRailWindow::updateWindowRect(const SDL_Rect& rect)
 			/* Record server re-anchor position. */
 			_localMoveServerPos = { rect.x, rect.y };
 			_localMoveSizeChanged = true;
+			_midMoveRestore = true;
 			_painted = false;
 		}
 		return;
@@ -167,6 +177,9 @@ void SdlRailWindow::setLocalMoveActive(bool active)
 	{
 		_localMoveIsResize = false; /* default to move; setResizeAnchor marks a resize */
 		_localMoveSizeChanged = false;
+		_midMoveRestore = false;
+		_onDesktop = false;
+		_localMoveServerPos = { _windowRect.x, _windowRect.y };
 	}
 }
 
@@ -196,7 +209,49 @@ SDL_Point SdlRailWindow::localMoveServerPos() const
 	return _localMoveServerPos;
 }
 
-void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect)
+bool SdlRailWindow::takeMidMoveRestore(SDL_Rect& rect)
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_midMoveRestore || !_localMoveActive)
+		return false;
+	_midMoveRestore = false;
+	rect = { _localMoveServerPos.x, _localMoveServerPos.y, _windowRect.w, _windowRect.h };
+	return true;
+}
+
+void SdlRailWindow::setMovedOnDesktop(SDL_Point pos)
+{
+	std::unique_lock lock(_gfxLock);
+	_onDesktop = true;
+	_onDesktopPos = pos;
+}
+
+bool SdlRailWindow::insetsPending(SDL_Point outer, SDL_Point size) const
+{
+	std::unique_lock lock(_gfxLock);
+	const SDL_Rect band = bandInsets();
+	return !SDL_RectsEqual(&band, &_appliedInsets) && (outer.x == size.x + band.x + band.w) &&
+	       (outer.y == size.y + band.y + band.h);
+}
+
+bool SdlRailWindow::frameMarginsSettled() const
+{
+	std::unique_lock lock(_gfxLock);
+	const SDL_Rect& m = _frameMargins;
+	return !styleResizable() || (m.x != 0) || (m.w != 0) || (m.h != 0);
+}
+
+void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect, bool keepDirty)
+{
+	adoptGeometry(rect, keepDirty, true);
+}
+
+void SdlRailWindow::adoptServerPosition(const SDL_Rect& rect)
+{
+	adoptGeometry(rect, false, false);
+}
+
+void SdlRailWindow::adoptGeometry(const SDL_Rect& rect, bool keepDirty, bool updateSize)
 {
 	/* Adopt local geometry so the server's echoing WINDOW_ORDER is a no-op (not a size snap). */
 	std::unique_lock lock(_gfxLock);
@@ -216,7 +271,21 @@ void SdlRailWindow::adoptLocalGeometry(const SDL_Rect& rect)
 		armDeadline(_reportCheckAt, kReportConfirmMs);
 	}
 	_windowRect = rect;
-	_geometryDirty = false;
+	/* Margins that changed during the drag are still to be applied. */
+	bool bandChanged = false;
+	if (updateSize)
+	{
+		const SDL_Rect band = bandInsets();
+		bandChanged = !effectivelyMaximized() && !SDL_RectsEqual(&band, &_appliedInsets);
+	}
+	_geometryDirty = keepDirty || bandChanged || (updateSize && _insetsNeedResize);
+	if (updateSize && !keepDirty)
+	{
+		SDL_Point outer{};
+		outer.x = rect.w + _appliedInsets.x + _appliedInsets.w;
+		outer.y = rect.h + _appliedInsets.y + _appliedInsets.h;
+		recordSizeBaseline(outer);
+	}
 	/* A resize drag ends here; the server surface still has the pre-drag size. */
 	_awaitingFrameUntil =
 	    (_localMoveActive && _localMoveIsResize) ? (SDL_GetTicks() + kAwaitServerFrameMs) : 0;
@@ -246,6 +315,7 @@ void SdlRailWindow::releaseWindow()
 		return;
 	WLog_DBG(TAG, "release id=0x%08" PRIx32 " %s%s", static_cast<uint32_t>(_id), role(),
 	         _deleted ? "" : " (SDL parent gone, re-created on next pass)");
+	_probe.reset();
 	_win.reset();
 	_appIdDirty = !_appId.empty();
 	/* Back to the "never created" state: create() + first frame + map run again. */
@@ -257,7 +327,15 @@ void SdlRailWindow::releaseWindow()
 	_parentApplied = false;
 	_fullscreen = false;
 	_appliedInsets = { 0, 0, 0, 0 };
+	_borderInsets = { 0, 0, 0, 0 };
+	_insetsNeedResize = false;
 	_extentsApplied = { 0, 0, 0, 0 };
+	_density = 1.0f;
+	_sizePixels = {};
+	_sizePoints = {};
+	_sizeBandPoints = {};
+	_shownAt = 0;
+	_userDragged = false;
 	_lastWinW = _lastWinH = _lastGfxW = _lastGfxH = 0;
 }
 
@@ -297,13 +375,6 @@ void SdlRailWindow::deferMaximize()
 	_loopEnd.maximize = true;
 }
 
-void SdlRailWindow::deferSnap(const SDL_Rect& serverRect)
-{
-	std::unique_lock lock(_gfxLock);
-	_loopEnd.snap = true;
-	_loopEnd.snapRect = serverRect;
-}
-
 void SdlRailWindow::clearLoopEnd()
 {
 	std::unique_lock lock(_gfxLock);
@@ -313,7 +384,7 @@ void SdlRailWindow::clearLoopEnd()
 SdlRailWindow::LoopEndActions SdlRailWindow::takeLoopEnd()
 {
 	std::unique_lock lock(_gfxLock);
-	const LoopEndActions actions{ _loopEnd.maximize, _loopEnd.snap, _loopEnd.snapRect };
+	const LoopEndActions actions{ _loopEnd.maximize };
 	_loopEnd = {};
 	return actions;
 }
@@ -328,8 +399,65 @@ bool SdlRailWindow::takeWmOverride(SDL_Rect& outer)
 	return true;
 }
 
+/* True if no two rects share a pixel. Sweeps from top to bottom, the rects crossing the current
+ * row kept by their left edge. */
+[[nodiscard]]
+static bool rectsAreDisjoint(const std::vector<SDL_Rect>& rects)
+{
+	struct Edge
+	{
+		int y;
+		bool top;
+		const SDL_Rect* rect;
+	};
+	std::vector<Edge> edges;
+	edges.reserve(rects.size() * 2);
+	for (const auto& r : rects)
+	{
+		if (SDL_RectEmpty(&r))
+			continue;
+		edges.push_back({ r.y, true, &r });
+		edges.push_back({ r.y + r.h, false, &r });
+	}
+	/* A rect ends before the one below it starts. */
+	std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b)
+	          { return (a.y != b.y) ? (a.y < b.y) : (!a.top && b.top); });
+
+	std::map<int, int> row; /* left -> right */
+	for (const auto& e : edges)
+	{
+		const int left = e.rect->x;
+		const int right = e.rect->x + e.rect->w;
+		if (!e.top)
+		{
+			row.erase(left);
+			continue;
+		}
+		const auto next = row.lower_bound(left);
+		if ((next != row.end()) && (next->first < right))
+			return false;
+		if ((next != row.begin()) && (std::prev(next)->second > left))
+			return false;
+		row.emplace_hint(next, left, right);
+	}
+	return true;
+}
+
 void SdlRailWindow::setVisibilityRects(std::vector<SDL_Rect> rects)
 {
+	/* The rects of a region do not overlap and painting relies on that: each rect is blitted on
+	 * its own, so overlapping ones cost their number times the window area per frame. */
+	if (!rectsAreDisjoint(rects))
+	{
+		SDL_Rect extents{};
+		for (const auto& r : rects)
+		{
+			SDL_Rect u{};
+			if (SDL_GetRectUnion(&extents, &r, &u))
+				extents = u;
+		}
+		rects.assign(1, extents);
+	}
 	std::unique_lock lock(_gfxLock);
 	_visRects = std::move(rects);
 	_visDirty = true;
@@ -388,6 +516,60 @@ SDL_Rect SdlRailWindow::frameMargins() const
 	return _frameMargins;
 }
 
+/* The server places a ClientWindowMove rect as the full window rect, invisible frame
+ * included, but sends that frame as margins only for windows with a sizing frame. */
+SDL_Rect SdlRailWindow::moveFrame(const SDL_Rect& sessionMargins) const
+{
+	std::unique_lock lock(_gfxLock);
+	if ((_style & WS_THICKFRAME) != 0)
+		return _frameMargins;
+	if (_moveFrameKnown)
+		return _moveFrame;
+	/* The style has no WS_CAPTION bits: a system menu stands for the caption, which usually
+	 * comes with the frame of resizable windows. learnMoveFrame checks. */
+	if ((_style & WS_SYSMENU) != 0)
+		return sessionMargins;
+	return {};
+}
+
+void SdlRailWindow::noteMoveSent(const SDL_Rect& sent, const SDL_Rect& frame, bool correction)
+{
+	std::unique_lock lock(_gfxLock);
+	/* The server may still be placing the window itself: look at a few answers. */
+	_sentAnswers = ((_style & WS_THICKFRAME) == 0) ? 3 : 0;
+	_sentMove = sent;
+	_sentFrame = frame;
+	_sentCorrection = correction;
+}
+
+/* The answer to a ClientWindowMove is the visible rect: the difference is the frame.
+ * True if the window has to be sent again, as intended, with that frame. */
+bool SdlRailWindow::learnMoveFrame(const SDL_Rect& answer, SDL_Rect& intended)
+{
+	static constexpr int kMaxFrame = 64;
+	std::unique_lock lock(_gfxLock);
+	if (_sentAnswers == 0)
+		return false;
+	_sentAnswers--;
+	const SDL_Rect& s = _sentMove;
+	const int right = s.x + s.w - answer.x - answer.w;
+	const int bottom = s.y + s.h - answer.y - answer.h;
+	const SDL_Rect f = { answer.x - s.x, answer.y - s.y, right, bottom };
+	/* Same left and right, not deeper at the top: anything else moved or sized the window. */
+	const bool frame = (f.x >= 0) && (f.x == f.w) && (f.x <= kMaxFrame) && (f.y >= 0) &&
+	                   (f.y <= f.h) && (f.h <= kMaxFrame);
+	if (!frame)
+		return false;
+	_sentAnswers = 0;
+	_moveFrame = f;
+	_moveFrameKnown = true;
+	if (_sentCorrection || SDL_RectsEqual(&f, &_sentFrame))
+		return false;
+	const SDL_Rect& sf = _sentFrame;
+	intended = { s.x + sf.x, s.y + sf.y, s.w - sf.x - sf.w, s.h - sf.y - sf.h };
+	return true;
+}
+
 bool SdlRailWindow::takeUnconfirmedReport(SDL_Rect& rect)
 {
 	std::unique_lock lock(_gfxLock);
@@ -398,6 +580,72 @@ bool SdlRailWindow::takeUnconfirmedReport(SDL_Rect& rect)
 		return false;
 	rect = _reported.back();
 	_reported.clear();
+	return true;
+}
+
+SDL_DisplayID SdlRailWindow::display(bool* changed) const
+{
+	const SDL_DisplayID display = sdl_wayland_probe_display(_probe.get(), changed);
+	if (!_win || (changed && !*changed))
+		return 0;
+	return (display != 0) ? display : SDL_GetDisplayForWindow(_win->window());
+}
+
+/* Wayland: SDL names the last output the window entered, its resize band included. */
+void SdlRailWindow::placeProbe()
+{
+	if (!_win || _isPopup || railPlatformCaps().supportsWindowPositions)
+		return;
+	SDL_Point size{};
+	if (!SDL_GetWindowSize(_win->window(), &size.x, &size.y))
+		return;
+	if (!_probe)
+		_probe.reset(sdl_wayland_probe_create(_win->window()));
+	sdl_wayland_probe_place(_probe.get(), size.x / 2, size.y / 2);
+}
+
+void SdlRailWindow::noteDisplayChange()
+{
+	std::unique_lock lock(_gfxLock);
+	armDeadline(_displayCheckAt, kDisplaySettleMs);
+}
+
+bool SdlRailWindow::takeDisplayChange(bool now)
+{
+	std::unique_lock lock(_gfxLock);
+	if ((_displayCheckAt == 0) || (!now && (SDL_GetTicks() < _displayCheckAt)))
+		return false;
+	_displayCheckAt = 0;
+	return true;
+}
+
+bool SdlRailWindow::reportPending() const
+{
+	std::unique_lock lock(_gfxLock);
+	return !_reported.empty();
+}
+
+bool SdlRailWindow::visible() const
+{
+	std::unique_lock lock(_gfxLock);
+	return _visible;
+}
+
+bool SdlRailWindow::deferMaximizeUntilEcho()
+{
+	std::unique_lock lock(_gfxLock);
+	if (_reported.empty())
+		return false;
+	_maximizeAfterEcho = true;
+	return true;
+}
+
+bool SdlRailWindow::takeMaximizeAfterEcho()
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_maximizeAfterEcho || !_reported.empty())
+		return false;
+	_maximizeAfterEcho = false;
 	return true;
 }
 
@@ -455,18 +703,51 @@ bool SdlRailWindow::isFrame() const
 	return _frame;
 }
 
+bool SdlRailWindow::hasSizingBorder() const
+{
+	std::unique_lock lock(_gfxLock);
+	return (_style & WS_THICKFRAME) != 0;
+}
+
 bool SdlRailWindow::styleResizable() const
 {
 	/* Once resizable, keep band eligibility to avoid oscillation. */
 	return _everResizable;
 }
 
+/* SDL sizes and positions are in points, the server's in pixels. */
+static float windowDensity(SDL_Window* window)
+{
+	WINPR_ASSERT(window);
+	int w = 0;
+	int h = 0;
+	int pw = 0;
+	int ph = 0;
+	if (!SDL_GetWindowSize(window, &w, &h) || !SDL_GetWindowSizeInPixels(window, &pw, &ph) ||
+	    (w <= 0) || (h <= 0) || (pw <= 0) || (ph <= 0))
+		return 1.0f;
+	if ((pw == w) && (ph == h))
+		return 1.0f;
+	/* The pixel density is quantized by the window width: prefer the display scale if it fits. */
+	const float ds = SDL_GetWindowDisplayScale(window);
+	if ((ds > 0.0f) && (std::fabs(static_cast<float>(w) * ds - static_cast<float>(pw)) <= 0.6f) &&
+	    (std::fabs(static_cast<float>(h) * ds - static_cast<float>(ph)) <= 0.6f))
+		return ds;
+	return static_cast<float>(pw) / static_cast<float>(w);
+}
+
+static int toPoints(int pixels, float density)
+{
+	return static_cast<int>(std::lroundf(static_cast<float>(pixels) / density));
+}
+
 /* Minimum grabbable width for each outside-band resize edge. */
 static constexpr int kMinGrip = 4;
 
-SDL_Rect SdlRailWindow::bandMargins() const
+SDL_Rect SdlRailWindow::bandMargins(bool restored) const
 {
-	if (!_visible || _isPopup || _layered || !styleResizable() || effectivelyMaximized())
+	if (!_visible || _isPopup || _layered || !styleResizable() ||
+	    (!restored && effectivelyMaximized()))
 		return { 0, 0, 0, 0 };
 	/* Enforce minimum grip margins for resizable windows. */
 	const SDL_Rect& m = _resizeMargins;
@@ -480,7 +761,72 @@ SDL_Rect SdlRailWindow::bandInsets() const
 	const auto band = railPlatformCaps().band;
 	if ((band == RailBandMechanism::None) || (band == RailBandMechanism::NativeFrame))
 		return { 0, 0, 0, 0 };
-	return bandMargins();
+	const SDL_Rect m = bandMargins();
+	if (band != RailBandMechanism::BorderInsets)
+		return m;
+	/* SDL applies no insets while the compositor reports the window as maximized or fullscreen. */
+	const SDL_WindowFlags noInsets = SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN;
+	if (_win && ((SDL_GetWindowFlags(_win->window()) & noInsets) != 0))
+		return { 0, 0, 0, 0 };
+	return borderBand(m);
+}
+
+/* Caller holds _gfxLock. */
+SDL_Rect SdlRailWindow::borderBand(const SDL_Rect& m) const
+{
+	/* SDL takes the insets in whole points. Widen each side to the next width that is whole
+	 * pixels too, else the content sits between two pixels. */
+	float density = 1.0f;
+	if (_win)
+		density = windowDensity(_win->window());
+	else if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay()))
+		density = (mode->pixel_density > 0.0f) ? mode->pixel_density : 1.0f;
+	const auto snap = [density](int pixels)
+	{
+		if (pixels <= 0)
+			return 0;
+		const auto first =
+		    std::max(1, static_cast<int>(std::ceil(static_cast<float>(pixels) / density - 0.01f)));
+		for (int points = first; points < first + 12; points++)
+		{
+			const float width = static_cast<float>(points) * density;
+			if (std::fabs(width - std::round(width)) < 0.01f)
+				return static_cast<int>(std::lroundf(width));
+		}
+		return static_cast<int>(std::lroundf(static_cast<float>(first) * density));
+	};
+	return { snap(m.x), snap(m.y), snap(m.w), snap(m.h) };
+}
+
+SDL_FPoint SdlRailWindow::hitPosition(const SDL_FPoint& pos) const
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_win || _isPopup)
+		return pos;
+	/* The part of the band outside the server's own resize margin. */
+	const SDL_Rect& b = _appliedInsets;
+	const SDL_Rect& m = _resizeMargins;
+	SDL_Rect dead{};
+	dead.x = std::max(0, b.x - m.x);
+	dead.y = std::max(0, b.y - m.y);
+	dead.w = std::max(0, b.w - m.w);
+	dead.h = std::max(0, b.h - m.h);
+	int w = 0;
+	int h = 0;
+	const bool none = (dead.x == 0) && (dead.y == 0) && (dead.w == 0) && (dead.h == 0);
+	if (none || !SDL_GetWindowSizeInPixels(_win->window(), &w, &h))
+		return pos;
+	const float density = windowDensity(_win->window());
+	const SDL_FPoint px = { pos.x * density, pos.y * density };
+	const auto fw = static_cast<float>(w);
+	const auto fh = static_cast<float>(h);
+	if ((px.x < 0.0f) || (px.y < 0.0f) || (px.x >= fw) || (px.y >= fh))
+		return pos;
+	const float x =
+	    std::clamp(px.x, static_cast<float>(dead.x), fw - 1.0f - static_cast<float>(dead.w));
+	const float y =
+	    std::clamp(px.y, static_cast<float>(dead.y), fh - 1.0f - static_cast<float>(dead.h));
+	return { x / density, y / density };
 }
 
 /* Add edge insets (x=L y=T w=R h=B) to a server rect to get its outer (band-inclusive) rect. */
@@ -496,11 +842,185 @@ static SDL_Rect stripInsets(const SDL_Rect& r, const SDL_Rect& i)
 	return { r.x + i.x, r.y + i.y, r.w - i.x - i.w, r.h - i.y - i.h };
 }
 
+/* SDL gives a popup the scale of its parent only when it is created. */
+float SdlRailWindow::pixelDensity() const
+{
+	SDL_Window* window = _win->window();
+	if (_isPopup && !_mapped)
+	{
+		if (SDL_Window* parent = SDL_GetWindowParent(window))
+			window = parent;
+	}
+	return windowDensity(window);
+}
+
+/* Time until a new window has its final scale. */
+static constexpr Uint64 kDensitySettleMs = 1000;
+
+static int toPixels(int points, float density)
+{
+	/* Match SDL's Wayland PointToPixel: round 1/120 halfway cases away from zero. */
+	return static_cast<int>(std::lroundf(static_cast<float>(points) * density + 5e-4f));
+}
+
+static SDL_Point bandPoints(const SDL_Rect& insets, float density)
+{
+	SDL_Point pt{};
+	pt.x = toPoints(insets.x, density) + toPoints(insets.w, density);
+	pt.y = toPoints(insets.y, density) + toPoints(insets.h, density);
+	return pt;
+}
+
+/* Caller holds _gfxLock. */
+void SdlRailWindow::recordSizeBaseline(const SDL_Point& outerPixels)
+{
+	if (!_win)
+		return;
+	SDL_Point points{};
+	if (!SDL_GetWindowSize(_win->window(), &points.x, &points.y))
+		return;
+	const float density = pixelDensity();
+	if (std::fabs(density - _density) > 0.001f)
+		_minMaxDirty = true;
+	_density = density;
+	_sizePixels = outerPixels;
+	_sizePoints = points;
+	_sizeBandPoints = bandPoints(_appliedInsets, density);
+	/* The server has this size now, e.g. after a user resize of a floating window. */
+	_askedPoints = points;
+}
+
+/* Caller holds _gfxLock. */
+SDL_Point SdlRailWindow::sizeInPoints(const SDL_Point& pixels)
+{
+	_density = pixelDensity();
+	_sizePixels = pixels;
+	_sizeBandPoints = bandPoints(_appliedInsets, _density);
+	_sizePoints.x = std::max(1, toPoints(pixels.x, _density));
+	_sizePoints.y = std::max(1, toPoints(pixels.y, _density));
+	return _sizePoints;
+}
+
+SDL_Point SdlRailWindow::localSize() const
+{
+	std::unique_lock lock(_gfxLock);
+	SDL_Point points{};
+	SDL_Point pixels{};
+	if (!_win || !SDL_GetWindowSize(_win->window(), &points.x, &points.y) ||
+	    !SDL_GetWindowSizeInPixels(_win->window(), &pixels.x, &pixels.y))
+		return {};
+	const bool changed = std::fabs(pixelDensity() - _density) > 0.001f;
+	const bool sameW = !changed && (points.x == _sizePoints.x);
+	const bool sameH = !changed && (points.y == _sizePoints.y);
+	/* A side we set keeps the size we set: rounding to points loses up to a pixel. */
+	return { sameW ? _sizePixels.x : pixels.x, sameH ? _sizePixels.y : pixels.y };
+}
+
+bool SdlRailWindow::hasDensityChange() const
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_win)
+		return false;
+	return std::fabs(pixelDensity() - _density) > 0.001f;
+}
+
+SdlRailWindow::ScaleAction SdlRailWindow::applyScaleChange(bool serverScales, SDL_Point& outerSize,
+                                                           bool& resizeAroundContent)
+{
+	std::unique_lock lock(_gfxLock);
+	outerSize = {};
+	resizeAroundContent = false;
+	if (!_win || _fullscreen)
+		return ScaleAction::None;
+	SDL_Point points{};
+	if (!SDL_GetWindowSize(_win->window(), &points.x, &points.y))
+		return ScaleAction::None;
+	const float density = pixelDensity();
+	if (std::fabs(density - _density) <= 0.001f)
+		return ScaleAction::None;
+
+	const bool sameW = (points.x == _sizePoints.x);
+	const bool sameH = (points.y == _sizePoints.y);
+	/* The compositor tells the scale of a new window only after it is shown. */
+	const bool settled =
+	    _userDragged || ((_shownAt != 0) && (SDL_GetTicks() - _shownAt >= kDensitySettleMs));
+	/* A window without a sizing border keeps its size, even with a maximize box. */
+	const bool fixedW = (_minSize.x > 0) && (_minSize.x == _maxSize.x);
+	const bool fixedH = (_minSize.y > 0) && (_minSize.y == _maxSize.y);
+	const bool fixed = ((_style & WS_THICKFRAME) == 0) || (fixedW && fixedH);
+	if (!settled || serverScales || _isPopup || fixed)
+	{
+		if (sameW && sameH)
+		{
+			_geometryDirty = true;
+			_minMaxDirty = true;
+			return ScaleAction::Reapply;
+		}
+		return ScaleAction::None;
+	}
+
+	/* The resize band is not part of the server's window. */
+	const SDL_WindowFlags noInsets = SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN;
+	const bool noBand = (SDL_GetWindowFlags(_win->window()) & noInsets) != 0;
+	const SDL_Point oldBand = noBand ? SDL_Point{ 0, 0 } : _sizeBandPoints;
+	const int contentPtW = std::max(1, points.x - oldBand.x);
+	const int contentPtH = std::max(1, points.y - oldBand.y);
+	const auto clampAxis = [](int content, int minTrack, int maxTrack, int margin)
+	{
+		if (maxTrack > 0)
+			content = std::min(content, std::max(1, maxTrack - margin));
+		if (minTrack > 0)
+			content = std::max({ content, 1, minTrack - margin });
+		return std::max(1, content);
+	};
+	const int marginW = _resizeMargins.x + _resizeMargins.w;
+	const int marginH = _resizeMargins.y + _resizeMargins.h;
+	const int contentW = clampAxis(toPixels(contentPtW, density), _minSize.x, _maxSize.x, marginW);
+	const int contentH = clampAxis(toPixels(contentPtH, density), _minSize.y, _maxSize.y, marginH);
+
+	const int bandW = _appliedInsets.x + _appliedInsets.w;
+	const int bandH = _appliedInsets.y + _appliedInsets.h;
+	outerSize.x = contentW + bandW;
+	outerSize.y = contentH + bandH;
+
+	SDL_Point outerPoints{};
+	outerPoints.x = std::max(1, toPoints(outerSize.x, density));
+	outerPoints.y = std::max(1, toPoints(outerSize.y, density));
+	resizeAroundContent = !noBand && ((outerPoints.x != points.x) || (outerPoints.y != points.y) ||
+	                                  _insetsNeedResize);
+
+	_density = density;
+	_sizePixels = outerSize;
+	_sizePoints = resizeAroundContent ? outerPoints : points;
+	_sizeBandPoints = bandPoints(_appliedInsets, density);
+	_minMaxDirty = true;
+	return ScaleAction::Report;
+}
+
+void SdlRailWindow::syncDensityBaseline()
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_win)
+		return;
+	SDL_Point pixels{};
+	if (!SDL_GetWindowSizeInPixels(_win->window(), &pixels.x, &pixels.y))
+		return;
+	recordSizeBaseline(pixels);
+	if (_insetsNeedResize)
+		_geometryDirty = true;
+}
+
+void SdlRailWindow::noteUserDrag()
+{
+	std::unique_lock lock(_gfxLock);
+	_userDragged = true;
+}
+
 /* Caller holds _gfxLock. */
 bool SdlRailWindow::isFullDisplaySize() const
 {
 	SDL_Rect disp{};
-	return SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &disp) && (_windowRect.w >= disp.w) &&
+	return railDisplayRect(SDL_GetPrimaryDisplay(), false, disp) && (_windowRect.w >= disp.w) &&
 	       (_windowRect.h >= disp.h);
 }
 
@@ -604,13 +1124,15 @@ void SdlRailWindow::placePopup(const SDL_Rect& vis, const SDL_Rect& parentRect)
 {
 	const SDL_Point rel = { vis.x - parentRect.x, vis.y - parentRect.y };
 	const bool wayland = !railPlatformCaps().supportsWindowPositions;
+	_placedParent = { parentRect.x, parentRect.y };
 	const bool moved = (rel.x != _requestedRel.x) || (rel.y != _requestedRel.y);
 	if (wayland)
 	{
 		_requestedRel = rel;
 		_requestedAt = SDL_GetTicks();
 	}
-	if (!SDL_SetWindowPosition(_win->window(), rel.x, rel.y))
+	const float density = pixelDensity();
+	if (!SDL_SetWindowPosition(_win->window(), toPoints(rel.x, density), toPoints(rel.y, density)))
 	{
 		WLog_VRB(TAG, "popup reposition unsupported id=0x%08" PRIx32 ": %s",
 		         static_cast<uint32_t>(_id), SDL_GetError());
@@ -698,9 +1220,12 @@ void SdlRailWindow::setVisible(bool visible)
 	_visible = visible;
 }
 
-void SdlRailWindow::setIcon(const SdlRailIcon& icon)
+void SdlRailWindow::setIcon(const SdlRailIcon& icon, bool big)
 {
 	std::unique_lock lock(_gfxLock);
+	if (_hasBigIcon && !big)
+		return;
+	_hasBigIcon = big;
 	_icon = icon;
 	_iconDirty = true;
 }
@@ -720,10 +1245,15 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
 	if (_isPopup && parent && !fullscreen)
 	{
 		/* SDL popups position parent-relative (works on Wayland too, via xdg_popup). */
-		const SDL_Rect rel = { vis.x - parentRect.x, vis.y - parentRect.y, vis.w, vis.h };
-		_requestedRel = { rel.x, rel.y };
+		const SDL_Point rel = { vis.x - parentRect.x, vis.y - parentRect.y };
+		_requestedRel = rel;
+		_placedParent = { parentRect.x, parentRect.y };
+		const float density = windowDensity(parent);
+		const SDL_Rect points = { toPoints(rel.x, density), toPoints(rel.y, density),
+			                      std::max(1, toPoints(vis.w, density)),
+			                      std::max(1, toPoints(vis.h, density)) };
 		_win = std::make_unique<SdlWindow>(
-		    SdlWindow::createPopup(parent, rel, caps.supportsTransparentWindows, _overlay));
+		    SdlWindow::createPopup(parent, points, caps.supportsTransparentWindows, _overlay));
 	}
 	else if (_isPopup && !caps.supportsWindowPositions && !fullscreen)
 	{
@@ -735,7 +1265,7 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
 	else
 	{
 		/* Transparent hides the band ring; a native frame needs a framed window. */
-		Uint32 flags = SDL_WINDOW_HIDDEN;
+		Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 		if (_isPopup || (caps.band != RailBandMechanism::NativeFrame))
 			flags |= SDL_WINDOW_BORDERLESS;
 		if (caps.supportsTransparentWindows)
@@ -748,8 +1278,13 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
 		const std::string previous = hint ? hint : "";
 		if (!_appId.empty())
 			SDL_SetHint(SDL_HINT_APP_ID, _appId.c_str());
+		/* The window's own density is known once it exists, start with the display's. */
+		const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
+		const float density = (mode && (mode->pixel_density > 0.0f)) ? mode->pixel_density : 1.0f;
+		const SDL_Rect points = { vis.x, vis.y, std::max(1, toPoints(vis.w, density)),
+			                      std::max(1, toPoints(vis.h, density)) };
 		_win = std::make_unique<SdlWindow>(
-		    SdlWindow::create(SDL_GetPrimaryDisplay(), _title, flags, vis));
+		    SdlWindow::create(SDL_GetPrimaryDisplay(), _title, flags, points));
 		if (!_appId.empty())
 		{
 			if (hint)
@@ -765,6 +1300,15 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
 		return false;
 	}
 	_win->resizeable(styleResizable());
+	{
+		const SDL_Point points = sizeInPoints({ vis.w, vis.h });
+		SDL_Point current{};
+		if (SDL_GetWindowSize(_win->window(), &current.x, &current.y) &&
+		    ((current.x != points.x) || (current.y != points.y)))
+			std::ignore = _win->resize(points);
+		_askedPoints = points;
+		_unseenPixels = { 0, 0 };
+	}
 	if (fullscreen)
 	{
 		/* Cover the whole output (panel included) - the Wayland-correct way to reach 0,0. */
@@ -774,13 +1318,16 @@ bool SdlRailWindow::create(SDL_Window* parent, const SDL_Rect& parentRect)
 		         static_cast<uint32_t>(_id), _windowRect.w, _windowRect.h);
 	}
 
-	/* Backend setup (Wayland seat, Win32 frame), then the server geometry again: dropping the
-	 * Win32 caption grew the client area. */
+	/* Backend setup, then the geometry again: dropping the Win32 caption grew the client area.
+	 * Wayland: the first configure has the band already. */
 	if (!_isPopup)
 	{
 		railPlatformPrepareWindow(_win->window());
 		std::ignore = railPlatformSetWindowRect(_win->window(), vis);
 	}
+	/* The window was created with the band, nothing to resize. */
+	pushBorderInsets();
+	_insetsNeedResize = false;
 
 	WLog_DBG(TAG,
 	         "create id=0x%08" PRIx32 " sdl=%" PRIu32 " %s vis=%dx%d+%d+%d margins=L%d,T%d,R%d,B%d "
@@ -804,6 +1351,7 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 	/* Layered window is shown only when anchored to an adjoining visible popup or overlay. */
 	const bool drawable =
 	    _visible && (_windowRect.w > 0) && (_windowRect.h > 0) && popupReady && !unplaceable &&
+	    !(_overlay && _bornInMoveLoop) &&
 	    (!_layered || (_hasGfx && !_visRects.empty() && (_shadowAnchored || _overlay)));
 
 	if (!drawable)
@@ -825,8 +1373,11 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 				WLog_DBG(TAG, "hide id=0x%08" PRIx32 " %s", static_cast<uint32_t>(_id), role());
 				SDL_HideWindow(_win->window());
 				_appIdDirty = !_appId.empty(); /* SDL destroys the Wayland toplevel on hide */
+				_shownAt = 0;
+				_userDragged = false;
 			}
 			_mapped = false;
+			_clampedFrom = { 0, 0, 0, 0 };
 		}
 		if (_isPopup && !_visible)
 		{
@@ -863,8 +1414,16 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 
 	/* State first: maximized/minimized gates the geometry apply below. */
 	/* Hold geometry sync until server sends restored rect to prevent re-maximizing. */
-	if (applyServerState(_maxState, "maximize", SDL_MaximizeWindow))
+	/* SDL sees a tile as maximized already and would not ask. */
+	const auto maximize =
+	    railPlatformCaps().supportsMaximizedState ? SDL_MaximizeWindow : sdl_wayland_set_maximized;
+	if (applyServerState(_maxState, "maximize", maximize))
+	{
 		armDeadline(_awaitRestoreUntil, kAwaitRestoreRectMs);
+		/* Restored by the server's move loop before its move start was handled. */
+		_restoredInDrag =
+		    (SDL_GetGlobalMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) ? SDL_GetTicks() : 0;
+	}
 	/* Still minimized after our SC_RESTORE: ask once more, then follow the server. */
 	if ((_localRestoreUntil != 0) && (SDL_GetTicks() >= _localRestoreUntil))
 	{
@@ -913,12 +1472,14 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 		const int padH = bandH - m.y - m.h;
 		const auto toOuter = [](int track, int pad)
 		{ return (track > 0) ? std::max(1, track + pad) : 0; };
+		const float density = pixelDensity();
 		const int minW = toOuter(_minSize.x, padW);
 		const int minH = toOuter(_minSize.y, padH);
-		SDL_SetWindowMinimumSize(_win->window(), std::clamp(minW, 0, vis.w),
-		                         std::clamp(minH, 0, vis.h));
-		int maxW = toOuter(_maxSize.x, padW);
-		int maxH = toOuter(_maxSize.y, padH);
+		int minPtW = toPoints(std::clamp(minW, 0, vis.w), density);
+		int minPtH = toPoints(std::clamp(minH, 0, vis.h), density);
+		/* The usable area below is in points already. */
+		int maxW = toPoints(toOuter(_maxSize.x, padW), density);
+		int maxH = toPoints(toOuter(_maxSize.y, padH), density);
 		/* Wayland: cap to the usable area - an oversized window cannot be dragged into reach. */
 		SDL_Rect usable{};
 		if (!railPlatformCaps().supportsWindowPositions &&
@@ -931,7 +1492,21 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 			if ((maxH == 0) || (maxH > capH))
 				maxH = capH;
 		}
-		SDL_SetWindowMaximumSize(_win->window(), maxW, maxH);
+		if ((maxW > 0) && (minPtW > maxW))
+			minPtW = maxW;
+		if ((maxH > 0) && (minPtH > maxH))
+			minPtH = maxH;
+		/* SDL rejects a minimum above the current maximum. */
+		int curMaxW = 0;
+		int curMaxH = 0;
+		SDL_GetWindowMaximumSize(_win->window(), &curMaxW, &curMaxH);
+		const bool raiseMaxFirst =
+		    ((curMaxW > 0) && (minPtW > curMaxW)) || ((curMaxH > 0) && (minPtH > curMaxH));
+		if (raiseMaxFirst)
+			SDL_SetWindowMaximumSize(_win->window(), maxW, maxH);
+		SDL_SetWindowMinimumSize(_win->window(), minPtW, minPtH);
+		if (!raiseMaxFirst)
+			SDL_SetWindowMaximumSize(_win->window(), maxW, maxH);
 		_minMaxDirty = false;
 	}
 
@@ -941,14 +1516,22 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 		const SDL_Rect vis = targetOuterRect();
 		/* Record applied insets so server coordinate mapping strips the exact offset. */
 		setAppliedInsets(band);
+		const SDL_Point points = sizeInPoints({ vis.w, vis.h });
 		int cw = 0;
 		int ch = 0;
-		SDL_GetWindowSize(_win->window(), &cw, &ch);
+		if (!SDL_GetWindowSize(_win->window(), &cw, &ch))
+			return false;
 		bool applied = false;
 		bool placed = false; /* railPlatformSetWindowRect set position and size at once */
 		/* Apply position and size if changed. */
 		if (_isPopup && parent)
 		{
+			/* SDL sends the size of a popup with its position. */
+			if (((cw != points.x) || (ch != points.y)) && _win->resize(points))
+			{
+				cw = points.x;
+				ch = points.y;
+			}
 			placePopup(vis, parentRect);
 			applied = true;
 		}
@@ -966,10 +1549,55 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 				applied = true;
 			}
 		}
-		if ((cw != vis.w) || (ch != vis.h))
+		const bool differs = (cw != points.x) || (ch != points.y);
+		/* A tile keeps the compositor's size, SDL does not even ask for another: report that
+		 * size back, once for each answer of the server. */
+		bool kept = false;
+		if (!railPlatformCaps().supportsWindowPositions && !_isPopup && differs &&
+		    ((SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_MAXIMIZED) != 0) &&
+		    !effectivelyMaximized())
+		{
+			kept = true;
+			SDL_Point local{};
+			if (SDL_GetWindowSizeInPixels(_win->window(), &local.x, &local.y))
+			{
+				const SDL_Rect pair = { local.x, local.y, vis.w, vis.h };
+				if (!SDL_RectsEqual(&pair, &_tileKept))
+				{
+					_tileKept = pair;
+					_wmRefusedOuter = { vis.x, vis.y, local.x, local.y };
+					_wmRefused = true;
+				}
+			}
+		}
+		/* Also commits updated Wayland insets. */
+		/* SDL would resize a tile: keep the compositor's size until it is reported. */
+		bool unseen = false;
+		if (!differs)
+			_unseenPixels = { 0, 0 };
+		else if (!kept && !_isPopup && !railPlatformCaps().supportsMaximizedState &&
+		         ((cw != _askedPoints.x) || (ch != _askedPoints.y)))
+		{
+			/* SDL may send no size event for it: send one. */
+			SDL_Event ev{};
+			ev.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+			ev.window.windowID = SDL_GetWindowID(_win->window());
+			if (SDL_GetWindowSizeInPixels(_win->window(), &ev.window.data1, &ev.window.data2) &&
+			    ((ev.window.data1 != _unseenPixels.x) || (ev.window.data2 != _unseenPixels.y)))
+			{
+				_unseenPixels = { ev.window.data1, ev.window.data2 };
+				std::ignore = SDL_PushEvent(&ev);
+			}
+			unseen = true;
+		}
+		if (!kept && !unseen && (differs || _insetsNeedResize))
 		{
 			if (!placed && !railPlatformSetWindowRect(_win->window(), vis))
-				std::ignore = _win->resize({ vis.w, vis.h });
+				std::ignore = _win->resize(points);
+			_insetsNeedResize = false;
+			/* What SDL made of it: a size limit can change it. */
+			if (differs && !SDL_GetWindowSize(_win->window(), &_askedPoints.x, &_askedPoints.y))
+				_askedPoints = points;
 			applied = true;
 			/* Settle window resize via SDL_SyncWindow before reading back geometry to avoid
 			 * adopting transient dimensions while configure events are in flight. */
@@ -979,7 +1607,8 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 				const bool settled = SDL_SyncWindow(_win->window());
 				int aw = 0;
 				int ah = 0;
-				SDL_GetWindowSize(_win->window(), &aw, &ah);
+				if (!SDL_GetWindowSize(_win->window(), &aw, &ah))
+					return false;
 				if (settled && ((aw != vis.w) || (ah != vis.h)))
 				{
 					/* Adopt WM size while preserving server origin. */
@@ -989,7 +1618,8 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 				}
 			}
 		}
-		_geometryDirty = false;
+		/* Held back: look again once it is reported. */
+		_geometryDirty = unseen;
 		/* Echo filtering is only tracked for top-level app windows. */
 		_geomApplyPending = applied && !_isPopup;
 	}
@@ -1054,7 +1684,8 @@ bool SdlRailWindow::reconcile(SDL_Window* parent, const SDL_Rect& parentRect)
 				WLog_WARN(TAG, "detaching dialog id=0x%08" PRIx32 " failed: %s",
 				          static_cast<uint32_t>(_id), SDL_GetError());
 		}
-		SDL_ShowWindow(_win->window());
+		if (SDL_ShowWindow(_win->window()) && (_shownAt == 0))
+			_shownAt = SDL_GetTicks();
 	}
 	return true;
 }
@@ -1221,6 +1852,12 @@ bool SdlRailWindow::applyServerState(StateSync& s, const char* what, bool (*ente
 		restored = true;
 		s.rail = false;
 		WLog_DBG(TAG, "restore id=0x%08" PRIx32 " (%s)", static_cast<uint32_t>(_id), what);
+		/* Restored on the server while fullscreen here: SDL would keep it fullscreen. */
+		if (!_isPopup && !railPlatformCaps().supportsWindowPositions &&
+		    ((SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_FULLSCREEN) != 0) &&
+		    !SDL_SetWindowFullscreen(_win->window(), false))
+			WLog_WARN(TAG, "leaving fullscreen failed for id=0x%08" PRIx32 ": %s",
+			          static_cast<uint32_t>(_id), SDL_GetError());
 		SDL_RestoreWindow(_win->window());
 	}
 	else
@@ -1234,9 +1871,46 @@ bool SdlRailWindow::applyServerState(StateSync& s, const char* what, bool (*ente
 	return restored;
 }
 
-/* Caller holds _gfxLock. */
+void SdlRailWindow::syncBorderInsets(bool ignoreLocalMove)
+{
+	std::unique_lock lock(_gfxLock);
+	if (!_win || (!ignoreLocalMove && _localMoveActive) ||
+	    (railPlatformCaps().band != RailBandMechanism::BorderInsets))
+		return;
+	setAppliedInsets(bandInsets());
+}
+
+/* Caller holds _gfxLock. SDL gets the band of the restored window and leaves it out itself
+ * while the window is maximized; it then has the right size again with the restore. */
+void SdlRailWindow::pushBorderInsets()
+{
+	if (!_win || (railPlatformCaps().band != RailBandMechanism::BorderInsets))
+		return;
+	/* The margins of a maximized window are not those of the restored one: wait for them. */
+	if (effectivelyMaximized() || _maxState.server || _maxState.dirty || restoreRectPending())
+		return;
+	const SDL_Rect band = borderBand(bandMargins(true));
+	const float density = pixelDensity();
+	SDL_Rect points{};
+	points.x = toPoints(band.x, density);
+	points.y = toPoints(band.y, density);
+	points.w = toPoints(band.w, density);
+	points.h = toPoints(band.h, density);
+	if (SDL_RectsEqual(&points, &_borderInsets))
+		return;
+	if (!railPlatformSetBand(_win->window(), band))
+	{
+		WLog_WARN(TAG, "id=0x%08" PRIx32 " setting the border insets failed",
+		          static_cast<uint32_t>(_id));
+		return;
+	}
+	_borderInsets = points;
+	_insetsNeedResize = true;
+}
+
 void SdlRailWindow::setAppliedInsets(const SDL_Rect& insets)
 {
+	pushBorderInsets();
 	if (SDL_RectsEqual(&insets, &_appliedInsets))
 		return;
 	_appliedInsets = insets;
@@ -1255,8 +1929,24 @@ bool SdlRailWindow::restoreRectPending() const
 	return (_awaitRestoreUntil != 0) && (SDL_GetTicks() < _awaitRestoreUntil);
 }
 
+bool SdlRailWindow::takeRestoredInDrag(Uint64 press)
+{
+	std::unique_lock lock(_gfxLock);
+	const Uint64 at = std::exchange(_restoredInDrag, 0);
+	return (at != 0) && (press != 0) && (at >= press);
+}
+
+bool SdlRailWindow::restoreApplied() const
+{
+	std::unique_lock lock(_gfxLock);
+	return !effectivelyMaximized() && !_maxState.dirty && !_maxState.server &&
+	       !restoreRectPending() && !_wasMaximized && !_geometryDirty && !_localMoveActive;
+}
+
 bool SdlRailWindow::effectivelyMaximized() const
 {
+	if (!railPlatformCaps().supportsMaximizedState)
+		return _maxState.rail;
 	return _maxState.rail ||
 	       (_win && (SDL_GetWindowFlags(_win->window()) & SDL_WINDOW_MAXIMIZED) != 0);
 }
@@ -1267,6 +1957,16 @@ bool SdlRailWindow::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 {
 	if (!reconcile(parent, parentRect))
 		return false;
+	/* A subsurface position is applied with the next commit of the window. */
+	placeProbe();
+
+	/* SDL moves a popup with its parent: put it back where the server has it. */
+	if (_isPopup && parent && _mapped && railPlatformCaps().supportsWindowPositions)
+	{
+		std::unique_lock lock(_gfxLock);
+		if ((parentRect.x != _placedParent.x) || (parentRect.y != _placedParent.y))
+			placePopup(targetOuterRect(), parentRect);
+	}
 
 	auto ok = false;
 	auto legacy = false;
@@ -1285,7 +1985,12 @@ bool SdlRailWindow::paint(SDL_Surface* primary, SDL_PixelFormat fallbackFormat,
 	{
 		_mapped = true;
 		WLog_DBG(TAG, "map id=0x%08" PRIx32 " %s", static_cast<uint32_t>(_id), role());
-		SDL_ShowWindow(_win->window());
+		if (SDL_ShowWindow(_win->window()))
+		{
+			std::unique_lock lock(_gfxLock);
+			if (_shownAt == 0)
+				_shownAt = SDL_GetTicks();
+		}
 		/* Reassert target position after show to override stale events. */
 		if (_isPopup && parent)
 		{
@@ -1308,7 +2013,9 @@ bool SdlRailWindow::paintGfx(SDL_PixelFormat format)
 	const SDL_Rect bi = _appliedInsets;
 	int ww = 0;
 	int wh = 0;
-	SDL_GetWindowSizeInPixels(_win->window(), &ww, &wh);
+	if (!SDL_GetWindowSizeInPixels(_win->window(), &ww, &wh))
+		return false;
+
 	const int cw = ww - bi.x - bi.w; /* content area inside the insets */
 	const int ch = wh - bi.y - bi.h;
 	const int gw =

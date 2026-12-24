@@ -61,7 +61,7 @@ static const struct
 	               { REMMINA_PNG, "PNG", CLIP_PNG, X_PNG, X_BMP },
 	               { CF_DIB, nullptr, CLIP_DIB, X_BMP, X_PNG } };
 
-struct x11_shadow_clipboard
+typedef struct x11_shadow_clipboard
 {
 	CliprdrServerContext* channel;
 	HANDLE stop;
@@ -103,7 +103,7 @@ struct x11_shadow_clipboard
 	UINT32 total;
 	UINT32 sent;
 	UINT32 chunkSize;
-};
+} x11ShadowClipboard;
 
 static xcb_atom_t atom(xcb_connection_t* x, const char* name)
 {
@@ -613,46 +613,39 @@ static BOOL open_selection(x11ShadowClipboard* clip)
 	return xcb_flush(clip->x) > 0;
 }
 
-x11ShadowClipboard* x11_clipboard_start(rdpShadowClient* client)
+BOOL x11_clipboard_start(CliprdrServerContext* channel, BOOL rich)
 {
-	if (!client->activated || !client->server->authentication || !client->server->mayView ||
-	    !client->server->mayInteract || !client->mayView || !client->mayInteract ||
-	    !WTSVirtualChannelManagerIsChannelJoined(client->vcm, CLIPRDR_SVC_CHANNEL_NAME))
-		return nullptr;
 	x11ShadowClipboard* clip = calloc(1, sizeof(*clip));
 	if (!clip)
-		return nullptr;
-	const char* mode = getenv("FREERDP_SHADOW_CLIPBOARD");
-	clip->rich = mode && strcmp(mode, "rich") == 0;
+		return FALSE;
+	clip->rich = rich;
+	clip->channel = channel;
+	channel->custom = clip;
+	channel->autoInitializationSequence = FALSE;
+	channel->ClientFormatList = remote_formats;
+	channel->ClientFormatDataRequest = remote_paste;
+	channel->ClientFormatDataResponse = remote_data;
 	clip->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-	clip->channel = cliprdr_server_context_new(client->vcm);
-	if (!clip->stop || !clip->channel || !open_selection(clip))
-		goto fail;
-	clip->channel->custom = clip;
-	clip->channel->rdpcontext = &client->context;
-	clip->channel->useLongFormatNames = TRUE;
-	clip->channel->ClientFormatList = remote_formats;
-	clip->channel->ClientFormatDataRequest = remote_paste;
-	clip->channel->ClientFormatDataResponse = remote_data;
-	if (clip->channel->Open(clip->channel) ||
-	    !cliprdr_server_set_max_pdu(clip->channel,
-	                                8U + x11_clipboard_limit(clip->rich ? CLIP_DIB : CLIP_UNICODE)))
+	if (!clip->stop || !open_selection(clip) || channel->Open(channel) ||
+	    !cliprdr_server_set_max_pdu(channel, 8U + x11_clipboard_limit(rich ? CLIP_DIB : CLIP_UNICODE)))
 		goto fail;
 	clip->thread = CreateThread(nullptr, 0, clipboard_worker, clip, 0, nullptr);
 	if (!clip->thread)
 		goto fail;
 	WLog_INFO(TAG, "%s clipboard redirection enabled", clip->rich ? "Rich" : "Unicode");
-	return clip;
+	return TRUE;
 fail:
 	WLog_WARN(TAG, "Could not start clipboard redirection");
-	x11_clipboard_stop(clip);
-	return nullptr;
+	const BOOL stopped = x11_clipboard_stop(channel);
+	WINPR_ASSERT(stopped);
+	return FALSE;
 }
 
-void x11_clipboard_stop(x11ShadowClipboard* clip)
+BOOL x11_clipboard_stop(CliprdrServerContext* channel)
 {
-	if (!clip)
-		return;
+	if (!channel || channel->ClientFormatList != remote_formats || !channel->custom)
+		return FALSE;
+	x11ShadowClipboard* clip = channel->custom;
 	if (clip->thread)
 	{
 		(void)SetEvent(clip->stop);
@@ -661,29 +654,13 @@ void x11_clipboard_stop(x11ShadowClipboard* clip)
 	}
 	if (clip->stop)
 		(void)CloseHandle(clip->stop);
-	if (clip->channel)
-	{
-		(void)clip->channel->Close(clip->channel);
-		cliprdr_server_context_free(clip->channel);
-	}
+	channel->custom = nullptr;
 	if (clip->x)
 		xcb_disconnect(clip->x);
 	Stream_Free(clip->chunks, TRUE);
 	free(clip->outgoing);
 	free(clip);
-}
-
-#else
-
-x11ShadowClipboard* x11_clipboard_start(rdpShadowClient* client)
-{
-	(void)client;
-	return nullptr;
-}
-
-void x11_clipboard_stop(x11ShadowClipboard* clip)
-{
-	(void)clip;
+	return TRUE;
 }
 
 #endif

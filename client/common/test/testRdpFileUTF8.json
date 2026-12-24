@@ -1,7 +1,12 @@
 {
 	"FREERDP_SETTINGS_TYPE_BOOL": {
 		"FreeRDP_ServerMode": false,
+		"FreeRDP_AadUseLoginHint": true,
 		"FreeRDP_GfxCodecAV1": true,
+		"FreeRDP_GfxCodecAV2": true,
+		"FreeRDP_GfxCodecAVCMM": false,
+		"FreeRDP_GfxCodecHEVC": false,
+		"FreeRDP_GfxCodecHEVC444": false,
 		"FreeRDP_WaitForOutputBufferFlush": true,
 		"FreeRDP_NetworkAutoDetect": true,
 		"FreeRDP_SupportAsymetricKeys": false,
@@ -60,6 +65,9 @@
 		"FreeRDP_RemdeskVirtualChannel": false,
 		"FreeRDP_LyncRdpMode": false,
 		"FreeRDP_RemoteAssistanceRequestControl": false,
+		"FreeRDP_RemoteShadowMode": false,
+		"FreeRDP_RemoteShadowControl": false,
+		"FreeRDP_RemoteShadowNoConsentPrompt": false,
 		"FreeRDP_TlsSecurity": true,
 		"FreeRDP_NlaSecurity": true,
 		"FreeRDP_RdpSecurity": true,
@@ -126,6 +134,7 @@
 		"FreeRDP_GatewayIgnoreRedirectionPolicy": false,
 		"FreeRDP_GatewayAvdUseTenantid": false,
 		"FreeRDP_RemoteApplicationMode": false,
+		"FreeRDP_RemoteApplicationExecFromPipe": false,
 		"FreeRDP_DisableRemoteAppCapsCheck": false,
 		"FreeRDP_RemoteAppLanguageBarSupported": false,
 		"FreeRDP_RefreshRect": true,
@@ -219,6 +228,7 @@
 		"FreeRDP_RdstlsEnabledModes": 4294967295,
 		"FreeRDP_ShareId": 0.0,
 		"FreeRDP_GfxCodecAV1Profile": 1.0,
+		"FreeRDP_GfxCodecAV2Profile": 1.0,
 		"FreeRDP_PduSource": 0.0,
 		"FreeRDP_ServerPort": 3389.0,
 		"FreeRDP_AcceptedCertLength": 0.0,
@@ -258,6 +268,7 @@
 		"FreeRDP_ClientSessionId": 0.0,
 		"FreeRDP_AutoReconnectMaxRetries": 20.0,
 		"FreeRDP_PerformanceFlags": 0.0,
+		"FreeRDP_RemoteShadowSessionId": 0.0,
 		"FreeRDP_RequestedProtocols": 0.0,
 		"FreeRDP_SelectedProtocol": 0.0,
 		"FreeRDP_NegotiationFlags": 0.0,
@@ -1085,6 +1096,7 @@
 			42.0,
 			23.0
 		],
+		"FreeRDP_MonitorScales": [],
 		"FreeRDP_ClientAutoReconnectCookie": [
 			{
 				"cbLen": 0.0,

@@ -112,12 +112,12 @@ LRESULT CALLBACK wf_ll_kbd_proc(int nCode, WPARAM wParam, LPARAM lParam)
 	if (g_parent_hWnd && g_main_hWnd)
 	{
 		wfc = (wfContext*)GetWindowLongPtr(g_main_hWnd, GWLP_USERDATA);
-		GUITHREADINFO gui_thread_info;
+		GUITHREADINFO gui_thread_info = WINPR_C_ARRAY_INIT;
 		gui_thread_info.cbSize = sizeof(GUITHREADINFO);
 		HWND fg_win_hwnd = GetForegroundWindow();
 		DWORD fg_win_thread_id = GetWindowThreadProcessId(fg_win_hwnd, &ext_proc_id);
-		BOOL result = GetGUIThreadInfo(fg_win_thread_id, &gui_thread_info);
-		if (gui_thread_info.hwndFocus != wfc->hWndParent)
+		const BOOL result = GetGUIThreadInfo(fg_win_thread_id, &gui_thread_info);
+		if (!result || (gui_thread_info.hwndFocus != wfc->hWndParent))
 		{
 			g_focus_hWnd = nullptr;
 			return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -358,8 +358,9 @@ static void wf_send_resize(wfContext* wfc)
 	int targetHeight = wfc->client_height;
 	rdpSettings* settings = wfc->common.context.settings;
 
-	if (freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate) &&
-	    wfc->disp != nullptr)
+	/* The channel thread resets this when the server closes the channel, only read it once */
+	DispClientContext* disp = wfc->disp;
+	if (freerdp_settings_get_bool(settings, FreeRDP_DynamicResolutionUpdate) && disp != nullptr)
 	{
 		if (GetTickCount64() - wfc->lastSentDate > RESIZE_MIN_DELAY)
 		{
@@ -369,8 +370,10 @@ static void wf_send_resize(wfContext* wfc)
 				targetWidth = windowRect.right - windowRect.left;
 				targetHeight = windowRect.bottom - windowRect.top;
 			}
-			if (freerdp_settings_get_uint32(settings, FreeRDP_SmartSizingWidth) != targetWidth ||
-			    freerdp_settings_get_uint32(settings, FreeRDP_SmartSizingHeight) != targetHeight)
+			if ((1ll * freerdp_settings_get_uint32(settings, FreeRDP_SmartSizingWidth) !=
+			     targetWidth) ||
+			    (1ll * freerdp_settings_get_uint32(settings, FreeRDP_SmartSizingHeight) !=
+			     targetHeight))
 			{
 				DISPLAY_CONTROL_MONITOR_LAYOUT layout = WINPR_C_ARRAY_INIT;
 
@@ -387,8 +390,8 @@ static void wf_send_resize(wfContext* wfc)
 				layout.PhysicalWidth = targetWidth;
 				layout.PhysicalHeight = targetHeight;
 
-				if (IFCALLRESULT(CHANNEL_RC_OK, wfc->disp->SendMonitorLayout, wfc->disp, 1,
-				                 &layout) != CHANNEL_RC_OK)
+				if (IFCALLRESULT(CHANNEL_RC_OK, disp->SendMonitorLayout, disp, 1, &layout) !=
+				    CHANNEL_RC_OK)
 				{
 					WLog_ERR("", "SendMonitorLayout failed.");
 				}
@@ -415,7 +418,6 @@ LRESULT CALLBACK wf_event_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam
 
 	if (wfc != nullptr)
 	{
-		rdpInput* input = wfc->common.context.input;
 		rdpSettings* settings = wfc->common.context.settings;
 
 		if (!g_parent_hWnd && wfc->hWndParent)
@@ -951,8 +953,8 @@ static BOOL wf_scale_mouse_pos(wfContext* wfc, INT32 x, INT32 y, UINT16* px, UIN
 		y = y * dh / wh + wfc->yCurrentScroll;
 	}
 
-	*px = MIN(UINT16_MAX, MAX(0, x));
-	*py = MIN(UINT16_MAX, MAX(0, y));
+	*px = (UINT16)MIN(UINT16_MAX, MAX(0, x));
+	*py = (UINT16)MIN(UINT16_MAX, MAX(0, y));
 
 	return TRUE;
 }

@@ -56,12 +56,20 @@ extern "C"
 	 * @return The initialized context
 	 * @since version 3.24.0
 	 */
+#if defined(_MSC_VER) && defined(__cplusplus)
+#pragma warning(push)
+/* returning a struct from an extern "C" function, harmless for a static inline helper */
+#pragma warning(disable : 4190)
+#endif
 	WINPR_ATTR_NODISCARD
 	static inline wStream Stream_Init(void)
 	{
 		const wStream empty = { nullptr, nullptr, 0, 0, 0, nullptr, FALSE, FALSE };
 		return empty;
 	}
+#if defined(_MSC_VER) && defined(__cplusplus)
+#pragma warning(pop)
+#endif
 
 	WINPR_ATTR_NODISCARD static inline size_t Stream_Capacity(const wStream* _s);
 
@@ -828,13 +836,18 @@ extern "C"
 		memcpy(_b, (_s->pointer), (_n));
 	}
 
-#define Stream_Write_INT8(s, v)                \
-	do                                         \
-	{                                          \
-		WINPR_ASSERT((v) <= INT8_MAX);         \
-		WINPR_ASSERT((v) >= INT8_MIN);         \
-		Stream_Write_INT8_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_INT8(s, v) Stream_Write_INT8_unchecked((s), (v))
+#else
+#define Stream_Write_INT8(s, v)                                   \
+	do                                                            \
+	{                                                             \
+		__typeof__(v) winprstreamvar = (v);                       \
+		WINPR_ASSERT((winprstreamvar) <= INT8_MAX);               \
+		WINPR_ASSERT((winprstreamvar) >= INT8_MIN);               \
+		Stream_Write_INT8_unchecked((s), (INT8)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b INT8 to a \b wStream. The stream must be large enough to hold the data.
 	 *
@@ -853,13 +866,18 @@ extern "C"
 		_s->pointer += 1;
 	}
 
-#define Stream_Write_UINT8(s, v)                \
-	do                                          \
-	{                                           \
-		WINPR_ASSERT((v) <= UINT8_MAX);         \
-		WINPR_ASSERT((v) >= 0);                 \
-		Stream_Write_UINT8_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT8(s, v) Stream_Write_UINT8_unchecked((s), (v))
+#else
+#define Stream_Write_UINT8(s, v)                                    \
+	do                                                              \
+	{                                                               \
+		__typeof__(v) winprstreamvar = (v);                         \
+		WINPR_ASSERT((winprstreamvar) <= UINT8_MAX);                \
+		WINPR_ASSERT((winprstreamvar) >= 0);                        \
+		Stream_Write_UINT8_unchecked((s), (UINT8)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT8 to a \b wStream. The stream must be large enough to hold the data.
 	 *
@@ -878,13 +896,18 @@ extern "C"
 		_s->pointer += 1;
 	}
 
-#define Stream_Write_INT16(s, v)                \
-	do                                          \
-	{                                           \
-		WINPR_ASSERT((v) >= INT16_MIN);         \
-		WINPR_ASSERT((v) <= INT16_MAX);         \
-		Stream_Write_INT16_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_INT16(s, v) Stream_Write_INT16_unchecked((s), (v))
+#else
+#define Stream_Write_INT16(s, v)                                    \
+	do                                                              \
+	{                                                               \
+		__typeof__(v) winprstreamvar = (v);                         \
+		WINPR_ASSERT((winprstreamvar) >= INT16_MIN);                \
+		WINPR_ASSERT((winprstreamvar) <= INT16_MAX);                \
+		Stream_Write_INT16_unchecked((s), (INT16)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b INT16 as \b little endian to a \b wStream. The stream must be large
 	 * enough to hold the data.
@@ -904,13 +927,18 @@ extern "C"
 		_s->pointer += 2;
 	}
 
-#define Stream_Write_UINT16(s, v)                \
-	do                                           \
-	{                                            \
-		WINPR_ASSERT((v) <= UINT16_MAX);         \
-		WINPR_ASSERT((v) >= 0);                  \
-		Stream_Write_UINT16_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT16(s, v) Stream_Write_UINT16_unchecked((s), (v))
+#else
+#define Stream_Write_UINT16(s, v)                                     \
+	do                                                                \
+	{                                                                 \
+		__typeof__(v) winprstreamvar = (v);                           \
+		WINPR_ASSERT((winprstreamvar) <= UINT16_MAX);                 \
+		WINPR_ASSERT((winprstreamvar) >= 0);                          \
+		Stream_Write_UINT16_unchecked((s), (UINT16)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT16 as \b little endian to a \b wStream. The stream must be large
 	 * enough to hold the data.
@@ -930,13 +958,18 @@ extern "C"
 		_s->pointer += 2;
 	}
 
-#define Stream_Write_UINT16_BE(s, v)                \
-	do                                              \
-	{                                               \
-		WINPR_ASSERT((v) <= UINT16_MAX);            \
-		WINPR_ASSERT((v) >= 0);                     \
-		Stream_Write_UINT16_BE_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT16_BE(s, v) Stream_Write_UINT16_BE_unchecked((s), (v))
+#else
+#define Stream_Write_UINT16_BE(s, v)                                     \
+	do                                                                   \
+	{                                                                    \
+		__typeof__(v) winprstreamvar = (v);                              \
+		WINPR_ASSERT((winprstreamvar) <= UINT16_MAX);                    \
+		WINPR_ASSERT((winprstreamvar) >= 0);                             \
+		Stream_Write_UINT16_BE_unchecked((s), (UINT16)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT16 as \b big endian to a \b wStream. The stream must be large enough
 	 * to hold the data.
@@ -956,13 +989,18 @@ extern "C"
 		_s->pointer += 2;
 	}
 
-#define Stream_Write_INT16_BE(s, v)                \
-	do                                             \
-	{                                              \
-		WINPR_ASSERT((v) <= INT16_MAX);            \
-		WINPR_ASSERT((v) >= INT16_MIN);            \
-		Stream_Write_INT16_BE_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_INT16_BE(s, v) Stream_Write_INT16_BE_unchecked((s), (v))
+#else
+#define Stream_Write_INT16_BE(s, v)                                    \
+	do                                                                 \
+	{                                                                  \
+		__typeof__(v) winprstreamvar = (v);                            \
+		WINPR_ASSERT((winprstreamvar) <= INT16_MAX);                   \
+		WINPR_ASSERT((winprstreamvar) >= INT16_MIN);                   \
+		Stream_Write_INT16_BE_unchecked((s), (INT16)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT16 as \b big endian to a \b wStream. The stream must be large enough
 	 * to hold the data.
@@ -984,13 +1022,18 @@ extern "C"
 		_s->pointer += 2;
 	}
 
-#define Stream_Write_UINT24_BE(s, v)                \
-	do                                              \
-	{                                               \
-		WINPR_ASSERT((v) <= 0xFFFFFF);              \
-		WINPR_ASSERT((v) >= 0);                     \
-		Stream_Write_UINT24_BE_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT24_BE(s, v) Stream_Write_UINT24_BE_unchecked((s), (v))
+#else
+#define Stream_Write_UINT24_BE(s, v)                                     \
+	do                                                                   \
+	{                                                                    \
+		__typeof__(v) winprstreamvar = (v);                              \
+		WINPR_ASSERT((winprstreamvar) <= 0xFFFFFF);                      \
+		WINPR_ASSERT((winprstreamvar) >= 0);                             \
+		Stream_Write_UINT24_BE_unchecked((s), (UINT32)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT24 as \b big endian to a \b wStream. The stream must be large enough
 	 * to hold the data.
@@ -1012,13 +1055,18 @@ extern "C"
 		*_s->pointer++ = (_v) & 0xFF;
 	}
 
-#define Stream_Write_INT32(s, v)                \
-	do                                          \
-	{                                           \
-		WINPR_ASSERT((v) <= INT32_MAX);         \
-		WINPR_ASSERT((v) >= INT32_MIN);         \
-		Stream_Write_INT32_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_INT32(s, v) Stream_Write_INT32_unchecked((s), (v))
+#else
+#define Stream_Write_INT32(s, v)                                    \
+	do                                                              \
+	{                                                               \
+		__typeof__(v) winprstreamvar = (v);                         \
+		WINPR_ASSERT((winprstreamvar) <= INT32_MAX);                \
+		WINPR_ASSERT((winprstreamvar) >= INT32_MIN);                \
+		Stream_Write_INT32_unchecked((s), (INT32)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b INT32 as \b little endian to a \b wStream. The stream must be large
 	 * enough to hold the data.
@@ -1038,13 +1086,18 @@ extern "C"
 		_s->pointer += 4;
 	}
 
-#define Stream_Write_INT32_BE(s, v)                \
-	do                                             \
-	{                                              \
-		WINPR_ASSERT((v) <= INT32_MAX);            \
-		WINPR_ASSERT((v) >= INT32_MIN);            \
-		Stream_Write_INT32_BE_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_INT32_BE(s, v) Stream_Write_INT32_BE_unchecked((s), (v))
+#else
+#define Stream_Write_INT32_BE(s, v)                                    \
+	do                                                                 \
+	{                                                                  \
+		__typeof__(v) winprstreamvar = (v);                            \
+		WINPR_ASSERT((winprstreamvar) <= INT32_MAX);                   \
+		WINPR_ASSERT((winprstreamvar) >= INT32_MIN);                   \
+		Stream_Write_INT32_BE_unchecked((s), (INT32)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b INT32 as \b little endian to a \b wStream. The stream must be large
 	 * enough to hold the data.
@@ -1066,13 +1119,18 @@ extern "C"
 		_s->pointer += 4;
 	}
 
-#define Stream_Write_UINT32(s, v)                \
-	do                                           \
-	{                                            \
-		WINPR_ASSERT((v) <= UINT32_MAX);         \
-		WINPR_ASSERT((v) >= 0);                  \
-		Stream_Write_UINT32_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT32(s, v) Stream_Write_UINT32_unchecked((s), (v))
+#else
+#define Stream_Write_UINT32(s, v)                                     \
+	do                                                                \
+	{                                                                 \
+		__typeof__(v) winprstreamvar = (v);                           \
+		WINPR_ASSERT((winprstreamvar) <= UINT32_MAX);                 \
+		WINPR_ASSERT((winprstreamvar) >= 0);                          \
+		Stream_Write_UINT32_unchecked((s), (UINT32)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT32 as \b little endian to a \b wStream. The stream must be large
 	 * enough to hold the data.
@@ -1092,13 +1150,18 @@ extern "C"
 		_s->pointer += 4;
 	}
 
-#define Stream_Write_UINT32_BE(s, v)                \
-	do                                              \
-	{                                               \
-		WINPR_ASSERT((v) <= UINT32_MAX);            \
-		WINPR_ASSERT((v) >= 0);                     \
-		Stream_Write_UINT32_BE_unchecked((s), (v)); \
+#if defined(_WIN32)
+#define Stream_Write_UINT32_BE(s, v) Stream_Write_UINT32_BE_unchecked((s), (v))
+#else
+#define Stream_Write_UINT32_BE(s, v)                                     \
+	do                                                                   \
+	{                                                                    \
+		__typeof__(v) winprstreamvar = (v);                              \
+		WINPR_ASSERT((winprstreamvar) <= UINT32_MAX);                    \
+		WINPR_ASSERT((winprstreamvar) >= 0);                             \
+		Stream_Write_UINT32_BE_unchecked((s), (UINT32)(winprstreamvar)); \
 	} while (0)
+#endif
 
 	/** @brief writes a \b UINT32 as \b big endian to a \b wStream. The stream must be large enough
 	 * to hold the data.
@@ -1303,7 +1366,7 @@ extern "C"
  *
  *  @since version 3.9.0
  */
-#define Stream_GetBufferAs(_s, _b) _b = Stream_BufferAs(_s, __typeof(_b))
+#define Stream_GetBufferAs(_s, _b) _b = Stream_BufferAs(_s, __typeof__(_b))
 
 #define Stream_PointerAs(s, type) WINPR_STREAM_CAST(type*, Stream_Pointer(s))
 
@@ -1325,7 +1388,7 @@ extern "C"
  *
  *  @since version 3.9.0
  */
-#define Stream_GetPointerAs(_s, _p) _p = Stream_PointerAs(_s, __typeof(_p))
+#define Stream_GetPointerAs(_s, _p) _p = Stream_PointerAs(_s, __typeof__(_p))
 
 #if defined(WITH_WINPR_DEPRECATED)
 	WINPR_DEPRECATED_VAR("Use Stream_SetPosition instead",

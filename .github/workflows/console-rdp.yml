@@ -31,6 +31,11 @@ jobs:
       - name: Check release inputs and installer
         run: |
           python3 -B packaging/console-rdp/test_setup.py
+          packaging/console-rdp/test_upgrade
+          packaging/console-rdp/archive "$RUNNER_TEMP/source.tar.gz"
+          read -r upstream revision < packaging/console-rdp/UPSTREAM
+          git merge-base --is-ancestor "$revision" HEAD
+          grep -Fq "FreeRDP $upstream ($revision)" packaging/console-rdp/NOTICE
           python3 -B docs/console-rdp/test_site.py
           grep -Fx "    readonly version=$(cat packaging/console-rdp/VERSION)" setup.sh
           for script in setup.sh packaging/console-rdp/*; do

@@ -1,4 +1,4 @@
-# Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1.
+# Modified by the Console RDP project, 2026.
 set(MODULE_NAME "TestFreeRDPCodec")
 set(MODULE_PREFIX "TEST_FREERDP_CODEC")
 
@@ -13,14 +13,17 @@ set(TESTS
     TestFreeRDPCodecColor.c
     TestFreeRDPCodecZGfx.c
     TestFreeRDPCodecPlanar.c
+    TestFreeRDPCodecPlanarBuffers.c
     TestFreeRDPCodecCopy.c
     TestFreeRDPCodecYuv.c
+    TestFreeRDPCodecYuvNV12.c
     TestFreeRDPCodecCursor.c
     TestFreeRDPCodecClear.c
     TestFreeRDPCodecInterleaved.c
     TestFreeRDPCodecProgressive.c
     TestFreeRDPCodecRemoteFX.c
     TestFreeRDPCodecAudio.c
+    TestFreeRDPCodecVideo.c
 )
 
 if(NOT BUILD_TESTING_NO_H264)
@@ -31,12 +34,21 @@ if(WITH_GFX_AV1)
   list(APPEND TESTS TestFreeRDPCodecAV1.c)
 endif()
 
-if(WITH_OPUS AND NOT WITH_DSP_FFMPEG)
+if(WITH_GFX_AV2)
+  list(APPEND TESTS TestFreeRDPCodecAV2.c)
+endif()
+
+if(WITH_GFX_AZURE)
+  list(APPEND TESTS TestFreeRDPCodecHEVC.c)
+endif()
+
+if(WITH_OPUS AND WITH_SOXR AND NOT WITH_DSP_FFMPEG)
   list(APPEND TESTS TestFreeRDPCodecDsp.c)
 endif()
 
 if(BUILD_TESTING_INTERNAL)
   list(APPEND TESTS TestFreeRDPCodecMppc.c TestFreeRDPCodecNCrush.c TestFreeRDPCodecXCrush.c)
+  list(APPEND TESTS TestFreeRDPCodecNSCodec.c)
 endif()
 
 file(GLOB CURSOR_TESTCASES_C LIST_DIRECTORIES false RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "cursor/*.c")
@@ -106,7 +118,17 @@ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")
 add_executable(img2bgra img2bgra.c)
 target_link_libraries(img2bgra PRIVATE winpr)
 
-set(FUZZERS TestFuzzCodecs.c TestFuzzNSCodec.c)
+set(FUZZERS
+    TestFuzzCodecs.c
+    TestFuzzNSCodec.c
+    TestFuzzClearCompress.c
+    TestFuzzZGfxDecompress.c
+    TestFuzzZGfxRoundtrip.c
+    TestFuzzRemoteFXDecode.c
+    TestFuzzProgressiveDecode.c
+    TestFuzzRemoteFXRoundtrip.c
+    TestFuzzProgressiveRoundtrip.c
+)
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "freerdp winpr")

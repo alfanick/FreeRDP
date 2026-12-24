@@ -180,7 +180,7 @@ class SetupTests(unittest.TestCase):
             installer.configuration()
 
     def test_private_settings(self):
-        with patch("builtins.input", side_effect=["2", "", "", "", ""]):
+        with patch("builtins.input", side_effect=["2", "", "", "", "", ""]):
             share, perf, location = installer.choose_features({}, {})
         self.assertEqual(share["DRIVES"], "rw")
         self.assertEqual(share["INPUT"], "2752x1976")
@@ -196,22 +196,83 @@ class SetupTests(unittest.TestCase):
             installer.configuration()
 
     def test_desktop_has_no_redirection_by_default(self):
-        with patch("builtins.input", side_effect=["", "", "", "n", "n"]):
+        with patch("builtins.input", side_effect=["", "", "", "n", "n", ""]):
             share, perf, location = installer.choose_features({}, {})
         for key in ("AUDIO", "MICROPHONE", "CAMERA", "CLIPBOARD", "DRIVES", "TOUCH", "LOCATION"):
             self.assertEqual(share[key], "0")
         self.assertEqual(perf["HWACCEL"], "0")
         self.assertEqual(perf["UDP"], "0")
+        self.assertEqual(perf["EXPERIMENTAL_CODEC"], "off")
         self.assertFalse(location)
+
+    def test_legacy_performance_and_optional_codec(self):
+        sharing = dict(installer.DESKTOP, LOCATION="0", INPUT="", ASPECT="")
+        installer.save_config("network.conf", network)
+        installer.save_config("sharing.conf", sharing, installer.FEATURE)
+        legacy = installer.PERFORMANCE.copy()
+        del legacy["EXPERIMENTAL_CODEC"]
+        installer.save_config("performance.conf", legacy, installer.FEATURE)
+        path = self.config / "performance.conf"
+        before = path.read_bytes()
+        self.assertEqual(installer.configuration()[2]["EXPERIMENTAL_CODEC"], "off")
+        self.assertEqual(path.read_bytes(), before)
+        for index, codec in enumerate(("off", "auto", "hevc", "av1"), start=1):
+            with patch("builtins.input", side_effect=["", "", "", "", "", str(index)]):
+                _, perf, _ = installer.choose_features({}, legacy)
+            self.assertEqual(perf["EXPERIMENTAL_CODEC"], codec)
+            installer.save_config("performance.conf", perf, installer.FEATURE)
+            self.assertEqual(installer.configuration()[2], perf)
+        for bad in ("av2", "", "0", "hevc\nFREERDP_SHADOW_EXPERIMENTAL_CODEC=av1"):
+            perf = dict(legacy, EXPERIMENTAL_CODEC=bad)
+            installer.save_config("performance.conf", perf, installer.FEATURE)
+            with self.assertRaises(installer.SetupError):
+                installer.configuration()
+        del legacy["UDP"]
+        installer.save_config("performance.conf", legacy, installer.FEATURE)
+        with self.assertRaises(installer.SetupError):
+            installer.configuration()
 
     def test_repeated_setup_preserves_configuration(self):
         existing = dict(installer.IPAD, LOCATION="1", ASPECT="2048x1536", INPUT="2048x1536")
-        tuning = dict(installer.PERFORMANCE, HWACCEL="0", UDP="0", KBPS="6000")
+        tuning = dict(installer.PERFORMANCE, HWACCEL="0", UDP="0", KBPS="6000", EXPERIMENTAL_CODEC="hevc")
         with patch("builtins.input", return_value=""):
             share, perf, geo = installer.choose_features(existing, tuning)
         self.assertEqual(existing, share)
         self.assertEqual(tuning, perf)
         self.assertFalse(geo)
+
+    def test_setup_skips_second_restart_only_for_unchanged_upgrade(self):
+        share = dict(installer.DESKTOP, LOCATION="0", INPUT="", ASPECT="")
+        installer.save_config("network.conf", network)
+        installer.save_config("sharing.conf", share, installer.FEATURE)
+        installer.save_config("performance.conf", installer.PERFORMANCE, installer.FEATURE)
+        installer.write_private(installer.SAM, b"testuser:::" + b"1" * 32 + b":::\n")
+        execute = Mock()
+        options = Mock(return_value=(share, installer.PERFORMANCE, False))
+        with patch.multiple(
+            installer,
+            x11_depth=Mock(return_value=30),
+            property_value=lambda key: "fresh" if key == "InvocationID" else "",
+            choose_network=lambda old, _: old,
+            addresses=lambda: [self.ip],
+            monitors=lambda: {"0": "primary"},
+            menu=Mock(return_value=0),
+            choose_features=options,
+            confirm=Mock(return_value=True),
+            certificate=Mock(return_value="verified"),
+            desktop_fallback=Mock(),
+            execute=execute,
+            run=Mock(return_value=Mock(returncode=0)),
+            listener=Mock(return_value=True),
+            active_peer=Mock(return_value=False),
+            import_display=Mock(),
+        ), patch.dict(os.environ, CONSOLE_RDP_PACKAGE_RESTART="fresh"):
+            installer.configure()
+            self.assertFalse(any("restart" in call.args for call in execute.call_args_list))
+            os.environ["CONSOLE_RDP_PACKAGE_RESTART"] = "fresh"
+            options.return_value = (share, dict(installer.PERFORMANCE, UDP="0"), False)
+            installer.configure()
+            execute.assert_called_with("systemctl", "--user", "restart", installer.UNIT)
 
     def test_tls_reuse_and_partial_pair_refusal(self):
         old = os.umask(0o077)

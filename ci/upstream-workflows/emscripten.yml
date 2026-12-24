@@ -7,6 +7,15 @@ on:
   schedule:
     - cron: '30 5 * * SUN'
 
+permissions:
+  contents: read
+
+concurrency:
+  # A newer commit cancels the older in-progress run of the same PR.
+  # Other events (pushes, tags, schedules, manual runs) get a unique group and are never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,9 +30,9 @@ jobs:
           apt-get update -q -y
           apt-get install -q -y ninja-build
 
-      - name: Cache Dependencies
-        id: cache-dependencies
-        uses: actions/cache@v6
+      - name: Restore Dependencies
+        id: restore-dependencies
+        uses: actions/cache/restore@v6
         with:
           path: |
             !build-emscripten/**/freerdp
@@ -31,9 +40,19 @@ jobs:
           key: ${{ runner.os }}-emscripten-${{ hashFiles('scripts/emscripten.sh') }}
 
       - name: Build Dependencies
-        if: steps.cache-dependencies.outputs.cache-hit != 'true'
+        if: steps.restore-dependencies.outputs.cache-hit != 'true'
         run: |
           ./scripts/emscripten.sh --build-deps-only
+
+      - name: Save Dependencies
+        id: save-dependencies
+        if: steps.restore-dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            !build-emscripten/**/freerdp
+            build-emscripten/**
+          key: ${{ runner.os }}-emscripten-${{ hashFiles('scripts/emscripten.sh') }}
 
       - name: "Run emscripten build and unit tests..."
         run: |

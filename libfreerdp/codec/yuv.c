@@ -23,7 +23,11 @@ typedef struct
 	DWORD DstFormat;
 	BYTE* dest;
 	UINT32 nDstStep;
-	RECTANGLE_16 rect;
+	UINT32 yuvHeight;
+	/* the rectangles to convert, each clamped to yuvHeight: a run of them, or the tile of one */
+	const RECTANGLE_16* rects;
+	UINT32 numRects;
+	RECTANGLE_16 tile;
 } YUV_PROCESS_WORK_PARAM;
 
 typedef struct
@@ -33,8 +37,11 @@ typedef struct
 	UINT32 iStride[3];
 	BYTE* pYUVDstData[3];
 	UINT32 iDstStride[3];
-	RECTANGLE_16 rect;
+	/* the rectangles to combine, a run of them */
+	const RECTANGLE_16* rects;
+	UINT32 numRects;
 	avc444_frame_type type;
+	BOOL nv12; /* pYUVData/iStride hold NV12: [0] Y, [1] interleaved UV, [2] unused */
 } YUV_COMBINE_WORK_PARAM;
 
 typedef struct
@@ -128,6 +135,54 @@ static inline BOOL avc444_yuv_to_rgb(const BYTE* WINPR_RESTRICT pYUVData[3],
 	                                     &roi) == PRIMITIVES_SUCCESS);
 }
 
+/* NV12: pYUVData[0] is Y, pYUVData[1] the interleaved U/V plane; [2] is unused. */
+WINPR_ATTR_NODISCARD
+static inline BOOL nv12_yuv_to_rgb(const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+                                   const RECTANGLE_16* WINPR_RESTRICT rect, UINT32 nDstStep,
+                                   BYTE* WINPR_RESTRICT pDstData, DWORD DstFormat)
+{
+	primitives_t* prims = primitives_get();
+	prim_size_t roi;
+	const BYTE* pPoint[2];
+
+	WINPR_ASSERT(pYUVData);
+	WINPR_ASSERT(iStride);
+	WINPR_ASSERT(rect);
+	WINPR_ASSERT(pDstData);
+
+	const INT32 width = rect->right - rect->left;
+	const INT32 height = rect->bottom - rect->top;
+	BYTE* pDstPoint = pDstData + 1ULL * rect->top * nDstStep +
+	                  1ULL * rect->left * FreeRDPGetBytesPerPixel(DstFormat);
+
+	/* chroma sample left / 2 starts at byte 2 * (left / 2) of an interleaved row */
+	pPoint[0] = pYUVData[0] + 1ULL * rect->top * iStride[0] + rect->left;
+	pPoint[1] = pYUVData[1] + 1ULL * rect->top / 2 * iStride[1] + 2ULL * (rect->left / 2);
+	const UINT32 steps[2] = { iStride[0], iStride[1] };
+
+	roi.width = WINPR_ASSERTING_INT_CAST(uint32_t, width);
+	roi.height = WINPR_ASSERTING_INT_CAST(uint32_t, height);
+
+	return (prims->NV12ToRGB_8u_P2AC4R(pPoint, steps, pDstPoint, nDstStep, DstFormat, &roi) ==
+	        PRIMITIVES_SUCCESS);
+}
+
+WINPR_ATTR_NODISCARD
+static RECTANGLE_16 clamp(YUV_CONTEXT* WINPR_RESTRICT context,
+                          const RECTANGLE_16* WINPR_RESTRICT rect, UINT32 srcHeight)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(rect);
+
+	RECTANGLE_16 c = *rect;
+	const UINT32 height = MIN(context->height, srcHeight);
+	if (c.top > height)
+		c.top = WINPR_ASSERTING_INT_CAST(UINT16, height);
+	if (c.bottom > height)
+		c.bottom = WINPR_ASSERTING_INT_CAST(UINT16, height);
+	return c;
+}
+
 static void CALLBACK yuv420_process_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
                                                   PTP_WORK work)
 {
@@ -136,9 +191,13 @@ static void CALLBACK yuv420_process_work_callback(PTP_CALLBACK_INSTANCE instance
 	WINPR_UNUSED(work);
 	WINPR_ASSERT(param);
 
-	if (!avc420_yuv_to_rgb(param->pYUVData, param->iStride, &param->rect, param->nDstStep,
-	                       param->dest, param->DstFormat))
-		WLog_WARN(TAG, "avc420_yuv_to_rgb failed");
+	for (UINT32 x = 0; x < param->numRects; x++)
+	{
+		const RECTANGLE_16 rect = clamp(param->context, &param->rects[x], param->yuvHeight);
+		if (!avc420_yuv_to_rgb(param->pYUVData, param->iStride, &rect, param->nDstStep, param->dest,
+		                       param->DstFormat))
+			WLog_WARN(TAG, "avc420_yuv_to_rgb failed");
+	}
 }
 
 static void CALLBACK yuv444_process_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
@@ -149,9 +208,30 @@ static void CALLBACK yuv444_process_work_callback(PTP_CALLBACK_INSTANCE instance
 	WINPR_UNUSED(work);
 	WINPR_ASSERT(param);
 
-	if (!avc444_yuv_to_rgb(param->pYUVData, param->iStride, &param->rect, param->nDstStep,
-	                       param->dest, param->DstFormat))
-		WLog_WARN(TAG, "avc444_yuv_to_rgb failed");
+	for (UINT32 x = 0; x < param->numRects; x++)
+	{
+		const RECTANGLE_16 rect = clamp(param->context, &param->rects[x], param->yuvHeight);
+		if (!avc444_yuv_to_rgb(param->pYUVData, param->iStride, &rect, param->nDstStep, param->dest,
+		                       param->DstFormat))
+			WLog_WARN(TAG, "avc444_yuv_to_rgb failed");
+	}
+}
+
+static void CALLBACK nv12_process_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
+                                                PTP_WORK work)
+{
+	YUV_PROCESS_WORK_PARAM* param = (YUV_PROCESS_WORK_PARAM*)context;
+	WINPR_UNUSED(instance);
+	WINPR_UNUSED(work);
+	WINPR_ASSERT(param);
+
+	for (UINT32 x = 0; x < param->numRects; x++)
+	{
+		const RECTANGLE_16 rect = clamp(param->context, &param->rects[x], param->yuvHeight);
+		if (!nv12_yuv_to_rgb(param->pYUVData, param->iStride, &rect, param->nDstStep, param->dest,
+		                     param->DstFormat))
+			WLog_WARN(TAG, "nv12_yuv_to_rgb failed");
+	}
 }
 
 BOOL yuv_context_reset(YUV_CONTEXT* WINPR_RESTRICT context, UINT32 width, UINT32 height)
@@ -269,7 +349,8 @@ void yuv_context_free(YUV_CONTEXT* context)
 }
 
 WINPR_ATTR_NODISCARD
-static inline YUV_PROCESS_WORK_PARAM pool_decode_param(const RECTANGLE_16* WINPR_RESTRICT rect,
+static inline YUV_PROCESS_WORK_PARAM pool_decode_param(const RECTANGLE_16* WINPR_RESTRICT rects,
+                                                       UINT32 numRects, UINT32 yuvHeight,
                                                        YUV_CONTEXT* WINPR_RESTRICT context,
                                                        const BYTE* WINPR_RESTRICT pYUVData[3],
                                                        const UINT32 iStride[3], UINT32 DstFormat,
@@ -277,7 +358,7 @@ static inline YUV_PROCESS_WORK_PARAM pool_decode_param(const RECTANGLE_16* WINPR
 {
 	YUV_PROCESS_WORK_PARAM current = WINPR_C_ARRAY_INIT;
 
-	WINPR_ASSERT(rect);
+	WINPR_ASSERT(rects || (numRects == 0));
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(pYUVData);
 	WINPR_ASSERT(iStride);
@@ -293,7 +374,9 @@ static inline YUV_PROCESS_WORK_PARAM pool_decode_param(const RECTANGLE_16* WINPR
 	current.iStride[2] = iStride[2];
 	current.nDstStep = nDstStep;
 	current.dest = dest;
-	current.rect = *rect;
+	current.yuvHeight = yuvHeight;
+	current.rects = rects;
+	current.numRects = numRects;
 	return current;
 }
 
@@ -342,6 +425,81 @@ static void free_objects(PTP_WORK* work_objects, UINT32 waitCount)
 	}
 }
 
+/* The work object to use next: when none is left, the first one, once all of them are done */
+WINPR_ATTR_NODISCARD
+static UINT32 next_work_object(YUV_CONTEXT* WINPR_RESTRICT context, UINT32 waitCount)
+{
+	WINPR_ASSERT(context);
+
+	if (context->work_object_count > waitCount)
+		return waitCount;
+	free_objects(context->work_objects, context->work_object_count);
+	return 0;
+}
+
+/**
+ * The pixels of a run: the worker threads convert or combine rectangles no larger than a tile in
+ * runs of consecutive ones that cover at least this many, a work item each, and a larger rectangle
+ * as before. Creating, submitting and waiting for a work item costs more than converting a 16x16
+ * rectangle, and a server may send one per macroblock. 64 macroblocks give the threads enough
+ * work items for a 1080-macroblock update, and the 32400 of a 4K frame in about 500.
+ */
+#define YUV_RUN_AREA (128ull * 128ull)
+
+WINPR_ATTR_NODISCARD
+static BOOL fits_tile(const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	WINPR_ASSERT(rect);
+
+	return (rect->right - rect->left <= YUV_TILE_SIZE) &&
+	       (rect->bottom - rect->top <= YUV_TILE_SIZE);
+}
+
+WINPR_ATTR_NODISCARD
+static size_t rect_area(const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	WINPR_ASSERT(rect);
+
+	if (rectangle_is_empty(rect))
+		return 0;
+	return 1ull * (rect->right - rect->left) * (rect->bottom - rect->top);
+}
+
+/* Convert the rectangles of param in a work item, or only tile when it is set */
+WINPR_ATTR_NODISCARD
+static BOOL submit_decode(YUV_CONTEXT* WINPR_RESTRICT context, PTP_WORK_CALLBACK cb,
+                          UINT32* WINPR_RESTRICT waitCount,
+                          const YUV_PROCESS_WORK_PARAM* WINPR_RESTRICT param,
+                          const RECTANGLE_16* WINPR_RESTRICT tile)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(waitCount);
+	WINPR_ASSERT(param);
+
+	const UINT32 x = next_work_object(context, *waitCount);
+	YUV_PROCESS_WORK_PARAM* cur = &context->work_dec_params[x];
+	*cur = *param;
+	if (tile)
+	{
+		cur->tile = *tile;
+		cur->rects = &cur->tile;
+		cur->numRects = 1;
+	}
+	*waitCount = x + 1;
+	return submit_object(&context->work_objects[x], cb, cur, context);
+}
+
+/**
+ * The most rectangles of an update the worker threads convert to RGB.
+ *
+ * Before handing a rectangle to them, the decoder compares it with every later one (intersects),
+ * which costs the square of their number. MS-RDPEGFX does not limit that number, and a server may
+ * send a rectangle per 16x16 macroblock: 32400 for a 4K frame. Beyond this many, convert them one
+ * after the other, in order, which costs their pixels only. Up to it, the most rectangles 3.34.0
+ * to 3.34.2 accept in a frame, nothing changes.
+ */
+#define YUV_MAX_PARALLEL_RECTS 1080
+
 WINPR_ATTR_NODISCARD
 static BOOL intersects(UINT32 pos, const RECTANGLE_16* WINPR_RESTRICT regionRects,
                        UINT32 numRegionRects)
@@ -361,22 +519,6 @@ static BOOL intersects(UINT32 pos, const RECTANGLE_16* WINPR_RESTRICT regionRect
 	}
 
 	return FALSE;
-}
-
-WINPR_ATTR_NODISCARD
-static RECTANGLE_16 clamp(YUV_CONTEXT* WINPR_RESTRICT context,
-                          const RECTANGLE_16* WINPR_RESTRICT rect, UINT32 srcHeight)
-{
-	WINPR_ASSERT(context);
-	WINPR_ASSERT(rect);
-
-	RECTANGLE_16 c = *rect;
-	const UINT32 height = MIN(context->height, srcHeight);
-	if (c.top > height)
-		c.top = WINPR_ASSERTING_INT_CAST(UINT16, height);
-	if (c.bottom > height)
-		c.bottom = WINPR_ASSERTING_INT_CAST(UINT16, height);
-	return c;
 }
 
 WINPR_ATTR_NODISCARD
@@ -403,24 +545,43 @@ static BOOL pool_decode(YUV_CONTEXT* WINPR_RESTRICT context, PTP_WORK_CALLBACK c
 		return FALSE;
 	}
 
-	if (!context->useThreads || (primitives_flags(prims) & PRIM_FLAGS_HAVE_EXTGPU))
+	YUV_PROCESS_WORK_PARAM run = pool_decode_param(regionRects, numRegionRects, yuvHeight, context,
+	                                               pYUVData, iStride, DstFormat, dest, nDstStep);
+	if (!context->useThreads || (primitives_flags(prims) & PRIM_FLAGS_HAVE_EXTGPU) ||
+	    (numRegionRects > YUV_MAX_PARALLEL_RECTS))
 	{
-		for (UINT32 y = 0; y < numRegionRects; y++)
-		{
-			const RECTANGLE_16 rect = clamp(context, &regionRects[y], yuvHeight);
-			YUV_PROCESS_WORK_PARAM current =
-			    pool_decode_param(&rect, context, pYUVData, iStride, DstFormat, dest, nDstStep);
-			cb(nullptr, &current, nullptr);
-		}
+		cb(nullptr, &run, nullptr);
 		return TRUE;
 	}
 
-	/* case where we use threads */
+	/* case where we use threads: a work item per run of rectangles no larger than a tile, and per
+	 * tile of a larger one (YUV_RUN_AREA) */
+	size_t area = 0;
+	run.numRects = 0;
 	for (UINT32 x = 0; x < numRegionRects; x++)
 	{
 		RECTANGLE_16 r = clamp(context, &regionRects[x], yuvHeight);
+		const BOOL skip = intersects(x, regionRects, numRegionRects) || rectangle_is_empty(&r);
+		const BOOL fits = !skip && fits_tile(&r);
 
-		if (intersects(x, regionRects, numRegionRects))
+		if (fits)
+		{
+			if (run.numRects == 0)
+				run.rects = &regionRects[x];
+			run.numRects++;
+			area += rect_area(&r);
+		}
+
+		/* a run is consecutive rectangles: one that is skipped or tiled ends it */
+		if ((run.numRects > 0) && (!fits || (area >= YUV_RUN_AREA)))
+		{
+			if (!submit_decode(context, cb, &waitCount, &run, nullptr))
+				goto fail;
+			run.numRects = 0;
+			area = 0;
+		}
+
+		if (skip || fits)
 			continue;
 
 		while (r.left < r.right)
@@ -431,27 +592,17 @@ static BOOL pool_decode(YUV_CONTEXT* WINPR_RESTRICT context, PTP_WORK_CALLBACK c
 			while (y.top < y.bottom)
 			{
 				RECTANGLE_16 z = y;
-
-				if (context->work_object_count <= waitCount)
-				{
-					free_objects(context->work_objects, context->work_object_count);
-					waitCount = 0;
-				}
-
-				YUV_PROCESS_WORK_PARAM* cur = &context->work_dec_params[waitCount];
 				z.bottom = MIN(z.bottom, z.top + YUV_TILE_SIZE);
-				if (rectangle_is_empty(&z))
-					continue;
-				*cur = pool_decode_param(&z, context, pYUVData, iStride, DstFormat, dest, nDstStep);
-				if (!submit_object(&context->work_objects[waitCount], cb, cur, context))
+				if (!submit_decode(context, cb, &waitCount, &run, &z))
 					goto fail;
-				waitCount++;
 				y.top += YUV_TILE_SIZE;
 			}
 
 			r.left += YUV_TILE_SIZE;
 		}
 	}
+	if ((run.numRects > 0) && !submit_decode(context, cb, &waitCount, &run, nullptr))
+		goto fail;
 	rc = TRUE;
 fail:
 	free_objects(context->work_objects, context->work_object_count);
@@ -493,9 +644,6 @@ static void CALLBACK yuv444_combine_work_callback(PTP_CALLBACK_INSTANCE instance
 	YUV_CONTEXT* yuv = param->context;
 	WINPR_ASSERT(yuv);
 
-	const RECTANGLE_16* rect = &param->rect;
-	WINPR_ASSERT(rect);
-
 	/* For AVC444v2 the combine reads the V (and second half U) samples from the
 	 * decoded auxiliary plane at a fixed nTotalWidth offset. A server may send a
 	 * frame smaller than the surface, so cap the aligned width at the Y plane
@@ -508,24 +656,40 @@ static void CALLBACK yuv444_combine_work_callback(PTP_CALLBACK_INSTANCE instance
 	WINPR_UNUSED(instance);
 	WINPR_UNUSED(work);
 
-	if (!check_rect(param->context, rect, yuv->width, yuv->height))
-		return;
+	for (UINT32 x = 0; x < param->numRects; x++)
+	{
+		const RECTANGLE_16* rect = &param->rects[x];
+		if (!check_rect(param->context, rect, yuv->width, yuv->height))
+			continue;
 
-	if (prims->YUV420CombineToYUV444(param->type, param->pYUVData, param->iStride, alignedWidth,
-	                                 alignedHeight, param->pYUVDstData, param->iDstStride,
-	                                 rect) != PRIMITIVES_SUCCESS)
-		WLog_WARN(TAG, "YUV420CombineToYUV444 failed");
+		if (param->nv12)
+		{
+			const BYTE* pNV12[2] = { param->pYUVData[0], param->pYUVData[1] };
+			const UINT32 nv12Stride[2] = { param->iStride[0], param->iStride[1] };
+			if (prims->NV12CombineToYUV444(param->type, pNV12, nv12Stride, alignedWidth,
+			                               alignedHeight, param->pYUVDstData, param->iDstStride,
+			                               rect) != PRIMITIVES_SUCCESS)
+				WLog_WARN(TAG, "NV12CombineToYUV444 failed");
+			continue;
+		}
+
+		if (prims->YUV420CombineToYUV444(param->type, param->pYUVData, param->iStride, alignedWidth,
+		                                 alignedHeight, param->pYUVDstData, param->iDstStride,
+		                                 rect) != PRIMITIVES_SUCCESS)
+			WLog_WARN(TAG, "YUV420CombineToYUV444 failed");
+	}
 }
 
 WINPR_ATTR_NODISCARD
 static inline YUV_COMBINE_WORK_PARAM
-pool_decode_rect_param(const RECTANGLE_16* WINPR_RESTRICT rect, YUV_CONTEXT* WINPR_RESTRICT context,
-                       BYTE type, const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
-                       BYTE* WINPR_RESTRICT pYUVDstData[3], const UINT32 iDstStride[3])
+pool_decode_rect_param(const RECTANGLE_16* WINPR_RESTRICT rects, UINT32 numRects,
+                       YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+                       const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+                       BYTE* WINPR_RESTRICT pYUVDstData[3], const UINT32 iDstStride[3], BOOL nv12)
 {
 	YUV_COMBINE_WORK_PARAM current = WINPR_C_ARRAY_INIT;
 
-	WINPR_ASSERT(rect);
+	WINPR_ASSERT(rects || (numRects == 0));
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(pYUVData);
 	WINPR_ASSERT(iStride);
@@ -546,19 +710,43 @@ pool_decode_rect_param(const RECTANGLE_16* WINPR_RESTRICT rect, YUV_CONTEXT* WIN
 	current.iDstStride[1] = iDstStride[1];
 	current.iDstStride[2] = iDstStride[2];
 	current.type = WINPR_ASSERTING_INT_CAST(avc444_frame_type, type);
-	current.rect = *rect;
+	current.nv12 = nv12;
+	current.rects = rects;
+	current.numRects = numRects;
 	return current;
+}
+
+/* Combine the rectangles of param in a work item, or only rect when it is set */
+WINPR_ATTR_NODISCARD
+static BOOL submit_combine(YUV_CONTEXT* WINPR_RESTRICT context, UINT32* WINPR_RESTRICT waitCount,
+                           const YUV_COMBINE_WORK_PARAM* WINPR_RESTRICT param,
+                           const RECTANGLE_16* WINPR_RESTRICT rect)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(waitCount);
+	WINPR_ASSERT(param);
+
+	const UINT32 x = next_work_object(context, *waitCount);
+	YUV_COMBINE_WORK_PARAM* cur = &context->work_combined_params[x];
+	*cur = *param;
+	if (rect)
+	{
+		cur->rects = rect;
+		cur->numRects = 1;
+	}
+	*waitCount = x + 1;
+	return submit_object(&context->work_objects[x], yuv444_combine_work_callback, cur, context);
 }
 
 WINPR_ATTR_NODISCARD
 static BOOL pool_decode_rect(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
                              const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
                              BYTE* WINPR_RESTRICT pYUVDstData[3], const UINT32 iDstStride[3],
-                             const RECTANGLE_16* WINPR_RESTRICT regionRects, UINT32 numRegionRects)
+                             const RECTANGLE_16* WINPR_RESTRICT regionRects, UINT32 numRegionRects,
+                             BOOL nv12)
 {
 	BOOL rc = FALSE;
 	UINT32 waitCount = 0;
-	PTP_WORK_CALLBACK cb = yuv444_combine_work_callback;
 	primitives_t* prims = primitives_get();
 
 	WINPR_ASSERT(context);
@@ -568,51 +756,60 @@ static BOOL pool_decode_rect(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
 	WINPR_ASSERT(iDstStride);
 	WINPR_ASSERT(regionRects || (numRegionRects == 0));
 
+	YUV_COMBINE_WORK_PARAM run =
+	    pool_decode_rect_param(regionRects, numRegionRects, context, type, pYUVData, iStride,
+	                           pYUVDstData, iDstStride, nv12);
 	if (!context->useThreads || (primitives_flags(prims) & PRIM_FLAGS_HAVE_EXTGPU))
 	{
-		for (UINT32 y = 0; y < numRegionRects; y++)
-		{
-			YUV_COMBINE_WORK_PARAM current = pool_decode_rect_param(
-			    &regionRects[y], context, type, pYUVData, iStride, pYUVDstData, iDstStride);
-			cb(nullptr, &current, nullptr);
-		}
+		yuv444_combine_work_callback(nullptr, &run, nullptr);
 		return TRUE;
 	}
 
-	/* case where we use threads */
+	/* case where we use threads: a work item per run of rectangles no larger than a tile, and per
+	 * larger one (YUV_RUN_AREA) */
+	size_t area = 0;
+	run.numRects = 0;
 	for (UINT32 x = 0; x < numRegionRects; x++)
 	{
-		YUV_COMBINE_WORK_PARAM* current = nullptr;
+		const RECTANGLE_16* r = &regionRects[x];
+		const BOOL fits = fits_tile(r);
 
-		if (context->work_object_count <= waitCount)
+		if (fits)
 		{
-			free_objects(context->work_objects, context->work_object_count);
-			waitCount = 0;
+			if (run.numRects == 0)
+				run.rects = r;
+			run.numRects++;
+			area += rect_area(r);
 		}
-		current = &context->work_combined_params[waitCount];
-		*current = pool_decode_rect_param(&regionRects[x], context, type, pYUVData, iStride,
-		                                  pYUVDstData, iDstStride);
 
-		if (!submit_object(&context->work_objects[waitCount], cb, current, context))
+		/* a run is consecutive rectangles: a larger one ends it */
+		if ((run.numRects > 0) && (!fits || (area >= YUV_RUN_AREA)))
+		{
+			if (!submit_combine(context, &waitCount, &run, nullptr))
+				goto fail;
+			run.numRects = 0;
+			area = 0;
+		}
+
+		if (!fits && !submit_combine(context, &waitCount, &run, r))
 			goto fail;
-		waitCount++;
 	}
-
+	if ((run.numRects > 0) && !submit_combine(context, &waitCount, &run, nullptr))
+		goto fail;
 	rc = TRUE;
 fail:
 	free_objects(context->work_objects, context->work_object_count);
 	return rc;
 }
 
-BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
-                           const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
-                           UINT32 srcYuvHeight, BYTE* WINPR_RESTRICT pYUVDstData[3],
-                           const UINT32 iDstStride[3], DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
-                           UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
-                           UINT32 numRegionRects)
+WINPR_ATTR_NODISCARD
+static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+                          const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+                          UINT32 srcYuvHeight, BYTE* WINPR_RESTRICT pYUVDstData[3],
+                          const UINT32 iDstStride[3], DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
+                          UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                          UINT32 numRegionRects, BOOL nv12)
 {
-	const BYTE* pYUVCDstData[3];
-
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(pYUVData);
 	WINPR_ASSERT(iStride);
@@ -627,14 +824,40 @@ BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
 		return FALSE;
 	}
 	if (!pool_decode_rect(context, type, pYUVData, iStride, pYUVDstData, iDstStride, regionRects,
-	                      numRegionRects))
+	                      numRegionRects, nv12))
 		return FALSE;
 
-	pYUVCDstData[0] = pYUVDstData[0];
-	pYUVCDstData[1] = pYUVDstData[1];
-	pYUVCDstData[2] = pYUVDstData[2];
+	const BYTE* pYUVCDstData[3] = { pYUVDstData[0], pYUVDstData[1], pYUVDstData[2] };
+
 	return pool_decode(context, yuv444_process_work_callback, pYUVCDstData, iDstStride,
 	                   srcYuvHeight, DstFormat, dest, nDstStep, regionRects, numRegionRects);
+}
+
+BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+                           const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+                           UINT32 srcYuvHeight, BYTE* WINPR_RESTRICT pYUVDstData[3],
+                           const UINT32 iDstStride[3], DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
+                           UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                           UINT32 numRegionRects)
+{
+	return yuv444_decode(context, type, pYUVData, iStride, srcYuvHeight, pYUVDstData, iDstStride,
+	                     DstFormat, dest, nDstStep, regionRects, numRegionRects, FALSE);
+}
+
+BOOL yuv444_context_decode_nv12(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+                                const BYTE* WINPR_RESTRICT pYUVData[2], const UINT32 iStride[2],
+                                UINT32 srcYuvHeight, BYTE* WINPR_RESTRICT pYUVDstData[3],
+                                const UINT32 iDstStride[3], DWORD DstFormat,
+                                BYTE* WINPR_RESTRICT dest, UINT32 nDstStep,
+                                const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                                UINT32 numRegionRects)
+{
+	WINPR_ASSERT(pYUVData);
+	WINPR_ASSERT(iStride);
+	const BYTE* planes[3] = { pYUVData[0], pYUVData[1], nullptr };
+	const UINT32 strides[3] = { iStride[0], iStride[1], 0 };
+	return yuv444_decode(context, type, planes, strides, srcYuvHeight, pYUVDstData, iDstStride,
+	                     DstFormat, dest, nDstStep, regionRects, numRegionRects, TRUE);
 }
 
 BOOL yuv420_context_decode(YUV_CONTEXT* WINPR_RESTRICT context,
@@ -645,6 +868,20 @@ BOOL yuv420_context_decode(YUV_CONTEXT* WINPR_RESTRICT context,
 {
 	return pool_decode(context, yuv420_process_work_callback, pYUVData, iStride, yuvHeight,
 	                   DstFormat, dest, nDstStep, regionRects, numRegionRects);
+}
+
+BOOL yuv420_context_decode_nv12(YUV_CONTEXT* WINPR_RESTRICT context,
+                                const BYTE* WINPR_RESTRICT pYUVData[2], const UINT32 iStride[2],
+                                UINT32 yuvHeight, DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
+                                UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                                UINT32 numRegionRects)
+{
+	WINPR_ASSERT(pYUVData);
+	WINPR_ASSERT(iStride);
+	const BYTE* planes[3] = { pYUVData[0], pYUVData[1], nullptr };
+	const UINT32 strides[3] = { iStride[0], iStride[1], 0 };
+	return pool_decode(context, nv12_process_work_callback, planes, strides, yuvHeight, DstFormat,
+	                   dest, nDstStep, regionRects, numRegionRects);
 }
 
 static void CALLBACK yuv420_encode_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
@@ -730,6 +967,60 @@ static void CALLBACK yuv444v1_encode_work_callback(PTP_CALLBACK_INSTANCE instanc
 	}
 }
 
+/* Convert whole rows of roi->width pixels to AVC444v2. RGBToAVC444YUVv2 puts the V half of the
+ * auxiliary view at roi->width / 2, and clients read it at half the 32 aligned width
+ * (MS-RDPEGFX 3.3.8.3.3), so a frame whose width is not a multiple of 32 is converted at the
+ * aligned width: a few rows at a time from a copy that repeats the last pixel of each row. The
+ * planes must hold the aligned width. */
+WINPR_ATTR_NODISCARD
+static BOOL yuv444v2_encode_rows(primitives_t* prims, const BYTE* WINPR_RESTRICT pSrc,
+                                 DWORD SrcFormat, UINT32 nSrcStep, BYTE* pYUVLumaData[3],
+                                 BYTE* pYUVChromaData[3], const UINT32 iStride[3],
+                                 const prim_size_t* roi)
+{
+	const size_t rowsPerCopy = 16;
+	const size_t bpp = FreeRDPGetBytesPerPixel(SrcFormat);
+	const UINT32 alignedWidth = (roi->width + 31u) & ~31u;
+
+	if (alignedWidth == roi->width)
+		return prims->RGBToAVC444YUVv2(pSrc, SrcFormat, nSrcStep, pYUVLumaData, iStride,
+		                               pYUVChromaData, iStride, roi) == PRIMITIVES_SUCCESS;
+	if (bpp == 0)
+		return FALSE;
+
+	const size_t copyStep = bpp * alignedWidth;
+	BYTE* copy = winpr_aligned_malloc(copyStep * rowsPerCopy, 32);
+	if (!copy)
+		return FALSE;
+
+	BOOL rc = TRUE;
+	for (size_t y = 0; rc && (y < roi->height); y += rowsPerCopy)
+	{
+		const size_t rows = MIN(rowsPerCopy, roi->height - y);
+		for (size_t r = 0; r < rows; r++)
+		{
+			const BYTE* src = &pSrc[(y + r) * nSrcStep];
+			BYTE* dst = &copy[r * copyStep];
+			const BYTE* last = &src[bpp * (roi->width - 1)];
+			memcpy(dst, src, bpp * roi->width);
+			for (size_t x = roi->width; x < alignedWidth; x++)
+				memcpy(&dst[bpp * x], last, bpp);
+		}
+
+		/* y is even, so the chroma rows start at y / 2 */
+		BYTE* luma[3] = { &pYUVLumaData[0][y * iStride[0]], &pYUVLumaData[1][y / 2 * iStride[1]],
+			              &pYUVLumaData[2][y / 2 * iStride[2]] };
+		BYTE* chroma[3] = { &pYUVChromaData[0][y * iStride[0]],
+			                &pYUVChromaData[1][y / 2 * iStride[1]],
+			                &pYUVChromaData[2][y / 2 * iStride[2]] };
+		const prim_size_t part = { .width = alignedWidth, .height = (UINT32)rows };
+		rc = prims->RGBToAVC444YUVv2(copy, SrcFormat, (UINT32)copyStep, luma, iStride, chroma,
+		                             iStride, &part) == PRIMITIVES_SUCCESS;
+	}
+	winpr_aligned_free(copy);
+	return rc;
+}
+
 static void CALLBACK yuv444v2_encode_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
                                                    PTP_WORK work)
 {
@@ -775,9 +1066,8 @@ static void CALLBACK yuv444v2_encode_work_callback(PTP_CALLBACK_INSTANCE instanc
 		const size_t offset = 1ULL * param->rect.top / 2 * param->iStride[2] + param->rect.left / 2;
 		pYUVChromaData[2] = &param->pYUVChromaData[2][offset];
 	}
-	if (prims->RGBToAVC444YUVv2(src, param->SrcFormat, param->nSrcStep, pYUVLumaData,
-	                            param->iStride, pYUVChromaData, param->iStride,
-	                            &roi) != PRIMITIVES_SUCCESS)
+	if (!yuv444v2_encode_rows(prims, src, param->SrcFormat, param->nSrcStep, pYUVLumaData,
+	                          pYUVChromaData, param->iStride, &roi))
 	{
 		WLog_ERR(TAG, "error when decoding lines");
 	}
@@ -884,7 +1174,7 @@ static BOOL pool_encode(YUV_CONTEXT* WINPR_RESTRICT context, PTP_WORK_CALLBACK c
 			}
 
 			current = &context->work_enc_params[waitCount];
-			r.top += y * context->heightStep;
+			r.top = WINPR_ASSERTING_INT_CAST(UINT16, r.top + y * context->heightStep);
 			/* Limit the slice to its own rows. Without this every slice converts everything from
 			 * its first row down to the bottom of the region, so the same rows are converted over
 			 * and over (about 34 times for a 1080p frame and 16 row slices). getSteps rounds to the
@@ -936,16 +1226,18 @@ BOOL yuv444_context_encode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE version,
 			return FALSE;
 	}
 
-	if (!context || !regionRects)
+	if (!context || !regionRects || !iStride)
 		return FALSE;
 
 	/* AVC444v2 puts the chroma detail of a row into the two halves of the auxiliary view
 	 * (MS-RDPEGFX 3.3.8.3.3): U into the left half at x / 2, V into the right half at
-	 * width / 2 + x / 2. RGBToAVC444YUVv2 places the right half at roi->width / 2 from the
-	 * left one, which is only width / 2 when the region spans the whole width; for a narrower
-	 * region (the shadow server encodes what changed) it wrote the chroma detail into the wrong
-	 * columns, and the client showed smeared, blocky colours. Convert whole rows: which parts of
-	 * the frame are sent is still decided by the change detection afterwards. */
+	 * width / 2 + x / 2, the width rounded up to a multiple of 32 (yuv444v2_encode_rows), so
+	 * the planes must hold that many columns. RGBToAVC444YUVv2 places the right half at
+	 * roi->width / 2 from the left one, which is only width / 2 when the region spans the whole
+	 * width; for a narrower region (the shadow server encodes what changed) it wrote the chroma
+	 * detail into the wrong columns, and the client showed smeared, blocky colours. Convert
+	 * whole rows: which parts of the frame are sent is still decided by the change detection
+	 * afterwards. */
 	RECTANGLE_16 stackRects[8] = WINPR_C_ARRAY_INIT;
 	RECTANGLE_16* rows = stackRects;
 	if (numRegionRects > ARRAYSIZE(stackRects))
@@ -955,16 +1247,29 @@ BOOL yuv444_context_encode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE version,
 			return FALSE;
 	}
 
+	BOOL rc = TRUE;
 	for (UINT32 x = 0; x < numRegionRects; x++)
 	{
 		rows[x] = regionRects[x];
 		rows[x].left = 0;
 		rows[x].right = (UINT16)MIN(UINT16_MAX, MAX(context->width, regionRects[x].right));
+
+		const UINT32 alignedWidth = (rows[x].right + 31u) & ~31u;
+		if ((iStride[0] < alignedWidth) || (iStride[1] < alignedWidth / 2) ||
+		    (iStride[2] < alignedWidth / 2))
+		{
+			WLog_ERR(TAG,
+			         "AVC444v2 needs planes of %" PRIu32 " columns for a width of %" PRIu16
+			         ", got strides %" PRIu32 ", %" PRIu32 ", %" PRIu32,
+			         alignedWidth, rows[x].right, iStride[0], iStride[1], iStride[2]);
+			rc = FALSE;
+			break;
+		}
 	}
 
-	const BOOL rc =
-	    pool_encode(context, yuv444v2_encode_work_callback, pSrcData, nSrcStep, SrcFormat, iStride,
-	                pYUVLumaData, pYUVChromaData, rows, numRegionRects);
+	if (rc)
+		rc = pool_encode(context, yuv444v2_encode_work_callback, pSrcData, nSrcStep, SrcFormat,
+		                 iStride, pYUVLumaData, pYUVChromaData, rows, numRegionRects);
 	if (rows != stackRects)
 		free(rows);
 	return rc;

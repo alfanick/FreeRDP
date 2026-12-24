@@ -80,8 +80,7 @@ static BOOL update_gdi_mem3blt(rdpContext* context, MEM3BLT_ORDER* mem3blt)
 	if (!bitmap)
 		return TRUE;
 
-	const BYTE style = WINPR_ASSERTING_INT_CAST(UINT8, brush->style);
-	BYTE* data = brush->data;
+	const rdpBrush save = *brush;
 
 	if (brush->style & CACHED_BRUSH)
 	{
@@ -95,8 +94,7 @@ static BOOL update_gdi_mem3blt(rdpContext* context, MEM3BLT_ORDER* mem3blt)
 
 	mem3blt->bitmap = bitmap;
 	IFCALLRET(cache->bitmap->Mem3Blt, ret, context, mem3blt);
-	brush->style = style;
-	brush->data = data;
+	*brush = save;
 	return ret;
 }
 
@@ -341,7 +339,8 @@ static int bitmap_cache_save_persistent(rdpBitmapCache* bitmapCache)
 
 				cacheEntry.width = WINPR_ASSERTING_INT_CAST(UINT16, bitmap->width);
 				cacheEntry.height = WINPR_ASSERTING_INT_CAST(UINT16, bitmap->height);
-				const UINT64 size = 4ULL * bitmap->width * bitmap->height;
+				const UINT64 bpp = FreeRDPGetBytesPerPixel(bitmap->format);
+				const UINT64 size = bpp * bitmap->width * bitmap->height;
 				if (size > UINT32_MAX)
 					continue;
 				cacheEntry.size = (UINT32)size;

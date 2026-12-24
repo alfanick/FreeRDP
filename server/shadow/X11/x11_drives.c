@@ -750,9 +750,24 @@ static BOOL stale_drive_link(const x11Drives* d, int fd)
 	const char* suffix = target + length - 6;
 	if (strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6)
 		return FALSE;
-	/* Only recover dangling links. Leave other live mounts untouched. */
+	if (strcmp(target, d->mountpath) == 0)
+		return FALSE;
+
+	/* A service restart can kill the old server before x11_drives_stop().
+	 * FUSE auto_unmount then leaves the empty mkdtemp directory behind.
+	 * Only reclaim our private mount point on the runtime filesystem.
+	 * rmdir is the final check: it rejects live mounts (including bind
+	 * mounts), nonempty directories and symlinks without following them. */
+	struct stat link = { 0 };
 	struct stat st = { 0 };
-	return lstat(target, &st) < 0 && errno == ENOENT;
+	if (fstat(fd, &link) || !S_ISLNK(link.st_mode) || link.st_uid != getuid())
+		return FALSE;
+	if (lstat(target, &st) < 0)
+		return errno == ENOENT;
+	if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 07777) != 0700 ||
+	    st.st_dev != link.st_dev)
+		return FALSE;
+	return rmdir(target) == 0;
 }
 
 static void publish_drive_link(x11Drives* d, const char* runtime)

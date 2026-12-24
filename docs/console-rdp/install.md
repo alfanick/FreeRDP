@@ -23,7 +23,7 @@ The [bootstrap](../../setup.sh) downloads a versioned installer and checks its s
 2. Choose an interface and local IP address. If only one address of that family exists on the interface, setup can follow changes to it. A fixed address pins both the device and the address. The default port is 3389. Pick a different free port if another service uses it.
 3. Select the monitor and sharing preset below. Start with native display fit unless your tablet needs [aspect or pointer correction](ipad.md#display-and-input).
 4. Decide whether to allow location. The optional GeoClue integration changes system settings and can provide a fix to other authorized applications. The [location notes](../../README.md#request-location-on-linux) explain client limitations.
-5. Decide independently whether to try reliable UDP and VAAPI acceleration. Each defaults to automatic use where supported. Select **No** for TCP-only operation or software codecs, respectively.
+5. Decide independently whether to try reliable UDP and VAAPI acceleration. Each defaults to automatic use where supported. Select **No** for TCP-only operation or software codecs, respectively. Leave experimental desktop codecs **Off** unless you want to test HEVC or AV1.
 6. Review the summary. Set a unique RDP password twice when prompted. Setup uses a separate credential and a self-signed TLS certificate. It enables the user service and prints the address, username, SHA-256 certificate fingerprint and settings paths.
 
 | Preset | What it shares |
@@ -52,9 +52,15 @@ Run the following commands from the Linux desktop. The package installs a user u
 | `rdpctl quality sharp` | Favor detail. Other modes are `responsive` and `auto`. |
 | `rdpctl bandwidth 26000` | Change the target graphics budget in kbit/s |
 | `rdpctl fps auto` | Restore adaptive frame pacing after a fixed target |
-| `rdpctl reset` | Clear temporary tuning overrides |
+| `rdpctl reset` | Reset quality, bandwidth and pacing for this connection |
+| `rdpctl codec auto` | Try HEVC420, then AV1, then standard graphics on the next connection |
+| `rdpctl codec default` | Clear the codec override and use the saved preference next time |
 
-The package manager handles upgrades. Use your usual APT or DNF update process, or rerun the bootstrap to check for a new package. After upgrading, disconnect before restarting the service with `systemctl --user restart console-rdp.service` to pick up the new runtime. The next graphical login also starts the installed version.
+### Upgrading
+
+**Finish transfers and save any work on redirected drives first.** Starting with 0.2.0, an APT or DNF upgrade immediately restarts running Console RDP user services, including those of other logged-in users. Clients disconnect and shared drives unmount. Reconnect to the same X11 desktop after the upgrade. Stopped units stay stopped. A first installation still requires setup.
+
+You can upgrade through your usual package manager. Your 0.1.0 settings, RDP password and certificate carry over. There is no need to rerun setup. If a system policy prevented a restart, check `console-rdp status` and run `systemctl --user restart console-rdp.service` from that desktop after transfers have finished.
 
 User settings are private under `~/.config/console-rdp/`.
 
@@ -62,11 +68,19 @@ User settings are private under `~/.config/console-rdp/`.
 | --- | --- |
 | `network.conf` | Interface, address policy, port and monitor |
 | `sharing.conf` | Display fit, input options and sharing choices |
-| `performance.conf` | Quality, bandwidth and frame targets, UDP and acceleration |
+| `performance.conf` | Quality, bandwidth and frame targets, UDP, hardware acceleration and the desktop codec preference |
 | `SAM` | Password verifier. Protect this like the password itself. |
 | `freerdp/shadow/shadow.crt` and `shadow.key` | TLS certificate and private key |
 
-Use setup to change saved preferences. Live `rdpctl` changes expire at disconnect. For details about the underlying server, see the [graphics reference](../../README.md#automatic-graphics-and-local-controls).
+### Try a different codec
+
+Run `rdpctl codec auto` from the Linux desktop and reconnect. You can also use `rdpctl codec hevc` or `rdpctl codec av1` to try just one experimental codec. The server chooses a format supported by both endpoints. Automatic mode tries HEVC420 first, then AV1, then AVC or tiles. VAAPI can accelerate HEVC on compatible hardware. AV1 uses the CPU through libaom.
+
+The codec override applies to new connections until logout or `rdpctl codec default`. Use `rdpctl codec off` to temporarily disable both experimental codecs. Other live settings such as quality and frame rate expire when you disconnect. No service restart is needed to try a codec.
+
+For a persistent preference, use `console-rdp setup`. For a non-default choice it writes `FREERDP_SHADOW_EXPERIMENTAL_CODEC` in `~/.config/console-rdp/performance.conf`. Accepted values are `off` (the default, also used for 0.1.0 configurations), `auto`, `hevc` and `av1`. A local override takes precedence until cleared.
+
+Check `rdpctl status --json` during motion. Compare `requested_codec` with `negotiated_codec`, check `encoder` for the active implementation and read `fallback_reason` if another codec was selected. See the [graphics reference](../../README.md#automatic-graphics-and-local-controls) for other settings.
 
 ## Troubleshooting
 

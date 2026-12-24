@@ -1,4 +1,4 @@
-Console RDP, built on FreeRDP 3.33.1, with later upstream security fixes
+Console RDP, built on FreeRDP 3.35.1-dev0 (8f9b706b36396b012128da5f82bdd4ef53b8a658)
 Copyright 2026 Amadeus Juskowiak and contributors. FreeRDP and WinPR are
 copyright their respective contributors. This independent fork changes the
 Linux X11 Shadow server, transport, codecs, redirection and packaging.
@@ -6,7 +6,7 @@ The FreeRDP code is licensed under Apache-2.0. The installer and publishing
 scripts adapt MIT-licensed GPT Printer code (see LICENSE.gpt-printer).
 For distribution of the combined binaries linked to GPL-enabled system
 FFmpeg, the GPL version 3 terms also apply. This does not change the
-licenses of the individual source files. No FFmpeg or GPU drivers are bundled.
+licenses of the individual source files. FFmpeg, libaom and GPU drivers come from the host.
 
 Corresponding product source, patches and build scripts are in the source
 archive of the matching console-rdp-vVERSION release at

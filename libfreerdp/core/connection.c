@@ -31,6 +31,7 @@
 #include "peer.h"
 
 #include "connection.h"
+#include "remote_shadow.h"
 #include "transport.h"
 
 #include <winpr/crt.h>
@@ -47,6 +48,7 @@
 #include "../crypto/privatekey.h"
 #include "../crypto/certificate.h"
 #include "gateway/arm.h"
+#include "gateway/gateway.h"
 
 #include "utils.h"
 
@@ -215,9 +217,13 @@ static BOOL rdp_client_reset_codecs(rdpContext* context)
 		if (!context->codecs)
 			return FALSE;
 
-		if (!freerdp_client_codecs_prepare(context->codecs,
-		                                   freerdp_settings_get_codecs_flags(settings),
-		                                   settings->DesktopWidth, settings->DesktopHeight))
+		/* Only the codecs of legacy GDI (bitmap updates and surface bits): the graphics pipeline
+		 * has codecs of its own. An H.264 decoder opened here is never used, but holds a device
+		 * on the GPU (and its driver's threads) for the whole session. */
+		const UINT32 codecs = FREERDP_CODEC_INTERLEAVED | FREERDP_CODEC_PLANAR |
+		                      FREERDP_CODEC_NSCODEC | FREERDP_CODEC_REMOTEFX;
+		if (!freerdp_client_codecs_prepare(context->codecs, codecs, settings->DesktopWidth,
+		                                   settings->DesktopHeight))
 			return FALSE;
 
 /* Runtime H264 detection. (only available if dynamic backend loading is defined, or
@@ -225,12 +231,14 @@ static BOOL rdp_client_reset_codecs(rdpContext* context)
  * If no backend is available disable it before the channel is loaded.
  */
 #if defined(WITH_GFX_H264) && (defined(WITH_OPENH264_LOADING) || defined(WITH_H264_WEBCODECS))
-		if (!context->codecs->h264)
+		H264_CONTEXT* probe = h264_context_new(FALSE);
+		if (!probe)
 		{
 			settings->GfxH264 = FALSE;
 			settings->GfxAVC444 = FALSE;
 			settings->GfxAVC444v2 = FALSE;
 		}
+		h264_context_free(probe);
 #endif
 	}
 
@@ -364,12 +372,17 @@ BOOL rdp_client_connect(rdpRdp* rdp)
 		}
 	}
 
-	const char* hostname = settings->ServerHostname;
-	if (!hostname)
+	if (!settings->ServerHostname)
 	{
 		WLog_ERR(TAG, "Missing hostname, can not connect to nullptr target");
 		return FALSE;
 	}
+
+	/* every shadow connection needs a fresh invitation naming a fresh listener */
+	if (!remote_shadow_prepare_connect(rdp->context))
+		return FALSE;
+
+	const char* hostname = settings->ServerHostname;
 
 	const UINT32 port = settings->ServerPort;
 	WINPR_ASSERT(port <= UINT32_MAX);
@@ -508,7 +521,7 @@ BOOL rdp_client_connect(rdpRdp* rdp)
 	return activated;
 }
 
-BOOL rdp_client_disconnect(rdpRdp* rdp)
+static BOOL rdp_client_disconnect_internal(rdpRdp* rdp, rdpGateway** redirectGateway)
 {
 	rdpContext* context = nullptr;
 
@@ -519,9 +532,17 @@ BOOL rdp_client_disconnect(rdpRdp* rdp)
 
 	/* Leave the active state before the transport goes away: input functions are called from
 	 * other threads and only check the state, so they must stop before rdp_reset() frees the
-	 * transport and fastpath they use. */
-	if (!rdp_client_transition_to_state(rdp, CONNECTION_STATE_INITIAL))
+	 * transport and fastpath they use. An input function that already found the session active
+	 * keeps the input lock until its PDU is written, so the state is changed under that lock:
+	 * taking it waits for that input. It is released again before anything is torn down. */
+	input_lock(rdp->input);
+	const BOOL left = rdp_client_transition_to_state(rdp, CONNECTION_STATE_INITIAL);
+	input_unlock(rdp->input);
+	if (!left)
 		return FALSE;
+
+	if (redirectGateway)
+		*redirectGateway = transport_take_gateway_for_redirect(rdp->transport);
 
 	if (rdp->nego)
 	{
@@ -532,25 +553,33 @@ BOOL rdp_client_disconnect(rdpRdp* rdp)
 	if (!transport_disconnect(rdp->transport))
 		return FALSE;
 
+	/* The channels are disconnected before rdp_reset() frees rdp->mcs: until then the drdynvc
+	 * thread looks up the static channels there whose data a dynamic channel carries. */
+	UINT error = CHANNEL_RC_OK;
+	if (context->channels)
+		error = freerdp_channels_disconnect(context->channels, context->instance);
+
 	if (!rdp_reset(rdp))
 		return FALSE;
 
-	if (context->channels)
-	{
-		if (freerdp_channels_disconnect(context->channels, context->instance) != CHANNEL_RC_OK)
-			return FALSE;
-	}
+	if (error != CHANNEL_RC_OK)
+		return FALSE;
 
 	freerdp_client_codecs_free(context->codecs);
 	context->codecs = nullptr;
 	return TRUE;
 }
 
-BOOL rdp_client_disconnect_and_clear(rdpRdp* rdp)
+BOOL rdp_client_disconnect(rdpRdp* rdp)
+{
+	return rdp_client_disconnect_internal(rdp, nullptr);
+}
+
+static BOOL rdp_client_disconnect_and_clear_internal(rdpRdp* rdp, rdpGateway** redirectGateway)
 {
 	rdpContext* context = nullptr;
 
-	if (!rdp_client_disconnect(rdp))
+	if (!rdp_client_disconnect_internal(rdp, redirectGateway))
 		return FALSE;
 
 	WINPR_ASSERT(rdp);
@@ -564,6 +593,11 @@ BOOL rdp_client_disconnect_and_clear(rdpRdp* rdp)
 	context->LastError = FREERDP_ERROR_SUCCESS;
 	clearChannelError(context);
 	return utils_reset_abort(rdp);
+}
+
+BOOL rdp_client_disconnect_and_clear(rdpRdp* rdp)
+{
+	return rdp_client_disconnect_and_clear_internal(rdp, nullptr);
 }
 
 static BOOL rdp_client_reconnect_channels(rdpRdp* rdp, BOOL redirect)
@@ -654,12 +688,14 @@ static BOOL rdp_client_redirect_try_netbios(rdpSettings* settings)
 	return FALSE;
 }
 
-BOOL rdp_client_redirect(rdpRdp* rdp)
+WINPR_ATTR_NODISCARD
+static BOOL rdp_client_redirect_int(rdpRdp* rdp, rdpGateway** redirectGateway)
 {
-	BOOL status = 0;
-	rdpSettings* settings = nullptr;
+	WINPR_ASSERT(rdp);
 
-	if (!rdp_client_disconnect_and_clear(rdp))
+	BOOL status = 0;
+
+	if (!rdp_client_disconnect_and_clear_internal(rdp, redirectGateway))
 		return FALSE;
 
 	/* Only disconnect & close the channels here.
@@ -672,7 +708,7 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 
 	WINPR_ASSERT(rdp);
 
-	settings = rdp->settings;
+	rdpSettings* settings = rdp->settings;
 	WINPR_ASSERT(settings);
 
 	if ((settings->RedirectionFlags & LB_LOAD_BALANCE_INFO) == 0)
@@ -726,6 +762,12 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 	if (!ok)
 		return FALSE;
 
+	if (*redirectGateway)
+	{
+		transport_stage_gateway_redirect(rdp->transport, *redirectGateway);
+		*redirectGateway = nullptr;
+	}
+
 	rdp->redirectionCount++;
 	status = rdp_client_connect(rdp);
 
@@ -733,6 +775,25 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 		status = rdp_client_reconnect_channels(rdp, TRUE);
 
 	return status;
+}
+
+BOOL rdp_client_redirect(rdpRdp* rdp)
+{
+	WINPR_ASSERT(rdp);
+
+	if (rdp->is_redirecting)
+	{
+		WLog_Print(rdp->log, WLOG_ERROR, "recursive redirection detected, aborting");
+		return FALSE;
+	}
+	rdp->is_redirecting = TRUE;
+	/* A gateway taken for reuse but not staged, because the redirection failed before
+	 * connecting again, is still ours. */
+	rdpGateway* redirectGateway = nullptr;
+	const BOOL rc = rdp_client_redirect_int(rdp, &redirectGateway);
+	gateway_free(redirectGateway);
+	rdp->is_redirecting = FALSE;
+	return rc;
 }
 
 /* A redirection that carried a one-time RDSTLS token (LB_PASSWORD_IS_PK_ENCRYPTED) cannot be
@@ -807,16 +868,40 @@ BOOL rdp_client_reconnect(rdpRdp* rdp)
 	if (!rdp_client_reconnect_via_broker(rdp, &viaBroker))
 		return FALSE;
 
+	/* Soft-Sync only moves channels from TCP to UDP ([MS-RDPEDYC] 3.1.5.3): when the UDP path
+	 * fails, a reconnect that took the tunnel again would end the same way, again and again
+	 * while the path keeps failing. The reconnect stays on TCP, as with /multitransport:tcp-only,
+	 * for the rest of this run; the original settings too, which a reconnect through the broker
+	 * starts again from. */
+	if (tunnelEnded)
+	{
+		WLog_INFO(TAG, "the UDP tunnel ended the connection, reconnecting over TCP only");
+		if (!freerdp_settings_set_bool(rdp->settings, FreeRDP_SupportMultitransportUdp, FALSE))
+			return FALSE;
+		if (rdp->originalSettings &&
+		    !freerdp_settings_set_bool(rdp->originalSettings, FreeRDP_SupportMultitransportUdp,
+		                               FALSE))
+			return FALSE;
+	}
+
 	const UINT32 redirectionCount = rdp->redirectionCount;
 	BOOL status = rdp_client_connect(rdp);
 
 	/* When the broker redirected us, rdp_client_redirect() already reloaded and reconnected the
 	 * channels (rdp_check_fds() runs it from inside rdp_client_connect()); doing it a second time
 	 * fails with CHANNEL_RC_ALREADY_OPEN and makes the whole attempt fail. RedirectionFlags can't
-	 * tell: ARM sets them during the connect without any redirection. */
+	 * tell: ARM sets them during the connect without any redirection.
+	 *
+	 * That only holds once PostConnect has run. When freerdp_connect() retries a lost connection
+	 * it has not: rdp_client_redirect() then leaves PostConnect and the channels to its caller and
+	 * freerdp_connect() leaves them to this reconnect, so they have to be done here. */
 	const BOOL redirected = rdp->redirectionCount != redirectionCount;
-	if (status && !redirected)
-		status = rdp_client_reconnect_channels(rdp, viaBroker);
+	WINPR_ASSERT(rdp->context);
+	WINPR_ASSERT(rdp->context->instance);
+	const BOOL needPostConnect =
+	    rdp->context->instance->ConnectionCallbackState == CLIENT_STATE_PRECONNECT_PASSED;
+	if (status && (!redirected || needPostConnect))
+		status = rdp_client_reconnect_channels(rdp, FALSE);
 
 	return status;
 }
@@ -2155,8 +2240,14 @@ BOOL rdp_is_active_state(const rdpRdp* rdp)
 	const CONNECTION_STATE state = rdp_get_state(rdp);
 	if (freerdp_settings_get_bool(rdp->context->settings, FreeRDP_ServerMode))
 		return rdp_is_active_peer_state(state);
-	else
-		return rdp_is_active_client_state(state);
+
+	if (!rdp_is_active_client_state(state))
+		return FALSE;
+
+	/* A failed write closes the transport before the thread that reads notices and the reconnect
+	 * moves the state: from then on the session is no longer active. The state comes first: a
+	 * disconnect leaves the active state before rdp_reset() frees the transport. */
+	return !rdp->transport || (transport_get_layer(rdp->transport) != TRANSPORT_LAYER_CLOSED);
 }
 
 BOOL rdp_server_transition_to_state(rdpRdp* rdp, CONNECTION_STATE state)
@@ -2271,6 +2362,23 @@ const char* rdp_state_string(CONNECTION_STATE state)
 		default:
 			return "UNKNOWN";
 	}
+}
+
+const char* rdp_transport_type_string(RDP_TRANSPORT_TYPE type)
+{
+#define EVCASE(x) \
+	case x:       \
+		return #x
+	switch (type)
+	{
+		EVCASE(RDP_TRANSPORT_TCP);
+		EVCASE(RDP_TRANSPORT_UDP_R);
+		EVCASE(RDP_TRANSPORT_UDP_L);
+		default:
+			return "RDP_TRANSPORT_UNKNOWN";
+	}
+
+#undef EVCASE
 }
 
 CONNECTION_STATE rdp_get_state(const rdpRdp* rdp)

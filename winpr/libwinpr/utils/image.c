@@ -39,6 +39,7 @@
 #define INT32 INT32_WINPR
 #include <jpeglib.h>
 #undef INT32
+#include <jerror.h>
 #endif
 
 #if defined(WINPR_UTILS_IMAGE_JPEG)
@@ -57,6 +58,54 @@ void winpr_jpeg_error_exit(j_common_ptr cinfo)
 {
 	WINPR_JPEG_ERROR_MGR* err = (WINPR_JPEG_ERROR_MGR*)cinfo->err;
 	longjmp(err->jump, 1);
+}
+
+/* Memory destination whose output buffer is owned by us and reachable at any
+ * time. jpeg_mem_dest() releases and replaces its buffer each time it fills up,
+ * yet the caller only learns the current pointer from jpeg_finish_compress();
+ * if an error strikes before that, the caller holds an already freed pointer. */
+typedef struct
+{
+	struct jpeg_destination_mgr pub;
+	BYTE* buffer;
+	size_t size;
+} WINPR_JPEG_DEST_MGR;
+
+static void winpr_jpeg_init_destination(j_compress_ptr cinfo)
+{
+	WINPR_JPEG_DEST_MGR* dest = (WINPR_JPEG_DEST_MGR*)cinfo->dest;
+
+	dest->size = 4096;
+	dest->buffer = malloc(dest->size);
+	if (!dest->buffer)
+		ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 0);
+	dest->pub.next_output_byte = dest->buffer;
+	dest->pub.free_in_buffer = dest->size;
+}
+
+static boolean winpr_jpeg_empty_output_buffer(j_compress_ptr cinfo)
+{
+	WINPR_JPEG_DEST_MGR* dest = (WINPR_JPEG_DEST_MGR*)cinfo->dest;
+
+	/* libjpeg only calls this with a completely filled buffer. If growing it
+	 * fails, the previous buffer is left intact for the caller to free. */
+	if (dest->size > SIZE_MAX / 2)
+		ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 0);
+
+	const size_t size = dest->size * 2;
+	BYTE* buffer = realloc(dest->buffer, size);
+	if (!buffer)
+		ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 0);
+
+	dest->pub.next_output_byte = &buffer[dest->size];
+	dest->pub.free_in_buffer = size - dest->size;
+	dest->buffer = buffer;
+	dest->size = size;
+	return TRUE;
+}
+
+static void winpr_jpeg_term_destination(WINPR_ATTR_UNUSED j_compress_ptr cinfo)
+{
 }
 #endif
 
@@ -205,13 +254,19 @@ BOOL readBitmapInfoHeader(wStream* s, WINPR_BITMAP_INFO_HEADER* bi, size_t* poff
 	switch (bi->biCompression)
 	{
 		case BI_RGB:
-			if (bi->biBitCount <= 8)
+		{
+			/* Up to 8 bpp the color table has biClrUsed or 2^biBitCount entries. With more bits
+			 * per pixel an optional color table of biClrUsed entries precedes the pixel data. */
+			UINT64 used = bi->biClrUsed;
+			if ((used == 0) && (bi->biBitCount <= 8))
+				used = 1ull << bi->biBitCount;
+			if (used > (UINT32_MAX / sizeof(RGBQUAD)))
 			{
-				DWORD used = bi->biClrUsed;
-				if (used == 0)
-					used = 1u << bi->biBitCount;
-				offset += sizeof(RGBQUAD) * used;
+				WLog_ERR(TAG, "invalid biClrUsed=%" PRIu32, bi->biClrUsed);
+				return FALSE;
 			}
+			offset += WINPR_ASSERTING_INT_CAST(size_t, used * sizeof(RGBQUAD));
+
 			if (bi->biSizeImage == 0)
 			{
 				const UINT64 rawustride =
@@ -232,11 +287,19 @@ BOOL readBitmapInfoHeader(wStream* s, WINPR_BITMAP_INFO_HEADER* bi, size_t* poff
 				}
 				bi->biSizeImage = WINPR_ASSERTING_INT_CAST(uint32_t, usize);
 			}
-			break;
+		}
+		break;
 		case BI_BITFIELDS:
 			/* BITMAPV4HEADER and BITMAPV5HEADER include the color masks in biSize. */
 			if (bi->biSize == sizeof(WINPR_BITMAP_INFO_HEADER))
 				offset += sizeof(DWORD) * 3; // 3 DWORD color masks
+			/* the optional color table of biClrUsed entries follows the masks */
+			if (bi->biClrUsed > (UINT32_MAX / sizeof(RGBQUAD)))
+			{
+				WLog_ERR(TAG, "invalid biClrUsed=%" PRIu32, bi->biClrUsed);
+				return FALSE;
+			}
+			offset += sizeof(RGBQUAD) * bi->biClrUsed;
 			break;
 		default:
 			WLog_ERR(TAG, "unsupported biCompression %" PRIu32, bi->biCompression);
@@ -292,8 +355,10 @@ static wStream* winpr_bitmap_construct_header_stream(size_t width, size_t height
 	bi.biPlanes = 1;
 	bi.biBitCount = (UINT16)bpp;
 	bi.biCompression = BI_RGB;
-	bi.biXPelsPerMeter = (INT32)width;
-	bi.biYPelsPerMeter = (INT32)height;
+	/* The resolution is unknown. It must not depend on the size: readers derive the physical
+	 * size of the image from it, which would distort the aspect ratio. */
+	bi.biXPelsPerMeter = 0;
+	bi.biYPelsPerMeter = 0;
 	bi.biClrUsed = 0;
 	bi.biClrImportant = 0;
 
@@ -820,8 +885,7 @@ static void* winpr_convert_to_jpeg(WINPR_ATTR_UNUSED const void* data,
 	WLog_WARN(TAG, "JPEG not supported in this build");
 	return nullptr;
 #else
-	BYTE* outbuffer = nullptr;
-	unsigned long outsize = 0;
+	WINPR_JPEG_DEST_MGR dest = WINPR_C_ARRAY_INIT;
 	struct jpeg_compress_struct cinfo = WINPR_C_ARRAY_INIT;
 
 	const size_t expect1 = 1ull * stride * height;
@@ -842,7 +906,10 @@ static void* winpr_convert_to_jpeg(WINPR_ATTR_UNUSED const void* data,
 	if (setjmp(jerr.jump) != 0)
 		goto fail;
 
-	jpeg_mem_dest(&cinfo, &outbuffer, &outsize);
+	dest.pub.init_destination = winpr_jpeg_init_destination;
+	dest.pub.empty_output_buffer = winpr_jpeg_empty_output_buffer;
+	dest.pub.term_destination = winpr_jpeg_term_destination;
+	cinfo.dest = &dest.pub;
 
 	cinfo.image_width = width;
 	cinfo.image_height = height;
@@ -871,18 +938,19 @@ static void* winpr_convert_to_jpeg(WINPR_ATTR_UNUSED const void* data,
 			goto fail;
 	}
 
-	WINPR_ASSERT(outsize <= UINT32_MAX);
-	*pSize = (UINT32)outsize;
 	jpeg_finish_compress(&cinfo);
 	jpeg_destroy_compress(&cinfo);
 
-	return outbuffer;
+	const size_t outsize = dest.size - dest.pub.free_in_buffer;
+	WINPR_ASSERT(outsize <= UINT32_MAX);
+	*pSize = (UINT32)outsize;
+	return dest.buffer;
 
 fail:
 	/* Do not call libjpeg again after an error (a longjmp may have left the
 	 * compressor in an undefined state); just clean up. */
 	jpeg_destroy_compress(&cinfo);
-	free(outbuffer);
+	free(dest.buffer);
 
 	return nullptr;
 #endif
@@ -1115,7 +1183,8 @@ static SSIZE_T save_png_to_buffer(UINT32 bpp, UINT32 width, uint32_t stride, UIN
 	SSIZE_T rc = -1;
 	png_structp png_ptr = nullptr;
 	png_infop info_ptr = nullptr;
-	png_byte** row_pointers = nullptr;
+	/* modified after setjmp and released at fail, which libpng errors longjmp to */
+	png_byte** volatile row_pointers = nullptr;
 	struct png_mem_encode state = WINPR_C_ARRAY_INIT;
 
 	*pDstData = nullptr;
@@ -1158,8 +1227,11 @@ static SSIZE_T save_png_to_buffer(UINT32 bpp, UINT32 width, uint32_t stride, UIN
 	const UINT32 srcBytesPerPixel = (bpp + 7) / 8;
 	/* The row copy below emits exactly srcBytesPerPixel bytes per pixel; reject
 	 * inputs where that does not match the PNG channel count (e.g. 16bpp
-	 * sources), otherwise libpng reads past the (narrower) row buffer. */
-	if ((srcBytesPerPixel != pngChannels) || (width > stride / srcBytesPerPixel))
+	 * sources), otherwise libpng reads past the (narrower) row buffer.
+	 * Indexed sources (bpp <= 8) are rejected as well: there is no color
+	 * table to write a PLTE chunk from, so libpng always fails these. */
+	if ((colorType == PNG_COLOR_TYPE_PALETTE) || (srcBytesPerPixel != pngChannels) ||
+	    (width > stride / srcBytesPerPixel))
 	{
 		WLog_ERR(TAG,
 		         "unsupported conversion to PNG: bpp=%" PRIu32 ", stride=%" PRIu32
@@ -1177,7 +1249,7 @@ static SSIZE_T save_png_to_buffer(UINT32 bpp, UINT32 width, uint32_t stride, UIN
 		goto fail;
 #endif
 
-	row_pointers = (png_byte**)png_malloc(png_ptr, height * sizeof(png_byte*));
+	row_pointers = (png_byte**)png_calloc(png_ptr, height * sizeof(png_byte*));
 	for (size_t y = 0; y < height; ++y)
 	{
 		const uint8_t* line = &data[y * stride];
@@ -1205,17 +1277,20 @@ static SSIZE_T save_png_to_buffer(UINT32 bpp, UINT32 width, uint32_t stride, UIN
 	png_set_rows(png_ptr, info_ptr, row_pointers);
 	png_write_png(png_ptr, info_ptr, PNG_TRANSFORM_BGR, nullptr);
 
-	/* Cleanup. */
-	for (size_t y = 0; y < height; y++)
-		png_free(png_ptr, row_pointers[y]);
-	png_free(png_ptr, (void*)row_pointers);
-
 	/* Finish writing. */
 	if (state.size > SSIZE_MAX)
 		goto fail;
 	rc = (SSIZE_T)state.size;
 	*pDstData = state.buffer;
 fail:
+	/* Cleanup. The rows stay owned by us (png_set_rows), also when libpng
+	 * aborts the write with png_error */
+	if (row_pointers)
+	{
+		for (size_t y = 0; y < height; y++)
+			png_free(png_ptr, row_pointers[y]);
+		png_free(png_ptr, (void*)row_pointers);
+	}
 	png_destroy_write_struct(&png_ptr, &info_ptr);
 	if (rc < 0)
 		free(state.buffer);

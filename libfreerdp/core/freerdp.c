@@ -34,6 +34,7 @@
 #include "transport.h"
 #include "connection.h"
 #include "message.h"
+#include "plugin_services.h"
 #include <freerdp/buildflags.h>
 #include "gateway/rpc_fault.h"
 #include "../cache/cache.h"
@@ -956,6 +957,10 @@ BOOL freerdp_context_new_ex(freerdp* instance, rdpSettings* settings)
 	if (!context->dump)
 		goto fail;
 
+	context->pluginServiceProvider = plugin_services_new(context);
+	if (!context->pluginServiceProvider)
+		goto fail;
+
 	/* Fallback:
 	 * Client common library might set a function pointer to handle this, but here we provide a
 	 * default implementation that simply calls instance->GetAccessToken.
@@ -1006,7 +1011,16 @@ void freerdp_context_free(freerdp* instance)
 
 	ctx = instance->context;
 
+	/* before the client frees its services: what channels still hold stops using them */
+	plugin_services_detach(ctx->pluginServiceProvider);
 	IFCALL(instance->ContextFree, instance, ctx);
+	if (ctx->windowInfoService || ctx->bitmapRenderService)
+	{
+		/* the client's to release, when its own state goes: they may use it */
+		WLog_Print(ctx->log, WLOG_WARN, "the client left its plugin services in the context");
+		ctx->windowInfoService = nullptr;
+		ctx->bitmapRenderService = nullptr;
+	}
 	rdp_free(ctx->rdp);
 	ctx->rdp = nullptr;
 	ctx->settings = nullptr; /* owned by rdpRdp */
@@ -1033,6 +1047,11 @@ void freerdp_context_free(freerdp* instance)
 	stream_dump_free(ctx->dump);
 	ctx->dump = nullptr;
 
+	/* last: channels are gone; plugins may still hold services, which keep the provider */
+	if (ctx->pluginServiceProvider)
+		WINPR_COM_RELEASE(ctx->pluginServiceProvider);
+	ctx->pluginServiceProvider = nullptr;
+
 	ctx->input = nullptr;      /* owned by rdpRdp */
 	ctx->update = nullptr;     /* owned by rdpRdp */
 	ctx->settings = nullptr;   /* owned by rdpRdp */
@@ -1053,6 +1072,15 @@ int freerdp_get_disconnect_ultimatum(const rdpContext* context)
 {
 	WINPR_ASSERT(context);
 	return context->disconnectUltimatum;
+}
+
+IWTSPluginServiceProvider* freerdp_get_plugin_service_provider(const rdpContext* context)
+{
+	WINPR_ASSERT(context);
+	IWTSPluginServiceProvider* provider = context->pluginServiceProvider;
+	if (provider)
+		WINPR_COM_ADDREF(provider);
+	return provider;
 }
 
 UINT32 freerdp_error_info(const freerdp* instance)
@@ -1309,6 +1337,9 @@ BOOL freerdp_nla_impersonate(rdpContext* context)
 		return FALSE;
 
 	nla = transport_get_nla(context->rdp->transport);
+	if (!nla)
+		return FALSE;
+
 	return nla_impersonate(nla);
 }
 
@@ -1326,6 +1357,9 @@ BOOL freerdp_nla_revert_to_self(rdpContext* context)
 		return FALSE;
 
 	nla = transport_get_nla(context->rdp->transport);
+	if (!nla)
+		return FALSE;
+
 	return nla_revert_to_self(nla);
 }
 
@@ -1338,6 +1372,9 @@ UINT32 freerdp_get_nla_sspi_error(const rdpContext* context)
 	rdpNla* nla = context->rdp->nla;
 	if (!nla)
 		nla = transport_get_nla(context->rdp->transport);
+	if (!nla)
+		return (UINT32)SEC_E_INVALID_HANDLE;
+
 	return (UINT32)nla_get_sspi_error(nla);
 }
 
@@ -1346,7 +1383,11 @@ BOOL freerdp_nla_encrypt(rdpContext* context, const SecBuffer* inBuffer, SecBuff
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(context->rdp);
 
+	/* There is no NLA context on connections that did not use CredSSP (e.g. PROTOCOL_SSL) */
 	rdpNla* nla = context->rdp->nla;
+	if (!nla)
+		return FALSE;
+
 	return nla_encrypt(nla, inBuffer, outBuffer);
 }
 
@@ -1355,7 +1396,11 @@ BOOL freerdp_nla_decrypt(rdpContext* context, const SecBuffer* inBuffer, SecBuff
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(context->rdp);
 
+	/* There is no NLA context on connections that did not use CredSSP (e.g. PROTOCOL_SSL) */
 	rdpNla* nla = context->rdp->nla;
+	if (!nla)
+		return FALSE;
+
 	return nla_decrypt(nla, inBuffer, outBuffer);
 }
 
@@ -1367,8 +1412,8 @@ SECURITY_STATUS freerdp_nla_QueryContextAttributes(rdpContext* context, DWORD ul
 	rdpNla* nla = context->rdp->nla;
 	if (!nla)
 		nla = transport_get_nla(context->rdp->transport);
-
-	WINPR_ASSERT(nla);
+	if (!nla)
+		return SEC_E_INVALID_HANDLE;
 
 	return nla_QueryContextAttributes(nla, ulAttr, pBuffer);
 }
@@ -1381,8 +1426,8 @@ SECURITY_STATUS freerdp_nla_FreeContextBuffer(rdpContext* context, PVOID pBuffer
 	rdpNla* nla = context->rdp->nla;
 	if (!nla)
 		nla = transport_get_nla(context->rdp->transport);
-
-	WINPR_ASSERT(nla);
+	if (!nla)
+		return SEC_E_INVALID_HANDLE;
 
 	return nla_FreeContextBuffer(nla, pBuffer);
 }

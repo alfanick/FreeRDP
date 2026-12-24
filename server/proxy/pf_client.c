@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <winpr/assert.h>
 #include <winpr/cast.h>
+#include <winpr/path.h>
 
 #include <freerdp/config.h>
 
@@ -56,7 +57,7 @@
 
 /* Upper bound for pClientContext::server_messages, the proxy server thread queues whatever the
  * client sends while the proxy client thread might be busy (re)connecting */
-#define PF_CLIENT_MAX_SERVER_MESSAGES 4096
+#define PF_CLIENT_MAX_SERVER_MESSAGES 4096ul
 
 static void channel_data_free(void* obj);
 
@@ -277,6 +278,21 @@ static BOOL pf_client_pre_connect(freerdp* instance)
 	if (!pf_client_use_peer_load_balance_info(pc))
 		return FALSE;
 
+	/* For each proxy client create a unique session configuration directory.
+	 * This will (mostly) be used to store license data, so the directory should stay consistent
+	 * over multiple sessions. */
+	char* sessionid = freerdp_settings_get_unique_id(settings);
+	if (!sessionid)
+		return FALSE;
+
+	char* cfg = GetKnownSubPath(KNOWN_PATH_XDG_RUNTIME_DIR, sessionid);
+	winpr_zfree(sessionid);
+
+	const BOOL rc = freerdp_settings_set_string(settings, FreeRDP_ConfigPath, cfg);
+	winpr_zfree(cfg);
+	if (!rc)
+		return FALSE;
+
 	return pf_modules_run_hook(pc->pdata->module, HOOK_TYPE_CLIENT_PRE_CONNECT, pc->pdata, pc);
 }
 
@@ -474,7 +490,19 @@ static BOOL pf_client_send_channel_data(pClientContext* pc, const proxyChannelDa
 	WINPR_ASSERT(pc);
 	WINPR_ASSERT(ev);
 
-	return Queue_Enqueue(pc->cached_server_channel_data, ev);
+	Queue_Lock(pc->cached_server_channel_data);
+	const BOOL rc = Queue_Enqueue(pc->cached_server_channel_data, ev);
+	const size_t count = Queue_Count(pc->cached_server_channel_data);
+	Queue_Unlock(pc->cached_server_channel_data);
+	if (count > PF_CLIENT_MAX_SERVER_MESSAGES)
+	{
+		PROXY_LOG_INFO(TAG, pc,
+		               "Remote not responding, %" PRIuz
+		               "[%lu max] packets queued. Assuming dead, terminating connection",
+		               count, PF_CLIENT_MAX_SERVER_MESSAGES);
+		return FALSE;
+	}
+	return rc;
 }
 
 WINPR_ATTR_NODISCARD
@@ -486,11 +514,13 @@ static BOOL sendQueuedChannelData(pClientContext* pc)
 
 	if (pc->connected)
 	{
-		proxyChannelDataEventInfo* ev = nullptr;
-
 		Queue_Lock(pc->cached_server_channel_data);
-		while (rc && (ev = Queue_Dequeue(pc->cached_server_channel_data)))
+		while (rc)
 		{
+			proxyChannelDataEventInfo* ev = Queue_Dequeue(pc->cached_server_channel_data);
+			if (!ev)
+				break;
+
 			UINT16 channelId = 0;
 			WINPR_ASSERT(pc->cctx.context.instance);
 
@@ -532,7 +562,8 @@ BOOL pf_client_post_message(pClientContext* pc, UINT32 id, size_t wParam, void* 
 
 	/* The proxy client thread does not keep up, drop the message like for a connection that is
 	 * not active */
-	if (MessageQueue_Size(pc->server_messages) >= PF_CLIENT_MAX_SERVER_MESSAGES)
+	size_t rc = MessageQueue_Size(pc->server_messages);
+	if (rc >= PF_CLIENT_MAX_SERVER_MESSAGES)
 	{
 		server_message_free(&msg);
 		return TRUE;
@@ -665,6 +696,9 @@ static void pf_client_post_disconnect(freerdp* instance)
 	/* Only close the connection if NLA fallback process is done */
 	if (!pc->allow_next_conn_failure)
 		proxy_data_abort_connect(pdata);
+
+	/* Ensure no more data is accessed from the server end */
+	proxy_data_set_client_context(pdata, nullptr);
 }
 
 WINPR_ATTR_NODISCARD
@@ -840,18 +874,16 @@ out:
 WINPR_ATTR_NODISCARD
 static DWORD WINAPI pf_client_thread_proc(pClientContext* pc)
 {
-	freerdp* instance = nullptr;
-	proxyData* pdata = nullptr;
 	DWORD nCount = 0;
 	DWORD status = 0;
 	HANDLE handles[MAXIMUM_WAIT_OBJECTS] = WINPR_C_ARRAY_INIT;
 
 	WINPR_ASSERT(pc);
 
-	instance = pc->cctx.context.instance;
+	freerdp* instance = pc->cctx.context.instance;
 	WINPR_ASSERT(instance);
 
-	pdata = pc->pdata;
+	proxyData* pdata = pc->pdata;
 	WINPR_ASSERT(pdata);
 	/*
 	 * during redirection, freerdp's abort event might be overridden (reset) by the library, after
@@ -922,6 +954,7 @@ static DWORD WINAPI pf_client_thread_proc(pClientContext* pc)
 
 end:
 	(void)pf_modules_run_hook(pdata->module, HOOK_TYPE_CLIENT_UNINIT_CONNECT, pdata, pc);
+	proxy_data_set_client_context(pdata, nullptr);
 
 	return 0;
 }
@@ -1371,7 +1404,7 @@ static BOOL pf_client_client_new(freerdp* instance, rdpContext* context)
 	WINPR_ASSERT(obj);
 	obj->fnObjectFree = server_message_free;
 
-	pc->interceptContextMap = HashTable_New(FALSE);
+	pc->interceptContextMap = HashTable_New(TRUE);
 	if (!pc->interceptContextMap)
 		return FALSE;
 
@@ -1429,5 +1462,12 @@ DWORD WINAPI pf_client_start(LPVOID arg)
 	if (freerdp_client_start(&pc->cctx.context) == 0)
 		rc = pf_client_thread_proc(pc);
 	freerdp_client_stop(&pc->cctx.context);
+
+	/* The client thread owns the client context: release it when the thread
+	 * terminates. Clear the pointer in proxyData first, so no other thread can
+	 * access the context while it is being freed. This also covers the case
+	 * where freerdp_client_start failed and pf_client_thread_proc never ran. */
+	proxy_data_set_client_context(pc->pdata, nullptr);
+	// freerdp_client_context_free(&pc->cctx.context);
 	return rc;
 }

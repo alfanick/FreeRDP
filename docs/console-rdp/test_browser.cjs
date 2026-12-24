@@ -9,6 +9,7 @@ const playwright = require("playwright");
 async function check() {
   const base = "https://alfanick.github.io/FreeRDP/";
   const root = path.resolve(__dirname, "../../web");
+  const version = fs.readFileSync(path.resolve(root, "../packaging/console-rdp/VERSION"), "utf8").trim();
   const engine = process.env.BROWSER || "chromium";
   const browser = await playwright[engine].launch();
   const output = process.argv[2];
@@ -31,7 +32,7 @@ async function check() {
       const file = path.resolve(root, relative);
       assert.ok(file.startsWith(root + path.sep));
       if (relative !== "index.html") return route.fulfill({ path: file });
-      const html = fs.readFileSync(file, "utf8").replaceAll("@VERSION@", "0.1.0")
+      const html = fs.readFileSync(file, "utf8").replaceAll("@VERSION@", version)
                      .replaceAll("@FINGERPRINT@", "ABCD".repeat(10));
       return route.fulfill({ contentType: "text/html", body: html });
     });
@@ -39,6 +40,7 @@ async function check() {
       await page.setViewportSize({ width, height });
       await page.goto(base);
       await page.evaluate(() => document.fonts.ready);
+      assert.equal(await page.locator(".meta a").textContent(), "v" + version);
       await page.locator(".preview").scrollIntoViewIfNeeded();
       await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
       await page.evaluate(() => window.scrollTo(0, 0));

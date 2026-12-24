@@ -213,12 +213,24 @@ const char* window_styles_ex_to_string(UINT32 styleEx, char* buffer, size_t leng
 	return buffer;
 }
 
+static void xf_FreeWindowTitle(xfContext* xfc, Window window)
+{
+	WINPR_ASSERT(xfc);
+
+	char* xname = nullptr;
+	XFetchName(xfc->display, window, &xname);
+	if (xname)
+		XFree(xname);
+}
+
 static void xf_SetWindowTitleText(xfContext* xfc, Window window, const char* name)
 {
 	WINPR_ASSERT(xfc);
 	WINPR_ASSERT(name);
 
 	const size_t i = strnlen(name, MAX_PATH);
+
+	xf_FreeWindowTitle(xfc, window);
 	XStoreName(xfc->display, window, name);
 	Atom wm_Name = xfc->NET_WM_NAME;
 	Atom utf8Str = xfc->UTF8_STRING;
@@ -651,7 +663,10 @@ Window xf_CreateDummyWindow(xfContext* xfc)
 void xf_DestroyDummyWindow(xfContext* xfc, Window window)
 {
 	if (window)
+	{
+		xf_FreeWindowTitle(xfc, window);
 		LogDynAndXDestroyWindow(xfc->log, xfc->display, window);
+	}
 }
 
 xfWindow* xf_CreateDesktopWindow(xfContext* xfc, char* name, int width, int height)
@@ -863,6 +878,7 @@ void xf_DestroyDesktopWindow(xfContext* xfc, xfWindow* window)
 
 	if (window->handle)
 	{
+		xf_FreeWindowTitle(xfc, window->handle);
 		LogDynAndXUnmapWindow(xfc->log, xfc->display, window->handle);
 		LogDynAndXDestroyWindow(xfc->log, xfc->display, window->handle);
 	}
@@ -883,6 +899,8 @@ void xf_SetWindowStyle(xfContext* xfc, xfAppWindow* appWindow, UINT32 style, UIN
 {
 	Atom window_type = 0;
 	BOOL redirect = FALSE;
+	const BOOL wasTransient = appWindow->is_transient;
+	appWindow->is_transient = FALSE;
 
 	window_type = xfc->NET_WM_WINDOW_TYPE_NORMAL;
 
@@ -917,6 +935,10 @@ void xf_SetWindowStyle(xfContext* xfc, xfAppWindow* appWindow, UINT32 style, UIN
 			xf_SetWindowUnlisted(xfc, appWindow->handle);
 		}
 	}
+
+	if (wasTransient && !appWindow->is_transient)
+		xf_SendClientEvent(xfc, appWindow->handle, xfc->NET_WM_STATE, 4, NET_WM_STATE_REMOVE,
+		                   xfc->NET_WM_STATE_SKIP_PAGER, xfc->NET_WM_STATE_SKIP_TASKBAR, 0);
 
 	if (!(style == 0 && ex_style == 0))
 	{
@@ -970,7 +992,7 @@ void xf_SetWindowActions(xfContext* xfc, xfAppWindow* appWindow)
 	if (!(appWindow->dwStyle & WS_MINIMIZEBOX))
 		allowed_actions[1] = 0;
 
-	if (!(appWindow->dwStyle & WS_SIZEBOX))
+	if (!xf_rail_window_can_resize(appWindow))
 		allowed_actions[3] = 0;
 
 	if (!(appWindow->dwStyle & WS_MAXIMIZEBOX))
@@ -1051,6 +1073,7 @@ BOOL xf_AppWindowInit(xfContext* xfc, xfAppWindow* appWindow, BOOL hidden)
 
 	xf_SetWindowDecorations(xfc, appWindow->handle, appWindow->decorations);
 	xf_SetWindowStyle(xfc, appWindow, appWindow->dwStyle, appWindow->dwExStyle);
+	xf_UpdateWindowSizeHints(xfc, appWindow);
 	xf_SetWindowPID(xfc, appWindow->handle, 0);
 	LogDynAndXClearWindow(xfc->log, xfc->display, appWindow->handle);
 
@@ -1116,6 +1139,11 @@ BOOL xf_AppWindowCreate(xfContext* xfc, xfAppWindow* appWindow)
 	if (!appWindow->handle)
 		return FALSE;
 
+	/* Allows xf_AppWindowFromX11Window to map the handle back without a scan of all windows */
+	if (XSaveContext(xfc->display, appWindow->handle, xfc->railWindowContext,
+	                 (XPointer)appWindow) != 0)
+		return FALSE;
+
 	appWindow->gc =
 	    LogDynAndXCreateGC(xfc->log, xfc->display, appWindow->handle, GCGraphicsExposures, &gcv);
 
@@ -1169,21 +1197,44 @@ void xf_SetWindowMinMaxInfo(xfContext* xfc, xfAppWindow* appWindow, WINPR_ATTR_U
                             WINPR_ATTR_UNUSED int maxPosY, int minTrackWidth, int minTrackHeight,
                             int maxTrackWidth, int maxTrackHeight)
 {
-	XSizeHints* size_hints = nullptr;
-	size_hints = XAllocSizeHints();
+	appWindow->minMaxInfo.minTrackWidth = WINPR_ASSERTING_INT_CAST(INT16, minTrackWidth);
+	appWindow->minMaxInfo.minTrackHeight = WINPR_ASSERTING_INT_CAST(INT16, minTrackHeight);
+	appWindow->minMaxInfo.maxTrackWidth = WINPR_ASSERTING_INT_CAST(INT16, maxTrackWidth);
+	appWindow->minMaxInfo.maxTrackHeight = WINPR_ASSERTING_INT_CAST(INT16, maxTrackHeight);
+	appWindow->minMaxInfoKnown = TRUE;
+	xf_UpdateWindowSizeHints(xfc, appWindow);
+}
 
-	if (size_hints)
+void xf_UpdateWindowSizeHints(xfContext* xfc, xfAppWindow* appWindow)
+{
+	WINPR_ASSERT(xfc);
+	WINPR_ASSERT(appWindow);
+	if ((!appWindow->windowStyleKnown && !appWindow->minMaxInfoKnown) ||
+	    (appWindow->dwStyle & WS_MINIMIZE) ||
+	    ((appWindow->rail_state == WINDOW_SHOW_MINIMIZED) &&
+	     (appWindow->showState != WINDOW_SHOW) && (appWindow->showState != WINDOW_SHOW_MAXIMIZED)))
+		return;
+	XSizeHints hints = { .flags = PResizeInc, .width_inc = 1, .height_inc = 1 };
+	if (!xf_rail_window_can_resize(appWindow))
 	{
-		size_hints->flags = PMinSize | PMaxSize | PResizeInc;
-		size_hints->min_width = minTrackWidth;
-		size_hints->min_height = minTrackHeight;
-		size_hints->max_width = maxTrackWidth;
-		size_hints->max_height = maxTrackHeight;
-		/* to speedup window drawing we need to select optimal value for sizing step. */
-		size_hints->width_inc = size_hints->height_inc = 1;
-		XSetWMNormalHints(xfc->display, appWindow->handle, size_hints);
-		XFree(size_hints);
+		if (!appWindow->windowWidth || !appWindow->windowHeight)
+			return;
+		/* RAIL min/max ranges alone do not grant resize permission. Publish
+		 * the current server size, including later programmatic size changes. */
+		hints.flags |= PMinSize | PMaxSize;
+		hints.min_width = hints.max_width = WINPR_ASSERTING_INT_CAST(int, appWindow->windowWidth);
+		hints.min_height = hints.max_height =
+		    WINPR_ASSERTING_INT_CAST(int, appWindow->windowHeight);
 	}
+	else if (appWindow->minMaxInfoKnown)
+	{
+		hints.flags |= PMinSize | PMaxSize;
+		hints.min_width = appWindow->minMaxInfo.minTrackWidth;
+		hints.min_height = appWindow->minMaxInfo.minTrackHeight;
+		hints.max_width = appWindow->minMaxInfo.maxTrackWidth;
+		hints.max_height = appWindow->minMaxInfo.maxTrackHeight;
+	}
+	XSetWMNormalHints(xfc->display, appWindow->handle, &hints);
 }
 
 void xf_StartLocalMoveSize(xfContext* xfc, xfAppWindow* appWindow, int direction, int x, int y)
@@ -1357,17 +1408,17 @@ BOOL xf_ShowWindow(xfContext* xfc, xfAppWindow* appWindow, BYTE state)
 	return redraw;
 }
 
-void xf_SetWindowRects(xfContext* xfc, xfAppWindow* appWindow, RECTANGLE_16* rects, int nrects)
+void xf_SetWindowRects(xfContext* xfc, xfAppWindow* appWindow, const RECTANGLE_16* rects,
+                       size_t nrects)
 {
-	XRectangle* xrects = nullptr;
-
-	if (nrects < 1)
-		return;
 
 #ifdef WITH_XEXT
-	xrects = (XRectangle*)calloc(WINPR_ASSERTING_INT_CAST(uint32_t, nrects), sizeof(XRectangle));
+	if (nrects > INT32_MAX)
+		nrects = INT32_MAX;
 
-	for (int i = 0; i < nrects; i++)
+	XRectangle* xrects = (XRectangle*)calloc(nrects, sizeof(XRectangle));
+
+	for (size_t i = 0; i < nrects; i++)
 	{
 		/* Coords may be negative (INT16 in UINT16 fields); cast modularly, no assert. */
 		xrects[i].x = WINPR_CXX_COMPAT_CAST(short, rects[i].left);
@@ -1376,24 +1427,24 @@ void xf_SetWindowRects(xfContext* xfc, xfAppWindow* appWindow, RECTANGLE_16* rec
 		xrects[i].height = WINPR_CXX_COMPAT_CAST(unsigned short, rects[i].bottom - rects[i].top);
 	}
 
-	XShapeCombineRectangles(xfc->display, appWindow->handle, ShapeBounding, 0, 0, xrects, nrects,
-	                        ShapeSet, 0);
+	XShapeCombineRectangles(xfc->display, appWindow->handle, ShapeBounding, 0, 0, xrects,
+	                        (int)nrects, ShapeSet, 0);
 	free(xrects);
 #endif
 }
 
-void xf_SetWindowVisibilityRects(xfContext* xfc, xfAppWindow* appWindow, UINT32 rectsOffsetX,
-                                 UINT32 rectsOffsetY, RECTANGLE_16* rects, int nrects)
+void xf_SetWindowVisibilityRects(xfContext* xfc, xfAppWindow* appWindow, INT32 rectsOffsetX,
+                                 INT32 rectsOffsetY, const RECTANGLE_16* rects, size_t nrects)
 {
 	XRectangle* xrects = nullptr;
 
-	if (nrects < 1)
-		return;
+	if (nrects > INT32_MAX)
+		nrects = INT32_MAX;
 
 #ifdef WITH_XEXT
-	xrects = (XRectangle*)calloc(WINPR_ASSERTING_INT_CAST(uint32_t, nrects), sizeof(XRectangle));
+	xrects = (XRectangle*)calloc(nrects, sizeof(XRectangle));
 
-	for (int i = 0; i < nrects; i++)
+	for (size_t i = 0; i < nrects; i++)
 	{
 		/* Coords may be negative (INT16 in UINT16 fields); cast modularly, no assert. */
 		xrects[i].x = WINPR_CXX_COMPAT_CAST(short, rects[i].left);
@@ -1402,9 +1453,8 @@ void xf_SetWindowVisibilityRects(xfContext* xfc, xfAppWindow* appWindow, UINT32 
 		xrects[i].height = WINPR_CXX_COMPAT_CAST(unsigned short, rects[i].bottom - rects[i].top);
 	}
 
-	XShapeCombineRectangles(
-	    xfc->display, appWindow->handle, ShapeBounding, WINPR_ASSERTING_INT_CAST(int, rectsOffsetX),
-	    WINPR_ASSERTING_INT_CAST(int, rectsOffsetY), xrects, nrects, ShapeSet, 0);
+	XShapeCombineRectangles(xfc->display, appWindow->handle, ShapeBounding, rectsOffsetX,
+	                        rectsOffsetY, xrects, (int)nrects, ShapeSet, 0);
 	free(xrects);
 #endif
 }
@@ -1440,8 +1490,8 @@ BOOL xf_UpdateWindowArea(xfContext* xfc, xfAppWindow* appWindow, int x, int y, i
 		if (appWindow->is_mapped && appWindow->surfaceStale)
 			return TRUE;
 		/* The pixmap holds what xf_AppUpdateWindowFromSurface() painted last. */
-		else if (!appWindow->surfaceStale && (appWindow->pixmap != 0) && (x >= 0) && (y >= 0) &&
-		         (width > 0) && (height > 0))
+		else if (!appWindow->surfaceStale && (appWindow->pixmap != 0) &&
+		         (appWindow->gc != nullptr) && (x >= 0) && (y >= 0) && (width > 0) && (height > 0))
 		{
 			LogDynAndXCopyArea(xfc->log, xfc->display, appWindow->pixmap, appWindow->handle,
 			                   appWindow->gc, x, y, WINPR_ASSERTING_INT_CAST(uint32_t, width),
@@ -1470,6 +1520,10 @@ BOOL xf_UpdateWindowArea(xfContext* xfc, xfAppWindow* appWindow, int x, int y, i
 
 	if (ay + height > appWindow->windowOffsetY + appWindow->height)
 		height = (appWindow->windowOffsetY + appWindow->height - 1) - ay;
+
+	/* The area may lie outside of the window, e.g. an Expose queued before the window shrank. */
+	if ((width <= 0) || (height <= 0))
+		return FALSE;
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_SoftwareGdi))
 	{
@@ -1514,6 +1568,7 @@ void xf_DestroyWindow(xfContext* xfc, xfAppWindow* appWindow)
 
 	if (appWindow->handle)
 	{
+		(void)XDeleteContext(xfc->display, appWindow->handle, xfc->railWindowContext);
 		LogDynAndXUnmapWindow(xfc->log, xfc->display, appWindow->handle);
 		LogDynAndXDestroyWindow(xfc->log, xfc->display, appWindow->handle);
 	}
@@ -1539,8 +1594,8 @@ static xfAppWindow* get_windowUnlocked(xfContext* xfc, UINT64 id)
 	return HashTable_GetItemValue(xfc->railWindows, &id);
 }
 
-xfAppWindow* xf_rail_get_windowFrom(xfContext* xfc, UINT64 id, BOOL alreadyLocked, const char* file,
-                                    const char* fkt, size_t line)
+xfAppWindow* xf_rail_get_windowFrom(xfContext* xfc, UINT64 id, BOOL alreadyLocked, BOOL haveX11Lock,
+                                    const char* file, const char* fkt, size_t line)
 {
 	if (!xfc)
 		return nullptr;
@@ -1549,52 +1604,42 @@ xfAppWindow* xf_rail_get_windowFrom(xfContext* xfc, UINT64 id, BOOL alreadyLocke
 		return nullptr;
 
 	if (!alreadyLocked)
-		xfAppWindowsLockFrom(xfc, file, fkt, line);
+		xfAppWindowsLockFrom(xfc, haveX11Lock, file, fkt, line);
 
 	xfAppWindow* window = get_windowUnlocked(xfc, id);
 
 	if (!window && !alreadyLocked)
-		xfAppWindowsUnlockFrom(xfc, file, fkt, line);
+		xfAppWindowsUnlockFrom(xfc, haveX11Lock, file, fkt, line);
 
 	return window;
 }
 
-xfAppWindow* xf_AppWindowFromX11WindowFrom(xfContext* xfc, Window wnd, const char* file,
-                                           const char* fkt, size_t line)
+xfAppWindow* xf_AppWindowFromX11WindowFrom(xfContext* xfc, Window wnd, BOOL haveX11Lock,
+                                           const char* file, const char* fkt, size_t line)
 {
-	ULONG_PTR* pKeys = nullptr;
+	XPointer data = nullptr;
 
 	WINPR_ASSERT(xfc);
 	if (!xfc->railWindows)
 		return nullptr;
 
-	xfAppWindowsLockFrom(xfc, file, fkt, line);
-	size_t count = HashTable_GetKeys(xfc->railWindows, &pKeys);
+	xfAppWindowsLockFrom(xfc, haveX11Lock, file, fkt, line);
 
-	for (size_t index = 0; index < count; index++)
+	/* Called for every X11 event: look the handle up directly (see xf_AppWindowCreate)
+	 * instead of walking all windows, their number is controlled by the server. */
+	if (XFindContext(xfc->display, wnd, xfc->railWindowContext, &data) == 0)
 	{
-		xfAppWindow* appWindow = get_windowUnlocked(xfc, *(UINT64*)pKeys[index]);
-
-		if (!appWindow)
-		{
-			xfAppWindowsUnlockFrom(xfc, file, fkt, line);
-			free(pKeys);
-			return nullptr;
-		}
-
-		if (appWindow->handle == wnd)
-		{
-			free(pKeys);
+		xfAppWindow* appWindow = WINPR_PACKED_ALIGN_CAST(xfAppWindow*, data);
+		if (appWindow)
 			return appWindow;
-		}
 	}
 
-	xfAppWindowsUnlockFrom(xfc, file, fkt, line);
-	free(pKeys);
+	xfAppWindowsUnlockFrom(xfc, haveX11Lock, file, fkt, line);
 	return nullptr;
 }
 
-UINT xf_AppUpdateWindowFromSurface(xfContext* xfc, gdiGfxSurface* surface)
+UINT xf_AppUpdateWindowFromSurface(xfContext* xfc, gdiGfxSurface* surface, BOOL alreadyLocked,
+                                   BOOL keepX11Lock)
 {
 	XImage* image = nullptr;
 	UINT rc = ERROR_INTERNAL_ERROR;
@@ -1602,7 +1647,7 @@ UINT xf_AppUpdateWindowFromSurface(xfContext* xfc, gdiGfxSurface* surface)
 	WINPR_ASSERT(xfc);
 	WINPR_ASSERT(surface);
 
-	xfAppWindow* appWindow = xf_rail_get_window(xfc, surface->windowId, FALSE);
+	xfAppWindow* appWindow = xf_rail_get_window(xfc, surface->windowId, alreadyLocked, keepX11Lock);
 	if (!appWindow)
 	{
 		WLog_VRB(TAG, "Failed to find a window for id=0x%08" PRIx64, surface->windowId);
@@ -1624,7 +1669,7 @@ UINT xf_AppUpdateWindowFromSurface(xfContext* xfc, gdiGfxSurface* surface)
 	{
 		appWindow->surfaceStale = TRUE;
 		region16_clear(&surface->invalidRegion);
-		xf_rail_return_window(appWindow, FALSE);
+		xf_rail_return_window(appWindow, alreadyLocked, keepX11Lock);
 		return CHANNEL_RC_OK;
 	}
 
@@ -1735,13 +1780,14 @@ fail:
 	 * output mapped surfaces. Otherwise the damage accumulates across frames until
 	 * the whole window is uploaded again on every single update. */
 	region16_clear(&surface->invalidRegion);
-	xf_rail_return_window(appWindow, FALSE);
+	xf_rail_return_window(appWindow, alreadyLocked, keepX11Lock);
 	LogDynAndXFlush(xfc->log, xfc->display);
 
 	return rc;
 }
 
-BOOL xf_AppWindowRepaintFromSurface(xfContext* xfc, UINT64 windowId, UINT32 surfaceId)
+BOOL xf_AppWindowRepaintFromSurface(xfContext* xfc, UINT64 windowId, UINT32 surfaceId,
+                                    BOOL alreadyLocked, BOOL keepX11Lock)
 {
 	WINPR_ASSERT(xfc);
 
@@ -1768,7 +1814,7 @@ BOOL xf_AppWindowRepaintFromSurface(xfContext* xfc, UINT64 windowId, UINT32 surf
 
 	gdiGfxSurface* surface = gfx->GetSurfaceData(gfx, (UINT16)surfaceId);
 	if (surface && surface->windowMapped && (surface->windowId == windowId))
-		rc = xf_AppUpdateWindowFromSurface(xfc, surface);
+		rc = xf_AppUpdateWindowFromSurface(xfc, surface, alreadyLocked, keepX11Lock);
 	LeaveCriticalSection(&gfx->mux);
 	return rc == CHANNEL_RC_OK;
 }
@@ -1813,15 +1859,15 @@ void xf_XSetTransientForHint(xfContext* xfc, xfAppWindow* window)
 	if (window->ownerWindowId == 0)
 		return;
 
-	xfAppWindow* parent = xf_rail_get_window(xfc, window->ownerWindowId, TRUE);
+	xfAppWindow* parent = xf_rail_get_window(xfc, window->ownerWindowId, TRUE, FALSE);
 	if (!parent)
 		return;
 
 	(void)LogDynAndXSetTransientForHint(xfc->log, xfc->display, window->handle, parent->handle);
-	xf_rail_return_window(parent, TRUE);
+	xf_rail_return_window(parent, TRUE, FALSE);
 }
 
-void xfAppWindowsLockFrom(xfContext* xfc, WINPR_ATTR_UNUSED const char* file,
+void xfAppWindowsLockFrom(xfContext* xfc, BOOL haveX11Lock, WINPR_ATTR_UNUSED const char* file,
                           WINPR_ATTR_UNUSED const char* fkt, WINPR_ATTR_UNUSED size_t line)
 {
 	WINPR_ASSERT(xfc);
@@ -1831,8 +1877,9 @@ void xfAppWindowsLockFrom(xfContext* xfc, WINPR_ATTR_UNUSED const char* file,
 	if (WLog_IsLevelActive(xfc->log, level))
 		WLog_PrintTextMessage(xfc->log, level, line, file, fkt, "[rails] locking [%s]", fkt);
 #endif
+	if (!haveX11Lock)
+		xf_lock_x11(xfc);
 
-	xf_lock_x11(xfc);
 	if (xfc->railWindows)
 		HashTable_Lock(xfc->railWindows);
 
@@ -1845,7 +1892,7 @@ void xfAppWindowsLockFrom(xfContext* xfc, WINPR_ATTR_UNUSED const char* file,
 #endif
 }
 
-void xfAppWindowsUnlockFrom(xfContext* xfc, WINPR_ATTR_UNUSED const char* file,
+void xfAppWindowsUnlockFrom(xfContext* xfc, BOOL keepX11Lock, WINPR_ATTR_UNUSED const char* file,
                             WINPR_ATTR_UNUSED const char* fkt, WINPR_ATTR_UNUSED size_t line)
 {
 	WINPR_ASSERT(xfc);
@@ -1856,10 +1903,17 @@ void xfAppWindowsUnlockFrom(xfContext* xfc, WINPR_ATTR_UNUSED const char* file,
 		WLog_PrintTextMessage(xfc->log, level, line, file, fkt, "[rails] unocking [%s]", fkt);
 
 	WINPR_ASSERT(xfc->isRailWindowsLocked);
+
+	/* Reset the lock state while the locks are still held, the next owner checks it. */
 	xfc->isRailWindowsLocked = FALSE;
+	xfc->whereFile = nullptr;
+	xfc->whereFkt = nullptr;
+	xfc->whereLine = 0;
 #endif
 
 	if (xfc->railWindows)
 		HashTable_Unlock(xfc->railWindows);
-	xf_unlock_x11(xfc);
+
+	if (!keepX11Lock)
+		xf_unlock_x11(xfc);
 }

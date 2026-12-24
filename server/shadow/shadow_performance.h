@@ -22,7 +22,14 @@ typedef struct
 	UINT32 encodeMs;
 	UINT16 sequence;
 	BOOL measuring, initialized, resetSurface, forceRefresh, refining, software, udpEnabled;
+	BOOL videoFailed, deferred;
 	const char* codec;
+	const char* requested;
+	const char* negotiated;
+	const char* fallback;
+	char offers[512]; /* bounded list of hexadecimal version/flag pairs */
+	UINT32 preferredCaps;
+	UINT32 sentCodecId;
 	FreeRDP_MultitransportStats udp;
 	DECLSPEC_ALIGN(8) volatile LONG64 audioBytes, cameraBytes, microphoneBytes;
 	volatile LONG cameraHw, speaker, microphone;

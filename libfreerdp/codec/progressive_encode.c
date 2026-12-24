@@ -283,8 +283,9 @@ static BOOL encode_first(TILE_JOB* job)
 	INT16* planes[] = { data[0], data[1], data[2] };
 	const INT16* in[] = { data[0], data[1], data[2] };
 	static const prim_size_t roi = { 64, 64 };
-	rfx_encode_format_rgb(src, w, h, stride, job->ctx->encoder->format, nullptr, data[0], data[1],
-	                      data[2]);
+	if (!rfx_encode_format_rgb(src, w, h, stride, job->ctx->encoder->format, nullptr, data[0],
+	                           data[1], data[2]))
+		return FALSE;
 	const primitives_t* prims = primitives_get();
 	if (prims->RGBToYCbCr_16s16s_P3P3(in, 128, planes, 128, &roi) != PRIMITIVES_SUCCESS)
 		return FALSE;

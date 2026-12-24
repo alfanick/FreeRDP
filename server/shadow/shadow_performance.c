@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <fcntl.h>
 #endif
 #include "shadow.h"
 #include "shadow_encoder.h"
@@ -71,7 +72,10 @@ BOOL shadow_performance_transport(rdpShadowClient* client)
 	    !freerdp_settings_set_bool(ctx->settings, FreeRDP_NetworkAutoDetect, TRUE))
 		return FALSE;
 #if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
-	if (client->server->authentication && enabled("FREERDP_SHADOW_UDP"))
+	if (client->server->authentication &&
+	    (enabled("FREERDP_SHADOW_UDP") ||
+	     (freerdp_settings_get_uint32(client->server->settings, FreeRDP_MultitransportFlags) &
+	      SOFTSYNC_TCP_TO_UDP)))
 	{
 		if (shadow_enable_udp(ctx, client->encoder->perf.tcpFd))
 		{
@@ -83,6 +87,49 @@ BOOL shadow_performance_transport(rdpShadowClient* client)
 #endif
 	return freerdp_settings_set_bool(ctx->settings, FreeRDP_SupportMultitransport, FALSE) &&
 	       freerdp_settings_set_uint32(ctx->settings, FreeRDP_MultitransportFlags, 0);
+}
+
+/* Choose once per peer. A local override lasts until logout or "rdpctl codec default".
+ * Do not infer a capability from this preference. */
+static const char* shadow_codec_preference(void)
+{
+	const char* value = getenv("FREERDP_SHADOW_EXPERIMENTAL_CODEC");
+#ifdef __linux__
+	char setting[8] = { 0 };
+	const char* dir = getenv("XDG_RUNTIME_DIR");
+	if (enabled("FREERDP_SHADOW_CONTROL") && dir && *dir == '/')
+	{
+		struct stat st = { 0 };
+		int fd = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+		if (fd >= 0)
+		{
+			if (!fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 077))
+			{
+				int file =
+				    openat(fd, "console-rdp-codec", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+				if (file >= 0)
+				{
+					if (!fstat(file, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+					    !(st.st_mode & 077) && st.st_size > 0 &&
+					    st.st_size < (off_t)sizeof(setting) &&
+					    read(file, setting, sizeof(setting) - 1) == st.st_size)
+						value = setting;
+					close(file);
+				}
+			}
+			close(fd);
+		}
+	}
+#endif
+	if (!value)
+		return nullptr;
+	if (strcmp(value, "auto") == 0)
+		return "auto";
+	if (value && strcmp(value, "hevc") == 0)
+		return "hevc";
+	if (value && strcmp(value, "av1") == 0)
+		return "av1";
+	return "off";
 }
 
 static void defaults(rdpShadowEncoder* e)
@@ -102,6 +149,21 @@ static void defaults(rdpShadowEncoder* e)
 void shadow_performance_init(rdpShadowEncoder* e)
 {
 	e->perf.fd = -1;
+	e->perf.requested = shadow_codec_preference();
+	if (!e->perf.requested)
+	{
+		BOOL hevc = FALSE;
+		BOOL av1 = FALSE;
+#if defined(WITH_GFX_AZURE)
+		hevc = e->server->settings &&
+		       freerdp_settings_get_bool(e->server->settings, FreeRDP_GfxCodecHEVC);
+#endif
+#if defined(WITH_GFX_AV1)
+		av1 = e->server->settings &&
+		      freerdp_settings_get_bool(e->server->settings, FreeRDP_GfxCodecAV1);
+#endif
+		e->perf.requested = (hevc && av1) ? "auto" : hevc ? "hevc" : av1 ? "av1" : "off";
+	}
 	defaults(e);
 }
 
@@ -116,6 +178,7 @@ void shadow_performance_clear(rdpShadowEncoder* e)
 	p->deadline = p->nextFrame = p->scrollUntil = 0;
 	p->byteDebt = p->frameBytes = 0;
 	p->codec = nullptr;
+	p->sentCodecId = 0;
 	p->refining = FALSE;
 	memset(p->ackTimes, 0, sizeof(p->ackTimes));
 }
@@ -136,6 +199,19 @@ void shadow_performance_close(rdpShadowEncoder* e)
 
 static void set_rate(rdpShadowEncoder* e, UINT32 rate)
 {
+#if defined(WITH_GFX_AV1)
+	if (e->av1 &&
+	    freerdp_av1_context_get_option(e->av1, FREERDP_AV1_CONTEXT_OPTION_BITRATE) !=
+	        rate / 1000u &&
+	    !freerdp_av1_context_set_option(e->av1, FREERDP_AV1_CONTEXT_OPTION_BITRATE, rate / 1000u))
+		WLog_DBG(TAG, "AV1 bitrate update unavailable");
+#endif
+#if defined(WITH_GFX_AZURE)
+	if (e->hevc &&
+	    freerdp_hevc_context_get_option(e->hevc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE) != rate &&
+	    !freerdp_hevc_context_set_option(e->hevc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE, rate))
+		WLog_DBG(TAG, "HEVC bitrate update unavailable");
+#endif
 	e->targetBitrate = rate;
 	e->perf.byteDebt = MIN(e->perf.byteDebt, (UINT64)rate * 120 / 8000);
 	if (e->h264 && !h264_context_set_option(e->h264, H264_CONTEXT_OPTION_BITRATE, rate))
@@ -249,14 +325,27 @@ static void control(rdpShadowEncoder* e)
 			continue;
 		cmd[n] = 0;
 		const FreeRDP_MultitransportStats* u = &p->udp;
-		const BOOL hw = e->h264 && p->codec && !strncmp(p->codec, "AVC", 3) &&
-		                h264_context_get_option(e->h264, H264_CONTEXT_OPTION_HW_ACCEL);
+		BOOL hw = e->h264 && p->codec && !strncmp(p->codec, "AVC", 3) &&
+		          h264_context_get_option(e->h264, H264_CONTEXT_OPTION_HW_ACCEL);
+#if defined(WITH_GFX_AZURE)
+		if (e->hevc && p->codec && !strcmp(p->codec, "HEVC420"))
+			hw =
+			    freerdp_hevc_context_get_option(e->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL) != 0;
+#endif
+		const char* backend = hw ? "hardware" : "software";
+		if (p->codec && !strcmp(p->codec, "HEVC420"))
+			backend = hw ? "hevc_vaapi" : "FFmpeg HEVC";
+		if (p->codec && !strcmp(p->codec, "AV1"))
+			backend = "libaom";
 		const int count =
 		    !command(e, cmd)
 		        ? snprintf(out, sizeof(out), "{\"error\":\"invalid command\"}")
 		        : snprintf(
 		              out, sizeof(out),
-		              "{\"quality\":\"%s\",\"fps\":%u,\"target_fps\":%u,\"limit_kbps\":%u,"
+		              "{\"requested_codec\":\"%s\",\"negotiated_codec\":\"%s\",\"encoder\":\"%s\","
+		              "\"fallback_reason\":\"%s\",\"gfx_offers\":\"%s\",\"wire_codec_id\":%u,"
+		              "\"gfx_version\":%u,\"gfx_flags\":%u,\"quality\":\"%s\",\"fps\":%u,\"target_"
+		              "fps\":%u,\"limit_kbps\":%u,"
 		              "\"base_fps\":%u,\"max_fps\":%u,\"target_kbps\":%u,\"sent_kbps\":%u,"
 		              "\"measured_kbps\":%u,\"rtt_ms\":%u,"
 		              "\"ack_ms\":%u,\"pending_frames\":%u,\"client_queue\":%u,\"queued_bytes\":%u,"
@@ -274,6 +363,10 @@ static void control(rdpShadowEncoder* e)
 		              ",\"camera_bytes\":%" PRId64 ","
 		              "\"udp_gfx\":%" PRIu64 ",\"udp_camera\":%" PRIu64 ",\"udp_speaker\":%" PRIu64
 		              ",\"udp_mic\":%" PRIu64 "}",
+		              p->requested ? p->requested : "off",
+		              p->negotiated ? p->negotiated : "pending", backend,
+		              p->fallback ? p->fallback : "", p->offers, p->sentCodecId,
+		              e->client->confirmedCaps.version, e->client->confirmedCaps.flags,
 		              modes[p->quality], p->actualFps, p->fps, p->ceiling / 1000, p->targetFps,
 		              p->maxFps, e->targetBitrate / 1000, p->throughput, p->estimated, p->rtt,
 		              p->ackMs, shadow_encoder_inflight_frames(e), e->queueDepth, p->queued,
@@ -295,20 +388,6 @@ static void control(rdpShadowEncoder* e)
 }
 #endif
 
-static BOOL measured(rdpAutoDetect* a, RDP_TRANSPORT_TYPE transport, UINT16 sequence, UINT16 type,
-                     UINT32 elapsed, UINT32 bytes)
-{
-	rdpShadowClient* c = (rdpShadowClient*)a->context;
-	ShadowPerformance* p = &c->encoder->perf;
-	if (transport == RDP_TRANSPORT_TCP && type == RDP_BW_RESULTS_RESPONSE_TYPE_CONTINUOUS &&
-	    sequence == p->sequence && elapsed >= 10 && bytes >= 4096)
-	{
-		p->estimated = (UINT32)MIN((UINT64)bytes * 8 / elapsed, 1000000ULL);
-		p->lastMeasurement = GetTickCount64();
-	}
-	return TRUE;
-}
-
 static void probe(rdpContext* ctx, ShadowPerformance* p, UINT64 now)
 {
 	rdpAutoDetect* a = ctx->autodetect;
@@ -324,14 +403,9 @@ static void probe(rdpContext* ctx, ShadowPerformance* p, UINT64 now)
 	if (now - p->lastProbe < 3000 || now - p->lastFrame > 500)
 		return;
 	p->lastProbe = now;
-	p->sequence++;
-	if (a->RTTMeasureRequest && !a->RTTMeasureRequest(a, RDP_TRANSPORT_TCP, p->sequence))
-		return;
 	/* Delimit actual desktop traffic. Never generate a test payload on a metered link. */
-	if (!p->udp.gfx && a->BandwidthMeasureStart && a->BandwidthMeasureStop &&
-	    (!a->BandwidthMeasureResults || a->BandwidthMeasureResults == measured))
+	if (!p->udp.gfx && a->BandwidthMeasureStart && a->BandwidthMeasureStop)
 	{
-		a->BandwidthMeasureResults = measured;
 		p->measuring = a->BandwidthMeasureStart(a, RDP_TRANSPORT_TCP, ++p->sequence);
 	}
 }

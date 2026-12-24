@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Device Redirection Virtual Channel Extension
@@ -47,6 +46,11 @@
 #define RDPDR_HEADER_LENGTH 4
 #define RDPDR_CAPABILITY_HEADER_LENGTH 8
 
+/* Announced devices are kept until the client removes them, so limit their number and the
+ * total size of their device data. Real clients announce a few dozen devices at most. */
+#define RDPDR_MAX_DEVICES 4096
+#define RDPDR_MAX_DEVICE_DATA_SIZE (64ull * 1024ull * 1024ull)
+
 /* [MS-RDPESC] 3.2.5.1: the output buffer length SHOULD be set to 2048 */
 #define SCARD_IOCTL_MAX_OUTPUT_BUFFER_LENGTH 2048
 
@@ -66,7 +70,16 @@ struct s_rdpdr_server_private
 	wListDictionary* IrpList;
 	LONG NextCompletionId; /* see rdpdr_server_next_completion_id() */
 
+	/* The request the channel thread is completing: its IRP is no longer in IrpList, but its
+	 * CallbackData is still used. See rdpdr_server_discard_request() */
+	CRITICAL_SECTION IrpLock;
+	uintptr_t CompletingKey; /* IrpList key of that request, 0 if there is none */
+	DWORD CompletingThreadId;
+	BOOL DiscardWaiting;      /* a discard waits for IrpCompletedEvent */
+	HANDLE IrpCompletedEvent; /* set when the completion of a request is done */
+
 	wHashTable* devicelist;
+	size_t deviceDataSize; /* sum of DeviceDataLength of all devices in devicelist */
 	wLog* log;
 	UINT32 SpecialDeviceTypeCap;
 	UINT32 IoCode1;
@@ -224,7 +237,27 @@ static BOOL rdpdr_remove_device_by_id(RdpdrServerPrivate* priv, UINT32 DeviceId)
 	WLog_Print(priv->log, WLOG_DEBUG,
 	           "[del] Device Name: %s Id: 0x%08" PRIX32 " DataLength: %" PRIu32 "",
 	           device->PreferredDosName, device->DeviceId, device->DeviceDataLength);
+	priv->deviceDataSize -= device->DeviceDataLength;
 	return HashTable_Remove(priv->devicelist, &DeviceId);
+}
+
+/* Check if the device can be stored without exceeding the limits of the device list.
+ * Announcing a known DeviceId again replaces the stored device. */
+WINPR_ATTR_NODISCARD
+static BOOL rdpdr_can_add_device(RdpdrServerPrivate* priv, const RdpdrDevice* device)
+{
+	WINPR_ASSERT(priv);
+	WINPR_ASSERT(device);
+
+	size_t used = priv->deviceDataSize;
+	const RdpdrDevice* old = rdpdr_get_device_by_id(priv, device->DeviceId);
+	if (old)
+		used -= old->DeviceDataLength;
+	else if (HashTable_Count(priv->devicelist) >= RDPDR_MAX_DEVICES)
+		return FALSE;
+
+	return (used <= RDPDR_MAX_DEVICE_DATA_SIZE) &&
+	       (device->DeviceDataLength <= RDPDR_MAX_DEVICE_DATA_SIZE - used);
 }
 
 WINPR_ATTR_NODISCARD
@@ -237,7 +270,15 @@ static BOOL rdpdr_add_device(RdpdrServerPrivate* priv, const RdpdrDevice* device
 	           "[add] Device Name: %s Id: 0x%08" PRIX32 " DataLength: %" PRIu32 "",
 	           device->PreferredDosName, device->DeviceId, device->DeviceDataLength);
 
-	return HashTable_Insert(priv->devicelist, &device->DeviceId, device);
+	const RdpdrDevice* old = rdpdr_get_device_by_id(priv, device->DeviceId);
+	const size_t oldSize = old ? old->DeviceDataLength : 0;
+
+	if (!HashTable_Insert(priv->devicelist, &device->DeviceId, device))
+		return FALSE;
+
+	priv->deviceDataSize -= oldSize;
+	priv->deviceDataSize += device->DeviceDataLength;
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -264,6 +305,13 @@ static void rdpdr_server_irp_free(RDPDR_IRP* irp)
 	free(irp->PathName);
 	free(irp->ExtraBuffer);
 	free(irp);
+}
+
+WINPR_ATTR_NODISCARD
+static UINT rdpdr_server_irp_free_with_error(RDPDR_IRP* irp, UINT error)
+{
+	rdpdr_server_irp_free(irp);
+	return error;
 }
 
 WINPR_ATTR_MALLOC(rdpdr_server_irp_free, 1)
@@ -300,6 +348,48 @@ static RDPDR_IRP* rdpdr_server_dequeue_irp(RdpdrServerContext* context, UINT32 c
 	const uintptr_t key = completionId + 1ull;
 	RDPDR_IRP* irp = (RDPDR_IRP*)ListDictionary_Take(priv->IrpList, (void*)key);
 	return irp;
+}
+
+/* Take an IRP out of the IRP list to complete it.
+ *
+ * The IRP is no longer in the IRP list then, but its CallbackData is used until its
+ * callback has returned. Remember the request until rdpdr_server_end_irp_completion(),
+ * so that rdpdr_server_discard_request() does not miss it. */
+WINPR_ATTR_MALLOC(rdpdr_server_irp_free, 1)
+static RDPDR_IRP* rdpdr_server_begin_irp_completion(RdpdrServerContext* context,
+                                                    UINT32 completionId)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->priv);
+
+	RdpdrServerPrivate* priv = context->priv;
+
+	EnterCriticalSection(&priv->IrpLock);
+	RDPDR_IRP* irp = rdpdr_server_dequeue_irp(context, completionId);
+	if (irp)
+	{
+		priv->CompletingKey = completionId + 1ull;
+		priv->CompletingThreadId = GetCurrentThreadId();
+	}
+	LeaveCriticalSection(&priv->IrpLock);
+	return irp;
+}
+
+static void rdpdr_server_end_irp_completion(RdpdrServerContext* context)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->priv);
+
+	RdpdrServerPrivate* priv = context->priv;
+
+	EnterCriticalSection(&priv->IrpLock);
+	priv->CompletingKey = 0;
+	if (priv->DiscardWaiting)
+	{
+		priv->DiscardWaiting = FALSE;
+		(void)SetEvent(priv->IrpCompletedEvent);
+	}
+	LeaveCriticalSection(&priv->IrpLock);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1195,6 +1285,20 @@ static UINT rdpdr_server_receive_device_list_announce_request(RdpdrServerContext
 		if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, device.DeviceDataLength))
 			return ERROR_INVALID_DATA;
 
+		if (!rdpdr_can_add_device(priv, &device))
+		{
+			WLog_Print(priv->log, WLOG_DEBUG,
+			           "Device Id: 0x%08" PRIX32 " refused, device list limit reached",
+			           device.DeviceId);
+			Stream_Seek(s, device.DeviceDataLength);
+
+			const UINT rc = rdpdr_server_send_device_reply(context, device.DeviceId,
+			                                               (UINT32)STATUS_INSUFFICIENT_RESOURCES);
+			if (rc != CHANNEL_RC_OK)
+				return rc;
+			continue;
+		}
+
 		if (!rdpdr_add_device(context->priv, &device))
 			return ERROR_INTERNAL_ERROR;
 
@@ -1375,12 +1479,12 @@ static UINT rdpdr_server_receive_io_create_request(RdpdrServerContext* context, 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 32))
 		return ERROR_INVALID_DATA;
 
-	WINPR_ATTR_UNUSED const UINT32 DesiredAccess = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 AllocationSize = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 FileAttributes = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 SharedAccess = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 CreateDisposition = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 CreateOptions = Stream_Get_UINT32(s);
+	Stream_Seek_UINT32(s); /* DesiredAccess */
+	Stream_Seek_UINT32(s); /* AllocationSize */
+	Stream_Seek_UINT32(s); /* FileAttributes */
+	Stream_Seek_UINT32(s); /* SharedAccess */
+	Stream_Seek_UINT32(s); /* CreateDisposition */
+	Stream_Seek_UINT32(s); /* CreateOptions */
 	const UINT32 PathLength = Stream_Get_UINT32(s);
 
 	const WCHAR* path = rdpdr_read_ustring(priv->log, s, PathLength);
@@ -1491,9 +1595,9 @@ static UINT rdpdr_server_receive_io_device_control_request(RdpdrServerContext* c
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 32))
 		return ERROR_INVALID_DATA;
 
-	WINPR_ATTR_UNUSED const UINT32 OutputBufferLength = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 InputBufferLength = Stream_Get_UINT32(s);
-	WINPR_ATTR_UNUSED const UINT32 IoControlCode = Stream_Get_UINT32(s);
+	const UINT32 OutputBufferLength = Stream_Get_UINT32(s);
+	const UINT32 InputBufferLength = Stream_Get_UINT32(s);
+	Stream_Seek_UINT32(s); /* IoControlCode */
 	Stream_Seek(s, 20); /* Padding */
 
 	const BYTE* InputBuffer = Stream_ConstPointer(s);
@@ -1700,8 +1804,8 @@ static UINT rdpdr_server_receive_io_change_directory_request(RdpdrServerContext*
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 32))
 		return ERROR_INVALID_DATA;
 
-	WINPR_ATTR_UNUSED const BYTE WatchTree = Stream_Get_UINT8(s);
-	WINPR_ATTR_UNUSED const UINT32 CompletionFilter = Stream_Get_UINT32(s);
+	Stream_Seek_UINT8(s);  /* WatchTree */
+	Stream_Seek_UINT32(s); /* CompletionFilter */
 	Stream_Seek(s, 27); /* Padding */
 
 	WLog_Print(priv->log, WLOG_WARN,
@@ -1885,22 +1989,43 @@ static UINT rdpdr_server_receive_device_io_completion(RdpdrServerContext* contex
 	WLog_Print(priv->log, WLOG_DEBUG,
 	           "deviceId=%" PRIu32 ", completionId=0x%" PRIx32 ", ioStatus=0x%" PRIx32 "", deviceId,
 	           completionId, ioStatus);
-	RDPDR_IRP* irp = rdpdr_server_dequeue_irp(context, completionId);
+	RDPDR_IRP* irp = rdpdr_server_begin_irp_completion(context, completionId);
 
 	if (!irp)
 	{
 		WLog_Print(priv->log, WLOG_ERROR, "IRP not found for completionId=0x%" PRIx32 "",
 		           completionId);
-		return CHANNEL_RC_OK;
+		return ERROR_INVALID_DATA;
+	}
+
+	UINT error = ERROR_INVALID_DATA;
+	if (!rdpdr_get_device_by_id(priv, deviceId))
+	{
+		WLog_Print(priv->log, WLOG_ERROR,
+		           "IRP completionId=0x%" PRIx32 " for unannounced deviceId=0x%" PRIx32,
+		           completionId, deviceId);
+		rdpdr_server_irp_free(irp);
+		goto out;
+	}
+
+	if (deviceId != irp->DeviceId)
+	{
+		WLog_Print(priv->log, WLOG_ERROR,
+		           "IRP completionId=0x%" PRIx32 " expected deviceId=0x%" PRIx32 ", got 0x%" PRIx32,
+		           completionId, irp->DeviceId, deviceId);
+		rdpdr_server_irp_free(irp);
+		goto out;
 	}
 
 	/* Invoke the callback. */
-	UINT error = CHANNEL_RC_OK;
+	error = CHANNEL_RC_OK;
 	if (irp->Callback)
 	{
 		error = (*irp->Callback)(context, s, irp, deviceId, completionId, ioStatus);
 	}
 
+out:
+	rdpdr_server_end_irp_completion(context);
 	return error;
 }
 
@@ -2471,9 +2596,13 @@ static UINT rdpdr_server_read_file_directory_information(wLog* log, wStream* s,
 #if defined(__MINGW32__) || defined(WITH_WCHAR_FILE_DIRECTORY_INFORMATION)
 	if (Stream_Read_UTF16_String(s, fdi->FileName, fileNameLength / sizeof(WCHAR)))
 		return ERROR_INVALID_DATA;
+	if (_wcsnlen(fdi->FileName, ARRAYSIZE(fdi->FileName)) == ARRAYSIZE(fdi->FileName))
+		return ERROR_INVALID_DATA;
 #else
 	if (Stream_Read_UTF16_String_As_UTF8_Buffer(s, fileNameLength / sizeof(WCHAR), fdi->FileName,
 	                                            ARRAYSIZE(fdi->FileName)) < 0)
+		return ERROR_INVALID_DATA;
+	if (strnlen(fdi->FileName, ARRAYSIZE(fdi->FileName)) == ARRAYSIZE(fdi->FileName))
 		return ERROR_INVALID_DATA;
 #endif
 	return CHANNEL_RC_OK;
@@ -3116,7 +3245,7 @@ static UINT rdpdr_server_drive_create_directory_callback1(RdpdrServerContext* co
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 5))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);    /* FileId (4 bytes) */
 	const uint8_t information = Stream_Get_UINT8(s); /* Information (1 byte) */
@@ -3220,7 +3349,7 @@ static UINT rdpdr_server_drive_delete_directory_callback1(RdpdrServerContext* co
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 5))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);    /* FileId (4 bytes) */
 	const uint8_t information = Stream_Get_UINT8(s); /* Information (1 byte) */
@@ -3302,7 +3431,7 @@ static UINT rdpdr_server_drive_query_directory_callback2(RdpdrServerContext* con
 	           deviceId, completionId, ioStatus);
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const UINT32 length = Stream_Get_UINT32(s); /* Length (4 bytes) */
 
@@ -3316,13 +3445,13 @@ static UINT rdpdr_server_drive_query_directory_callback2(RdpdrServerContext* con
 			           "rdpdr_server_read_file_directory_information failed with error %" PRIu32
 			           "!",
 			           error);
-			return error;
+			return rdpdr_server_irp_free_with_error(irp, error);
 		}
 	}
 	else
 	{
 		if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 1))
-			return ERROR_INVALID_DATA;
+			return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 		Stream_Seek(s, 1); /* Padding (1 byte) */
 	}
@@ -3382,7 +3511,7 @@ static UINT rdpdr_server_drive_query_directory_callback1(RdpdrServerContext* con
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);
 	/* Setup the IRP. */
@@ -3455,7 +3584,7 @@ static UINT rdpdr_server_drive_open_file_callback(RdpdrServerContext* context, w
 	           deviceId, completionId, ioStatus);
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 5))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);    /* FileId (4 bytes) */
 	const uint8_t information = Stream_Get_UINT8(s); /* Information (1 byte) */
@@ -3518,11 +3647,11 @@ static UINT rdpdr_server_drive_read_file_callback(RdpdrServerContext* context, w
 	           deviceId, completionId, ioStatus);
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const UINT32 length = Stream_Get_UINT32(s); /* Length (4 bytes) */
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, length))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	char* buffer = nullptr;
 	if (length > 0)
@@ -3589,7 +3718,7 @@ static UINT rdpdr_server_drive_write_file_callback(RdpdrServerContext* context, 
 	           deviceId, completionId, ioStatus);
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	/* [MS-RDPEFS] 2.2.1.5.4 DR_WRITE_RSP: the number of bytes written, no data */
 	const UINT32 length = Stream_Get_UINT32(s); /* Length (4 bytes) */
@@ -3658,7 +3787,7 @@ static UINT rdpdr_server_drive_close_file_callback(RdpdrServerContext* context, 
 	/* [MS-RDPEFS] 2.2.1.5.2 DR_CLOSE_RSP: Padding (4 bytes) that MUST be ignored.
 	 * FreeRDP clients send 5 bytes, the extra byte is ignored as well. */
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	Stream_Seek(s, 4); /* Padding (4 bytes) */
 
@@ -3756,7 +3885,7 @@ static UINT rdpdr_server_drive_delete_file_callback1(RdpdrServerContext* context
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 5))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);    /* FileId (4 bytes) */
 	const uint8_t information = Stream_Get_UINT8(s); /* Information (1 byte) */
@@ -3848,9 +3977,9 @@ static UINT rdpdr_server_drive_rename_file_callback2(RdpdrServerContext* context
 	           deviceId, completionId, ioStatus);
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
-	WINPR_ATTR_UNUSED const UINT32 length = Stream_Get_UINT32(s); /* Length (4 bytes) */
+	Stream_Seek_UINT32(s); /* Length (4 bytes) */
 	/* [MS-RDPEFS] 2.2.3.4.9 DR_DRIVE_SET_INFORMATION_RSP: the padding is optional */
 	if (Stream_GetRemainingLength(s) > 0)
 		Stream_Seek(s, 1); /* Padding (1 byte) */
@@ -3896,7 +4025,7 @@ static UINT rdpdr_server_drive_rename_file_callback1(RdpdrServerContext* context
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 5))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const uint32_t fileId = Stream_Get_UINT32(s);    /* FileId (4 bytes) */
 	const uint8_t information = Stream_Get_UINT8(s); /* Information (1 byte) */
@@ -4001,7 +4130,7 @@ static UINT rdpdr_server_drive_set_information_callback2(RdpdrServerContext* con
 
 	/* [MS-RDPEFS] 2.2.3.4.9 DR_DRIVE_SET_INFORMATION_RSP: Length, optional padding */
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 	Stream_Seek(s, 4); /* Length (4 bytes) */
 
 	IFCALL(context->OnDriveSetFileInformationComplete, context, irp->CallbackData, ioStatus);
@@ -4034,7 +4163,7 @@ static UINT rdpdr_server_drive_set_information_callback1(RdpdrServerContext* con
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	irp->FileId = Stream_Get_UINT32(s); /* FileId (4 bytes) */
 	irp->CompletionId = rdpdr_server_next_completion_id(priv);
@@ -4146,13 +4275,13 @@ static UINT rdpdr_server_drive_query_volume_information_callback2(RdpdrServerCon
 	UINT64 availableBytes = 0;
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	const UINT32 length = Stream_Get_UINT32(s); /* Length (4 bytes) */
 	if ((ioStatus == STATUS_SUCCESS) && (length >= 32))
 	{
 		if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 32))
-			return ERROR_INVALID_DATA;
+			return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 		/* [MS-FSCC] 2.5.4 FileFsFullSizeInformation */
 		const UINT64 totalUnits = Stream_Get_UINT64(s);     /* TotalAllocationUnits */
@@ -4202,7 +4331,7 @@ static UINT rdpdr_server_drive_query_volume_information_callback1(RdpdrServerCon
 	}
 
 	if (!Stream_CheckAndLogRequiredLengthWLog(priv->log, s, 4))
-		return ERROR_INVALID_DATA;
+		return rdpdr_server_irp_free_with_error(irp, ERROR_INVALID_DATA);
 
 	irp->FileId = Stream_Get_UINT32(s); /* FileId (4 bytes) */
 	irp->CompletionId = rdpdr_server_next_completion_id(priv);
@@ -4235,6 +4364,9 @@ static void rdpdr_server_private_free(RdpdrServerPrivate* ctx)
 	if (!ctx)
 		return;
 	ListDictionary_Free(ctx->IrpList);
+	if (ctx->IrpCompletedEvent)
+		(void)CloseHandle(ctx->IrpCompletedEvent);
+	DeleteCriticalSection(&ctx->IrpLock);
 	HashTable_Free(ctx->devicelist);
 	free(ctx->ClientComputerName);
 	free(ctx);
@@ -4249,6 +4381,7 @@ static RdpdrServerPrivate* rdpdr_server_private_new(void)
 	if (!priv)
 		goto fail;
 
+	InitializeCriticalSection(&priv->IrpLock);
 	priv->log = WLog_Get(TAG);
 	priv->VersionMajor = RDPDR_VERSION_MAJOR;
 	priv->VersionMinor = RDPDR_VERSION_MINOR_RDP6X;
@@ -4263,6 +4396,10 @@ static RdpdrServerPrivate* rdpdr_server_private_new(void)
 		goto fail;
 
 	ListDictionary_ValueObject(priv->IrpList)->fnObjectFree = rdpdr_server_list_free;
+
+	priv->IrpCompletedEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!priv->IrpCompletedEvent)
+		goto fail;
 
 	priv->devicelist = HashTable_New(FALSE);
 	if (!priv->devicelist)
@@ -6190,5 +6327,28 @@ void rdpdr_server_discard_request(RdpdrServerContext* context, UINT32 completion
 
 	RdpdrServerPrivate* priv = context->priv;
 	const uintptr_t key = completionId + 1ull;
-	ListDictionary_Remove(priv->IrpList, (void*)key);
+
+	while (1)
+	{
+		/* The channel thread takes an IRP out of the IRP list before it calls its completion
+		 * callback. If it did that for this request, wait until the callback has returned:
+		 * the caller may release the callbackData of the request after this function.
+		 * A completion callback that discards its own request must not wait for itself. */
+		EnterCriticalSection(&priv->IrpLock);
+		const BOOL completing =
+		    (priv->CompletingKey == key) && (priv->CompletingThreadId != GetCurrentThreadId());
+		if (completing)
+		{
+			priv->DiscardWaiting = TRUE;
+			(void)ResetEvent(priv->IrpCompletedEvent);
+		}
+		else
+			ListDictionary_Remove(priv->IrpList, (void*)key);
+		LeaveCriticalSection(&priv->IrpLock);
+
+		if (!completing)
+			break;
+
+		(void)WaitForSingleObject(priv->IrpCompletedEvent, INFINITE);
+	}
 }

@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * WinPR: Windows Portable Runtime
  * System Information
@@ -58,10 +57,12 @@
 #endif
 
 #include "../log.h"
+#include "ticks.h"
 #define TAG WINPR_TAG("sysinfo")
 
 #define FILETIME_TO_UNIX_OFFSET_S 11644473600UL
 
+#if !((defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 199309L)) || defined(__EMSCRIPTEN__))
 #if defined(__MACH__) && defined(__APPLE__)
 
 #include <mach/mach_time.h>
@@ -83,6 +84,7 @@ static UINT64 mac_get_time_ns(void)
 	return scaleHighPrecision(t, timebase.numer, timebase.denom);
 }
 
+#endif
 #endif
 
 /**
@@ -123,7 +125,6 @@ static UINT64 mac_get_time_ns(void)
 
 static WORD GetProcessorArchitecture(void)
 {
-	WORD cpuArch = PROCESSOR_ARCHITECTURE_UNKNOWN;
 #if defined(ANDROID)
 	AndroidCpuFamily family = android_getCpuFamily();
 
@@ -186,7 +187,9 @@ static WORD GetProcessorArchitecture(void)
 			return PROCESSOR_ARCHITECTURE_UNKNOWN;
 	}
 
-#elif defined(_M_ARM)
+#else
+	WORD cpuArch = PROCESSOR_ARCHITECTURE_UNKNOWN;
+#if defined(_M_ARM)
 	cpuArch = PROCESSOR_ARCHITECTURE_ARM;
 #elif defined(_M_IX86)
 	cpuArch = PROCESSOR_ARCHITECTURE_INTEL;
@@ -207,6 +210,7 @@ static WORD GetProcessorArchitecture(void)
 	cpuArch = PROCESSOR_ARCHITECTURE_E2K;
 #endif
 	return cpuArch;
+#endif
 }
 
 static DWORD GetNumberOfProcessors(void)
@@ -1008,7 +1012,7 @@ UINT64 winpr_GetTickCount64NS(void)
 	LARGE_INTEGER li = WINPR_C_ARRAY_INIT;
 	LARGE_INTEGER freq = WINPR_C_ARRAY_INIT;
 	if (QueryPerformanceFrequency(&freq) && QueryPerformanceCounter(&li))
-		ticks = li.QuadPart * 1000000000ull / freq.QuadPart;
+		ticks = winpr_ticks_to_ns((UINT64)li.QuadPart, (UINT64)freq.QuadPart);
 #else
 	struct timeval tv = WINPR_C_ARRAY_INIT;
 
@@ -1525,8 +1529,7 @@ BOOL IsProcessorFeaturePresentEx(DWORD ProcessorFeature)
 	BOOL ret = FALSE;
 #if defined(_M_ARM) || defined(_M_ARM64)
 #ifdef __linux__
-	unsigned caps;
-	caps = GetARMCPUCaps();
+	unsigned caps = GetARMCPUCaps();
 
 	switch (ProcessorFeature)
 	{

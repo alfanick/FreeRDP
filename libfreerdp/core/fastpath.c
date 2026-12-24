@@ -290,7 +290,7 @@ static BOOL fastpath_recv_update_common(rdpUpdate* update, wStream* s)
 {
 	BOOL rc = FALSE;
 	UINT16 updateType = 0;
-	BOOL defaultReturn = 0;
+	BOOL defaultReturn = FALSE;
 
 	rdp_update_internal* up = update_cast(update);
 	if (!s)
@@ -345,6 +345,69 @@ static BOOL fastpath_recv_update_common(rdpUpdate* update, wStream* s)
 }
 
 WINPR_ATTR_NODISCARD
+static int fastpath_recv_update(rdpFastPath* fastpath, BYTE updateCode, wStream* s);
+
+/* The update, handed over to the connection's thread: the main channel's pointer updates are
+ * handled there too, so the two never meet in the pointer cache. */
+WINPR_ATTR_NODISCARD
+static BOOL fastpath_pointer_deferred(rdpRdp* rdp, BYTE updateType, wStream* s)
+{
+	WINPR_ASSERT(rdp);
+	WINPR_ASSERT(s);
+	/* fastpath_recv_update takes the data up to the position */
+	return fastpath_recv_update(rdp->fastpath, updateType, s) >= 0;
+}
+
+/* [MS-RDPEMSC] 2.2.2.3: the Mouse Cursor channel's updates use the fast-path update codes and
+ * bodies ([MS-RDPBCGR] 2.2.9.1.2.1.5 to 2.2.9.1.2.1.11). They come on a channel thread and are
+ * handled on the connection's thread. */
+BOOL freerdp_pointer_update_from_channel(rdpContext* context, BYTE updateType, const BYTE* data,
+                                         size_t length)
+{
+	if (!context || !context->rdp || !context->update || (!data && (length > 0)))
+		return FALSE;
+
+	switch (updateType)
+	{
+		case FASTPATH_UPDATETYPE_PTR_NULL:
+		case FASTPATH_UPDATETYPE_PTR_DEFAULT:
+		case FASTPATH_UPDATETYPE_PTR_POSITION:
+		case FASTPATH_UPDATETYPE_CACHED:
+		case FASTPATH_UPDATETYPE_POINTER:
+		case FASTPATH_UPDATETYPE_LARGE_POINTER:
+			break;
+		default:
+			WLog_WARN(FTAG, "pointer update type 0x%02" PRIx8 " on a channel, ignored", updateType);
+			return TRUE;
+	}
+
+	/* never empty: Stream_New takes no size of 0 */
+	wStream* s = Stream_New(nullptr, (length > 0) ? length : 1);
+	if (!s)
+		return FALSE;
+	if (length > 0)
+		Stream_Write(s, data, length);
+	return rdp_defer(context->rdp, fastpath_pointer_deferred, updateType, s);
+}
+
+void freerdp_pointer_set_channel(rdpContext* context, BOOL active)
+{
+	if (!context || !context->rdp)
+		return;
+	const LONG old = InterlockedExchange(&context->rdp->pointerChannel, active ? 1 : 0);
+	if ((old != 0) != (active != 0))
+		WLog_INFO(FTAG, "pointer updates now come %s",
+		          active ? "on a dynamic channel" : "on the main channel");
+}
+
+BOOL freerdp_pointer_has_channel(rdpContext* context)
+{
+	if (!context || !context->rdp)
+		return FALSE;
+	return InterlockedCompareExchange(&context->rdp->pointerChannel, 0, 0) != 0;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL fastpath_recv_update_synchronize(WINPR_ATTR_UNUSED rdpFastPath* fastpath, wStream* s)
 {
 	/* server 2008 can send invalid synchronize packet with missing padding,
@@ -395,6 +458,12 @@ static int fastpath_recv_update(rdpFastPath* fastpath, BYTE updateCode, wStream*
 
 	rdpPointerUpdate* pointer = update->pointer;
 	WINPR_ASSERT(pointer);
+
+	/* [MS-RDPBCGR] 1.3.1.1 Connection Sequence: the server can send graphics upon receipt of the
+	 * Font List PDU, so accept updates while only the Font Map PDU is missing.
+	 * Checked here to keep bulk decompression and reassembly in step with the server. */
+	if (!rdp_has_reached_state(fastpath->rdp, CONNECTION_STATE_FINALIZATION_CLIENT_FONT_MAP))
+		return 0;
 
 #ifdef WITH_DEBUG_RDP
 	DEBUG_RDP(fastpath->rdp, "recv Fast-Path %s Update (0x%02" PRIX8 "), length:%" PRIuz "",
@@ -766,13 +835,13 @@ static BOOL fastpath_recv_input_event_mouse(rdpFastPath* fastpath, wStream* s,
 
 	rdpInput* input = fastpath->rdp->input;
 
-	/* only pass input if we are actually connected */
-	if (!rdp_has_reached_state(input->context->rdp, CONNECTION_STATE_ACTIVE))
-		return TRUE;
-
 	Stream_Read_UINT16(s, pointerFlags); /* pointerFlags (2 bytes) */
 	Stream_Read_UINT16(s, xPos);         /* xPos (2 bytes) */
 	Stream_Read_UINT16(s, yPos);         /* yPos (2 bytes) */
+
+	/* only pass input if we are actually connected */
+	if (!rdp_has_reached_state(input->context->rdp, CONNECTION_STATE_ACTIVE))
+		return TRUE;
 	return IFCALLRESULT(TRUE, input->MouseEvent, input, pointerFlags, xPos, yPos);
 }
 
@@ -942,14 +1011,11 @@ static BOOL fastpath_recv_input_event(rdpFastPath* fastpath, wStream* s)
 	WINPR_ASSERT(fastpath);
 	WINPR_ASSERT(s);
 
-	if (!rdp_is_active_state(fastpath->rdp))
-	{
-		WLog_Print(fastpath->log, WLOG_WARN, "Input event before activation, ignoring");
-		return TRUE;
-	}
-
 	if (!fastpath_read_input_event_header(fastpath->log, s, &eventFlags, &eventCode))
 		return FALSE;
+
+	if (!rdp_is_active_state(fastpath->rdp))
+		WLog_Print(fastpath->log, WLOG_WARN, "Input event before activation, ignoring");
 
 	switch (eventCode)
 	{
@@ -1134,6 +1200,24 @@ BOOL fastpath_send_multiple_input_pdu(rdpFastPath* fastpath, wStream* s, size_t 
 	 */
 	if (iNumEvents > 15)
 		goto fail;
+
+	/* A dynamic channel that carries the input ([MS-RDPECI]) takes the same events, which then
+	 * do not go on the main channel; see freerdp_input_set_channel. */
+	{
+		const size_t start = 3 + fastpath_get_sec_bytes(rdp);
+		const size_t end = Stream_GetPosition(s);
+		BOOL sent = FALSE;
+		if ((end > start) && rdp->input)
+		{
+			const BOOL res = input_send_on_channel(rdp->input, Stream_Buffer(s) + start,
+			                                       end - start, iNumEvents, &sent);
+			if (sent)
+			{
+				rc = res;
+				goto fail;
+			}
+		}
+	}
 
 	{
 		size_t length = Stream_GetPosition(s);
@@ -1525,6 +1609,14 @@ BOOL fastpath_decrypt(rdpFastPath* fastpath, wStream* s, UINT16* length)
 
 		if (!rdp_decrypt(fastpath->rdp, s, length, flags))
 			return FALSE;
+	}
+	else if (fastpath->rdp->do_crypt &&
+	         freerdp_settings_get_bool(fastpath->rdp->settings, FreeRDP_ServerMode))
+	{
+		/* With encryption level low only the server may send unencrypted, never the client */
+		WLog_Print(fastpath->log, WLOG_ERROR,
+		           "client sent unencrypted FastPath input although encryption was negotiated");
+		return FALSE;
 	}
 
 	return TRUE;

@@ -158,6 +158,7 @@ set(ASN1_SRCS asn1/asn1.c)
 
 set(SRCS
     atexit.c
+    com.c
     i18n.c
     ini.c
     sam.c
@@ -193,6 +194,10 @@ if(ANDROID)
     message("[backtrace] android NDK without unwind.h, falling back to corkscrew")
     set(WINPR_HAVE_CORKSCREW 1)
   endif()
+endif()
+
+if(WINPR_UTILS_IMAGE_DIBv5)
+  list(APPEND SRCS dibv5.h dibv5.c)
 endif()
 
 if(WINPR_HAVE_CORKSCREW)

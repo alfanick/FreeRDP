@@ -32,10 +32,6 @@
 
 #include "unicode.h"
 
-#ifndef MIN
-#define MIN(a, b) (a) < (b) ? (a) : (b)
-#endif
-
 #if __has_feature(objc_arc)
 #define COND_AUTORELEASE(x) x
 #else
@@ -50,6 +46,24 @@ int int_MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCSTR lpMultiByteStr,
 {
 	const BOOL isNullTerminated = cbMultiByte < 0;
 
+	if (CodePage != CP_UTF8)
+	{
+		WLog_WARN(TAG, "unsupported CodePage %" PRIu32, CodePage);
+		return -1;
+	}
+
+	if (dwFlags != 0)
+	{
+		WLog_WARN(TAG, "unsupported dwFags 0x%08" PRIx32, dwFlags);
+		return -1;
+	}
+
+	if (cchWideChar < 0)
+	{
+		WLog_WARN(TAG, "unsupported cchWideChar=%d", cchWideChar);
+		return -1;
+	}
+
 	/* If cbMultiByte is 0, the function fails */
 	if ((cbMultiByte == 0) || (cbMultiByte < -1))
 		return 0;
@@ -63,9 +77,10 @@ int int_MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCSTR lpMultiByteStr,
 		cbMultiByte = (int)len + 1;
 	}
 
-	NSString *utf = COND_AUTORELEASE([[NSString alloc] initWithBytes:lpMultiByteStr
-	                                                          length:cbMultiByte
-	                                                        encoding:NSUTF8StringEncoding]);
+	NSString *utf = COND_AUTORELEASE([[NSString alloc]
+	    initWithBytes:lpMultiByteStr
+	           length:WINPR_ASSERTING_INT_CAST(NSUInteger, cbMultiByte)
+	         encoding:NSUTF8StringEncoding]);
 	if (!utf)
 	{
 		WLog_WARN(TAG, "[NSString alloc] NSUTF8StringEncoding failed [%d] '%s'", cbMultiByte,
@@ -85,14 +100,15 @@ int int_MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCSTR lpMultiByteStr,
 
 	if (cchWideChar == 0)
 		return WINPR_ASSERTING_INT_CAST(int, utf16CharLen);
-	else if (cchWideChar < utf16CharLen)
+	else if (WINPR_ASSERTING_INT_CAST(size_t, cchWideChar) < utf16CharLen)
 	{
 		SetLastError(ERROR_INSUFFICIENT_BUFFER);
 		return 0;
 	}
 	else
 	{
-		const size_t mlen = MIN((size_t)utf16CharLen, cchWideChar);
+		const size_t cchWide = (size_t)cchWideChar;
+		const size_t mlen = (utf16CharLen < cchWide) ? utf16CharLen : cchWide;
 		const size_t len = _wcsnlen(utf16, mlen);
 		memcpy(lpWideCharStr, utf16, len * sizeof(WCHAR));
 		if ((len < (size_t)cchWideChar) &&
@@ -103,10 +119,29 @@ int int_MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCSTR lpMultiByteStr,
 }
 
 int int_WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWSTR lpWideCharStr, int cchWideChar,
-                            LPSTR lpMultiByteStr, int cbMultiByte, LPCSTR lpDefaultChar,
-                            LPBOOL lpUsedDefaultChar)
+                            LPSTR lpMultiByteStr, int cbMultiByte,
+                            WINPR_ATTR_UNUSED LPCSTR lpDefaultChar,
+                            WINPR_ATTR_UNUSED LPBOOL lpUsedDefaultChar)
 {
 	const BOOL isNullTerminated = cchWideChar < 0;
+
+	if (CodePage != CP_UTF8)
+	{
+		WLog_WARN(TAG, "unsupported CodePage %" PRIu32, CodePage);
+		return -1;
+	}
+
+	if (dwFlags != 0)
+	{
+		WLog_WARN(TAG, "unsupported dwFags 0x%08" PRIx32, dwFlags);
+		return -1;
+	}
+
+	if (cbMultiByte < 0)
+	{
+		WLog_WARN(TAG, "unsupported cbMultiByte=%d", cbMultiByte);
+		return -1;
+	}
 
 	/* If cchWideChar is 0, the function fails */
 	if ((cchWideChar == 0) || (cchWideChar < -1))
@@ -121,8 +156,9 @@ int int_WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWSTR lpWideCharStr,
 		cchWideChar = (int)len + 1;
 	}
 
-	NSString *utf = COND_AUTORELEASE([[NSString alloc] initWithCharacters:lpWideCharStr
-	                                                               length:cchWideChar]);
+	NSString *utf = COND_AUTORELEASE([[NSString alloc]
+	    initWithCharacters:lpWideCharStr
+	                length:WINPR_ASSERTING_INT_CAST(NSUInteger, cchWideChar)]);
 	if (!utf)
 	{
 		WLog_WARN(TAG, "[NSString alloc] initWithCharacters failed [%d] 'XXX'", cchWideChar);
@@ -139,14 +175,15 @@ int int_WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWSTR lpWideCharStr,
 
 	if (cbMultiByte == 0)
 		return WINPR_ASSERTING_INT_CAST(int, utf8Len);
-	else if (cbMultiByte < utf8Len)
+	else if (WINPR_ASSERTING_INT_CAST(size_t, cbMultiByte) < utf8Len)
 	{
 		SetLastError(ERROR_INSUFFICIENT_BUFFER);
 		return 0;
 	}
 	else
 	{
-		const size_t mlen = MIN((size_t)cbMultiByte, utf8Len);
+		const size_t cbMulti = (size_t)cbMultiByte;
+		const size_t mlen = (cbMulti < utf8Len) ? cbMulti : utf8Len;
 		const size_t len = strnlen(utf8, mlen);
 		memcpy(lpMultiByteStr, utf8, len * sizeof(char));
 		if ((len < (size_t)cbMultiByte) && (len > 0) && (lpMultiByteStr[len - 1] != '\0'))

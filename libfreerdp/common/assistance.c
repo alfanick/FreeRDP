@@ -38,6 +38,7 @@
 #include <freerdp/assistance.h>
 
 #include "../core/settings.h"
+#include "../core/utils.h"
 
 #define TAG FREERDP_TAG("common")
 
@@ -267,6 +268,15 @@ static BOOL append_address_to_list(wArrayList* MachineAddresses, const char* str
 	if (!copy)
 		return FALSE;
 
+	/* These select a local socket, an inherited descriptor or a vsock as transport
+	 * (see freerdp_tcp_default_connect), a file must not be able to choose that. */
+	if ((copy[0] == '/') || (copy[0] == '|') || utils_is_vsock(copy))
+	{
+		WLog_ERR(TAG, "Failed to parse ASSISTANCE file: invalid machine address '%s'", copy);
+		free(copy);
+		return FALSE;
+	}
+
 	const BOOL rc = ArrayList_Append(MachineAddresses, copy);
 	if (!rc)
 		free(copy);
@@ -356,7 +366,7 @@ static BOOL freerdp_assistance_parse_connection_string1(rdpAssistanceFile* file)
 		const size_t length = strlen(str);
 
 		{
-			int count = 1;
+			size_t count = 1;
 			for (size_t i = 0; i < length; i++)
 			{
 				if (str[i] == ',')
@@ -1291,7 +1301,7 @@ int freerdp_assistance_parse_file(rdpAssistanceFile* file, const char* name, con
 	if (_fseeki64(fp, 0, SEEK_SET) < 0)
 		goto fail;
 
-	if (fileSize.i64 < 1)
+	if ((fileSize.i64 < 1) || (fileSize.i64 > INT32_MAX))
 	{
 		WLog_ERR(TAG, "Failed to read ASSISTANCE file %s ", name);
 		goto fail;

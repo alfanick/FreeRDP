@@ -36,6 +36,7 @@
 
 #include "utils.h"
 #include "gcc.h"
+#include "rdp.h"
 #include "nego.h"
 
 #include "../crypto/certificate.h"
@@ -1531,6 +1532,13 @@ BOOL gcc_read_server_core_data(wStream* s, rdpMcs* mcs)
 	Stream_Read_UINT32(s, serverVersion); /* version */
 	settings->RdpVersion = rdp_version_common(mcs->log, serverVersion, settings->RdpVersion);
 
+	/* the version the server announced, before the client's own capped it */
+	WINPR_ASSERT(mcs->context);
+	rdpRdp* rdp = mcs->context->rdp;
+	if (rdp && rdp->remoteSettings &&
+	    !freerdp_settings_set_uint32(rdp->remoteSettings, FreeRDP_RdpVersion, serverVersion))
+		return FALSE;
+
 	if (Stream_GetRemainingLength(s) >= 4)
 	{
 		Stream_Read_UINT32(s, settings->RequestedProtocols); /* clientRequestedProtocols */
@@ -2233,7 +2241,7 @@ BOOL gcc_write_client_monitor_data(wStream* s, const rdpMcs* mcs)
 	WINPR_ASSERT(settings);
 
 	WLog_Print(mcs->log, WLOG_DEBUG, "MonitorCount=%" PRIu32, settings->MonitorCount);
-	if (settings->MonitorCount > 1)
+
 	{
 		const size_t len = (20 * settings->MonitorCount) + 12;
 		WINPR_ASSERT(len <= UINT16_MAX);

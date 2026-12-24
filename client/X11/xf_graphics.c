@@ -44,6 +44,11 @@
 #include <freerdp/log.h>
 #define TAG CLIENT_TAG("x11")
 
+/* Maximum number of scaled cursors cached per pointer.
+ * With smart sizing the scale depends on the desktop size, which is controlled
+ * by the server, so the number of different sizes requested is not bounded. */
+#define XF_POINTER_MAX_SCALED_CURSORS 8
+
 static BOOL xf_Pointer_Set(rdpContext* context, rdpPointer* pointer);
 
 BOOL xf_decode_color(xfContext* xfc, const UINT32 srcColor, XColor* color)
@@ -150,7 +155,8 @@ static BOOL xf_Pointer_GetCursorForCurrentScale(rdpContext* context, rdpPointer*
 		else
 			CursorFormat = (!xfc->big_endian) ? PIXEL_FORMAT_BGRA32 : PIXEL_FORMAT_ARGB32;
 
-		if (xpointer->nCursors == xpointer->mCursors)
+		if ((xpointer->nCursors == xpointer->mCursors) &&
+		    (xpointer->mCursors < XF_POINTER_MAX_SCALED_CURSORS))
 		{
 			void* tmp2 = nullptr;
 			xpointer->mCursors = (xpointer->mCursors == 0 ? 1 : xpointer->mCursors * 2);
@@ -219,6 +225,19 @@ static BOOL xf_Pointer_GetCursorForCurrentScale(rdpContext* context, rdpPointer*
 			ci.pixels = xpointer->cursorPixels;
 		}
 
+		if (xpointer->nCursors >= XF_POINTER_MAX_SCALED_CURSORS)
+		{
+			/* Cache full, evict the oldest entry. A cursor still defined for a
+			 * window is kept alive by the X server until it is replaced. */
+			const size_t remaining = xpointer->nCursors - 1;
+			XFreeCursor(xfc->display, xpointer->cursors[0]);
+			memmove(xpointer->cursors, &xpointer->cursors[1], remaining * sizeof(Cursor));
+			memmove(xpointer->cursorWidths, &xpointer->cursorWidths[1], remaining * sizeof(UINT32));
+			memmove(xpointer->cursorHeights, &xpointer->cursorHeights[1],
+			        remaining * sizeof(UINT32));
+			xpointer->nCursors--;
+		}
+
 		const size_t idx = xpointer->nCursors;
 		xpointer->cursorWidths[idx] = ci.width;
 		xpointer->cursorHeights[idx] = ci.height;
@@ -251,12 +270,12 @@ static Window xf_Pointer_get_window(xfContext* xfc)
 	if (xfc->remote_app)
 	{
 		Window w = 0;
-		xf_AppWindowsLock(xfc);
+		xf_AppWindowsLock(xfc, TRUE);
 		if (!xfc->appWindow)
 			WLog_WARN(TAG, "xf_Pointer: Invalid appWindow");
 		else
 			w = xfc->appWindow->handle;
-		xf_AppWindowsUnlock(xfc);
+		xf_AppWindowsUnlock(xfc, TRUE);
 		return w;
 	}
 	else
@@ -334,6 +353,10 @@ static void xf_Pointer_Free(rdpContext* context, rdpPointer* pointer)
 
 	xf_lock_x11(xfc);
 
+	/* Forget the current pointer once it is freed, X11 event handlers read it under this lock */
+	if (xfc->pointer == xpointer)
+		xfc->pointer = nullptr;
+
 	winpr_aligned_free(xpointer->cursorPixels);
 	free(xpointer->cursorWidths);
 	free(xpointer->cursorHeights);
@@ -353,33 +376,33 @@ static void xf_Pointer_Free(rdpContext* context, rdpPointer* pointer)
 
 static BOOL xf_Pointer_Set(rdpContext* context, rdpPointer* pointer)
 {
+	BOOL rc = TRUE;
 	WLog_DBG(TAG, "%p", WINPR_CXX_COMPAT_CAST(const void*, pointer));
 #ifdef WITH_XCURSOR
 	xfContext* xfc = (xfContext*)context;
-	Window handle = xf_Pointer_get_window(xfc);
 
 	WINPR_ASSERT(xfc);
 	WINPR_ASSERT(pointer);
 
-	xfc->pointer = (xfPointer*)pointer;
-
 	/* in RemoteApp mode, window can be null if none has had focus */
-
+	xf_lock_x11(xfc);
+	xfc->pointer = (xfPointer*)pointer;
+	Window handle = xf_Pointer_get_window(xfc);
 	if (handle)
 	{
 		if (!xf_Pointer_GetCursorForCurrentScale(context, pointer, &(xfc->pointer->cursor)))
-			return FALSE;
-		xf_lock_x11(xfc);
-		XDefineCursor(xfc->display, handle, xfc->pointer->cursor);
-		xf_unlock_x11(xfc);
+			rc = FALSE;
+		else
+			XDefineCursor(xfc->display, handle, xfc->pointer->cursor);
 	}
 	else
 	{
 		WLog_WARN(TAG, "handle=%lu", handle);
 	}
 	xfc->isCursorHidden = false;
+	xf_unlock_x11(xfc);
 #endif
-	return TRUE;
+	return rc;
 }
 
 static BOOL xf_Pointer_SetNull(rdpContext* context)
@@ -387,9 +410,9 @@ static BOOL xf_Pointer_SetNull(rdpContext* context)
 	WLog_DBG(TAG, "called");
 #ifdef WITH_XCURSOR
 	xfContext* xfc = (xfContext*)context;
+	xf_lock_x11(xfc);
 	static Cursor nullcursor = None;
 	Window handle = xf_Pointer_get_window(xfc);
-	xf_lock_x11(xfc);
 
 	if (nullcursor == None)
 	{
@@ -420,8 +443,8 @@ static BOOL xf_Pointer_SetDefault(rdpContext* context)
 	WLog_DBG(TAG, "called");
 #ifdef WITH_XCURSOR
 	xfContext* xfc = (xfContext*)context;
-	Window handle = xf_Pointer_get_window(xfc);
 	xf_lock_x11(xfc);
+	Window handle = xf_Pointer_get_window(xfc);
 	xfc->pointer = nullptr;
 
 	if (handle)
@@ -440,13 +463,11 @@ static BOOL xf_Pointer_SetPosition(rdpContext* context, UINT32 x, UINT32 y)
 	XSetWindowAttributes tmp = WINPR_C_ARRAY_INIT;
 	BOOL ret = FALSE;
 	Status rc = 0;
-	Window handle = xf_Pointer_get_window(xfc);
 
-	if (!handle)
-	{
-		WLog_WARN(TAG, "focus %d, handle%lu", xfc->focused, handle);
+	if (!freerdp_settings_get_bool(xfc->common.context.settings, FreeRDP_GrabMouse))
 		return TRUE;
-	}
+	if (!xfc->common.mouse_grabbed)
+		return TRUE;
 
 	WLog_DBG(TAG, "%" PRIu32 "x%" PRIu32, x, y);
 	if (!xfc->focused)
@@ -455,7 +476,13 @@ static BOOL xf_Pointer_SetPosition(rdpContext* context, UINT32 x, UINT32 y)
 	xf_adjust_coordinates_to_screen(xfc, &x, &y);
 
 	xf_lock_x11(xfc);
+	Window handle = xf_Pointer_get_window(xfc);
 
+	if (!handle)
+	{
+		WLog_WARN(TAG, "focus %d, handle%lu", xfc->focused, handle);
+		goto out;
+	}
 	rc = LogDynAndXGetWindowAttributes(xfc->log, xfc->display, handle, &current);
 	if (rc != 1)
 		goto out;

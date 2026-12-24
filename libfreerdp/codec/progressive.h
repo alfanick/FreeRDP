@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Progressive Codec Bitmap Compression
@@ -222,8 +222,6 @@ struct S_PROGRESSIVE_CONTEXT
 	UINT32 compressionLevel;
 	PROGRESSIVE_ENCODER* encoder;
 
-	wBufferPool* bufferPool;
-
 	UINT32 format;
 	UINT32 state;
 
@@ -235,6 +233,7 @@ struct S_PROGRESSIVE_CONTEXT
 	wLog* log;
 	wStream* buffer;
 	wStream* rects;
+	wBufferPool* bufferPool;
 	RFX_CONTEXT* rfx_context;
 	PROGRESSIVE_TILE_PROCESS_WORK_PARAM params[0x10000];
 	PTP_WORK work_objects[0x10000];

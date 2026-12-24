@@ -44,7 +44,9 @@ set(PRIMITIVES_SSE4_2_SRCS)
 
 set(PRIMITIVES_AVX2_SRCS sse/prim_copy_avx2.c sse/prim_YUV_avx2.c)
 
-set(PRIMITIVES_NEON_SRCS neon/prim_colors_neon.c neon/prim_YCoCg_neon.c neon/prim_YUV_neon.c)
+set(PRIMITIVES_NEON_SRCS neon/prim_add_neon.c neon/prim_colors_neon.c neon/prim_shift_neon.c neon/prim_YCoCg_neon.c
+                         neon/prim_YUV_neon.c
+)
 
 set(PRIMITIVES_OPENCL_SRCS opencl/prim_YUV_opencl.c)
 
@@ -67,7 +69,6 @@ if(WITH_OPENCL)
   list(APPEND PRIMITIVES_OPENCL_SRCS ${HDR_FILE})
 
   include_directories(${CMAKE_CURRENT_BINARY_DIR}/opencl)
-  freerdp_include_directory_add(${OpenCL_INCLUDE_DIRS})
   freerdp_library_add(OpenCL::OpenCL)
   freerdp_pc_add_requires_private("OpenCL")
 endif()
@@ -84,6 +85,9 @@ set(PRIMITIVES_SRCS ${PRIMITIVES_SRCS} ${PRIMITIVES_OPT_SRCS})
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 add_library(freerdp-primitives OBJECT ${PRIMITIVES_SRCS})
+if(WITH_OPENCL)
+  target_link_libraries(freerdp-primitives PRIVATE OpenCL::OpenCL)
+endif()
 
 include(CompilerDetect)
 include(DetectIntrinsicSupport)

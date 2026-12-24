@@ -57,6 +57,8 @@
 #include <freerdp/client/client_cliprdr_file.h>
 
 #if defined(WITH_CLIPRDR_FILE_APPLE)
+#include <sys/time.h>
+
 #include <winpr/file.h>
 
 #include <freerdp/freerdp.h>
@@ -66,16 +68,18 @@
 #include "client_cliprdr_file_apple.h"
 #endif
 
-#define NO_CLIP_DATA_ID (UINT64_C(1) << 32)
-#define WIN32_FILETIME_TO_UNIX_EPOCH INT64_C(11644473600)
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+#include <freerdp/utils/cliprdr_utils.h>
 
-#ifdef WITH_DEBUG_CLIPRDR
-#define DEBUG_CLIPRDR(log, ...) WLog_Print(log, WLOG_DEBUG, __VA_ARGS__)
-#else
-#define DEBUG_CLIPRDR(log, ...) \
-	do                          \
-	{                           \
-	} while (0)
+#include "client_cliprdr_file_win32.h"
+#endif
+
+#if defined(WITH_FUSE)
+#define NO_CLIP_DATA_ID (UINT64_C(1) << 32)
+#endif
+
+#if defined(WITH_FUSE) || defined(WITH_CLIPRDR_FILE_APPLE)
+#define WIN32_FILETIME_TO_UNIX_EPOCH INT64_C(11644473600)
 #endif
 
 #if defined(WITH_FUSE)
@@ -150,6 +154,7 @@ typedef struct
 	char* name;
 	FILE* fp;
 	INT64 size;
+	BOOL is_directory;
 	CliprdrFileContext* context;
 } CliprdrLocalFile;
 
@@ -189,20 +194,21 @@ struct cliprdr_file_context
 #endif
 
 #if defined(WITH_CLIPRDR_FILE_APPLE)
-	/* Server files on the pasteboard, accessed on the main thread only */
-	FILEDESCRIPTORW* apple_files;
-	UINT32 apple_files_count;
-	size_t* apple_top_level;
-	size_t apple_top_level_count;
-	char* apple_download_dir;
-
-	/* The pending FILECONTENTS request, answered on the channel thread */
+	/* The pending FILECONTENTS request of the download queue, answered on the channel
+	 * thread */
 	CRITICAL_SECTION apple_lock;
+	BOOL apple_cancelled;
+	UINT32 apple_generation; /* changes with the server clipboard, see apple_lock */
 	HANDLE apple_contents_event;
 	UINT32 apple_stream_id;
+	BOOL apple_contents_pending; /* apple_stream_id was requested and has no reply yet */
 	BOOL apple_contents_success;
 	BYTE* apple_contents_data;
 	UINT32 apple_contents_size;
+#endif
+
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	CliprdrFileWin32Transfer* win32_transfer;
 #endif
 
 	/* File clipping */
@@ -399,8 +405,8 @@ static BOOL maybe_clear_fuse_request(const void* key, void* value, void* arg)
 	                             clear_context->has_clip_data_id, clear_context->clip_data_id))
 		return TRUE;
 
-	DEBUG_CLIPRDR(file_context->log, "Clearing FileContentsRequest for file \"%s\"",
-	              fuse_file->filename_with_root);
+	WLog_Print(file_context->log, WLOG_TRACE, "Clearing FileContentsRequest for file \"%s\"",
+	           fuse_file->filename_with_root);
 
 	fuse_reply_err(fuse_request->fuse_req, EIO);
 	HashTable_Remove(file_context->request_table, key);
@@ -465,8 +471,8 @@ static BOOL invalidate_inode(void* data, WINPR_ATTR_UNUSED size_t index, va_list
 	const BOOL res =
 	    ArrayList_ForEach(fuse_file->children, notify_delete_child, file_context, fuse_file);
 
-	DEBUG_CLIPRDR(file_context->log, "Invalidating inode %lu for file \"%s\"", fuse_file->ino,
-	              fuse_file->filename);
+	WLog_Print(file_context->log, WLOG_TRACE, "Invalidating inode %lu for file \"%s\"",
+	           fuse_file->ino, fuse_file->filename);
 	fuse_lowlevel_notify_inval_inode(file_context->fuse_sess, fuse_file->ino, 0, 0);
 	WLog_Print(file_context->log, WLOG_DEBUG, "Inode %lu invalidated", fuse_file->ino);
 
@@ -654,6 +660,21 @@ static UINT prepare_clip_data_entry_without_id(CliprdrFileContext* file_context)
 }
 #endif
 
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+/* The clipboard the server files were offered from is gone: their list indices would address
+ * the files of another copy now. Fail the pending FILECONTENTS request of such an offer and
+ * every later one. */
+static void apple_new_generation(CliprdrFileContext* file)
+{
+	WINPR_ASSERT(file);
+
+	EnterCriticalSection(&file->apple_lock);
+	file->apple_generation++;
+	(void)SetEvent(file->apple_contents_event);
+	LeaveCriticalSection(&file->apple_lock);
+}
+#endif
+
 UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file_context)
 {
 	UINT rc = CHANNEL_RC_OK;
@@ -673,6 +694,12 @@ UINT cliprdr_file_context_notify_new_server_format_list(CliprdrFileContext* file
 	else
 		rc = prepare_clip_data_entry_without_id(file_context);
 #endif
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	apple_new_generation(file_context);
+#endif
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	cliprdr_file_win32_transfer_new_generation(file_context->win32_transfer);
+#endif
 	return rc;
 }
 
@@ -681,6 +708,12 @@ UINT cliprdr_file_context_notify_new_client_format_list(CliprdrFileContext* file
 	WINPR_ASSERT(file_context);
 	WINPR_ASSERT(file_context->context);
 
+#if defined(WITH_CLIPRDR_FILE_APPLE)
+	apple_new_generation(file_context);
+#endif
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	cliprdr_file_win32_transfer_new_generation(file_context->win32_transfer);
+#endif
 #if defined(WITH_FUSE)
 	if (!clear_no_cdi_entry(file_context))
 		return ERROR_INTERNAL_ERROR;
@@ -693,7 +726,9 @@ UINT cliprdr_file_context_notify_new_client_format_list(CliprdrFileContext* file
 
 static CliprdrLocalStream* cliprdr_local_stream_new(CliprdrFileContext* context, UINT32 streamID,
                                                     const char* data, size_t size);
+#if defined(WITH_FUSE)
 static void cliprdr_file_session_terminate(CliprdrFileContext* file, BOOL stop_thread);
+#endif
 static BOOL local_stream_discard(const void* key, void* value, void* arg);
 
 WINPR_ATTR_FORMAT_ARG(6, 7)
@@ -753,8 +788,8 @@ get_fuse_file_by_name_from_parent(WINPR_ATTR_UNUSED CliprdrFileContext* file_con
 			return child;
 	}
 
-	DEBUG_CLIPRDR(file_context->log, "Requested file \"%s\" in directory \"%s\" does not exist",
-	              name, parent->filename);
+	WLog_Print(file_context->log, WLOG_TRACE,
+	           "Requested file \"%s\" in directory \"%s\" does not exist", name, parent->filename);
 
 	return nullptr;
 }
@@ -831,19 +866,21 @@ static BOOL request_file_size_async(CliprdrFileContext* file_context, CliprdrFus
 		return FALSE;
 	}
 	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc)
-	DEBUG_CLIPRDR(file_context->log, "Requested file size for file \"%s\" with stream id %u",
-	              fuse_file->filename, fuse_request->stream_id);
+	WLog_Print(file_context->log, WLOG_TRACE,
+	           "Requested file size for file \"%s\" with stream id %u", fuse_file->filename,
+	           fuse_request->stream_id);
 
 	// NOLINTNEXTLINE(clang-analyzer-unix.Malloc)
 	return TRUE;
 }
 
-static void write_file_attributes(CliprdrFuseFile* fuse_file, struct stat* attr)
+WINPR_ATTR_NODISCARD
+static BOOL write_file_attributes(CliprdrFuseFile* fuse_file, struct stat* attr)
 {
 	memset(attr, 0, sizeof(struct stat));
 
-	if (!fuse_file)
-		return;
+	if (!fuse_file || (fuse_file->size > INT64_MAX))
+		return FALSE;
 
 	attr->st_ino = fuse_file->ino;
 	if (fuse_file->is_directory)
@@ -861,6 +898,7 @@ static void write_file_attributes(CliprdrFuseFile* fuse_file, struct stat* attr)
 	attr->st_gid = getgid();
 	attr->st_atime = attr->st_mtime = attr->st_ctime =
 	    (fuse_file->has_last_write_time ? fuse_file->last_write_time_unix : time(nullptr));
+	return TRUE;
 }
 
 static void cliprdr_file_fuse_lookup(fuse_req_t fuse_req, fuse_ino_t parent_ino, const char* name)
@@ -886,9 +924,9 @@ static void cliprdr_file_fuse_lookup(fuse_req_t fuse_req, fuse_ino_t parent_ino,
 		return;
 	}
 
-	DEBUG_CLIPRDR(file_context->log, "lookup() has been called for \"%s\"", name);
-	DEBUG_CLIPRDR(file_context->log, "Parent is \"%s\", child is \"%s\"",
-	              parent->filename_with_root, fuse_file->filename_with_root);
+	WLog_Print(file_context->log, WLOG_TRACE, "lookup() has been called for \"%s\"", name);
+	WLog_Print(file_context->log, WLOG_TRACE, "Parent is \"%s\", child is \"%s\"",
+	           parent->filename_with_root, fuse_file->filename_with_root);
 
 	if (!fuse_file->is_directory && !fuse_file->has_size)
 	{
@@ -905,7 +943,12 @@ static void cliprdr_file_fuse_lookup(fuse_req_t fuse_req, fuse_ino_t parent_ino,
 	}
 
 	entry.ino = fuse_file->ino;
-	write_file_attributes(fuse_file, &entry.attr);
+	if (!write_file_attributes(fuse_file, &entry.attr))
+	{
+		HashTable_Unlock(file_context->inode_table);
+		fuse_reply_err(fuse_req, ERANGE);
+		return;
+	}
 	entry.attr_timeout = 1.0;
 	entry.entry_timeout = 1.0;
 	HashTable_Unlock(file_context->inode_table);
@@ -930,8 +973,8 @@ static void cliprdr_file_fuse_getattr(fuse_req_t fuse_req, fuse_ino_t fuse_ino,
 		return;
 	}
 
-	DEBUG_CLIPRDR(file_context->log, "getattr() has been called for file \"%s\"",
-	              fuse_file->filename_with_root);
+	WLog_Print(file_context->log, WLOG_TRACE, "getattr() has been called for file \"%s\"",
+	           fuse_file->filename_with_root);
 
 	if (!fuse_file->is_directory && !fuse_file->has_size)
 	{
@@ -947,7 +990,12 @@ static void cliprdr_file_fuse_getattr(fuse_req_t fuse_req, fuse_ino_t fuse_ino,
 		return;
 	}
 
-	write_file_attributes(fuse_file, &attr);
+	if (!write_file_attributes(fuse_file, &attr))
+	{
+		fuse_reply_err(fuse_req, ERANGE);
+		HashTable_Unlock(file_context->inode_table);
+		return;
+	}
 	HashTable_Unlock(file_context->inode_table);
 
 	fuse_reply_attr(fuse_req, &attr, 1.0);
@@ -1026,10 +1074,9 @@ static BOOL request_file_range_async(CliprdrFileContext* file_context, CliprdrFu
 
 	// file_context->request_table owns fuse_request
 	// NOLINTBEGIN(clang-analyzer-unix.Malloc)
-	DEBUG_CLIPRDR(
-	    file_context->log,
-	    "Requested file range (%zu Bytes at offset %ld) for file \"%s\" with stream id %u",
-	    requested_size, offset, fuse_file->filename, fuse_request->stream_id);
+	WLog_Print(file_context->log, WLOG_TRACE,
+	           "Requested file range (%zu Bytes at offset %ld) for file \"%s\" with stream id %u",
+	           requested_size, offset, fuse_file->filename, fuse_request->stream_id);
 
 	return TRUE;
 	// NOLINTEND(clang-analyzer-unix.Malloc)
@@ -1134,8 +1181,8 @@ static void cliprdr_file_fuse_readdir(fuse_req_t fuse_req, fuse_ino_t fuse_ino, 
 		return;
 	}
 
-	DEBUG_CLIPRDR(file_context->log, "Reading directory \"%s\" at offset %ld",
-	              fuse_file->filename_with_root, offset);
+	WLog_Print(file_context->log, WLOG_TRACE, "Reading directory \"%s\" at offset %ld",
+	           fuse_file->filename_with_root, offset);
 
 	if ((offset < 0) || ((size_t)offset >= ArrayList_Count(fuse_file->children)))
 	{
@@ -1157,12 +1204,25 @@ static void cliprdr_file_fuse_readdir(fuse_req_t fuse_req, fuse_ino_t fuse_ino, 
 	{
 		if (i == 0)
 		{
-			write_file_attributes(fuse_file, &attr);
+			if (!write_file_attributes(fuse_file, &attr))
+			{
+				HashTable_Unlock(file_context->inode_table);
+				fuse_reply_err(fuse_req, ERANGE);
+				free(buf);
+				return;
+			}
+
 			filename = ".";
 		}
 		else if (i == 1)
 		{
-			write_file_attributes(fuse_file->parent, &attr);
+			if (!write_file_attributes(fuse_file->parent, &attr))
+			{
+				HashTable_Unlock(file_context->inode_table);
+				fuse_reply_err(fuse_req, ERANGE);
+				free(buf);
+				return;
+			}
 			attr.st_ino = fuse_file->parent ? attr.st_ino : FUSE_ROOT_ID;
 			attr.st_mode = fuse_file->parent ? attr.st_mode : 0555;
 			filename = "..";
@@ -1191,7 +1251,14 @@ static void cliprdr_file_fuse_readdir(fuse_req_t fuse_req, fuse_ino_t fuse_ino, 
 
 		child = ArrayList_GetItem(fuse_file->children, j);
 
-		write_file_attributes(child, &attr);
+		if (!write_file_attributes(child, &attr))
+		{
+			HashTable_Unlock(file_context->inode_table);
+			fuse_reply_err(fuse_req, ERANGE);
+			free(buf);
+			return;
+		}
+
 		entry_size =
 		    fuse_add_direntry(fuse_req, buf + written_size, max_size - written_size,
 		                      child->filename, &attr, WINPR_ASSERTING_INT_CAST(off_t, i + 1));
@@ -1223,10 +1290,17 @@ static DWORD WINAPI cliprdr_file_fuse_thread(LPVOID arg)
 
 	WINPR_ASSERT(file);
 
-	DEBUG_CLIPRDR(file->log, "Starting fuse with mountpoint '%s'", file->path);
+	WLog_Print(file->log, WLOG_TRACE, "Starting fuse with mountpoint '%s'", file->path);
 
 	struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
 	fuse_opt_add_arg(&args, file->path);
+#if defined(__linux__)
+	/* fusermount3 releases the mount point if this process dies without unmounting it (SIGKILL,
+	 * a crash): otherwise it stays behind, and every access to it fails with ENOTCONN.
+	 * Only libfuse's Linux mount code knows the option: elsewhere (mount_bsd.c) it would stay in
+	 * the arguments and fuse_session_new would refuse them. */
+	fuse_opt_add_arg(&args, "-oauto_unmount");
+#endif
 	file->fuse_sess = fuse_session_new(&args, &cliprdr_file_fuse_oper,
 	                                   sizeof(cliprdr_file_fuse_oper), (void*)file);
 	(void)SetEvent(file->fuse_start_sync);
@@ -1258,7 +1332,7 @@ static DWORD WINAPI cliprdr_file_fuse_thread(LPVOID arg)
 	}
 	fuse_opt_free_args(&args);
 
-	DEBUG_CLIPRDR(file->log, "Quitting fuse with mountpoint '%s'", file->path);
+	WLog_Print(file->log, WLOG_TRACE, "Quitting fuse with mountpoint '%s'", file->path);
 
 	ExitThread(0);
 	return 0;
@@ -1333,29 +1407,30 @@ static UINT cliprdr_file_context_server_file_contents_response(
 	if (fuse_request->operation_type == FUSE_LL_OPERATION_LOOKUP ||
 	    fuse_request->operation_type == FUSE_LL_OPERATION_GETATTR)
 	{
-		DEBUG_CLIPRDR(file_context->log, "Received file size for file \"%s\" with stream id %u",
-		              fuse_request->fuse_file->filename, file_contents_response->streamId);
+		WLog_Print(file_context->log, WLOG_TRACE,
+		           "Received file size for file \"%s\" with stream id %u",
+		           fuse_request->fuse_file->filename, file_contents_response->streamId);
 
 		fuse_request->fuse_file->size =
-		    *(WINPR_PACKED_ALIGN_CAST(const UINT64*, file_contents_response->requestedData));
-		if (fuse_request->fuse_file->size > INT64_MAX)
+		    winpr_Data_Get_UINT64(file_contents_response->requestedData);
+		fuse_request->fuse_file->has_size = TRUE;
+
+		entry.ino = fuse_request->fuse_file->ino;
+		if (!write_file_attributes(fuse_request->fuse_file, &entry.attr))
 		{
 			return cliprdr_fail_content_reponse(
 			    file_context, fuse_request, file_contents_response->streamId,
 			    "Received invalid file size for file \"%s\" from the client",
 			    fuse_request->fuse_file->filename);
 		}
-		fuse_request->fuse_file->has_size = TRUE;
-
-		entry.ino = fuse_request->fuse_file->ino;
-		write_file_attributes(fuse_request->fuse_file, &entry.attr);
 		entry.attr_timeout = 1.0;
 		entry.entry_timeout = 1.0;
 	}
 	else if (fuse_request->operation_type == FUSE_LL_OPERATION_READ)
 	{
-		DEBUG_CLIPRDR(file_context->log, "Received file range for file \"%s\" with stream id %u",
-		              fuse_request->fuse_file->filename, file_contents_response->streamId);
+		WLog_Print(file_context->log, WLOG_TRACE,
+		           "Received file range for file \"%s\" with stream id %u",
+		           fuse_request->fuse_file->filename, file_contents_response->streamId);
 	}
 
 	/* request_table is only accessed under the inode_table lock and owns fuse_request, so
@@ -1389,11 +1464,45 @@ static UINT cliprdr_file_context_server_file_contents_response(
 #endif
 
 #if defined(WITH_CLIPRDR_FILE_APPLE)
+/* The files of one server copy. Empty placeholders for them are on the pasteboard, the
+ * contents are downloaded when an application (the Finder) starts to read one of them.
+ * Owned by the pasteboard part, which calls apple_download() on its download queue only. */
+typedef struct
+{
+	CliprdrFileContext* file;
+	UINT32 generation; /* the server clipboard the files are from */
+	FILEDESCRIPTORW* files;
+	UINT32 count;
+	char** paths; /* the local path of every entry, nullptr if it can not be offered */
+	BYTE* done;   /* the entries downloaded already */
+} AppleOffer;
+
+static void apple_offer_free(void* userdata)
+{
+	AppleOffer* offer = userdata;
+	if (!offer)
+		return;
+
+	for (UINT32 x = 0; offer->paths && (x < offer->count); x++)
+		free(offer->paths[x]);
+	free(offer->paths);
+	free(offer->done);
+	free(offer->files);
+	free(offer);
+}
+
 static char* apple_descriptor_name(const FILEDESCRIPTORW* descriptor)
 {
 	WINPR_ASSERT(descriptor);
 	return ConvertWCharNToUtf8Alloc(descriptor->cFileName, ARRAYSIZE(descriptor->cFileName),
 	                                nullptr);
+}
+
+static BOOL apple_is_directory(const FILEDESCRIPTORW* descriptor)
+{
+	WINPR_ASSERT(descriptor);
+	return (descriptor->dwFlags & FD_ATTRIBUTES) &&
+	       (descriptor->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* Map a server relative path (dir\file) to a local relative path (dir/file) */
@@ -1433,22 +1542,9 @@ fail:
 	return nullptr;
 }
 
-static void apple_clear_server_files(CliprdrFileContext* file)
-{
-	WINPR_ASSERT(file);
-
-	free(file->apple_files);
-	file->apple_files = nullptr;
-	file->apple_files_count = 0;
-	free(file->apple_top_level);
-	file->apple_top_level = nullptr;
-	file->apple_top_level_count = 0;
-	free(file->apple_download_dir);
-	file->apple_download_dir = nullptr;
-}
-
-static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listIndex, UINT32 flags,
-                                        UINT64 offset, UINT32 size, BYTE** pdata, UINT32* plen)
+static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 generation,
+                                        UINT32 listIndex, UINT32 flags, UINT64 offset, UINT32 size,
+                                        BYTE** pdata, UINT32* plen)
 {
 	WINPR_ASSERT(file);
 	WINPR_ASSERT(pdata);
@@ -1456,10 +1552,6 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 
 	*pdata = nullptr;
 	*plen = 0;
-
-	CliprdrClientContext* cliprdr = file->context;
-	if (!cliprdr || !cliprdr->ClientFileContentsRequest)
-		return FALSE;
 
 	CLIPRDR_FILE_CONTENTS_REQUEST request = WINPR_C_ARRAY_INIT;
 	request.common.msgType = CB_FILECONTENTS_REQUEST;
@@ -1469,8 +1561,17 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 	request.nPositionHigh = (UINT32)(offset >> 32);
 	request.cbRequested = size;
 
+	/* cliprdr_file_context_uninit() cancels under this lock and then waits for the download
+	 * queue, so the channel is valid for as long as this request is not cancelled. */
 	EnterCriticalSection(&file->apple_lock);
+	CliprdrClientContext* cliprdr = file->apple_cancelled ? nullptr : file->context;
+	if (!cliprdr || !cliprdr->ClientFileContentsRequest || (generation != file->apple_generation))
+	{
+		LeaveCriticalSection(&file->apple_lock);
+		return FALSE;
+	}
 	request.streamId = ++file->apple_stream_id;
+	file->apple_contents_pending = TRUE;
 	file->apple_contents_success = FALSE;
 	free(file->apple_contents_data);
 	file->apple_contents_data = nullptr;
@@ -1494,7 +1595,8 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 	}
 
 	EnterCriticalSection(&file->apple_lock);
-	const BOOL rc = file->apple_contents_success;
+	const BOOL rc = file->apple_contents_success && !file->apple_cancelled &&
+	                (generation == file->apple_generation);
 	if (rc)
 	{
 		*pdata = file->apple_contents_data;
@@ -1504,6 +1606,18 @@ static BOOL apple_request_file_contents(CliprdrFileContext* file, UINT32 listInd
 	}
 	LeaveCriticalSection(&file->apple_lock);
 	return rc;
+}
+
+/* Fail the pending FILECONTENTS request and every later one */
+static void apple_cancel_downloads(CliprdrFileContext* file)
+{
+	WINPR_ASSERT(file);
+
+	EnterCriticalSection(&file->apple_lock);
+	file->apple_cancelled = TRUE;
+	file->apple_generation++;
+	(void)SetEvent(file->apple_contents_event);
+	LeaveCriticalSection(&file->apple_lock);
 }
 
 static UINT
@@ -1517,15 +1631,17 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
 	WINPR_ASSERT(file);
 
 	EnterCriticalSection(&file->apple_lock);
-	if (response->streamId != file->apple_stream_id)
+	if (!file->apple_contents_pending || (response->streamId != file->apple_stream_id))
 	{
-		/* A late reply to a request that already timed out */
+		/* A late reply to a request that already timed out, a second reply to the same
+		 * request or a reply nobody asked for */
 		WLog_Print(file->log, WLOG_WARN,
 		           "file contents response for stale stream %" PRIu32 ", ignoring",
 		           response->streamId);
 		LeaveCriticalSection(&file->apple_lock);
 		return CHANNEL_RC_OK;
 	}
+	file->apple_contents_pending = FALSE;
 
 	BOOL success = (response->common.msgFlags & CB_RESPONSE_OK) &&
 	               !(response->common.msgFlags & CB_RESPONSE_FAIL);
@@ -1546,7 +1662,31 @@ cliprdr_file_context_apple_contents_response(CliprdrClientContext* cliprdr_conte
 	return CHANNEL_RC_OK;
 }
 
-static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
+/* An application that copies the file (the Finder) keeps its modification time */
+static BOOL apple_set_write_time(const FILEDESCRIPTORW* descriptor, const char* path)
+{
+	WINPR_ASSERT(descriptor);
+	WINPR_ASSERT(path);
+
+	if ((descriptor->dwFlags & FD_WRITESTIME) == 0)
+		return TRUE;
+
+	const UINT64 filetime = ((1ull * descriptor->ftLastWriteTime.dwHighDateTime) << 32u) |
+	                        descriptor->ftLastWriteTime.dwLowDateTime;
+	UINT64 seconds = filetime / (10ULL * 1000ULL * 1000ULL);
+	const int32_t usec = (filetime % (10ll * 1000ll * 1000ll)) / 10ll;
+
+	if (seconds < WIN32_FILETIME_TO_UNIX_EPOCH)
+		seconds = 0;
+	else
+		seconds -= WIN32_FILETIME_TO_UNIX_EPOCH;
+
+	struct timeval times[2] = { { .tv_sec = (time_t)seconds, .tv_usec = usec },
+		                        { .tv_sec = (time_t)seconds, .tv_usec = usec } };
+	return utimes(path, times) == 0;
+}
+
+static BOOL apple_download_file(CliprdrFileContext* file, UINT32 generation, UINT32 listIndex,
                                 const FILEDESCRIPTORW* descriptor, const char* path)
 {
 	WINPR_ASSERT(file);
@@ -1560,8 +1700,8 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 	{
 		BYTE* data = nullptr;
 		UINT32 len = 0;
-		const BOOL rc = apple_request_file_contents(file, listIndex, FILECONTENTS_SIZE, 0,
-		                                            sizeof(UINT64), &data, &len);
+		const BOOL rc = apple_request_file_contents(file, generation, listIndex, FILECONTENTS_SIZE,
+		                                            0, sizeof(UINT64), &data, &len);
 		if (rc && (len >= sizeof(UINT64)))
 			memcpy(&size, data, sizeof(size));
 		free(data);
@@ -1580,9 +1720,9 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		const UINT32 requested = (size - offset < chunk) ? (UINT32)(size - offset) : chunk;
 		BYTE* data = nullptr;
 		UINT32 len = 0;
-		if (!apple_request_file_contents(file, listIndex, FILECONTENTS_RANGE, offset, requested,
-		                                 &data, &len) ||
-		    (len == 0) || (fwrite(data, 1, len, fp) != len))
+		if (!apple_request_file_contents(file, generation, listIndex, FILECONTENTS_RANGE, offset,
+		                                 requested, &data, &len) ||
+		    (len == 0) || (len > requested) || (fwrite(data, 1, len, fp) != len))
 		{
 			free(data);
 			rc = FALSE;
@@ -1596,130 +1736,209 @@ static BOOL apple_download_file(CliprdrFileContext* file, UINT32 listIndex,
 		rc = FALSE;
 	if (!rc)
 		(void)winpr_DeleteFile(path);
+	else if (!apple_set_write_time(descriptor, path))
+		WLog_Print(file->log, WLOG_WARN, "failed to set the modification time of %s", path);
 	return rc;
 }
 
-/* Download the file, or the directory with everything below it */
-static BOOL apple_download_entry(CliprdrFileContext* file, UINT32 listIndex, const char* name)
+/* Download file x unless that was done already. A file that is not complete is removed:
+ * better no file than an empty one. A later read creates and downloads it again. */
+static BOOL apple_download_entry(AppleOffer* offer, UINT32 x)
 {
-	WINPR_ASSERT(file);
-	WINPR_ASSERT(name);
+	WINPR_ASSERT(offer);
 
-	char* relative = apple_local_relative_path(name);
-	if (!relative)
-	{
-		WLog_Print(file->log, WLOG_WARN, "skipping invalid server file name %s", name);
+	if (offer->done[x])
 		return TRUE;
-	}
 
-	BOOL rc = FALSE;
-	const FILEDESCRIPTORW* descriptor = &file->apple_files[listIndex];
-	char* path = nullptr;
-	size_t pathlen = 0;
-	if (winpr_asprintf(&path, &pathlen, "%s/%s", file->apple_download_dir, relative) < 0)
-		goto fail;
-
-	if ((descriptor->dwFlags & FD_ATTRIBUTES) &&
-	    (descriptor->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-		rc = winpr_PathMakePath(path, nullptr);
-	else
+	if (!apple_download_file(offer->file, offer->generation, x, &offer->files[x], offer->paths[x]))
 	{
-		char* slash = strrchr(path, '/');
-		WINPR_ASSERT(slash);
-		*slash = '\0';
-		const BOOL parent = winpr_PathMakePath(path, nullptr);
-		*slash = '/';
-		if (parent)
-		{
-			rc = apple_download_file(file, listIndex, descriptor, path);
-			if (!rc)
-				WLog_Print(file->log, WLOG_ERROR, "failed to download %s", name);
-		}
+		WLog_Print(offer->file->log, WLOG_ERROR, "failed to download %s", offer->paths[x]);
+		(void)winpr_DeleteFile(offer->paths[x]);
+		return FALSE;
 	}
-
-fail:
-	free(path);
-	free(relative);
-	return rc;
+	offer->done[x] = 1;
+	return TRUE;
 }
 
-/* Called on the main thread when an application pastes top level item index */
-static char* apple_provide_file(void* userdata, size_t index)
+/* Called on the download queue when an application starts to read entry index: download
+ * the file, or every file below the directory. The reader waits until this returns. */
+static BOOL apple_download(void* userdata, size_t index)
 {
-	CliprdrFileContext* file = userdata;
-	WINPR_ASSERT(file);
+	AppleOffer* offer = userdata;
+	WINPR_ASSERT(offer);
 
-	if (!file->context || (index >= file->apple_top_level_count))
-		return nullptr;
+	if ((index >= offer->count) || !offer->paths[index])
+		return FALSE;
 
-	char* top = apple_descriptor_name(&file->apple_files[file->apple_top_level[index]]);
-	if (!top)
-		return nullptr;
+	if (!apple_is_directory(&offer->files[index]))
+		return apple_download_entry(offer, (UINT32)index);
+
+	const char* top = offer->paths[index];
 	const size_t toplen = strlen(top);
 
-	char* result = nullptr;
-	for (UINT32 x = 0; x < file->apple_files_count; x++)
+	BOOL rc = TRUE;
+	for (UINT32 x = 0; x < offer->count; x++)
 	{
-		char* name = apple_descriptor_name(&file->apple_files[x]);
-		if (!name)
+		const char* path = offer->paths[x];
+		if (!path || apple_is_directory(&offer->files[x]) || (strncmp(path, top, toplen) != 0) ||
+		    (path[toplen] != '/'))
 			continue;
 
-		const BOOL below =
-		    (strncmp(name, top, toplen) == 0) && ((name[toplen] == '\0') || (name[toplen] == '\\'));
-		const BOOL rc = !below || apple_download_entry(file, x, name);
-		free(name);
-		if (!rc)
-			goto fail;
+		/* After a failure keep what was downloaded, but leave no empty files behind */
+		if (rc)
+			rc = apple_download_entry(offer, x);
+		else if (!offer->done[x])
+			(void)winpr_DeleteFile(path);
 	}
-
-	{
-		size_t len = 0;
-		if (winpr_asprintf(&result, &len, "%s/%s", file->apple_download_dir, top) < 0)
-			result = nullptr;
-	}
-
-fail:
-	free(top);
-	return result;
+	return rc;
 }
 
-static BOOL apple_set_server_files(CliprdrFileContext* file, const void* data, size_t size)
+/* Create the directory, or an empty placeholder for the file */
+static BOOL apple_create_placeholder(const FILEDESCRIPTORW* descriptor, char* path)
+{
+	WINPR_ASSERT(descriptor);
+	WINPR_ASSERT(path);
+
+	if (apple_is_directory(descriptor))
+		return winpr_PathMakePath(path, nullptr);
+
+	char* slash = strrchr(path, '/');
+	WINPR_ASSERT(slash);
+	*slash = '\0';
+	const BOOL parent = winpr_PathMakePath(path, nullptr);
+	*slash = '/';
+	if (!parent)
+		return FALSE;
+
+	FILE* fp = winpr_fopen(path, "wb");
+	if (!fp)
+		return FALSE;
+	if (fclose(fp) != 0)
+		return FALSE;
+	/* The Finder may read the attributes of the files below a directory before their
+	 * contents: the placeholder already has the modification time of the server file */
+	(void)apple_set_write_time(descriptor, path);
+	return TRUE;
+}
+
+/* Parse the server file list and create the placeholders below dir */
+static AppleOffer* apple_offer_new(CliprdrFileContext* file, UINT32 generation, const void* data,
+                                   size_t size, const char* dir)
+{
+	WINPR_ASSERT(file);
+	WINPR_ASSERT(dir);
+
+	if (size > UINT32_MAX)
+		return nullptr;
+
+	AppleOffer* offer = calloc(1, sizeof(AppleOffer));
+	if (!offer)
+		return nullptr;
+	offer->file = file;
+	offer->generation = generation;
+
+	if (cliprdr_parse_file_list(data, (UINT32)size, &offer->files, &offer->count) != 0)
+		goto fail;
+	if (offer->count == 0)
+		goto fail;
+
+	offer->paths = calloc(offer->count, sizeof(char*));
+	offer->done = calloc(offer->count, sizeof(BYTE));
+	if (!offer->paths || !offer->done)
+		goto fail;
+
+	for (UINT32 x = 0; x < offer->count; x++)
+	{
+		char* name = apple_descriptor_name(&offer->files[x]);
+		char* relative = name ? apple_local_relative_path(name) : nullptr;
+		if (!relative)
+		{
+			WLog_Print(file->log, WLOG_WARN, "skipping invalid server file name %s",
+			           name ? name : "(null)");
+			free(name);
+			continue;
+		}
+		free(name);
+
+		size_t pathlen = 0;
+		const int rc = winpr_asprintf(&offer->paths[x], &pathlen, "%s/%s", dir, relative);
+		free(relative);
+		if (rc < 0)
+		{
+			offer->paths[x] = nullptr;
+			goto fail;
+		}
+		if (!apple_create_placeholder(&offer->files[x], offer->paths[x]))
+		{
+			/* e.g. a name that is too long here: offer the other files */
+			WLog_Print(file->log, WLOG_WARN, "skipping %s, failed to create it", offer->paths[x]);
+			free(offer->paths[x]);
+			offer->paths[x] = nullptr;
+		}
+	}
+	return offer;
+
+fail:
+	apple_offer_free(offer);
+	return nullptr;
+}
+
+/* Put the server files on the pasteboard, the pasteboard part takes the offer */
+static BOOL apple_offer_server_files(CliprdrFileContext* file, UINT32 generation, const void* data,
+                                     size_t size, const char** mime_types, size_t mime_count,
+                                     cliprdr_file_context_data_fkt fkt, void* userdata)
 {
 	WINPR_ASSERT(file);
 
-	if (size > UINT32_MAX)
-		return FALSE;
-
-	FILEDESCRIPTORW* files = nullptr;
-	UINT32 count = 0;
-	if (cliprdr_parse_file_list(data, (UINT32)size, &files, &count) != 0)
-		return FALSE;
-
-	size_t* top_level = (count > 0) ? calloc(count, sizeof(size_t)) : nullptr;
-	size_t top_level_count = 0;
-	for (UINT32 x = 0; top_level && (x < count); x++)
-	{
-		char* name = apple_descriptor_name(&files[x]);
-		if (name && (name[0] != '\0') && !strchr(name, '\\'))
-			top_level[top_level_count++] = x;
-		free(name);
-	}
-
-	char* dir = (top_level_count > 0) ? cliprdr_file_apple_new_download_dir() : nullptr;
+	char* dir = cliprdr_file_apple_new_download_dir();
 	if (!dir)
-	{
-		free(top_level);
-		free(files);
 		return FALSE;
-	}
 
-	apple_clear_server_files(file);
-	file->apple_files = files;
-	file->apple_files_count = count;
-	file->apple_top_level = top_level;
-	file->apple_top_level_count = top_level_count;
-	file->apple_download_dir = dir;
-	return TRUE;
+	BOOL rc = FALSE;
+	BOOL taken = FALSE;
+	size_t* top_level = nullptr;
+	BOOL* present = nullptr;
+	size_t top_level_count = 0;
+	AppleOffer* offer = apple_offer_new(file, generation, data, size, dir);
+	if (!offer)
+		goto fail;
+
+	top_level = calloc(offer->count, sizeof(size_t));
+	present = calloc(offer->count, sizeof(BOOL));
+	if (!top_level || !present)
+		goto fail;
+
+	for (UINT32 x = 0; x < offer->count; x++)
+	{
+		if (!offer->paths[x])
+			continue;
+
+		/* Only the top level entries are on the pasteboard. An application reading a
+		 * directory might announce that for the directory or for the files in it. */
+		const BOOL top = (strchr(offer->paths[x] + strlen(dir) + 1, '/') == nullptr);
+		if (top)
+			top_level[top_level_count++] = x;
+		present[x] = top || !apple_is_directory(&offer->files[x]);
+	}
+	if (top_level_count == 0)
+		goto fail;
+
+	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
+	           top_level_count, offer->count);
+	taken = TRUE;
+	rc = cliprdr_file_apple_offer(dir, (const char* const*)offer->paths, present, offer->count,
+	                              top_level, top_level_count, apple_download, apple_offer_free,
+	                              offer, mime_types, mime_count, fkt, userdata);
+	offer = nullptr;
+
+fail:
+	if (!taken)
+		(void)winpr_RemoveDirectory_RecursiveA(dir);
+	apple_offer_free(offer);
+	free(top_level);
+	free(present);
+	free(dir);
+	return rc;
 }
 #endif
 
@@ -1823,7 +2042,7 @@ static CliprdrLocalFile* file_info_for_request(CliprdrFileContext* file, UINT32 
 static CliprdrLocalFile* file_for_request(CliprdrFileContext* file, UINT32 lockId, UINT32 listIndex)
 {
 	CliprdrLocalFile* f = file_info_for_request(file, lockId, listIndex);
-	if (f)
+	if (f && !f->is_directory)
 	{
 		if (!f->fp)
 		{
@@ -1889,6 +2108,15 @@ static UINT cliprdr_file_context_server_file_size_request(
 	    file_for_request(file, fileContentsRequest->clipDataId, fileContentsRequest->listIndex);
 	if (!rfile)
 		res = cliprdr_file_context_send_file_contents_failure(file, fileContentsRequest);
+	else if (rfile->is_directory)
+	{
+		/* Directories have no contents; answer a zero size instead of
+		 * trying to open one as a file. */
+		const INT64 size = 0;
+		rfile->size = size;
+		res = cliprdr_file_context_send_contents_response(file, fileContentsRequest, &size,
+		                                                  sizeof(size));
+	}
 	else
 	{
 		if (_fseeki64(rfile->fp, 0, SEEK_END) < 0)
@@ -1915,14 +2143,26 @@ static UINT cliprdr_file_context_server_file_range_request(
 
 	WINPR_ASSERT(fileContentsRequest);
 
-	HashTable_Lock(file->local_streams);
-	const UINT64 offset = (((UINT64)fileContentsRequest->nPositionHigh) << 32) |
-	                      ((UINT64)fileContentsRequest->nPositionLow);
+	const UINT64 offset = ((1ull * fileContentsRequest->nPositionHigh) << 32) |
+	                      (1ull * fileContentsRequest->nPositionLow);
+	if (offset > INT64_MAX)
+		return ERROR_INVALID_DATA;
 
+	HashTable_Lock(file->local_streams);
 	CliprdrLocalFile* rfile =
 	    file_for_request(file, fileContentsRequest->clipDataId, fileContentsRequest->listIndex);
 	if (!rfile)
 		goto fail;
+
+	if (rfile->is_directory)
+	{
+		/* Directories have no contents; answer an empty successful response
+		 * instead of failing the request. */
+		const UINT rc =
+		    cliprdr_file_context_send_contents_response(file, fileContentsRequest, nullptr, 0);
+		HashTable_Unlock(file->local_streams);
+		return rc;
+	}
 
 	if (_fseeki64(rfile->fp, WINPR_ASSERTING_INT_CAST(int64_t, offset), SEEK_SET) < 0)
 		goto fail;
@@ -2047,6 +2287,18 @@ static UINT cliprdr_file_context_server_file_contents_request(
 	return CHANNEL_RC_OK;
 }
 
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+static UINT
+cliprdr_file_context_win32_contents_response(CliprdrClientContext* cliprdr_context,
+                                             const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
+{
+	WINPR_ASSERT(cliprdr_context);
+	CliprdrFileContext* file = cliprdr_context->custom;
+	WINPR_ASSERT(file);
+	return cliprdr_file_win32_transfer_contents_response(file->win32_transfer, response);
+}
+#endif
+
 BOOL cliprdr_file_context_init(CliprdrFileContext* file, CliprdrClientContext* cliprdr)
 {
 	WINPR_ASSERT(file);
@@ -2065,6 +2317,18 @@ BOOL cliprdr_file_context_init(CliprdrFileContext* file, CliprdrClientContext* c
 	return root_dir != nullptr;
 #elif defined(WITH_CLIPRDR_FILE_APPLE)
 	cliprdr->ServerFileContentsResponse = cliprdr_file_context_apple_contents_response;
+	EnterCriticalSection(&file->apple_lock);
+	file->apple_cancelled = FALSE;
+	LeaveCriticalSection(&file->apple_lock);
+	return TRUE;
+#elif defined(WITH_CLIPRDR_FILE_WIN32)
+	if (!file->win32_transfer)
+		file->win32_transfer = cliprdr_file_win32_transfer_new();
+	if (!file->win32_transfer)
+		return FALSE;
+	if (!cliprdr_file_win32_transfer_attach(file->win32_transfer, cliprdr))
+		return FALSE;
+	cliprdr->ServerFileContentsResponse = cliprdr_file_context_win32_contents_response;
 	return TRUE;
 #else
 	return TRUE;
@@ -2104,8 +2368,18 @@ BOOL cliprdr_file_context_uninit(CliprdrFileContext* file, CliprdrClientContext*
 	}
 #endif
 #if defined(WITH_CLIPRDR_FILE_APPLE)
-	/* The file list stays until cliprdr_file_context_free(), a paste might still read it */
+	/* A download uses the channel: fail it, then wait until the download queue is idle */
+	apple_cancel_downloads(file);
 	cliprdr_file_apple_detach();
+#endif
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	/* Clipboard readers use the channel: fail current and later requests, wait for the
+	 * current one, then drop this session's transfer state. Readers keeping the OLE object
+	 * hold their own reference and fail cleanly. */
+	cliprdr_file_win32_release_clipboard(file->win32_transfer);
+	cliprdr_file_win32_transfer_detach(file->win32_transfer);
+	cliprdr_file_win32_transfer_free(file->win32_transfer);
+	file->win32_transfer = nullptr;
 #endif
 
 	HashTable_Clear(file->local_streams);
@@ -2115,7 +2389,7 @@ BOOL cliprdr_file_context_uninit(CliprdrFileContext* file, CliprdrClientContext*
 
 	if (cliprdr)
 	{
-#if defined(WITH_FUSE) || defined(WITH_CLIPRDR_FILE_APPLE)
+#if defined(WITH_FUSE) || defined(WITH_CLIPRDR_FILE_APPLE) || defined(WITH_CLIPRDR_FILE_WIN32)
 		cliprdr->ServerFileContentsResponse = nullptr;
 #endif
 	}
@@ -2316,7 +2590,7 @@ static BOOL selection_handle_file(CliprdrFileContext* file_context,
 		fuse_file->is_readonly = TRUE;
 	if (file->dwFlags & FD_FILESIZE)
 	{
-		fuse_file->size = ((UINT64)file->nFileSizeHigh << 32) + file->nFileSizeLow;
+		fuse_file->size = (1ull * file->nFileSizeHigh << 32) + 1ull * file->nFileSizeLow;
 		fuse_file->has_size = TRUE;
 	}
 	if (file->dwFlags & FD_WRITESTIME)
@@ -2354,7 +2628,9 @@ end:
 	if (!crc)
 	{
 		fuse_file_free(fuse_file);
-		return clear_entry_selection(clip_data_entry);
+		if (!clear_entry_selection(clip_data_entry))
+			WLog_Print(file_context->log, WLOG_WARN, "failed to clear selection");
+		return FALSE;
 	}
 	return TRUE;
 }
@@ -2418,8 +2694,10 @@ static BOOL update_exposed_path(CliprdrFileContext* file_context, wClipboard* cl
 }
 #endif
 
-BOOL cliprdr_file_context_update_server_data(CliprdrFileContext* file_context, wClipboard* clip,
-                                             const void* data, size_t size)
+BOOL cliprdr_file_context_update_server_data(WINPR_ATTR_UNUSED CliprdrFileContext* file_context,
+                                             WINPR_ATTR_UNUSED wClipboard* clip,
+                                             WINPR_ATTR_UNUSED const void* data,
+                                             WINPR_ATTR_UNUSED size_t size)
 {
 #if defined(WITH_FUSE)
 	CliprdrFuseClipDataEntry* clip_data_entry = nullptr;
@@ -2455,7 +2733,13 @@ BOOL cliprdr_file_context_update_server_data(CliprdrFileContext* file_context, w
 	else
 		clip_data_entry = file_context->clip_data_entry_without_id;
 
-	WINPR_ASSERT(clip_data_entry);
+	/* The entry is prepared when the server format list arrives. It is gone if the clipboard
+	 * owner or the server capabilities changed since then. */
+	if (!clip_data_entry)
+	{
+		WLog_Print(file_context->log, WLOG_WARN, "No clipDataEntry for the server file list");
+		goto fail;
+	}
 
 	if (!clear_entry_selection(clip_data_entry))
 		goto fail;
@@ -2478,6 +2762,17 @@ fail:
 	HashTable_Unlock(file_context->inode_table);
 	free(files);
 	return rc;
+#elif defined(WITH_CLIPRDR_FILE_WIN32)
+	/* The OLE backend keeps the packed list it was offered with; no mounted or extracted
+	 * local copy needs to be updated here. Validate the list once, so malformed server data
+	 * is still rejected at this common boundary. */
+	FILEDESCRIPTORW* files = nullptr;
+	UINT32 count = 0;
+	if (size > UINT32_MAX)
+		return FALSE;
+	const UINT rc = cliprdr_parse_file_list(data, (UINT32)size, &files, &count);
+	free(files);
+	return rc == 0;
 #else
 	return FALSE;
 #endif
@@ -2489,12 +2784,12 @@ void* cliprdr_file_context_get_context(CliprdrFileContext* file)
 	return file->clipboard;
 }
 
+#if defined(WITH_FUSE)
 void cliprdr_file_session_terminate(CliprdrFileContext* file, BOOL stop_thread)
 {
 	if (!file)
 		return;
 
-#if defined(WITH_FUSE)
 	WINPR_ASSERT(file->fuse_stop_sync);
 
 	WLog_Print(file->log, WLOG_DEBUG, "Setting FUSE exit flag");
@@ -2506,16 +2801,14 @@ void cliprdr_file_session_terminate(CliprdrFileContext* file, BOOL stop_thread)
 		WLog_Print(file->log, WLOG_DEBUG, "Setting FUSE stop event");
 		(void)SetEvent(file->fuse_stop_sync);
 	}
-#endif
 	/* 	not elegant but works for umounting FUSE
 	    fuse_chan must receive an oper buf to unblock fuse_session_receive_buf function.
 	*/
-#if defined(WITH_FUSE)
 	WLog_Print(file->log, WLOG_DEBUG, "Forcing FUSE to check exit flag");
-#endif
 	if (winpr_PathFileExists(file->path))
 		WLog_Print(file->log, WLOG_WARN, "winpr_PathFileExists(%s) failed", file->path);
 }
+#endif
 
 void cliprdr_file_context_free(CliprdrFileContext* file)
 {
@@ -2546,12 +2839,26 @@ void cliprdr_file_context_free(CliprdrFileContext* file)
 
 #endif
 #if defined(WITH_CLIPRDR_FILE_APPLE)
-	apple_clear_server_files(file);
+	if (file->apple_contents_event)
+	{
+		/* An offer made after cliprdr_file_context_uninit() still refers to this context */
+		apple_cancel_downloads(file);
+		cliprdr_file_apple_detach();
+	}
 	free(file->apple_contents_data);
 	if (file->apple_contents_event)
 	{
 		(void)CloseHandle(file->apple_contents_event);
 		DeleteCriticalSection(&file->apple_lock);
+	}
+#endif
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	if (file->win32_transfer)
+	{
+		cliprdr_file_win32_release_clipboard(file->win32_transfer);
+		cliprdr_file_win32_transfer_detach(file->win32_transfer);
+		cliprdr_file_win32_transfer_free(file->win32_transfer);
+		file->win32_transfer = nullptr;
 	}
 #endif
 	HashTable_Free(file->local_streams);
@@ -2613,7 +2920,7 @@ static BOOL cliprdr_local_file_new(CliprdrFileContext* context, CliprdrLocalFile
 
 	*f = empty;
 	f->context = context;
-	f->name = winpr_str_url_decode(path, strlen(path));
+	f->name = _strdup(path);
 	if (!f->name)
 		goto fail;
 
@@ -2662,7 +2969,7 @@ static BOOL is_directory(const char* path)
 		return FALSE;
 
 	HANDLE hFile = CreateFileW(wpath, 0, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-	                           FILE_ATTRIBUTE_NORMAL, nullptr);
+	                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 	free(wpath);
 
 	if (hFile == INVALID_HANDLE_VALUE)
@@ -2695,6 +3002,7 @@ static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 		return FALSE;
 
 	BOOL rc = FALSE;
+	BOOL isdir = FALSE;
 	char* next = nullptr;
 
 	WCHAR dotbuffer[6] = WINPR_C_ARRAY_INIT;
@@ -2719,7 +3027,9 @@ static BOOL add_directory(CliprdrLocalStream* stream, const char* path)
 
 		if (!append_entry(stream, next))
 			goto fail;
-		if (is_directory(next))
+		isdir = is_directory(next);
+		stream->files[stream->count - 1].is_directory = isdir;
+		if (isdir)
 		{
 			if (!add_directory(stream, next))
 				goto fail;
@@ -2753,24 +3063,19 @@ static BOOL cliprdr_local_stream_update(CliprdrLocalStream* stream, const char* 
 
 	char* dname = nullptr;
 	char* saveptr = nullptr;
+	BOOL isdir = FALSE;
 	char* ptr = strtok_s(copy, "\r\n", &saveptr);
 	while (ptr)
 	{
-		const char* cname = ptr;
-		if (strncmp("file:///", ptr, 8) == 0)
-			cname = &ptr[7];
-		else if (strncmp("file:/", ptr, 6) == 0)
-			cname = &ptr[5];
-
-		const size_t nlen = strnlen(cname, size);
-		free(dname);
-		dname = winpr_str_url_decode(cname, nlen);
+		const size_t nLen = strnlen(ptr, size);
+		dname = parse_uri_to_local_file(ptr, nLen);
 		if (!dname)
 			goto fail;
 		if (!append_entry(stream, dname))
 			goto fail;
-
-		if (is_directory(dname))
+		isdir = is_directory(dname);
+		stream->files[stream->count - 1].is_directory = isdir;
+		if (isdir)
 		{
 			const BOOL res = add_directory(stream, dname);
 			if (!res)
@@ -3053,6 +3358,9 @@ BOOL cliprdr_file_context_has_local_support(CliprdrFileContext* file)
 #if defined(WITH_FUSE)
 	WINPR_ASSERT(file);
 	return InterlockedCompareExchange(&file->fuse_failed, 0, 0) == 0;
+#elif defined(WITH_CLIPRDR_FILE_WIN32)
+	WINPR_ASSERT(file);
+	return file->win32_transfer != nullptr;
 #else
 	WINPR_UNUSED(file);
 	return FALSE;
@@ -3081,16 +3389,42 @@ BOOL cliprdr_file_context_set_local_clipboard_data(CliprdrFileContext* file,
 	if (!files)
 		return FALSE;
 
-	/* Only the file list is fetched now, the contents follow on paste */
+	/* Taken before the file list: if the server clipboard changes meanwhile, the offer is
+	 * outdated and must not download anything */
+	EnterCriticalSection(&file->apple_lock);
+	const UINT32 generation = file->apple_generation;
+	LeaveCriticalSection(&file->apple_lock);
+
+	/* Only the file list is fetched now, the contents follow when the files are read */
 	size_t size = 0;
 	const void* data = fkt(userdata, "FileGroupDescriptorW", &size);
-	if (!data || !apple_set_server_files(file, data, size))
+	if (!data)
 		return FALSE;
 
-	WLog_Print(file->log, WLOG_DEBUG, "offering %" PRIuz " server files (%" PRIu32 " entries)",
-	           file->apple_top_level_count, file->apple_files_count);
-	return cliprdr_file_apple_offer(file->apple_top_level_count, apple_provide_file, file,
-	                                mime_types, count, fkt, userdata);
+	return apple_offer_server_files(file, generation, data, size, mime_types, count, fkt, userdata);
+#elif defined(WITH_CLIPRDR_FILE_WIN32)
+	if (!file->context || !file->win32_transfer)
+		return FALSE;
+
+	BOOL files = FALSE;
+	for (size_t x = 0; x < count; x++)
+	{
+		if (mime_types[x] && (strcmp(mime_types[x], "text/uri-list") == 0))
+			files = TRUE;
+	}
+	if (!files)
+		return FALSE;
+
+	/* Only the file list is fetched now. CFSTR_FILECONTENTS stays a lazy IDataObject
+	 * stream and requests FILECONTENTS_RANGE only when a paste reads it. */
+	const UINT32 generation = cliprdr_file_win32_transfer_generation(file->win32_transfer);
+	size_t size = 0;
+	const void* data = fkt(userdata, "FileGroupDescriptorW", &size);
+	if (!data)
+		return FALSE;
+
+	return cliprdr_file_win32_offer(file->win32_transfer, generation, data, size, mime_types, count,
+	                                fkt, userdata);
 #else
 	WINPR_UNUSED(file);
 	WINPR_UNUSED(fkt);
@@ -3109,8 +3443,22 @@ char* cliprdr_file_context_get_local_uri_list(CliprdrFileContext* file, size_t* 
 	*size = 0;
 #if defined(WITH_CLIPRDR_FILE_APPLE)
 	return cliprdr_file_apple_get_uri_list(size);
+#elif defined(WITH_CLIPRDR_FILE_WIN32)
+	WINPR_UNUSED(file);
+	return cliprdr_file_win32_get_uri_list(size);
 #else
 	WINPR_UNUSED(file);
 	return nullptr;
+#endif
+}
+
+BOOL cliprdr_file_context_owns_local_clipboard(CliprdrFileContext* file)
+{
+#if defined(WITH_CLIPRDR_FILE_WIN32)
+	WINPR_ASSERT(file);
+	return file->win32_transfer && cliprdr_file_win32_owns_clipboard(file->win32_transfer);
+#else
+	WINPR_UNUSED(file);
+	return FALSE;
 #endif
 }

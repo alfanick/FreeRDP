@@ -32,12 +32,46 @@
 #include <winpr/crt.h>
 #include <winpr/string.h>
 #include <winpr/assert.h>
+#include <winpr/winsock.h>
 
 #include <freerdp/log.h>
 
 #include "x509_utils.h"
 
 #define TAG FREERDP_TAG("crypto")
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+/* SHAKE256 with 512 bits of output over the DER encoding of the cert */
+static void* ed448_cert_digest(const X509* cert, size_t* pLength)
+{
+	WINPR_ASSERT(pLength);
+
+	*pLength = 0;
+
+	int ok = 0;
+	unsigned char* der = nullptr;
+	const int derlen = i2d_X509(cert, &der);
+	EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+	void* out = calloc(32, sizeof(BYTE));
+	if ((derlen <= 0) || !ctx || !out || !der)
+		goto fail;
+
+	ok = EVP_DigestInit_ex(ctx, EVP_shake256(), nullptr) &&
+	     EVP_DigestUpdate(ctx, der, (size_t)derlen) && EVP_DigestFinalXOF(ctx, out, 32);
+
+fail:
+
+	EVP_MD_CTX_free(ctx);
+	OPENSSL_free(der);
+	if (!ok)
+	{
+		free(out);
+		return nullptr;
+	}
+	*pLength = 32;
+	return out;
+}
+#endif
 
 BYTE* x509_utils_get_hash(const X509* xcert, const char* hash, size_t* length)
 {
@@ -67,12 +101,34 @@ BYTE* x509_utils_get_hash(const X509* xcert, const char* hash, size_t* length)
 	if (X509_digest(xcert, md, fp, &fp_len) != 1)
 	{
 		free(fp);
+#if (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+		if (_stricmp("shake256", hash) == 0)
+		{
+			fp = ed448_cert_digest(xcert, length);
+			return fp;
+		}
+#endif
 		WLog_ERR(TAG, "certificate does not have a %s hash!", hash);
 		return nullptr;
 	}
 
 	*length = fp_len;
 	return fp;
+}
+
+WINPR_ATTR_NODISCARD
+static long ASN1_STRING_length_wrapper(const ASN1_STRING* asn)
+{
+	if (!asn)
+		return 0;
+#if (OPENSSL_VERSION_NUMBER >= 0x40100000L)
+	const size_t rc = ASN1_STRING_get_length(asn);
+	if (rc > LONG_MAX)
+		return 0;
+	return WINPR_ASSERTING_INT_CAST(long, rc);
+#else
+	return ASN1_STRING_length(asn);
+#endif
 }
 
 BYTE* x509_utils_get_hashless_signature_hash(const X509* xcert, size_t* length)
@@ -96,14 +152,23 @@ BYTE* x509_utils_get_hashless_signature_hash(const X509* xcert, size_t* length)
 	int fallback = 0;
 	BYTE* hash = nullptr;
 	ASN1_OCTET_STRING* digest = X509_digest_sig(xcert, nullptr, &fallback);
-	const int len = digest ? ASN1_STRING_length(digest) : 0;
-	if (fallback && (len > 0))
+	const long len = ASN1_STRING_length_wrapper(digest);
+	if (fallback)
 	{
-		hash = calloc((size_t)len + 1, sizeof(BYTE));
-		if (hash)
+		if (len > 0)
 		{
-			memcpy(hash, ASN1_STRING_get0_data(digest), (size_t)len);
-			*length = (size_t)len;
+			hash = calloc((size_t)len + 1, sizeof(BYTE));
+			if (hash)
+			{
+				memcpy(hash, ASN1_STRING_get0_data(digest), (size_t)len);
+				*length = (size_t)len;
+			}
+#if (OPENSSL_VERSION_NUMBER >= 0x30500000L)
+		}
+		else if (nid == NID_ED448)
+		{
+			hash = x509_utils_get_hash(xcert, "shake256", length);
+#endif
 		}
 	}
 	ASN1_OCTET_STRING_free(digest);
@@ -176,10 +241,13 @@ mapper is called for all the names,  else it's called only for names
 of the given type.
 
 
-We implement two extractors:
+We implement the following extractors:
 
  -  a string extractor that can be used to get the subjectAltNames of
     the following types: GEN_URI,  GEN_DNS,  GEN_EMAIL
+
+ -  an IP address extractor that converts the binary GEN_IPADD value
+    into its presentation format
 
  - a ASN1_OBJECT filter/extractor that can be used to get the
    subjectAltNames of OTHERNAME type.
@@ -190,7 +258,7 @@ We implement two extractors:
    object.
 
 Not implemented yet: extractors for the types: GEN_X400, GEN_DIRNAME,
-GEN_EDIPARTY, GEN_RID, GEN_IPADD (the later can contain nul-bytes).
+GEN_EDIPARTY, GEN_RID.
 
 
 mapper(name, data, index, count)
@@ -433,6 +501,33 @@ static BOOL check_string_is_host_or_ip_or_email(WINPR_ATTR_UNUSED const X509* x5
 	return check_string_is_email(x509, ustr, length);
 }
 
+static char* ip_address_to_string(const ASN1_STRING* str)
+{
+	WINPR_ASSERT(str);
+
+	const long length = ASN1_STRING_length_wrapper(str);
+	int family = AF_UNSPEC;
+
+	switch (length)
+	{
+		case 4:
+			family = AF_INET;
+			break;
+		case 16:
+			family = AF_INET6;
+			break;
+		default:
+			return nullptr;
+	}
+
+	char buffer[INET6_ADDRSTRLEN] = WINPR_C_ARRAY_INIT;
+	const void* data = ASN1_STRING_get0_data(str);
+	if (!inet_ntop(family, data, buffer, sizeof(buffer)))
+		return nullptr;
+
+	return OPENSSL_strdup(buffer);
+}
+
 WINPR_ATTR_NODISCARD
 static int
 extract_string_generic(const X509* x509, GENERAL_NAME* name, void* data, int index, int count,
@@ -458,10 +553,6 @@ extract_string_generic(const X509* x509, GENERAL_NAME* name, void* data, int ind
 
 		case GEN_EMAIL:
 			str = name->d.rfc822Name;
-			break;
-
-		case GEN_IPADD:
-			str = name->d.iPAddress;
 			break;
 
 		default:
@@ -517,6 +608,46 @@ static int extract_string(const X509* x509, GENERAL_NAME* name, void* data, int 
 static int extract_email(const X509* x509, GENERAL_NAME* name, void* data, int index, int count)
 {
 	return extract_string_generic(x509, name, data, index, count, check_string_is_email);
+}
+
+static int extract_ip_address(const X509* x509, GENERAL_NAME* name, void* data, int index,
+                              int count)
+{
+	string_list* list = data;
+	WINPR_ASSERT(list);
+	WINPR_ASSERT(name);
+	WINPR_UNUSED(x509);
+	WINPR_UNUSED(index);
+
+	if (name->type != GEN_IPADD)
+		return 1;
+
+	char* address = ip_address_to_string(name->d.iPAddress);
+	if (!address)
+	{
+		WLog_ERR(TAG, "Failed to convert %s to a string", general_name_type_label(name->type));
+		return 1;
+	}
+
+	if (!string_list_allocate(list, WINPR_ASSERTING_INT_CAST(size_t, count)) ||
+	    (list->allocated <= 0))
+	{
+		WLog_ERR(TAG, "Failed to allocate %s list", general_name_type_label(name->type));
+		OPENSSL_free(address);
+		return 0;
+	}
+
+	list->strings[list->count] = address;
+	list->lengths[list->count] = strlen(address);
+	list->count++;
+
+	if (list->count >= list->maximum)
+	{
+		WLog_ERR(TAG, "Too many %s entries", general_name_type_label(name->type));
+		return 0;
+	}
+
+	return 1;
 }
 
 /*
@@ -742,11 +873,11 @@ void x509_utils_dns_names_free(size_t count, size_t* lengths, char** dns_names)
 }
 
 WINPR_ATTR_NODISCARD
-static char** x509_utils_get_names(const X509* xcert, int general_name_type, size_t* count,
-                                   size_t** lengths)
+static char** x509_utils_get_names(const X509* xcert, int general_name_type,
+                                   general_name_mapper_pr mapper, size_t* count, size_t** lengths)
 {
 	string_list list = string_list_initialize();
-	map_subject_alt_name(xcert, general_name_type, extract_string, &list);
+	map_subject_alt_name(xcert, general_name_type, mapper, &list);
 	(*count) = list.count;
 
 	if (list.count <= 0)
@@ -782,12 +913,41 @@ static char** x509_utils_get_names(const X509* xcert, int general_name_type, siz
 
 char** x509_utils_get_dns_names(const X509* xcert, size_t* count, size_t** pplengths)
 {
-	return x509_utils_get_names(xcert, GEN_DNS, count, pplengths);
+	return x509_utils_get_names(xcert, GEN_DNS, extract_string, count, pplengths);
 }
 
 char** x509_utils_get_ip_names(const X509* xcert, size_t* count, size_t** pplengths)
 {
-	return x509_utils_get_names(xcert, GEN_IPADD, count, pplengths);
+	return x509_utils_get_names(xcert, GEN_IPADD, extract_ip_address, count, pplengths);
+}
+
+WINPR_ATTR_NODISCARD
+static int found_name(WINPR_ATTR_UNUSED const X509* x509, WINPR_ATTR_UNUSED GENERAL_NAME* name,
+                      void* data, WINPR_ATTR_UNUSED int index, WINPR_ATTR_UNUSED int count)
+{
+	BOOL* found = data;
+	WINPR_ASSERT(found);
+
+	*found = TRUE;
+	return 0; /* one is enough, stop the iteration */
+}
+
+BOOL x509_utils_has_dns_names(const X509* xcert)
+{
+	/* Unlike x509_utils_get_dns_names this does not filter the entries:
+	 * a malformed dNSName can never match, but it is still a DNS SAN. */
+	BOOL found = FALSE;
+	map_subject_alt_name(xcert, GEN_DNS, found_name, &found);
+	return found;
+}
+
+BOOL x509_utils_has_ip_names(const X509* xcert)
+{
+	/* Unlike x509_utils_get_dns_names this does not filter the entries:
+	 * a malformed dNSName can never match, but it is still a DNS SAN. */
+	BOOL found = FALSE;
+	map_subject_alt_name(xcert, GEN_IPADD, found_name, &found);
+	return found;
 }
 
 char* x509_utils_get_issuer(const X509* xcert)
@@ -968,7 +1128,7 @@ static WINPR_MD_TYPE get_rsa_pss_digest(const X509_ALGOR* alg)
 
 	/* Decode the structure. */
 	inp = ASN1_STRING_get0_data(sequence);
-	params = d2i_RSA_PSS_PARAMS(nullptr, &inp, ASN1_STRING_length(sequence));
+	params = d2i_RSA_PSS_PARAMS(nullptr, &inp, ASN1_STRING_length_wrapper(sequence));
 	if (params == nullptr)
 		goto end;
 
@@ -1002,7 +1162,8 @@ static WINPR_MD_TYPE get_rsa_pss_digest(const X509_ALGOR* alg)
 			goto end;
 		mgf_param_sequence = mgf_param_value;
 		inp = ASN1_STRING_get0_data(mgf_param_sequence);
-		mgf1_digest_alg = d2i_X509_ALGOR(nullptr, &inp, ASN1_STRING_length(mgf_param_sequence));
+		mgf1_digest_alg =
+		    d2i_X509_ALGOR(nullptr, &inp, ASN1_STRING_length_wrapper(mgf_param_sequence));
 		if (mgf1_digest_alg == nullptr)
 			goto end;
 

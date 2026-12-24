@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -42,6 +41,8 @@
 #endif
 
 #include "shadow.h"
+#include "shadow_bind.h"
+#include "shadow_cliprdr.h"
 
 #define TAG SERVER_TAG("shadow")
 
@@ -209,6 +210,180 @@ int shadow_server_command_line_status_print(rdpShadowServer* server, int argc, c
 	return 1;
 }
 
+/* A whole number from min to max, nothing else */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_parse_u32(const char* text, UINT32 min, UINT32 max, UINT32* value)
+{
+	WINPR_ASSERT(value);
+	if (!text)
+		return FALSE;
+
+	char* end = nullptr;
+	errno = 0;
+	const unsigned long long parsed = strtoull(text, &end, 0);
+	if ((errno != 0) || !end || (*end != '\0') || (parsed < min) || (parsed > max))
+		return FALSE;
+	*value = (UINT32)parsed;
+	return TRUE;
+}
+
+/* The text after prefix, or nullptr when text does not start with it */
+WINPR_ATTR_NODISCARD
+static const char* shadow_server_after(const char* text, const char* prefix)
+{
+	const size_t length = strlen(prefix);
+	return (strncmp(text, prefix, length) == 0) ? &text[length] : nullptr;
+}
+
+/* A bit rate given in kbit/s (1 to 1000000), stored in the unit of its field: unit 1 for kbit/s,
+ * 1000 for bit/s */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_parse_bitrate(const char* text, UINT32 unit, UINT32* value)
+{
+	UINT32 kbits = 0;
+	if (!shadow_server_parse_u32(text, 1, 1000000, &kbits))
+		return FALSE;
+	*value = kbits * unit;
+	return TRUE;
+}
+
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+/* vbr, cbr, cq or q: the order of FREERDP_AV1_RATECONTROL and FREERDP_AV2_RATECONTROL */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_parse_av_mode(const char* text, UINT32* mode)
+{
+	const char* names[] = { "vbr", "cbr", "cq", "q" };
+	for (UINT32 x = 0; x < ARRAYSIZE(names); x++)
+	{
+		if (strcmp(text, names[x]) == 0)
+		{
+			*mode = x;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+#endif
+
+/* /codec:<codec>:<key>:<value>[,<codec>:<key>:<value>...], for the codecs built in:
+ *   h264: rate-control:vbr|cqp, bitrate:<kbit/s>, qp:<0-51>
+ *   av1, av2: rate-control:vbr|cbr|cq|q, bitrate:<kbit/s>
+ *   hevc: rate-control:vbr, bitrate:<kbit/s>
+ * Nothing changes unless the whole value is right. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_parse_codec(rdpShadowServer* server, const char* value)
+{
+	WINPR_ASSERT(server);
+
+	H264_RATECONTROL_MODE h264Mode = server->h264RateControlMode;
+	UINT32 h264BitRate = server->h264BitRate; /* bit/s */
+	UINT32 h264QP = server->h264QP;
+#if defined(WITH_GFX_AV1)
+	UINT32 av1Mode = (UINT32)server->AV1RateControlMode;
+	UINT32 av1BitRate = server->AV1BitRate; /* kbit/s */
+#endif
+#if defined(WITH_GFX_AV2)
+	UINT32 av2Mode = (UINT32)server->AV2RateControlMode;
+	UINT32 av2BitRate = server->AV2BitRate; /* kbit/s */
+#endif
+#if defined(WITH_GFX_AZURE)
+	FREERDP_HEVC_RATECONTROL hevcMode = server->HEVCRateControlMode;
+	UINT32 hevcBitRate = server->HEVCBitRate; /* bit/s: the H.264 context's */
+#endif
+
+	BOOL ok = (value != nullptr);
+	size_t count = 0;
+	char** args = ok ? CommandLineParseCommaSeparatedValues(value, &count) : nullptr;
+	if (ok && !args)
+		ok = FALSE;
+	for (size_t x = 0; ok && (x < count); x++)
+	{
+		const char* cur = args[x];
+		const char* rest = nullptr;
+		const char* v = nullptr;
+		if ((rest = shadow_server_after(cur, "h264:")) != nullptr)
+		{
+			if ((v = shadow_server_after(rest, "rate-control:")) != nullptr)
+			{
+				if (strcmp(v, "vbr") == 0)
+					h264Mode = H264_RATECONTROL_VBR;
+				else if (strcmp(v, "cqp") == 0)
+					h264Mode = H264_RATECONTROL_CQP;
+				else
+					ok = FALSE;
+			}
+			else if ((v = shadow_server_after(rest, "bitrate:")) != nullptr)
+				ok = shadow_server_parse_bitrate(v, 1000, &h264BitRate);
+			else if ((v = shadow_server_after(rest, "qp:")) != nullptr)
+				ok = shadow_server_parse_u32(v, 0, 51, &h264QP);
+			else
+				ok = FALSE;
+		}
+#if defined(WITH_GFX_AV1)
+		else if ((rest = shadow_server_after(cur, "av1:")) != nullptr)
+		{
+			if ((v = shadow_server_after(rest, "rate-control:")) != nullptr)
+				ok = shadow_server_parse_av_mode(v, &av1Mode);
+			else if ((v = shadow_server_after(rest, "bitrate:")) != nullptr)
+				ok = shadow_server_parse_bitrate(v, 1, &av1BitRate);
+			else
+				ok = FALSE;
+		}
+#endif
+#if defined(WITH_GFX_AV2)
+		else if ((rest = shadow_server_after(cur, "av2:")) != nullptr)
+		{
+			if ((v = shadow_server_after(rest, "rate-control:")) != nullptr)
+				ok = shadow_server_parse_av_mode(v, &av2Mode);
+			else if ((v = shadow_server_after(rest, "bitrate:")) != nullptr)
+				ok = shadow_server_parse_bitrate(v, 1, &av2BitRate);
+			else
+				ok = FALSE;
+		}
+#endif
+#if defined(WITH_GFX_AZURE)
+		else if ((rest = shadow_server_after(cur, "hevc:")) != nullptr)
+		{
+			/* only vbr: the HEVC encoder hands its mode to the H.264 context, which knows VBR
+			 * and CQP only, and FREERDP_HEVC_CBR has CQP's value */
+			if ((v = shadow_server_after(rest, "rate-control:")) != nullptr)
+			{
+				if (strcmp(v, "vbr") == 0)
+					hevcMode = FREERDP_HEVC_VBR;
+				else
+					ok = FALSE;
+			}
+			else if ((v = shadow_server_after(rest, "bitrate:")) != nullptr)
+				ok = shadow_server_parse_bitrate(v, 1000, &hevcBitRate);
+			else
+				ok = FALSE;
+		}
+#endif
+		else
+			ok = FALSE; /* an unknown codec, or one not built in */
+	}
+	CommandLineParserFree(args);
+
+	if (!ok)
+		return FALSE;
+	server->h264RateControlMode = h264Mode;
+	server->h264BitRate = h264BitRate;
+	server->h264QP = h264QP;
+#if defined(WITH_GFX_AV1)
+	server->AV1RateControlMode = (FREERDP_AV1_RATECONTROL)av1Mode;
+	server->AV1BitRate = av1BitRate;
+#endif
+#if defined(WITH_GFX_AV2)
+	server->AV2RateControlMode = (FREERDP_AV2_RATECONTROL)av2Mode;
+	server->AV2BitRate = av2BitRate;
+#endif
+#if defined(WITH_GFX_AZURE)
+	server->HEVCRateControlMode = hevcMode;
+	server->HEVCBitRate = hevcBitRate;
+#endif
+	return TRUE;
+}
+
 int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** argv,
                                      COMMAND_LINE_ARGUMENT_A* cargs)
 {
@@ -238,12 +413,11 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 
 		CommandLineSwitchStart(arg) CommandLineSwitchCase(arg, "port")
 		{
-			long val = strtol(arg->Value, nullptr, 0);
-
-			if ((errno != 0) || (val <= 0) || (val > UINT16_MAX))
+			UINT32 val = 0;
+			if (!shadow_server_parse_u32(arg->Value, 1, UINT16_MAX, &val))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 
-			server->port = (DWORD)val;
+			server->port = val;
 		}
 		CommandLineSwitchCase(arg, "ipc-socket")
 		{
@@ -296,21 +470,24 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		}
 		CommandLineSwitchCase(arg, "max-connections")
 		{
-			errno = 0;
-			unsigned long val = strtoul(arg->Value, nullptr, 0);
-
-			if ((errno != 0) || (val > UINT32_MAX))
+			UINT32 val = 0;
+			if (!shadow_server_parse_u32(arg->Value, 0, UINT32_MAX, &val))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 			server->maxClientsConnected = val;
+		}
+		CommandLineSwitchCase(arg, "max-frame-rate")
+		{
+			if (!shadow_server_parse_u32(arg->Value, 1, 240, &server->maxFrameRate))
+				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 		CommandLineSwitchCase(arg, "rect")
 		{
 			char* p = nullptr;
 			char* tok[4];
-			long x = -1;
-			long y = -1;
-			long w = -1;
-			long h = -1;
+			UINT32 x = 0;
+			UINT32 y = 0;
+			UINT32 w = 0;
+			UINT32 h = 0;
 			char* str = _strdup(arg->Value);
 
 			if (!str)
@@ -347,34 +524,13 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 
 			*p++ = '\0';
 			tok[3] = p;
-			x = strtol(tok[0], nullptr, 0);
-
-			if (errno != 0)
-				goto fail;
-
-			y = strtol(tok[1], nullptr, 0);
-
-			if (errno != 0)
-				goto fail;
-
-			w = strtol(tok[2], nullptr, 0);
-
-			if (errno != 0)
-				goto fail;
-
-			h = strtol(tok[3], nullptr, 0);
-
-			if (errno != 0)
-				goto fail;
-
-		fail:
+			const BOOL valid = shadow_server_parse_u32(tok[0], 0, UINT16_MAX, &x) &&
+			                   shadow_server_parse_u32(tok[1], 0, UINT16_MAX, &y) &&
+			                   shadow_server_parse_u32(tok[2], 1, UINT16_MAX, &w) &&
+			                   shadow_server_parse_u32(tok[3], 1, UINT16_MAX, &h);
 			free(str);
 
-			if ((x < 0) || (y < 0) || (w < 1) || (h < 1) || (errno != 0))
-				return fail_at(arg, COMMAND_LINE_ERROR);
-
-			if ((x > UINT16_MAX) || (y > UINT16_MAX) || (x + w > UINT16_MAX) ||
-			    (y + h > UINT16_MAX))
+			if (!valid || (x + w > UINT16_MAX) || (y + h > UINT16_MAX))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 			server->subRect.left = (UINT16)x;
 			server->subRect.top = (UINT16)y;
@@ -510,6 +666,20 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			                               arg->Value != nullptr))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+		CommandLineSwitchCase(arg, "codec")
+		{
+			if (!shadow_server_parse_codec(server, arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+#if defined(WITH_RDPEUDP_SERVER)
+		CommandLineSwitchCase(arg, "multitransport")
+		{
+			if ((arg->Value != nullptr) &&
+			    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
+			                                 TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+#endif
 		CommandLineSwitchCase(arg, "gfx-progressive")
 		{
 			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive, arg->Value != nullptr))
@@ -568,6 +738,59 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
 #endif
+#if defined(WITH_GFX_AV2)
+		CommandLineSwitchCase(arg, "gfx-av2")
+		{
+			BOOL parseFailed = FALSE;
+			BOOL enabled = TRUE;
+			UINT32 profile = freerdp_settings_get_uint32(settings, FreeRDP_GfxCodecAV2Profile);
+			if (arg->Value)
+			{
+				size_t count = 0;
+				char** args = CommandLineParseCommaSeparatedValues(arg->Value, &count);
+				WINPR_ASSERT(args || (count == 0));
+				for (size_t x = 0; x < count; x++)
+				{
+					const char* cur = args[x];
+					if (strncmp("profile:", cur, 8) == 0)
+					{
+						const char* val = &cur[8];
+						if (strcmp("high", val) == 0)
+							profile = 1;
+						else if (strcmp("low", val) == 0)
+							profile = 0;
+						else
+						{
+							const unsigned long v = strtoul(val, nullptr, 0);
+							if ((errno != 0) || (v >= UINT32_MAX))
+							{
+								parseFailed = TRUE;
+								break;
+							}
+							else
+								profile = WINPR_ASSERTING_INT_CAST(UINT32, v);
+						}
+					}
+					else if (strcmp("off", cur) == 0)
+					{
+						enabled = FALSE;
+					}
+					else
+					{
+						parseFailed = TRUE;
+						break;
+					}
+				}
+				CommandLineParserFree(args);
+			}
+			if (parseFailed)
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, enabled))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile, profile))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+#endif
 		CommandLineSwitchCase(arg, "gfx-rfx")
 		{
 			if (!freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, arg->Value != nullptr))
@@ -590,6 +813,57 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, arg->Value != nullptr))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+#if defined(WITH_GFX_AZURE)
+		CommandLineSwitchCase(arg, "gfx-hevc")
+		{
+			BOOL parseFailed = FALSE;
+			BOOL enabled = TRUE;
+			BOOL enabled444 = TRUE;
+
+			if (arg->Value)
+			{
+				size_t count = 0;
+				char** args = CommandLineParseCommaSeparatedValues(arg->Value, &count);
+				WINPR_ASSERT(args || (count == 0));
+				for (size_t x = 0; x < count; x++)
+				{
+					const char* cur = args[x];
+					if (_stricmp("on", cur) == 0)
+					{
+						enabled = TRUE;
+						enabled444 = TRUE;
+					}
+					else if (_stricmp("i444", cur) == 0)
+					{
+						enabled = TRUE;
+						enabled444 = TRUE;
+					}
+					else if (_stricmp("i420", cur) == 0)
+					{
+						enabled = TRUE;
+						enabled444 = FALSE;
+					}
+					else if (_stricmp("off", cur) == 0)
+					{
+						enabled = FALSE;
+						enabled444 = FALSE;
+					}
+					else
+					{
+						parseFailed = TRUE;
+						break;
+					}
+				}
+				CommandLineParserFree(args);
+			}
+			if (parseFailed)
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, enabled))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+			if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, enabled444))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+#endif
 		CommandLineSwitchCase(arg, "keytab")
 		{
 			if (!freerdp_settings_set_string(settings, FreeRDP_KerberosKeytab, arg->Value))
@@ -610,6 +884,23 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 		}
 		CommandLineSwitchEnd(arg)
 	} while ((arg = CommandLineFindNextArgumentA(arg)) != nullptr);
+
+	/* Before /monitors: the subsystem decides which monitors there are */
+	arg = CommandLineFindArgumentA(cargs, "subsystem");
+
+	if (arg && (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT))
+	{
+		if (arg->Flags & COMMAND_LINE_VALUE_PRESENT)
+		{
+			if (!shadow_subsystem_set_order(arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
+		else
+		{
+			shadow_subsystem_list();
+			status = COMMAND_LINE_STATUS_PRINT;
+		}
+	}
 
 	arg = CommandLineFindArgumentA(cargs, "monitors");
 
@@ -735,36 +1026,24 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL open_port(rdpShadowServer* server, char* address)
+static BOOL open_port(rdpShadowServer* server, const char* address)
 {
-	BOOL status = 0;
-	char* modaddr = address;
-
-	if (modaddr)
+	/* no address: every interface */
+	char host[256] = WINPR_C_ARRAY_INIT;
+	if (address && !shadow_bind_address_host(address, host, sizeof(host)))
 	{
-		if (modaddr[0] == '[')
-		{
-			char* end = strchr(address, ']');
-			if (!end)
-			{
-				WLog_ERR(TAG, "Could not parse bind-address %s", address);
-				return FALSE;
-			}
-			*end++ = '\0';
-			if (strlen(end) > 0)
-			{
-				WLog_ERR(TAG, "Excess data after IPv6 address: '%s'", end);
-				return FALSE;
-			}
-			modaddr++;
-		}
+		WLog_ERR(TAG, "bind-address '%s': not a valid IPv6 address, could not bind", address);
+		return FALSE;
 	}
-	status = server->listener->Open(server->listener, modaddr, (UINT16)server->port);
 
+	const BOOL status =
+	    server->listener->Open(server->listener, address ? host : nullptr, (UINT16)server->port);
 	if (!status)
 	{
 		WLog_ERR(TAG,
-		         "Problem creating TCP listener. (Port already used or insufficient permissions?)");
+		         "Problem creating TCP listener on %s port %" PRIu32
+		         " (Port already used or insufficient permissions?)",
+		         address ? address : "every address", server->port);
 	}
 
 	return status;
@@ -956,6 +1235,8 @@ static BOOL shadow_server_create_certificate(rdpShadowServer* server, const char
 	}
 	rc = TRUE;
 out_fail:
+	if (!rc)
+		WLog_ERR(TAG, "cannot make the certificate and its key in %s", filepath);
 	makecert_context_free(makecert);
 	return rc;
 }
@@ -1004,11 +1285,12 @@ static BOOL shadow_server_read_pem(rdpShadowServer* server)
 				goto out_fail;
 		}
 	}
-	return TRUE;
+	rc = TRUE;
 
 out_fail:
-	WLog_ERR(TAG, "Certificate PEM %s valid, but some properties failed to be extracted",
-	         server->CertificateFile);
+	if (!rc)
+		WLog_ERR(TAG, "Certificate PEM %s valid, but some properties failed to be extracted",
+		         server->CertificateFile);
 	return rc;
 }
 
@@ -1087,6 +1369,93 @@ static BOOL shadow_server_check_peer_restrictions(freerdp_listener* listener)
 	return TRUE;
 }
 
+/* Publish the monitor topology the subsystem shares. The core sends these
+ * settings in the server Monitor Layout PDU before the graphics pipeline is
+ * opened; Reset Graphics reports the same normalized settings later. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_server_init_monitor_layout(rdpShadowServer* server)
+{
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(server->settings);
+	WINPR_ASSERT(server->subsystem);
+
+	rdpShadowSubsystem* subsystem = server->subsystem;
+	if ((subsystem->numMonitors == 0) || (subsystem->numMonitors > ARRAYSIZE(subsystem->monitors)))
+		return FALSE;
+	if (subsystem->selectedMonitor >= subsystem->numMonitors)
+		subsystem->selectedMonitor = 0;
+
+	MONITOR_DEF single = subsystem->monitors[subsystem->selectedMonitor];
+	const MONITOR_DEF* layout = subsystem->monitors;
+	UINT32 count = subsystem->numMonitors;
+	INT64 width = 0;
+	INT64 height = 0;
+
+	if (subsystem->useVirtualScreen)
+	{
+		width = (INT64)subsystem->virtualScreen.right - subsystem->virtualScreen.left + 1;
+		height = (INT64)subsystem->virtualScreen.bottom - subsystem->virtualScreen.top + 1;
+
+		/* [MS-RDPBCGR] 2.2.1.3.6.1 limits the virtual desktop extents to 32766. */
+		if ((width < 1) || (height < 1) || (width > 32766) || (height > 32766))
+		{
+			WLog_WARN(TAG,
+			          "virtual screen %" PRId64 "x%" PRId64
+			          " is outside the RDP limit of 32766x32766: sharing the selected monitor",
+			          width, height);
+			subsystem->useVirtualScreen = FALSE;
+		}
+	}
+
+	if (!subsystem->useVirtualScreen)
+	{
+		layout = &single;
+		count = 1;
+		width = (INT64)single.right - single.left + 1;
+		height = (INT64)single.bottom - single.top + 1;
+	}
+
+	if ((width < 1) || (height < 1) || (width > 32766) || (height > 32766))
+		return FALSE;
+
+	rdpMonitor* monitors = (rdpMonitor*)calloc(count, sizeof(rdpMonitor));
+	if (!monitors)
+		return FALSE;
+
+	for (UINT32 index = 0; index < count; index++)
+	{
+		const MONITOR_DEF* src = &layout[index];
+		rdpMonitor* dst = &monitors[index];
+
+		dst->x = src->left;
+		dst->y = src->top;
+		dst->width = (INT32)((INT64)src->right - src->left + 1);
+		dst->height = (INT32)((INT64)src->bottom - src->top + 1);
+		dst->is_primary = (src->flags & MONITOR_PRIMARY) != 0;
+		dst->orig_screen = subsystem->useVirtualScreen ? index : subsystem->selectedMonitor;
+		dst->attributes.physicalWidth = (UINT32)dst->width;
+		dst->attributes.physicalHeight = (UINT32)dst->height;
+		dst->attributes.orientation = ORIENTATION_LANDSCAPE;
+		dst->attributes.desktopScaleFactor = 100;
+		dst->attributes.deviceScaleFactor = 100;
+	}
+
+	/* A single monitor is the primary of the shared desktop even when it is
+	 * not the primary of the physical one. */
+	if (count == 1)
+		monitors[0].is_primary = TRUE;
+
+	const BOOL rc =
+	    freerdp_settings_set_monitor_def_array_sorted(server->settings, monitors, count);
+	free(monitors);
+	if (!rc)
+		return FALSE;
+
+	if (!freerdp_settings_set_uint32(server->settings, FreeRDP_DesktopWidth, (UINT32)width))
+		return FALSE;
+	return freerdp_settings_set_uint32(server->settings, FreeRDP_DesktopHeight, (UINT32)height);
+}
+
 int shadow_server_init(rdpShadowServer* server)
 {
 	int status = 0;
@@ -1120,6 +1489,8 @@ int shadow_server_init(rdpShadowServer* server)
 	server->listener->info = (void*)server;
 	server->listener->CheckPeerAcceptRestrictions = shadow_server_check_peer_restrictions;
 	server->listener->PeerAccepted = shadow_client_accepted;
+	server->clipboard = shadow_clipboard_new(server);
+
 	server->subsystem = shadow_subsystem_new();
 
 	if (!server->subsystem)
@@ -1127,6 +1498,9 @@ int shadow_server_init(rdpShadowServer* server)
 
 	status = shadow_subsystem_init(server->subsystem, server);
 	if (status < 0)
+		goto fail;
+
+	if (!shadow_server_init_monitor_layout(server))
 		goto fail;
 
 	return status;
@@ -1146,6 +1520,8 @@ int shadow_server_uninit(rdpShadowServer* server)
 	shadow_subsystem_uninit(server->subsystem);
 	shadow_subsystem_free(server->subsystem);
 	server->subsystem = nullptr;
+	shadow_clipboard_free(server->clipboard);
+	server->clipboard = nullptr;
 	freerdp_listener_free(server->listener);
 	server->listener = nullptr;
 	free(server->CertificateFile);
@@ -1172,6 +1548,7 @@ rdpShadowServer* shadow_server_new(void)
 
 	server->SupportMultiRectBitmapUpdates = TRUE;
 	server->port = 3389;
+	server->selectedMonitor = UINT32_MAX;
 	server->mayView = TRUE;
 	server->mayInteract = TRUE;
 	server->h264RateControlMode = H264_RATECONTROL_VBR;
@@ -1179,10 +1556,19 @@ rdpShadowServer* shadow_server_new(void)
 	server->h264FrameRate = 30;
 	server->h264QP = 0;
 	server->h264HwAccel = FALSE;
+	server->maxFrameRate = 32;
 	server->authentication = TRUE;
 #if defined(WITH_GFX_AV1)
 	server->AV1BitRate = 3000; /* kbit/s */
 	server->AV1RateControlMode = FREERDP_AV1_VBR;
+#endif
+#if defined(WITH_GFX_AV2)
+	server->AV2BitRate = 500;
+	server->AV2RateControlMode = FREERDP_AV2_VBR;
+#endif
+#if defined(WITH_GFX_AZURE)
+	server->HEVCBitRate = 500000;
+	server->HEVCRateControlMode = FREERDP_HEVC_VBR;
 #endif
 	server->settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
 	return server;

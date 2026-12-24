@@ -320,6 +320,9 @@ static BOOL update_process_glyph_fragments(rdpContext* context, const BYTE* data
 							goto fail;
 					}
 
+					/* In contrast to glyph indices, a USE operation carries its
+					 * positioning delta after the cached fragment was drawn. */
+					index = update_glyph_offset(data, length, index, &x, &y, ulCharInc, flAccel);
 					break;
 
 				case GLYPH_FRAGMENT_ADD:
@@ -328,9 +331,12 @@ static BOOL update_process_glyph_fragments(rdpContext* context, const BYTE* data
 
 					id = data[index++];
 					size = data[index++];
-					if (size > length - index)
+					/* ADD terminates a glyph fragment. The size operand describes the
+					 * number of bytes immediately preceding the ADD operation; there is
+					 * no inline fragment payload following the size byte. */
+					if ((size == 0) || (size > index - 3))
 						goto fail;
-					if (!glyph_cache_fragment_put(glyph_cache, id, size, data))
+					if (!glyph_cache_fragment_put(glyph_cache, id, size, &data[index - 3 - size]))
 						goto fail;
 					break;
 
@@ -382,8 +388,7 @@ static BOOL update_gdi_glyph_index(rdpContext* context, GLYPH_INDEX_ORDER* glyph
 	    context, glyphIndex->data, glyphIndex->cbData, glyphIndex->cacheId, glyphIndex->ulCharInc,
 	    glyphIndex->flAccel, glyphIndex->backColor, glyphIndex->foreColor, glyphIndex->x,
 	    glyphIndex->y, glyphIndex->bkLeft, glyphIndex->bkTop, bkWidth, bkHeight, glyphIndex->opLeft,
-	    glyphIndex->opTop, opWidth, opHeight,
-	    WINPR_ASSERTING_INT_CAST(int32_t, glyphIndex->fOpRedundant));
+	    glyphIndex->opTop, opWidth, opHeight, glyphIndex->fOpRedundant != 0);
 }
 
 WINPR_ATTR_NODISCARD

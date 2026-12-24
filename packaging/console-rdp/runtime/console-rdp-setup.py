@@ -183,6 +183,8 @@ def repo_files(repo, tmp):
 def update_packages(repo):
     print(f"\nSigned {repo.manager.upper()} repository  {BASE}\nSigning key  {FINGERPRINT}")
     print("This installs or upgrades console-rdp and its dependencies for the system.")
+    print("An upgrade restarts running Console RDP services for all users.")
+    print("Clients will disconnect. Finish any transfers and reconnect after the upgrade.")
     if not confirm("Continue with the package manager?", True):
         raise SetupError("Installation cancelled.")
     execute("sudo", "-v")
@@ -420,7 +422,9 @@ PERFORMANCE = {
     "UDP": "1",
     "HWACCEL": "auto",
     "AVC444": "0",
+    "EXPERIMENTAL_CODEC": "off",
 }
+EXPERIMENTAL_CODECS = ("off", "auto", "hevc", "av1")
 
 
 def custom_sharing(old):
@@ -513,6 +517,13 @@ def choose_features(old, perf):
         )
         else "0"
     )
+    tuning["EXPERIMENTAL_CODEC"] = EXPERIMENTAL_CODECS[
+        menu(
+            "Experimental video codecs for compatible clients",
+            ["Off (recommended)", "Automatic", "HEVC", "AV1"],
+            EXPERIMENTAL_CODECS.index(tuning["EXPERIMENTAL_CODEC"]),
+        )
+    ]
     return settings, tuning, geo
 
 
@@ -548,7 +559,7 @@ def write_private(path, data):
             Path(output.name).unlink(missing_ok=True)
 
 
-def read_config(name, allowed, prefix=""):
+def read_config(name, allowed, prefix="", *, defaults=None):
     file = CONFIG / name
     private(file)
     settings = {}
@@ -560,6 +571,7 @@ def read_config(name, allowed, prefix=""):
         if not equals or not key.startswith(prefix) or option not in allowed or option in settings:
             raise SetupError(f"Unknown or duplicate option in {file}.")
         settings[option] = value
+    settings = (defaults or {}) | settings
     if missing := allowed - settings.keys():
         raise SetupError(f"Missing {', '.join(sorted(missing))} in {file}.")
     return settings
@@ -575,7 +587,10 @@ def configuration():
     private(CONFIG, True)
     network = read_config("network.conf", {"ADDRESS", "INTERFACE", "PORT", "MONITOR"})
     sharing = read_config("sharing.conf", set(DESKTOP) | {"LOCATION", "ASPECT", "INPUT"}, FEATURE)
-    perf = read_config("performance.conf", set(PERFORMANCE), FEATURE)
+    # A 0.1.0 desktop can restart on upgrade without rewriting its files.
+    perf = read_config(
+        "performance.conf", set(PERFORMANCE), FEATURE, defaults={"EXPERIMENTAL_CODEC": "off"}
+    )
     if not re.fullmatch(r"[\w.:-]{1,15}", network["INTERFACE"], re.ASCII):
         raise SetupError("Invalid interface name.")
     if network["ADDRESS"] not in ("auto4", "auto6"):
@@ -604,6 +619,7 @@ def configuration():
         "CAMERA_SIZE": ("1280x720", "1920x1080"),
         "QUALITY": ("auto", "responsive", "sharp"),
         "HWACCEL": ("0", "auto"),
+        "EXPERIMENTAL_CODEC": EXPERIMENTAL_CODECS,
     }
     for key, value in (sharing | perf).items():
         if key in ("FPS", "MAX_FPS", "KBPS"):
@@ -933,6 +949,7 @@ def summary(address, network, sharing, perf, user, geo):
         f"\nLogin          {user} (NLA, one client at a time)"
         f"\nMonitor        {network['MONITOR']}    Display fit {sharing['ASPECT'] or 'native'}"
         f"\nGraphics       {perf['QUALITY']}    {perf['FPS']}–{perf['MAX_FPS']} FPS    {perf['KBPS']} kbps"
+        f"\nExperimental   {perf['EXPERIMENTAL_CODEC']}"
         f"\nTransport      {'TCP + optional UDP' if perf['UDP'] == '1' else 'TCP only'}"
         f"    VAAPI {'auto' if perf['HWACCEL'] == 'auto' else 'off'}"
     )
@@ -997,6 +1014,7 @@ def configure():
     current, sharing, perf = {}, {}, {}
     if (CONFIG / "network.conf").exists():
         current, sharing, perf = configuration()
+    previous = (current.copy(), sharing.copy(), perf.copy())
     network = choose_network(current, addresses())
     available = monitors()
     default = current.get("MONITOR", next((n for n, s in available.items() if "primary" in s), "0"))
@@ -1026,13 +1044,25 @@ def configure():
             print("GeoClue integration unavailable. Continuing with the local location command only.")
     save_config("network.conf", network)
     save_config("sharing.conf", sharing, FEATURE)
-    save_config("performance.conf", perf, FEATURE)
+    # Leave the default implicit so older launchers can still read this file.
+    saved_perf = perf.copy()
+    if saved_perf["EXPERIMENTAL_CODEC"] == "off":
+        del saved_perf["EXPERIMENTAL_CODEC"]
+    save_config("performance.conf", saved_perf, FEATURE)
     shortcut(sharing["DRIVE_LINK"] == "1" and sharing["DRIVES"] != "0")
     execute("systemctl", "--user", "daemon-reload")
     execute("systemctl", "--user", "enable", UNIT)
     graphical = run("systemctl", "--user", "is-active", "--quiet", "graphical-session.target")
     desktop_fallback(graphical.returncode != 0)
-    if active_peer():
+    upgraded = os.environ.pop("CONSOLE_RDP_PACKAGE_RESTART", "")
+    if (
+        upgraded
+        and upgraded == property_value("InvocationID")
+        and previous == (network, sharing, perf)
+        and listener(address, network["PORT"])
+    ):
+        print("The package manager already restarted your service with these settings.")
+    elif active_peer():
         print("Keeping your connected session. Settings take effect at next login or after")
         print(f"  systemctl --user restart {UNIT}")
     else:
@@ -1131,7 +1161,11 @@ def main():
         elif args.command == "setup" and Path(__file__).resolve() != SCRIPT:
             if doctor(repo, info)[1]:
                 raise SetupError("Resolve the blocked checks before installing.")
+            before = property_value("InvocationID")
             update_packages(repo)
+            after = property_value("InvocationID")
+            if before and after and before != after:
+                os.environ["CONSOLE_RDP_PACKAGE_RESTART"] = after
             os.execv("/usr/bin/console-rdp", ["console-rdp", "configure"])
         else:
             if args.command == "setup" and doctor(repo, info)[1]:

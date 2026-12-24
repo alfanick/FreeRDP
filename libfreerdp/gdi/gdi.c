@@ -650,6 +650,9 @@ static BOOL gdi_patblt(rdpContext* context, PATBLT_ORDER* patblt)
 
 			if (brush->bpp > 1)
 			{
+				if (!brush->data || (brush->data == brush->p8x8))
+					goto out_error;
+
 				UINT32 bpp = brush->bpp;
 
 				if ((bpp == 16) &&
@@ -952,6 +955,13 @@ static BOOL gdi_mem3blt(rdpContext* context, MEM3BLT_ORDER* mem3blt)
 
 			if (brush->bpp > 1)
 			{
+				if (!brush->data || (brush->data == brush->p8x8))
+				{
+					ret = FALSE;
+					winpr_aligned_free(data);
+					goto out_fail;
+				}
+
 				UINT32 bpp = brush->bpp;
 
 				const UINT32 ColorDepth =
@@ -1184,6 +1194,22 @@ static BOOL gdi_surface_bits(rdpContext* context, const SURFACE_BITS_COMMAND* cm
 
 		case RDP_CODEC_ID_NONE:
 			format = gdi_get_pixel_format(cmd->bmp.bpp);
+			if ((cmd->bmp.width == 0) || (cmd->bmp.height == 0) ||
+			    (FreeRDPGetBytesPerPixel(format) == 0))
+			{
+				WLog_ERR(TAG,
+				         "invalid dimensions of bitmap: got %" PRIu32 "x%" PRIu32
+				         ", color depth=%" PRIu32,
+				         cmd->bmp.width, cmd->bmp.height, FreeRDPGetBytesPerPixel(format));
+				goto out;
+			}
+			size = 1ull * cmd->bmp.width;
+			if (size > SIZE_MAX / cmd->bmp.height / FreeRDPGetBytesPerPixel(format))
+			{
+				WLog_ERR(TAG, "dimensions out of range");
+				goto out;
+			}
+
 			size = 1ull * cmd->bmp.width * cmd->bmp.height * FreeRDPGetBytesPerPixel(format);
 			if (size > cmd->bmp.bitmapDataLength)
 			{
@@ -1489,6 +1515,10 @@ BOOL gdi_init_ex(freerdp* instance, UINT32 format, UINT32 stride, BYTE* buffer,
 		goto fail;
 
 	gdi->hdc->format = gdi->dstFormat;
+
+	/* The palette is all black until the first palette update, but must always have a valid
+	 * format: 8bpp data received before that update is resolved through it for every pixel. */
+	gdi->palette.format = gdi->dstFormat;
 
 	if (!gdi_init_primary(gdi, stride, gdi->dstFormat, buffer, pfree, FALSE))
 		goto fail;

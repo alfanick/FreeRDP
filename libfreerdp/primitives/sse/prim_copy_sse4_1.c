@@ -47,9 +47,14 @@ static inline pstatus_t sse_image_copy_bgr24_bgrx32(BYTE* WINPR_RESTRICT pDstDat
 
 	const __m128i mask = mm_set_epu32(0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000);
 	const __m128i smask = mm_set_epu32(0xff0b0a09, 0xff080706, 0xff050403, 0xff020100);
-	const UINT32 rem = nWidth % 4;
+	const UINT32 rem = nWidth % 6;
 
-	const int64_t width = nWidth - rem;
+	int64_t width = nWidth - rem;
+	const UINT32 rem2 = nWidth % 4;
+	if (rem2 != 0)
+		width -= rem2;
+	width -= MIN(4, width);
+
 	for (int64_t y = 0; y < nHeight; y++)
 	{
 		const BYTE* WINPR_RESTRICT srcLine =
@@ -58,7 +63,12 @@ static inline pstatus_t sse_image_copy_bgr24_bgrx32(BYTE* WINPR_RESTRICT pDstDat
 		    &pDstData[dstVMultiplier * (y + nYDst) * nDstStep + dstVOffset];
 
 		int64_t x = 0;
-		/* Ensure alignment requirements can be met */
+		/* Ensure alignment requirements can be met
+		 * 24bpp means we read 3*4==12 bytes per iteration.
+		 * the intrinsics load 16bytes per iteration unconditionally.
+		 * so ensure align width to the next 16 byte boundary (~ 6 pixel) and let the trailer be
+		 * handled by the by byte loop.
+		 */
 		for (; x < width; x += 4)
 		{
 			const __m128i* src =
@@ -96,10 +106,8 @@ static inline pstatus_t sse_image_copy_bgrx32_bgrx32(BYTE* WINPR_RESTRICT pDstDa
 
 	const int64_t srcByte = 4;
 	const int64_t dstByte = 4;
-
-	const __m128i mask = _mm_setr_epi8((char)0xFF, (char)0xFF, (char)0xFF, 0x00, (char)0xFF,
-	                                   (char)0xFF, (char)0xFF, 0x00, (char)0xFF, (char)0xFF,
-	                                   (char)0xFF, 0x00, (char)0xFF, (char)0xFF, (char)0xFF, 0x00);
+	const __m128i mask = mm_set_epu8(0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff,
+	                                 0xff, 0xff, 0x00, 0xff, 0xff, 0xff);
 	const UINT32 rem = nWidth % 4;
 	const int64_t width = nWidth - rem;
 	for (int64_t y = 0; y < nHeight; y++)

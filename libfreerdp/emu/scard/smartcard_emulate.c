@@ -131,12 +131,8 @@ typedef struct
 
 typedef struct
 {
-	union
-	{
-		void* pv;
-		CHAR* pc;
-		WCHAR* pw;
-	} szReader;
+	CHAR* szReaderA;
+	WCHAR* szReaderW;
 	BOOL unicode;
 	BOOL transaction;
 	DWORD transmitcount;
@@ -204,6 +200,9 @@ static UINT32 scard_copy_strings(SCardContext* ctx, void* dst, size_t dstSize, c
 	WINPR_ASSERT(srcSize <= UINT32_MAX);
 	WINPR_ASSERT(dstSize <= UINT32_MAX);
 
+	if (!dst)
+		return WINPR_ASSERTING_INT_CAST(UINT32, srcSize);
+
 	if (dstSize == SCARD_AUTOALLOCATE)
 	{
 		if (srcSize == 0)
@@ -232,9 +231,36 @@ static void waitForCancel(SCardContext* ctx)
 		Sleep(10);
 }
 
-static void scard_context_free(void* context)
+/* Cancel the long running calls of a context and wait until they have terminated.
+ *
+ * Must be called with smartcard->contexts locked. These calls need that lock to notice the
+ * request (see Emulate_SCardGetStatusChangeA and Emulate_SCardGetStatusChangeW), so it is
+ * released while waiting. The context might be released in the meantime, so look it up again.
+ *
+ * Returns the context without pending calls or nullptr if it does not exist (anymore).
+ */
+static SCardContext* scard_context_cancel(SmartcardEmulationContext* smartcard,
+                                          SCARDCONTEXT hContext)
 {
-	SCardContext* ctx = context;
+	WINPR_ASSERT(smartcard);
+
+	SCardContext* ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
+	while (ctx)
+	{
+		ctx->canceled = TRUE;
+		if (InterlockedCompareExchange(&ctx->semaphore, 0, 0) <= 0)
+			break;
+
+		HashTable_Unlock(smartcard->contexts);
+		Sleep(10);
+		HashTable_Lock(smartcard->contexts);
+		ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
+	}
+	return ctx;
+}
+
+static void scard_context_free(SCardContext* ctx)
+{
 	if (ctx)
 	{
 		/* HACK: There might be long running calls in background still active.
@@ -251,6 +277,12 @@ static void scard_context_free(void* context)
 		HashTable_Free(ctx->cache);
 	}
 	free(ctx);
+}
+
+static void scard_context_free_pv(void* context)
+{
+	SCardContext* ctx = context;
+	scard_context_free(ctx);
 }
 
 WINPR_ATTR_MALLOC(scard_context_free, 1)
@@ -290,52 +322,61 @@ fail:
 	return nullptr;
 }
 
-static void scard_handle_free(void* handle)
+static void scard_handle_free(SCardHandle* hdl)
 {
-	SCardHandle* hdl = handle;
 	if (hdl)
 	{
-		free(hdl->szReader.pv);
+		free(hdl->szReaderA);
+		free(hdl->szReaderW);
 		vgids_free(hdl->vgids);
 	}
 	free(hdl);
+}
+
+static void scard_handle_free_pv(void* ptr)
+{
+	SCardHandle* hdl = ptr;
+	scard_handle_free(hdl);
 }
 
 WINPR_ATTR_MALLOC(scard_handle_free, 1)
 static SCardHandle* scard_handle_new(SmartcardEmulationContext* smartcard, SCARDCONTEXT context,
                                      const void* name, BOOL unicode)
 {
-	SCardHandle* hdl = nullptr;
-
 	WINPR_ASSERT(smartcard);
 
-	hdl = calloc(1, sizeof(SCardHandle));
+	SCardHandle* hdl = calloc(1, sizeof(SCardHandle));
 	if (!hdl)
 		goto fail;
 
 	/* ATTENTION: Do not use _strdup or _wcsdup!
 	 * These strings are required to be double nullptr terminated!
+	 *
+	 * Keep both the CHAR and the WCHAR form of the name, the handle may be
+	 * queried with either the A or the W variant of the SCard* functions.
 	 */
 	if (unicode)
 	{
 		size_t s = _wcslen(name);
 
-		hdl->szReader.pw = calloc(s + 2, sizeof(WCHAR));
-		if (!hdl->szReader.pw)
+		hdl->szReaderW = calloc(s + 2, sizeof(WCHAR));
+		if (!hdl->szReaderW)
 			goto fail;
-		memcpy(hdl->szReader.pv, name, s * sizeof(WCHAR));
+		memcpy(hdl->szReaderW, name, s * sizeof(WCHAR));
+		hdl->szReaderA = ConvertMszWCharNToUtf8Alloc(hdl->szReaderW, s + 2, nullptr);
 	}
 	else
 	{
 		size_t s = strlen(name);
 
-		hdl->szReader.pc = calloc(s + 2, sizeof(CHAR));
-		if (!hdl->szReader.pc)
+		hdl->szReaderA = calloc(s + 2, sizeof(CHAR));
+		if (!hdl->szReaderA)
 			goto fail;
-		memcpy(hdl->szReader.pv, name, s * sizeof(CHAR));
+		memcpy(hdl->szReaderA, name, s * sizeof(CHAR));
+		hdl->szReaderW = ConvertMszUtf8NToWCharAlloc(hdl->szReaderA, s + 2, nullptr);
 	}
 
-	if (!hdl->szReader.pv)
+	if (!hdl->szReaderA || !hdl->szReaderW)
 		goto fail;
 
 	hdl->vgids = vgids_new(smartcard);
@@ -379,44 +420,56 @@ WINPR_ATTR_NODISCARD
 static LONG scard_reader_name_valid_a(SmartcardEmulationContext* smartcard, SCARDCONTEXT context,
                                       const char* name)
 {
-	SCardContext* ctx = nullptr;
-
 	WINPR_ASSERT(smartcard);
-	ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)context);
 
-	WINPR_ASSERT(name);
-	WINPR_ASSERT(ctx);
+	if (!name)
+		return SCARD_E_INVALID_VALUE;
 
-	for (size_t x = 0; x < MAX_EMULATED_READERS; x++)
+	HashTable_Lock(smartcard->contexts);
+	SCardContext* ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)context);
+
+	/* The context might have been released since the caller checked it */
+	LONG rc = ctx ? SCARD_E_UNKNOWN_READER : SCARD_E_INVALID_HANDLE;
+	for (size_t x = 0; ctx && (x < MAX_EMULATED_READERS); x++)
 	{
 		const SCARD_READERSTATEA* reader = &ctx->readerStateA[x];
 		if (strcmp(reader->szReader, name) == 0)
-			return SCARD_S_SUCCESS;
+		{
+			rc = SCARD_S_SUCCESS;
+			break;
+		}
 	}
 
-	return SCARD_E_UNKNOWN_READER;
+	HashTable_Unlock(smartcard->contexts);
+
+	return rc;
 }
 
 WINPR_ATTR_NODISCARD
 static LONG scard_reader_name_valid_w(SmartcardEmulationContext* smartcard, SCARDCONTEXT context,
                                       const WCHAR* name)
 {
-	SCardContext* ctx = nullptr;
-
 	WINPR_ASSERT(smartcard);
-	ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)context);
-
 	WINPR_ASSERT(name);
-	WINPR_ASSERT(ctx);
 
-	for (size_t x = 0; x < MAX_EMULATED_READERS; x++)
+	HashTable_Lock(smartcard->contexts);
+	SCardContext* ctx = HashTable_GetItemValue(smartcard->contexts, (const void*)context);
+
+	/* The context might have been released since the caller checked it */
+	LONG rc = ctx ? SCARD_E_UNKNOWN_READER : SCARD_E_INVALID_HANDLE;
+	for (size_t x = 0; ctx && (x < MAX_EMULATED_READERS); x++)
 	{
 		const SCARD_READERSTATEW* reader = &ctx->readerStateW[x];
 		if (_wcscmp(reader->szReader, name) == 0)
-			return SCARD_S_SUCCESS;
+		{
+			rc = SCARD_S_SUCCESS;
+			break;
+		}
 	}
 
-	return SCARD_E_UNKNOWN_READER;
+	HashTable_Unlock(smartcard->contexts);
+
+	return rc;
 }
 
 /**
@@ -487,7 +540,10 @@ LONG WINAPI Emulate_SCardReleaseContext(SmartcardEmulationContext* smartcard, SC
 
 	WINPR_ASSERT(smartcard);
 
-	SCardContext* value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
+	HashTable_Lock(smartcard->contexts);
+
+	/* scard_context_free waits for pending calls with the lock held, terminate them first */
+	SCardContext* value = scard_context_cancel(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardReleaseContext { hContext: %p",
 	           (void*)hContext);
@@ -498,6 +554,8 @@ LONG WINAPI Emulate_SCardReleaseContext(SmartcardEmulationContext* smartcard, SC
 
 	if (value)
 		HashTable_Remove(smartcard->contexts, (const void*)hContext);
+
+	HashTable_Unlock(smartcard->contexts);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardReleaseContext } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
@@ -515,16 +573,10 @@ LONG WINAPI Emulate_SCardIsValidContext(SmartcardEmulationContext* smartcard, SC
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardIsValidContext { hContext: %p",
 	           (void*)hContext);
 
+	/* One lookup only, the context might be released by another thread before a second one */
 	status = HashTable_Contains(smartcard->contexts, (const void*)hContext)
 	             ? SCARD_S_SUCCESS
 	             : SCARD_E_INVALID_HANDLE;
-	if (status == SCARD_S_SUCCESS)
-	{
-		SCardContext* value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
-		WINPR_ASSERT(value); /* Must be valid after Emulate_SCardIsValidContext */
-		if (!value)
-			return SCARD_F_INTERNAL_ERROR;
-	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardIsValidContext } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
@@ -582,6 +634,7 @@ LONG WINAPI Emulate_SCardListReaderGroupsW(
 LONG WINAPI Emulate_SCardListReadersA(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext,
                                       LPCSTR mszGroups, LPSTR mszReaders, LPDWORD pcchReaders)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 	if (!pcchReaders)
 		status = SCARD_E_INVALID_PARAMETER;
@@ -614,13 +667,17 @@ LONG WINAPI Emulate_SCardListReadersA(SmartcardEmulationContext* smartcard, SCAR
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardListReadersA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
 LONG WINAPI Emulate_SCardListReadersW(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext,
                                       LPCWSTR mszGroups, LPWSTR mszReaders, LPDWORD pcchReaders)
 {
+	if (!InitOnceExecuteOnce(&g_ReaderNameWGuard, g_ReaderNameWInit, nullptr, nullptr))
+		return SCARD_E_NOT_READY;
+
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!pcchReaders)
@@ -631,8 +688,6 @@ LONG WINAPI Emulate_SCardListReadersW(SmartcardEmulationContext* smartcard, SCAR
 
 	WINPR_UNUSED(mszGroups); /* Not required */
 
-	if (!InitOnceExecuteOnce(&g_ReaderNameWGuard, g_ReaderNameWInit, nullptr, nullptr))
-		return FALSE;
 	if (SCARD_S_SUCCESS == status)
 	{
 		SCardContext* value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
@@ -659,7 +714,7 @@ LONG WINAPI Emulate_SCardListReadersW(SmartcardEmulationContext* smartcard, SCAR
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardListReadersW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -1294,6 +1349,7 @@ LONG WINAPI Emulate_SCardForgetCardTypeW(SmartcardEmulationContext* smartcard,
 LONG WINAPI Emulate_SCardFreeMemory(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext,
                                     LPVOID pvMem)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardFreeMemory { hContext: %p",
@@ -1310,7 +1366,7 @@ LONG WINAPI Emulate_SCardFreeMemory(SmartcardEmulationContext* smartcard, SCARDC
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardFreeMemory } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -1449,6 +1505,7 @@ LONG WINAPI Emulate_SCardGetStatusChangeA(SmartcardEmulationContext* smartcard,
                                           SCARDCONTEXT hContext, DWORD dwTimeout,
                                           LPSCARD_READERSTATEA rgReaderStates, DWORD cReaders)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardGetStatusChangeA { hContext: %p",
@@ -1469,6 +1526,14 @@ LONG WINAPI Emulate_SCardGetStatusChangeA(SmartcardEmulationContext* smartcard,
 		status = SCARD_E_TIMEOUT;
 		do
 		{
+			const LONG rc = Emulate_SCardIsValidContext(smartcard, hContext);
+			if (rc != SCARD_S_SUCCESS)
+			{
+				status = rc;
+				break;
+			}
+			value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
+
 			for (size_t x = 0; x < cReaders; x++)
 			{
 				LPSCARD_READERSTATEA out = &rgReaderStates[x];
@@ -1512,7 +1577,9 @@ LONG WINAPI Emulate_SCardGetStatusChangeA(SmartcardEmulationContext* smartcard,
 				status = SCARD_S_SUCCESS;
 				break;
 			}
+			HashTable_Unlock(smartcard->contexts);
 			Sleep(diff);
+			HashTable_Lock(smartcard->contexts);
 			if (dwTimeout != INFINITE)
 				dwTimeout -= MIN(dwTimeout, diff);
 			if (freerdp_shall_disconnect_context(inst->context))
@@ -1529,7 +1596,7 @@ LONG WINAPI Emulate_SCardGetStatusChangeA(SmartcardEmulationContext* smartcard,
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardGetStatusChangeA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -1537,6 +1604,7 @@ LONG WINAPI Emulate_SCardGetStatusChangeW(SmartcardEmulationContext* smartcard,
                                           SCARDCONTEXT hContext, DWORD dwTimeout,
                                           LPSCARD_READERSTATEW rgReaderStates, DWORD cReaders)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardGetStatusChangeW { hContext: %p",
@@ -1556,6 +1624,14 @@ LONG WINAPI Emulate_SCardGetStatusChangeW(SmartcardEmulationContext* smartcard,
 		status = SCARD_E_TIMEOUT;
 		do
 		{
+			const LONG rc = Emulate_SCardIsValidContext(smartcard, hContext);
+			if (rc != SCARD_S_SUCCESS)
+			{
+				status = rc;
+				break;
+			}
+			value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
+
 			for (size_t x = 0; x < cReaders; x++)
 			{
 				LPSCARD_READERSTATEW out = &rgReaderStates[x];
@@ -1600,7 +1676,9 @@ LONG WINAPI Emulate_SCardGetStatusChangeW(SmartcardEmulationContext* smartcard,
 				status = SCARD_S_SUCCESS;
 				break;
 			}
+			HashTable_Unlock(smartcard->contexts);
 			Sleep(diff);
+			HashTable_Lock(smartcard->contexts);
 			if (dwTimeout != INFINITE)
 				dwTimeout -= MIN(dwTimeout, diff);
 			if (freerdp_shall_disconnect_context(inst->context))
@@ -1617,30 +1695,25 @@ LONG WINAPI Emulate_SCardGetStatusChangeW(SmartcardEmulationContext* smartcard,
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardGetStatusChangeW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
 LONG WINAPI Emulate_SCardCancel(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardCancel { hContext: %p",
 	           (void*)hContext);
 
 	if (status == SCARD_S_SUCCESS)
-	{
-		SCardContext* value = HashTable_GetItemValue(smartcard->contexts, (const void*)hContext);
-		WINPR_ASSERT(value);
-		value->canceled = TRUE;
-
-		waitForCancel(value);
-	}
+		(void)scard_context_cancel(smartcard, hContext);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardCancel } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -1665,9 +1738,9 @@ SCardHandle* find_reader(SmartcardEmulationContext* smartcard, const void* szRea
 
 		if (cur->unicode != unicode)
 			continue;
-		if (!unicode && (strcmp(cur->szReader.pc, szReader) != 0))
+		if (!unicode && (strcmp(cur->szReaderA, szReader) != 0))
 			continue;
-		if (unicode && (_wcscmp(cur->szReader.pw, szReader) != 0))
+		if (unicode && (_wcscmp(cur->szReaderW, szReader) != 0))
 			continue;
 		hdl = cur;
 		break;
@@ -1735,6 +1808,8 @@ LONG WINAPI Emulate_SCardConnectA(SmartcardEmulationContext* smartcard, SCARDCON
                                   LPCSTR szReader, DWORD dwShareMode, DWORD dwPreferredProtocols,
                                   LPSCARDHANDLE phCard, LPDWORD pdwActiveProtocol)
 {
+	/* Keep the context until the handle is inserted, a handle must not outlive its context */
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!phCard || !pdwActiveProtocol)
@@ -1753,6 +1828,7 @@ LONG WINAPI Emulate_SCardConnectA(SmartcardEmulationContext* smartcard, SCARDCON
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardConnectA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->contexts);
 
 	return status;
 }
@@ -1761,6 +1837,8 @@ LONG WINAPI Emulate_SCardConnectW(SmartcardEmulationContext* smartcard, SCARDCON
                                   LPCWSTR szReader, DWORD dwShareMode, DWORD dwPreferredProtocols,
                                   LPSCARDHANDLE phCard, LPDWORD pdwActiveProtocol)
 {
+	/* Keep the context until the handle is inserted, a handle must not outlive its context */
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!phCard || !pdwActiveProtocol)
@@ -1779,6 +1857,7 @@ LONG WINAPI Emulate_SCardConnectW(SmartcardEmulationContext* smartcard, SCARDCON
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardConnectW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->contexts);
 
 	return status;
 }
@@ -1788,6 +1867,7 @@ LONG WINAPI Emulate_SCardReconnect(SmartcardEmulationContext* smartcard, SCARDHA
                                    WINPR_ATTR_UNUSED DWORD dwInitialization,
                                    LPDWORD pdwActiveProtocol)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	if (!pdwActiveProtocol)
@@ -1798,7 +1878,6 @@ LONG WINAPI Emulate_SCardReconnect(SmartcardEmulationContext* smartcard, SCARDHA
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
@@ -1807,12 +1886,12 @@ LONG WINAPI Emulate_SCardReconnect(SmartcardEmulationContext* smartcard, SCARDHA
 		hdl->transaction = FALSE;
 
 		*pdwActiveProtocol = hdl->dwActiveProtocol;
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardReconnect } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
@@ -1820,6 +1899,7 @@ LONG WINAPI Emulate_SCardReconnect(SmartcardEmulationContext* smartcard, SCARDHA
 LONG WINAPI Emulate_SCardDisconnect(SmartcardEmulationContext* smartcard, SCARDHANDLE hCard,
                                     DWORD dwDisposition)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardDisconnect { hCard: %p",
@@ -1829,25 +1909,25 @@ LONG WINAPI Emulate_SCardDisconnect(SmartcardEmulationContext* smartcard, SCARDH
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
 		hdl->referencecount--;
 		if (hdl->referencecount == 0)
 			HashTable_Remove(smartcard->handles, (const void*)hCard);
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardDisconnect } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
 
 LONG WINAPI Emulate_SCardBeginTransaction(SmartcardEmulationContext* smartcard, SCARDHANDLE hCard)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardBeginTransaction { hCard: %p",
@@ -1855,19 +1935,18 @@ LONG WINAPI Emulate_SCardBeginTransaction(SmartcardEmulationContext* smartcard, 
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 		if (hdl->transaction)
 			status = SCARD_E_INVALID_VALUE;
 		else
 			hdl->transaction = TRUE;
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardBeginTransaction } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
@@ -1875,6 +1954,7 @@ LONG WINAPI Emulate_SCardBeginTransaction(SmartcardEmulationContext* smartcard, 
 LONG WINAPI Emulate_SCardEndTransaction(SmartcardEmulationContext* smartcard, SCARDHANDLE hCard,
                                         DWORD dwDisposition)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardEndTransaction { hCard: %p",
@@ -1884,25 +1964,25 @@ LONG WINAPI Emulate_SCardEndTransaction(SmartcardEmulationContext* smartcard, SC
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 		if (!hdl->transaction)
 			status = SCARD_E_NOT_TRANSACTED;
 		else
 			hdl->transaction = FALSE;
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardEndTransaction } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
 
 LONG WINAPI Emulate_SCardCancelTransaction(SmartcardEmulationContext* smartcard, SCARDHANDLE hCard)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardCancelTransaction { hCard: %p",
@@ -1910,19 +1990,18 @@ LONG WINAPI Emulate_SCardCancelTransaction(SmartcardEmulationContext* smartcard,
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 		if (!hdl->transaction)
 			status = SCARD_E_NOT_TRANSACTED;
 		else
 			hdl->transaction = FALSE;
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardCancelTransaction } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
@@ -1931,6 +2010,9 @@ LONG WINAPI Emulate_SCardState(SmartcardEmulationContext* smartcard, SCARDHANDLE
                                LPDWORD pdwState, LPDWORD pdwProtocol, LPBYTE pbAtr,
                                LPDWORD pcbAtrLen)
 {
+	/* Lock order is contexts before handles, see Emulate_SCardReleaseContext */
+	HashTable_Lock(smartcard->contexts);
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	if (!pdwState || !pdwProtocol)
@@ -1941,7 +2023,6 @@ LONG WINAPI Emulate_SCardState(SmartcardEmulationContext* smartcard, SCARDHANDLE
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
@@ -1962,7 +2043,7 @@ LONG WINAPI Emulate_SCardState(SmartcardEmulationContext* smartcard, SCARDHANDLE
 				const SCARD_READERSTATEW* readerW = &ctx->readerStateW[x];
 				if (hdl->unicode)
 				{
-					if (_wcscmp(readerW->szReader, hdl->szReader.pw) == 0)
+					if (_wcscmp(readerW->szReader, hdl->szReaderW) == 0)
 					{
 						*pcbAtrLen = scard_copy_strings(ctx, pbAtr, *pcbAtrLen, readerW->rgbAtr,
 						                                readerW->cbAtr);
@@ -1970,7 +2051,7 @@ LONG WINAPI Emulate_SCardState(SmartcardEmulationContext* smartcard, SCARDHANDLE
 				}
 				else
 				{
-					if (strcmp(readerA->szReader, hdl->szReader.pc) == 0)
+					if (strcmp(readerA->szReader, hdl->szReaderA) == 0)
 					{
 						*pcbAtrLen = scard_copy_strings(ctx, pbAtr, *pcbAtrLen, readerA->rgbAtr,
 						                                readerA->cbAtr);
@@ -1978,12 +2059,13 @@ LONG WINAPI Emulate_SCardState(SmartcardEmulationContext* smartcard, SCARDHANDLE
 				}
 			}
 		}
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardState } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
+	HashTable_Unlock(smartcard->contexts);
 
 	return status;
 }
@@ -1992,6 +2074,9 @@ LONG WINAPI Emulate_SCardStatusA(SmartcardEmulationContext* smartcard, SCARDHAND
                                  LPSTR mszReaderNames, LPDWORD pcchReaderLen, LPDWORD pdwState,
                                  LPDWORD pdwProtocol, LPBYTE pbAtr, LPDWORD pcbAtrLen)
 {
+	/* Lock order is contexts before handles, see Emulate_SCardReleaseContext */
+	HashTable_Lock(smartcard->contexts);
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardStatusA { hCard: %p",
@@ -2000,7 +2085,6 @@ LONG WINAPI Emulate_SCardStatusA(SmartcardEmulationContext* smartcard, SCARDHAND
 	if (status == SCARD_S_SUCCESS)
 	{
 		SCardContext* ctx = nullptr;
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
@@ -2008,9 +2092,8 @@ LONG WINAPI Emulate_SCardStatusA(SmartcardEmulationContext* smartcard, SCARDHAND
 		WINPR_ASSERT(ctx);
 
 		if (pcchReaderLen)
-			*pcchReaderLen =
-			    scard_copy_strings(ctx, mszReaderNames, *pcchReaderLen, hdl->szReader.pc,
-			                       (UINT32)strlen(hdl->szReader.pc) + 2);
+			*pcchReaderLen = scard_copy_strings(ctx, mszReaderNames, *pcchReaderLen, hdl->szReaderA,
+			                                    (UINT32)strlen(hdl->szReaderA) + 2);
 
 		if (pdwState)
 			*pdwState = SCARD_SPECIFIC;
@@ -2022,19 +2105,20 @@ LONG WINAPI Emulate_SCardStatusA(SmartcardEmulationContext* smartcard, SCARDHAND
 			for (size_t x = 0; x < MAX_EMULATED_READERS; x++)
 			{
 				const SCARD_READERSTATEA* reader = &ctx->readerStateA[x];
-				if (strcmp(reader->szReader, hdl->szReader.pc) == 0)
+				if (strcmp(reader->szReader, hdl->szReaderA) == 0)
 				{
 					*pcbAtrLen =
 					    scard_copy_strings(ctx, pbAtr, *pcbAtrLen, reader->rgbAtr, reader->cbAtr);
 				}
 			}
 		}
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardStatusA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
+	HashTable_Unlock(smartcard->contexts);
 
 	return status;
 }
@@ -2043,6 +2127,9 @@ LONG WINAPI Emulate_SCardStatusW(SmartcardEmulationContext* smartcard, SCARDHAND
                                  LPWSTR mszReaderNames, LPDWORD pcchReaderLen, LPDWORD pdwState,
                                  LPDWORD pdwProtocol, LPBYTE pbAtr, LPDWORD pcbAtrLen)
 {
+	/* Lock order is contexts before handles, see Emulate_SCardReleaseContext */
+	HashTable_Lock(smartcard->contexts);
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	WLog_Print(smartcard->log, smartcard->log_default_level, "SCardStatusW { hCard: %p",
@@ -2051,7 +2138,6 @@ LONG WINAPI Emulate_SCardStatusW(SmartcardEmulationContext* smartcard, SCARDHAND
 	if (status == SCARD_S_SUCCESS)
 	{
 		SCardContext* ctx = nullptr;
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
@@ -2060,8 +2146,8 @@ LONG WINAPI Emulate_SCardStatusW(SmartcardEmulationContext* smartcard, SCARDHAND
 
 		if (pcchReaderLen)
 			*pcchReaderLen =
-			    scard_copy_strings(ctx, mszReaderNames, *pcchReaderLen, hdl->szReader.pw,
-			                       (UINT32)(_wcslen(hdl->szReader.pw) + 2) * sizeof(WCHAR)) /
+			    scard_copy_strings(ctx, mszReaderNames, *pcchReaderLen, hdl->szReaderW,
+			                       (UINT32)(_wcslen(hdl->szReaderW) + 2) * sizeof(WCHAR)) /
 			    sizeof(WCHAR);
 
 		if (pdwState)
@@ -2074,18 +2160,18 @@ LONG WINAPI Emulate_SCardStatusW(SmartcardEmulationContext* smartcard, SCARDHAND
 			for (size_t x = 0; x < MAX_EMULATED_READERS; x++)
 			{
 				const SCARD_READERSTATEW* reader = &ctx->readerStateW[x];
-				if (_wcscmp(reader->szReader, hdl->szReader.pw) == 0)
+				if (_wcscmp(reader->szReader, hdl->szReaderW) == 0)
 					*pcbAtrLen =
 					    scard_copy_strings(ctx, pbAtr, *pcbAtrLen, reader->rgbAtr, reader->cbAtr);
 			}
 		}
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardStatusW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->handles);
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -2094,6 +2180,8 @@ LONG WINAPI Emulate_SCardTransmit(SmartcardEmulationContext* smartcard, SCARDHAN
                                   DWORD cbSendLength, LPSCARD_IO_REQUEST pioRecvPci,
                                   LPBYTE pbRecvBuffer, LPDWORD pcbRecvLength)
 {
+	HashTable_Lock(smartcard->contexts);
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	if (!pioSendPci || !pbSendBuffer || !pbRecvBuffer || !pcbRecvLength)
@@ -2106,7 +2194,7 @@ LONG WINAPI Emulate_SCardTransmit(SmartcardEmulationContext* smartcard, SCARDHAN
 	{
 		BYTE* response = nullptr;
 		DWORD responseSize = 0;
-		HashTable_Lock(smartcard->handles);
+
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
@@ -2128,19 +2216,20 @@ LONG WINAPI Emulate_SCardTransmit(SmartcardEmulationContext* smartcard, SCARDHAN
 			if (pioRecvPci)
 				pioRecvPci->dwProtocol = hdl->dwActiveProtocol;
 		}
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardTransmit } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->handles);
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
 LONG WINAPI Emulate_SCardGetTransmitCount(SmartcardEmulationContext* smartcard, SCARDHANDLE hCard,
                                           LPDWORD pcTransmitCount)
 {
+	HashTable_Lock(smartcard->handles);
 	LONG status = scard_handle_valid(smartcard, hCard);
 
 	if (!pcTransmitCount)
@@ -2151,17 +2240,16 @@ LONG WINAPI Emulate_SCardGetTransmitCount(SmartcardEmulationContext* smartcard, 
 
 	if (status == SCARD_S_SUCCESS)
 	{
-		HashTable_Lock(smartcard->handles);
 		SCardHandle* hdl = HashTable_GetItemValue(smartcard->handles, (const void*)hCard);
 		WINPR_ASSERT(hdl);
 
 		*pcTransmitCount = hdl->transmitcount;
-		HashTable_Unlock(smartcard->handles);
 	}
 
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardGetTransmitCount } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
+	HashTable_Unlock(smartcard->handles);
 
 	return status;
 }
@@ -2350,6 +2438,7 @@ LONG WINAPI Emulate_SCardReadCacheA(SmartcardEmulationContext* smartcard, SCARDC
                                     UUID* CardIdentifier, DWORD FreshnessCounter, LPSTR LookupName,
                                     PBYTE Data, DWORD* DataLen)
 {
+	HashTable_Lock(smartcard->contexts);
 	DWORD count = 0;
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
@@ -2387,7 +2476,7 @@ LONG WINAPI Emulate_SCardReadCacheA(SmartcardEmulationContext* smartcard, SCARDC
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardReadCacheA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -2395,6 +2484,7 @@ LONG WINAPI Emulate_SCardReadCacheW(SmartcardEmulationContext* smartcard, SCARDC
                                     UUID* CardIdentifier, DWORD FreshnessCounter, LPWSTR LookupName,
                                     PBYTE Data, DWORD* DataLen)
 {
+	HashTable_Lock(smartcard->contexts);
 	DWORD count = 0;
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
@@ -2430,7 +2520,7 @@ LONG WINAPI Emulate_SCardReadCacheW(SmartcardEmulationContext* smartcard, SCARDC
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardReadCacheW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -2479,6 +2569,7 @@ LONG WINAPI Emulate_SCardWriteCacheA(SmartcardEmulationContext* smartcard, SCARD
                                      UUID* CardIdentifier, DWORD FreshnessCounter, LPSTR LookupName,
                                      PBYTE Data, DWORD DataLen)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!CardIdentifier)
@@ -2505,7 +2596,7 @@ LONG WINAPI Emulate_SCardWriteCacheA(SmartcardEmulationContext* smartcard, SCARD
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardWriteCacheA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -2513,6 +2604,7 @@ LONG WINAPI Emulate_SCardWriteCacheW(SmartcardEmulationContext* smartcard, SCARD
                                      UUID* CardIdentifier, DWORD FreshnessCounter,
                                      LPWSTR LookupName, PBYTE Data, DWORD DataLen)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!CardIdentifier)
@@ -2539,13 +2631,14 @@ LONG WINAPI Emulate_SCardWriteCacheW(SmartcardEmulationContext* smartcard, SCARD
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardWriteCacheW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
 LONG WINAPI Emulate_SCardGetReaderIconA(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext,
                                         LPCSTR szReaderName, LPBYTE pbIcon, LPDWORD pcbIcon)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!szReaderName || !pcbIcon)
@@ -2572,13 +2665,14 @@ LONG WINAPI Emulate_SCardGetReaderIconA(SmartcardEmulationContext* smartcard, SC
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardGetReaderIconA } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
 LONG WINAPI Emulate_SCardGetReaderIconW(SmartcardEmulationContext* smartcard, SCARDCONTEXT hContext,
                                         LPCWSTR szReaderName, LPBYTE pbIcon, LPDWORD pcbIcon)
 {
+	HashTable_Lock(smartcard->contexts);
 	LONG status = Emulate_SCardIsValidContext(smartcard, hContext);
 
 	if (!szReaderName || !pcbIcon)
@@ -2605,7 +2699,7 @@ LONG WINAPI Emulate_SCardGetReaderIconW(SmartcardEmulationContext* smartcard, SC
 	WLog_Print(smartcard->log, smartcard->log_default_level,
 	           "SCardGetReaderIconW } status: %s (0x%08" PRIX32 ")", SCardGetErrorString(status),
 	           WINPR_CXX_COMPAT_CAST(UINT32, status));
-
+	HashTable_Unlock(smartcard->contexts);
 	return status;
 }
 
@@ -2862,7 +2956,7 @@ SmartcardEmulationContext* Emulate_New(const rdpSettings* settings)
 		goto fail;
 	smartcard->log_default_level = WLOG_TRACE;
 
-	smartcard->contexts = HashTable_New(FALSE);
+	smartcard->contexts = HashTable_New(TRUE);
 	if (!smartcard->contexts)
 		goto fail;
 	else
@@ -2877,7 +2971,7 @@ SmartcardEmulationContext* Emulate_New(const rdpSettings* settings)
 	{
 		wObject* obj = HashTable_ValueObject(smartcard->contexts);
 		WINPR_ASSERT(obj);
-		obj->fnObjectFree = scard_context_free;
+		obj->fnObjectFree = scard_context_free_pv;
 	}
 
 	smartcard->handles = HashTable_New(TRUE);
@@ -2895,7 +2989,7 @@ SmartcardEmulationContext* Emulate_New(const rdpSettings* settings)
 	{
 		wObject* obj = HashTable_ValueObject(smartcard->handles);
 		WINPR_ASSERT(obj);
-		obj->fnObjectFree = scard_handle_free;
+		obj->fnObjectFree = scard_handle_free_pv;
 	}
 
 	smartcard->pinCounters = HashTable_New(TRUE);

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Test both the template and DEB payload in isolation. Never call a real user bus.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+version=${2:-$(cat packaging/console-rdp/VERSION)-1.test}
+sed -e "s/@VERSION@/$version/g" -e "s|^export PATH=|export PATH=$tmp:|" \
+    -e "s|/usr/sbin/policy-rc.d|$tmp/policy-rc.d|g" \
+    -e "s|/run/systemd/system|$tmp/booted|g" "${1:-packaging/console-rdp/postinst}" > "$tmp/hook"
+grep -Fq "export PATH=$tmp:" "$tmp/hook"
+cd "$tmp"
+cat > systemctl <<'MANAGER'
+#!/bin/sh
+set -eu
+echo "$*" >> calls
+case " $* " in
+    *" list-units "*)
+        test "${LIST_FAILURE:-0}" = 0 || exit 1
+        for id in 0 bad 1020 1021 1022 1023 1024 1025; do
+            echo "user@$id.service loaded active running User Manager for UID $id"
+        done ;;
+    *" --machine=1020@.host "*) exit 1 ;; # logged out
+    *" --machine=1021@.host"*" is-active "*) exit 3 ;; # enabled but inactive
+    *" --machine=1022@.host"*" show "*) echo /other/console-rdp.service ;;
+    *" --machine=1023@.host"*" try-restart "*) exit 1 ;; # failure must not abort the upgrade
+    *" show "*) echo /usr/lib/systemd/user/console-rdp.service ;;
+esac
+MANAGER
+printf '#!/bin/sh\nexit "${POLICY:-0}"\n' > policy-rc.d
+chmod +x systemctl policy-rc.d
+sh hook configure 0.1.0
+mkdir booted
+sh hook configure
+sh hook abort-upgrade 0.1.0
+sh hook configure "$version"
+sh hook configure 99.0.0
+DPKG_ROOT=/other sh hook configure 0.1.0
+POLICY=101 sh hook configure 0.1.0
+test ! -e calls
+LIST_FAILURE=1 sh hook configure 0.1.0
+test "$(wc -l < calls)" -eq 1
+POLICY=104 sh hook configure 0.1.0-1.noble
+test "$(grep -c ' daemon-reload$' calls)" -eq 6
+test "$(grep -c ' try-restart console-rdp.service$' calls)" -eq 3
+for uid in 1023 1024 1025; do
+    grep -Fq -- "--user --machine=$uid@.host try-restart console-rdp.service" calls
+done
+if grep -E ' (enable|start|restart) ' calls; then exit 1; fi
+echo "Upgrade policy and multi-user restart checks passed."

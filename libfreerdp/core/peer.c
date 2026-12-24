@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP Server Peer
@@ -41,6 +40,7 @@
 #include "rdp.h"
 #include "peer.h"
 #include "multitransport.h"
+#include "multitransport_internal.h"
 
 #define TAG FREERDP_TAG("core.peer")
 
@@ -306,16 +306,22 @@ static HANDLE freerdp_peer_get_event_handle(freerdp_peer* client)
 	return hEvent;
 }
 
-static DWORD freerdp_peer_get_event_handles(freerdp_peer* client, HANDLE* events, DWORD count)
+static DWORD freerdp_peer_get_event_handles(freerdp_peer* client, WINPR_ATTR_UNUSED HANDLE* events,
+                                            WINPR_ATTR_UNUSED DWORD count)
 {
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->context);
-	WINPR_ASSERT(client->context->rdp);
+
 	rdpRdp* rdp = client->context->rdp;
-	DWORD n = transport_get_event_handles(rdp->transport, events, count);
-	if (n && n < count && rdp->settings->SupportMultitransport)
-		events[n++] = multitransport_get_event_handle(rdp->multitransport);
-	return n;
+	WINPR_ASSERT(rdp);
+
+	DWORD res = transport_get_event_handles(rdp->transport, events, count);
+
+#if defined(WITH_RDPEUDP_SERVER)
+	return multitransport_server_add_event(rdp->multitransport, events, res, count);
+#else
+	return res;
+#endif
 }
 
 static BOOL freerdp_peer_check_fds(freerdp_peer* peer)
@@ -466,6 +472,16 @@ static state_run_t peer_recv_tpkt_pdu(freerdp_peer* client, wStream* s)
 	if (!rdp_handle_optional_rdp_decryption(rdp, s, &length, &securityFlags))
 		return STATE_RUN_FAILED;
 
+	const BOOL isMessageChannel =
+	    (rdp->mcs->messageChannelId > 0) && (channelId == rdp->mcs->messageChannelId);
+
+	/* licensing (handled above) and message channel PDUs may be sent unencrypted */
+	if (rdp->do_crypt && !isMessageChannel && !(securityFlags & SEC_ENCRYPT))
+	{
+		WLog_ERR(TAG, "client sent an unencrypted PDU although encryption was negotiated");
+		return STATE_RUN_FAILED;
+	}
+
 	if (channelId == MCS_GLOBAL_CHANNEL_ID)
 	{
 		char buffer[256] = WINPR_C_ARRAY_INIT;
@@ -505,7 +521,7 @@ static state_run_t peer_recv_tpkt_pdu(freerdp_peer* client, wStream* s)
 				return STATE_RUN_FAILED;
 		}
 	}
-	else if ((rdp->mcs->messageChannelId > 0) && (channelId == rdp->mcs->messageChannelId))
+	else if (isMessageChannel)
 	{
 		if (!settings->UseRdpSecurityLayer)
 		{
@@ -708,6 +724,16 @@ static state_run_t peer_unexpected_client_message(rdpRdp* rdp, UINT32 flag)
 	return STATE_RUN_SUCCESS; /* we ignore this as per spec input PDU are already allowed */
 }
 
+/* A PDU that was processed successfully but does not advance the finalization sequence
+ * (e.g. input or channel data) is ignored. Failures must be preserved: the PDU handlers
+ * (channel data, Initiate Multitransport Response, ...) rely on them ending the connection. */
+static state_run_t peer_unexpected_finalize_message(rdpRdp* rdp, state_run_t ret, UINT32 flag)
+{
+	if (state_run_failed(ret))
+		return ret;
+	return peer_unexpected_client_message(rdp, flag);
+}
+
 state_run_t rdp_peer_handle_state_demand_active(freerdp_peer* client)
 {
 	state_run_t ret = STATE_RUN_FAILED;
@@ -833,7 +859,9 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 				settings->RdpSecurity = (SelectedProtocol == PROTOCOL_RDP) != 0;
 
 				client->authenticated = FALSE;
-				if (SelectedProtocol & PROTOCOL_HYBRID)
+				/* HYBRID_EX is NLA as well, but only has an identity if NLA did run here */
+				if ((SelectedProtocol & PROTOCOL_HYBRID) ||
+				    ((SelectedProtocol & PROTOCOL_HYBRID_EX) && nego_get_identity(rdp->nego)))
 				{
 					SEC_WINNT_AUTH_IDENTITY_INFO* identity =
 					    (SEC_WINNT_AUTH_IDENTITY_INFO*)nego_get_identity(rdp->nego);
@@ -960,14 +988,38 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 			break;
 
 		case CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_REQUEST:
-			/* Soft-Sync allows desktop activation on TCP while the tunnel is built.
-			 * A filtered UDP path must never stall Demand Active. */
-			if (state_run_failed(multitransport_server_request(rdp->multitransport,
-			                                                   INITIATE_REQUEST_PROTOCOL_UDPFECR)))
-				return STATE_RUN_FAILED;
-			if (rdp_server_transition_to_state(
-			        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
-				ret = STATE_RUN_CONTINUE;
+			if (settings->SupportMultitransport &&
+			    ((settings->MultitransportFlags & INITIATE_REQUEST_PROTOCOL_UDPFECR) != 0))
+			{
+				/* only UDP reliable for now, nobody does lossy UDP (MS-RDPUDP only) these days */
+				ret = multitransport_server_request(rdp->multitransport,
+				                                    INITIATE_REQUEST_PROTOCOL_UDPFECR);
+				switch (ret)
+				{
+					case STATE_RUN_SUCCESS:
+						if (!rdp_server_transition_to_state(
+						        rdp, CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE))
+							ret = STATE_RUN_FAILED;
+						break;
+					case STATE_RUN_CONTINUE:
+						/* mismatch on the supported kind of UDP transports */
+						if (!rdp_server_transition_to_state(
+						        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
+							ret = STATE_RUN_FAILED;
+						break;
+					default:
+						break;
+				}
+			}
+			else
+			{
+				if (rdp_server_transition_to_state(
+				        rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
+					ret = STATE_RUN_CONTINUE; /* Rerun, initialize next state */
+			}
+			break;
+		case CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE:
+			ret = peer_recv_pdu(client, s);
 			break;
 
 		case CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE:
@@ -1062,7 +1114,7 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 					ret = STATE_RUN_FAILED;
 			}
 			else
-				ret = peer_unexpected_client_message(rdp, FINALIZE_CS_SYNCHRONIZE_PDU);
+				ret = peer_unexpected_finalize_message(rdp, ret, FINALIZE_CS_SYNCHRONIZE_PDU);
 			break;
 		case CONNECTION_STATE_FINALIZATION_COOPERATE:
 			ret = peer_recv_pdu(client, s);
@@ -1073,7 +1125,7 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 					ret = STATE_RUN_FAILED;
 			}
 			else
-				ret = peer_unexpected_client_message(rdp, FINALIZE_CS_CONTROL_COOPERATE_PDU);
+				ret = peer_unexpected_finalize_message(rdp, ret, FINALIZE_CS_CONTROL_COOPERATE_PDU);
 			break;
 		case CONNECTION_STATE_FINALIZATION_REQUEST_CONTROL:
 			ret = peer_recv_pdu(client, s);
@@ -1086,7 +1138,7 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 					ret = STATE_RUN_FAILED;
 			}
 			else
-				ret = peer_unexpected_client_message(rdp, FINALIZE_CS_CONTROL_REQUEST_PDU);
+				ret = peer_unexpected_finalize_message(rdp, ret, FINALIZE_CS_CONTROL_REQUEST_PDU);
 			break;
 		case CONNECTION_STATE_FINALIZATION_PERSISTENT_KEY_LIST:
 			if (freerdp_settings_get_bool(settings, FreeRDP_BitmapCachePersistEnabled) &&
@@ -1101,8 +1153,8 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 						ret = STATE_RUN_FAILED;
 				}
 				else
-					ret = peer_unexpected_client_message(rdp,
-					                                     CONNECTION_STATE_FINALIZATION_FONT_LIST);
+					ret = peer_unexpected_finalize_message(rdp, ret,
+					                                       CONNECTION_STATE_FINALIZATION_FONT_LIST);
 			}
 			else
 			{
@@ -1240,6 +1292,10 @@ static void freerdp_peer_disconnect(freerdp_peer* client)
 {
 	rdpTransport* transport = nullptr;
 	WINPR_ASSERT(client);
+
+#if defined(WITH_RDPEUDP_SERVER)
+	multitransport_server_disconnect(client->context);
+#endif
 
 	transport = freerdp_get_transport(client->context);
 	transport_disconnect(transport);
@@ -1399,11 +1455,14 @@ const char* freerdp_peer_os_major_type_string(freerdp_peer* client)
 {
 	WINPR_ASSERT(client);
 
-	rdpContext* context = client->context;
+	const rdpContext* context = client->context;
 	WINPR_ASSERT(context);
-	WINPR_ASSERT(context->settings);
 
-	const UINT32 osMajorType = freerdp_settings_get_uint32(context->settings, FreeRDP_OsMajorType);
+	/* what the client announced in its confirm active */
+	const rdpSettings* remote = freerdp_get_remote_settings(context);
+	WINPR_ASSERT(remote);
+
+	const UINT32 osMajorType = freerdp_settings_get_uint32(remote, FreeRDP_OsMajorType);
 	WINPR_ASSERT(osMajorType <= UINT16_MAX);
 	return os_major_type_to_string((UINT16)osMajorType);
 }
@@ -1443,11 +1502,14 @@ const char* freerdp_peer_os_minor_type_string(freerdp_peer* client)
 {
 	WINPR_ASSERT(client);
 
-	rdpContext* context = client->context;
+	const rdpContext* context = client->context;
 	WINPR_ASSERT(context);
-	WINPR_ASSERT(context->settings);
 
-	const UINT32 osMinorType = freerdp_settings_get_uint32(context->settings, FreeRDP_OsMinorType);
+	/* what the client announced in its confirm active */
+	const rdpSettings* remote = freerdp_get_remote_settings(context);
+	WINPR_ASSERT(remote);
+
+	const UINT32 osMinorType = freerdp_settings_get_uint32(remote, FreeRDP_OsMinorType);
 	WINPR_ASSERT(osMinorType <= UINT16_MAX);
 	return os_minor_type_to_string((UINT16)osMinorType);
 }
@@ -1588,6 +1650,10 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 		WLog_ERR(TAG, "calloc failed!");
 		goto fail;
 	}
+
+	IFCALLRET(client->ContextConfigure, ret, client, context);
+	if (!ret)
+		goto fail;
 
 	if (!freerdp_peer_transport_setup(client))
 		goto fail;

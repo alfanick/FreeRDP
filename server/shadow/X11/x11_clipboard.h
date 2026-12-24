@@ -2,12 +2,13 @@
 #ifndef FREERDP_SHADOW_X11_CLIPBOARD_H
 #define FREERDP_SHADOW_X11_CLIPBOARD_H
 
-#include <freerdp/server/shadow.h>
+#include <freerdp/server/cliprdr.h>
 
-typedef struct x11_shadow_clipboard x11ShadowClipboard;
-
+/* Shadow owns the channel. The XCB bridge owns its worker and selection state. */
 WINPR_ATTR_NODISCARD
-x11ShadowClipboard* x11_clipboard_start(rdpShadowClient* client);
-void x11_clipboard_stop(x11ShadowClipboard* clip);
+BOOL x11_clipboard_start(CliprdrServerContext* channel, BOOL rich);
+/* Returns FALSE for a clipboard managed by native subsystem hooks. */
+WINPR_ATTR_NODISCARD
+BOOL x11_clipboard_stop(CliprdrServerContext* channel);
 
 #endif

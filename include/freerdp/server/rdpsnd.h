@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Audio Virtual Channel
@@ -205,6 +205,9 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT rdpsnd_server_handle_messages(RdpsndServerContext* context);
+
+	FREERDP_API void rdpsnd_server_context_lock(RdpsndServerContext* context);
+	FREERDP_API void rdpsnd_server_context_unlock(RdpsndServerContext* context);
 
 #ifdef __cplusplus
 }

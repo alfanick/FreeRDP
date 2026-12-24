@@ -88,21 +88,25 @@ static void channel_bridge_unref(struct rdp_channel_bridge* bridge)
 	free(bridge);
 }
 
-/* Drops the channel's bridge, the static channel sends on itself again. */
+/* Drops the channel's bridge while the channel manager is shutting down. */
 static void channel_clear_bridge(CHANNEL_OPEN_DATA* pChannelOpenData)
 {
 	WINPR_ASSERT(pChannelOpenData);
 	WINPR_ASSERT(pChannelOpenData->channels);
 
+	EnterCriticalSection(&pChannelOpenData->dataLock);
 	EnterCriticalSection(&pChannelOpenData->channels->channelsLock);
 	struct rdp_channel_bridge* old = pChannelOpenData->bridge;
 	pChannelOpenData->bridge = nullptr;
+	pChannelOpenData->tunneled = FALSE;
 	LeaveCriticalSection(&pChannelOpenData->channels->channelsLock);
+	LeaveCriticalSection(&pChannelOpenData->dataLock);
 	channel_bridge_unref(old);
 }
 
-/* Sends a static channel's message on the dynamic channel that carries it, if one does: FALSE
- * leaves the message to the static channel. A channel without a bridge costs one atomic read. */
+/* Sends a static channel's message on the dynamic channel that carries it. Once tunnelling was
+ * enabled, a missing bridge means that the message is discarded instead of falling back to the
+ * original static transport. */
 WINPR_ATTR_NODISCARD
 static BOOL channel_bridge_send(CHANNEL_OPEN_DATA* pChannelOpenData, const CHANNEL_OPEN_EVENT* item,
                                 BOOL* ret)
@@ -112,20 +116,28 @@ static BOOL channel_bridge_send(CHANNEL_OPEN_DATA* pChannelOpenData, const CHANN
 	WINPR_ASSERT(item);
 	WINPR_ASSERT(ret);
 
-	if (!InterlockedCompareExchangePointer((PVOID volatile*)&pChannelOpenData->bridge, nullptr,
-	                                       nullptr))
-		return FALSE;
-
-	/* the send runs without the lock, the dynamic channel takes locks of its own */
 	rdpChannels* channels = pChannelOpenData->channels;
+
 	EnterCriticalSection(&channels->channelsLock);
+	EnterCriticalSection(&pChannelOpenData->dataLock);
+
 	struct rdp_channel_bridge* bridge = pChannelOpenData->bridge;
+	const BOOL tunneled = pChannelOpenData->tunneled;
 	if (bridge)
 		(void)InterlockedIncrement(&bridge->refs);
-	LeaveCriticalSection(&channels->channelsLock);
-	if (!bridge)
-		return FALSE;
 
+	LeaveCriticalSection(&pChannelOpenData->dataLock);
+	LeaveCriticalSection(&channels->channelsLock);
+
+	if (!bridge)
+	{
+		if (!tunneled)
+			return FALSE;
+		*ret = TRUE;
+		return TRUE;
+	}
+
+	/* the send runs without the lock, the dynamic channel takes locks of its own */
 	pChannelOpenData->stats.bytesOut += item->DataLength;
 	pChannelOpenData->stats.packetsOut++;
 	pChannelOpenData->stats.fragmentsOut++;
@@ -231,6 +243,14 @@ rdpChannels* freerdp_channels_new(freerdp* instance)
 		goto error;
 	if (!InitializeCriticalSectionAndSpinCount(&channels->channelsLock, 4000))
 		goto error;
+#if defined(WITH_RDPEUDP)
+	for (size_t x = 0; x < ARRAYSIZE(channels->openDataList); x++)
+	{
+		if (!InitializeCriticalSectionAndSpinCount(&channels->openDataList[x].dataLock, 4000))
+			goto error;
+		channels->dataLockCount++;
+	}
+#endif
 
 	channels->instance = instance;
 	channels->queue = MessageQueue_New(nullptr);
@@ -265,6 +285,10 @@ void freerdp_channels_free(rdpChannels* channels)
 
 	HashTable_Free(channels->channelEvents);
 
+#if defined(WITH_RDPEUDP)
+	for (size_t x = 0; x < channels->dataLockCount; x++)
+		DeleteCriticalSection(&channels->openDataList[x].dataLock);
+#endif
 	DeleteCriticalSection(&channels->channelsLock);
 
 	if (channels->queue)
@@ -629,9 +653,11 @@ fail:
 	return error;
 }
 
-BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdata, size_t dataSize,
-                           UINT32 flags, size_t totalSize)
+static BOOL freerdp_channels_data_internal(freerdp* instance, UINT16 channelId, const BYTE* cdata,
+                                           size_t dataSize, UINT32 flags, size_t totalSize,
+                                           BOOL fromBridge)
 {
+	BOOL rc = FALSE;
 	union
 	{
 		const BYTE* pcb;
@@ -661,6 +687,7 @@ BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdat
 		return FALSE;
 	}
 
+	EnterCriticalSection(&channels->channelsLock);
 	rdpMcsChannel* channel = nullptr;
 	for (UINT32 index = 0; index < mcs->channelCount; index++)
 	{
@@ -674,17 +701,28 @@ BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdat
 	}
 
 	if (!channel)
-	{
-		return FALSE;
-	}
+		goto out;
 
 	CHANNEL_OPEN_DATA* pChannelOpenData =
 	    freerdp_channels_find_channel_open_data_by_name(channels, channel->Name);
 
 	if (!pChannelOpenData)
+		goto out;
+
+#if defined(WITH_RDPEUDP)
+	/* Publish of a dynamic-to-static bridge takes this same lock.  It therefore waits for an
+	 * in-flight static callback to finish before marking the channel as tunnelled, and no later
+	 * static callback can enter the plugin. */
+	EnterCriticalSection(&pChannelOpenData->dataLock);
+	if (pChannelOpenData->tunneled && !fromBridge)
 	{
-		return FALSE;
+		LeaveCriticalSection(&pChannelOpenData->dataLock);
+		rc = TRUE;
+		goto out;
 	}
+#else
+	WINPR_UNUSED(fromBridge);
+#endif
 
 	pChannelOpenData->stats.bytesIn += dataSize;
 	pChannelOpenData->stats.fragmentsIn++;
@@ -704,8 +742,33 @@ BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdat
 		    CHANNEL_EVENT_DATA_RECEIVED, data.pb, (UINT32)dataSize, (UINT32)totalSize, flags);
 	}
 
-	return TRUE;
+#if defined(WITH_RDPEUDP)
+	LeaveCriticalSection(&pChannelOpenData->dataLock);
+#endif
+
+	rc = TRUE;
+
+out:
+
+	LeaveCriticalSection(&channels->channelsLock);
+	return rc;
 }
+
+BOOL freerdp_channels_data(freerdp* instance, UINT16 channelId, const BYTE* cdata, size_t dataSize,
+                           UINT32 flags, size_t totalSize)
+{
+	return freerdp_channels_data_internal(instance, channelId, cdata, dataSize, flags, totalSize,
+	                                      FALSE);
+}
+
+#if defined(WITH_RDPEUDP)
+BOOL freerdp_channels_data_bridge(freerdp* instance, UINT16 channelId, const BYTE* data,
+                                  size_t dataSize, UINT32 flags, size_t totalSize)
+{
+	return freerdp_channels_data_internal(instance, channelId, data, dataSize, flags, totalSize,
+	                                      TRUE);
+}
+#endif
 
 #if !defined(WITH_RDPEUDP)
 /* Static channels are only tunnelled along with UDP multitransport. */
@@ -742,21 +805,38 @@ BOOL freerdp_channels_set_static_bridge(freerdp* instance, const char* name,
 		bridge->custom = custom;
 	}
 
-	/* the channel list changes when the channels close, which can happen on another thread */
+	/* Locate the fixed channel entry first.  Revalidate it under channelsLock after taking its
+	 * delivery lock so the transition waits for an in-flight static callback without reversing
+	 * the lock order used by channel delivery. */
+	CHANNEL_OPEN_DATA* pChannelOpenData = nullptr;
+	EnterCriticalSection(&channels->channelsLock);
+	pChannelOpenData = freerdp_channels_find_channel_open_data_by_name(channels, name);
+	LeaveCriticalSection(&channels->channelsLock);
+	if (!pChannelOpenData)
+	{
+		free(bridge);
+		return FALSE;
+	}
+
 	struct rdp_channel_bridge* old = nullptr;
 	BOOL found = FALSE;
 	EnterCriticalSection(&channels->channelsLock);
-	CHANNEL_OPEN_DATA* pChannelOpenData =
-	    freerdp_channels_find_channel_open_data_by_name(channels, name);
-	if (pChannelOpenData)
+	EnterCriticalSection(&pChannelOpenData->dataLock);
+	CHANNEL_OPEN_DATA* current = freerdp_channels_find_channel_open_data_by_name(channels, name);
+	if (current == pChannelOpenData)
 	{
 		found = TRUE;
 		old = pChannelOpenData->bridge;
 		if (!send && custom && old && (old->custom != custom))
 			old = nullptr; /* another bridge was set since, it stays */
 		else
+		{
 			pChannelOpenData->bridge = bridge;
+			if (send)
+				pChannelOpenData->tunneled = TRUE;
+		}
 	}
+	LeaveCriticalSection(&pChannelOpenData->dataLock);
 	LeaveCriticalSection(&channels->channelsLock);
 
 	if (!found)
@@ -862,6 +942,12 @@ static BOOL freerdp_channels_process_message(freerdp* instance, wMessage* messag
 		rdpMcsChannel* channel = freerdp_channels_find_channel_by_name(
 		    instance->context->rdp, pChannelOpenData->stats.channelName);
 
+		/* rdp_client_disconnect() disconnects the channels before rdp_reset() empties rdp->mcs,
+		 * so the channel is still found there although the transport is gone: the message is
+		 * completed without being sent. */
+		if (rdp_get_state(instance->context->rdp) == CONNECTION_STATE_INITIAL)
+			channel = nullptr;
+
 #if defined(WITH_RDPEUDP)
 		/* a dynamic channel that carries the static channel sends it instead */
 		if (channel_bridge_send(pChannelOpenData, item, &ret))
@@ -895,22 +981,24 @@ fail:
 }
 
 /**
- * called only from main thread
+ * called only from main thread: sends every message queued when it was called. Those queued
+ * meanwhile wait for the next wake, so a fast producer cannot keep the main loop here.
  */
 static BOOL freerdp_channels_process_sync(rdpChannels* channels, freerdp* instance)
 {
-	BOOL status = TRUE;
-	wMessage message = WINPR_C_ARRAY_INIT;
-
 	WINPR_ASSERT(channels);
 
-	while (MessageQueue_Peek(channels->queue, &message, TRUE))
+	const size_t count = MessageQueue_Size(channels->queue);
+	for (size_t x = 0; x < count; x++)
 	{
+		wMessage message = WINPR_C_ARRAY_INIT;
+		if (!MessageQueue_Peek(channels->queue, &message, TRUE))
+			break;
 		if (!freerdp_channels_process_message(instance, &message))
-			status = FALSE;
+			return FALSE;
 	}
 
-	return status;
+	return TRUE;
 }
 
 /**
@@ -1063,6 +1151,33 @@ SSIZE_T freerdp_client_channel_get_registered_event_handles(rdpChannels* channel
 	return rc;
 }
 
+/* tell one library we are shutting down */
+static UINT freerdp_channels_disconnect_client(rdpChannels* channels, freerdp* instance, int index)
+{
+	ChannelDisconnectedEventArgs e = WINPR_C_ARRAY_INIT;
+	CHANNEL_CLIENT_DATA* pChannelClientData = &channels->clientDataList[index];
+
+	if (pChannelClientData->pChannelInitEventProc)
+	{
+		pChannelClientData->pChannelInitEventProc(pChannelClientData->pInitHandle,
+		                                          CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
+	}
+	else if (pChannelClientData->pChannelInitEventProcEx)
+	{
+		pChannelClientData->pChannelInitEventProcEx(pChannelClientData->lpUserParam,
+		                                            pChannelClientData->pInitHandle,
+		                                            CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
+	}
+
+	CHANNEL_OPEN_DATA* pChannelOpenData = &channels->openDataList[index];
+	EventArgsInit(&e, "freerdp");
+	e.name = pChannelOpenData->stats.channelName;
+	e.pInterface = pChannelOpenData->pInterface;
+	if (PubSub_OnChannelDisconnected(instance->context->pubSub, instance->context, &e) < 0)
+		return ERROR_INTERNAL_ERROR;
+	return CHANNEL_RC_OK;
+}
+
 UINT freerdp_channels_disconnect(rdpChannels* channels, freerdp* instance)
 {
 	UINT error = CHANNEL_RC_OK;
@@ -1074,29 +1189,28 @@ UINT freerdp_channels_disconnect(rdpChannels* channels, freerdp* instance)
 
 	freerdp_channels_check_fds(channels, instance);
 
-	/* tell all libraries we are shutting down */
+	/* drdynvc goes first. Its thread hands the data of a dynamic channel that carries a static
+	 * channel to that channel's library (freerdp_channels_data_bridge) and is only joined when
+	 * drdynvc disconnects, so it must be gone before the library it delivers to shuts down. */
+	int drdynvc = -1;
 	for (int index = 0; index < channels->clientDataCount; index++)
 	{
-		ChannelDisconnectedEventArgs e = WINPR_C_ARRAY_INIT;
-		CHANNEL_CLIENT_DATA* pChannelClientData = &channels->clientDataList[index];
+		const CHANNEL_OPEN_DATA* pChannelOpenData = &channels->openDataList[index];
 
-		if (pChannelClientData->pChannelInitEventProc)
-		{
-			pChannelClientData->pChannelInitEventProc(pChannelClientData->pInitHandle,
-			                                          CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
-		}
-		else if (pChannelClientData->pChannelInitEventProcEx)
-		{
-			pChannelClientData->pChannelInitEventProcEx(pChannelClientData->lpUserParam,
-			                                            pChannelClientData->pInitHandle,
-			                                            CHANNEL_EVENT_DISCONNECTED, nullptr, 0);
-		}
+		if (strncmp(DRDYNVC_SVC_CHANNEL_NAME, pChannelOpenData->stats.channelName,
+		            CHANNEL_NAME_LEN + 1) == 0)
+			drdynvc = index;
+	}
+	if (drdynvc >= 0)
+		error = freerdp_channels_disconnect_client(channels, instance, drdynvc);
 
-		CHANNEL_OPEN_DATA* pChannelOpenData = &channels->openDataList[index];
-		EventArgsInit(&e, "freerdp");
-		e.name = pChannelOpenData->stats.channelName;
-		e.pInterface = pChannelOpenData->pInterface;
-		if (PubSub_OnChannelDisconnected(instance->context->pubSub, instance->context, &e) < 0)
+	/* tell all other libraries we are shutting down */
+	for (int index = 0; index < channels->clientDataCount; index++)
+	{
+		if (index == drdynvc)
+			continue;
+
+		if (freerdp_channels_disconnect_client(channels, instance, index) != CHANNEL_RC_OK)
 			error = ERROR_INTERNAL_ERROR;
 	}
 
@@ -1114,6 +1228,10 @@ void freerdp_channels_close(rdpChannels* channels, freerdp* instance)
 
 	MessageQueue_PostQuit(channels->queue, 0);
 	freerdp_channels_check_fds(channels, instance);
+
+	/* Clear all remaining messages from the queue. The wStream objects are owned by the channel
+	 * which is releasing the resources on CHANNEL_EVENT_TERMINATED */
+	MessageQueue_Clear(channels->queue);
 
 	/* tell all libraries we are shutting down */
 	for (int index = 0; index < channels->clientDataCount; index++)

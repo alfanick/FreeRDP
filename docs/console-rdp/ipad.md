@@ -42,4 +42,8 @@ Touch and pen support depends on the client offering RDPEI and the Linux user ha
 
 ## Check a connection
 
-Run `rdpctl watch` on Linux while moving a window. A typical compatible session can use TCP and Progressive desktop graphics while the iPad sends a camera stream decoded in hardware. The actual codec and transport depend on negotiation each time you connect. See the [mobile connection example](compare.md#one-wi-fi-to-5g-handover) for measured behavior.
+Run `rdpctl watch` on Linux while moving a window. In the [0.1.0 mobile test](compare.md#one-wi-fi-to-5g-handover), Windows App used TCP and Progressive graphics while Linux decoded the iPad camera in hardware. The desktop and camera choose codecs independently.
+
+Leave experimental desktop codecs **Off** for a first connection. HEVC420 and AV1 have been tested with a Linux FreeRDP client. In our 0.2.0 test, Windows App advertised RDPGFX 11.3 with AVC disabled and offered neither HEVC nor AV1. Progressive over TCP survived a [Wi-Fi to 5G switch](compare.md#mobile-test-on-020) without reconnecting. To [try a codec](install.md#try-a-different-codec), change the preference on Linux and reconnect.
+
+Finish file transfers before upgrading Console RDP. An upgrade restarts the running service and disconnects the iPad. Tap the same PC again to resume your desktop.

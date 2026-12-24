@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -19,11 +19,12 @@
 
 #include <freerdp/config.h>
 
-#include <freerdp/channels/drdynvc.h>
-#include <freerdp/log.h>
 #include "shadow.h"
 
 #include "shadow_channels.h"
+#include "shadow_cliprdr.h"
+#include <freerdp/channels/drdynvc.h>
+#include <freerdp/log.h>
 #ifdef WITH_SHADOW_MICROPHONE
 #include "X11/x11_microphone.h"
 #endif
@@ -53,6 +54,9 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 	if (client->subsystem->AudinServerReceiveSamples && !shadow_client_audin_init(client))
 		return ERROR_NOT_READY;
 
+	/* Native clipboard hooks can start now. X11 waits for authenticated activation. */
+	if (shadow_client_cliprdr_init(client) < 0)
+		return ERROR_NOT_READY;
 #ifdef WITH_SHADOW_MICROPHONE
 	if (!client->audin)
 		x11_microphone_init(client);
@@ -61,12 +65,17 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 	if (shadow_client_rdpgfx_init(client) < 0)
 		return ERROR_NOT_READY;
 
+	if (!shadow_client_disp_init(client))
+		return ERROR_NOT_READY;
+
 	return CHANNEL_RC_OK;
 }
 
 void shadow_client_channels_free(rdpShadowClient* client)
 {
+	shadow_client_disp_uninit(client);
 	shadow_client_rdpgfx_uninit(client);
+	shadow_client_cliprdr_uninit(client);
 #ifdef WITH_SHADOW_MICROPHONE
 	x11_microphone_uninit(client);
 #endif

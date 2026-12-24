@@ -23,11 +23,13 @@
 
 #include "sdl_window.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_overlay.hpp"
+#include "sdl_probe_events.hpp"
 
 #include <freerdp/utils/string.h>
 
 SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
-                     [[maybe_unused]] Uint32 flags)
+                     [[maybe_unused]] Uint32 flags, [[maybe_unused]] bool waylandInsets)
     : _initialW(rect.w), _initialH(rect.h), _displayID(id)
 {
 	float pd = SDL_GetDisplayContentScale(id);
@@ -60,6 +62,11 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 	if (flags & SDL_WINDOW_HIDDEN)
 		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
 
+#if SDL_VERSION_ATLEAST(3, 5, 0)
+	if (waylandInsets)
+		SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_WAYLAND_ENABLE_INSETS_BOOLEAN, true);
+#endif
+
 	_window = SDL_CreateWindowWithProperties(props);
 	SDL_DestroyProperties(props);
 	SDL_SetHint(SDL_HINT_APP_NAME, "");
@@ -73,12 +80,15 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 }
 
 SdlWindow::SdlWindow(SdlWindow&& other) noexcept
-    : _window(other._window), _renderer(other._renderer), _renderTarget(other._renderTarget),
-      _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
-      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
-      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
-      _monitor(other._monitor)
+    : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
+      _renderer(other._renderer), _renderTarget(other._renderTarget),
+      _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
+      _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+      _layoutPosition(other._layoutPosition), _offset_x(other._offset_x),
+      _offset_y(other._offset_y), _monitor(other._monitor)
 {
+	other._videoOverlays.clear();
 	other._window = nullptr;
 	other._renderer = nullptr;
 	other._renderTarget = nullptr;
@@ -87,6 +97,10 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
 
 SdlWindow::~SdlWindow()
 {
+	for (auto& o : _videoOverlays)
+		SDL_DestroyTexture(o.second.texture);
+	/* its text lives in the renderer */
+	_overlayPainter.reset();
 	if (_gdiTexture)
 		SDL_DestroyTexture(_gdiTexture);
 	if (_renderTarget)
@@ -157,6 +171,16 @@ void SdlWindow::setOffsetY(Sint32 y)
 Sint32 SdlWindow::offsetY() const
 {
 	return _offset_y;
+}
+
+SDL_Point SdlWindow::layoutPosition() const
+{
+	return _layoutPosition;
+}
+
+void SdlWindow::setLayoutPosition(const SDL_Point& pos)
+{
+	_layoutPosition = pos;
 }
 
 rdpMonitor SdlWindow::monitor(bool isPrimary) const
@@ -256,6 +280,13 @@ bool SdlWindow::resizeToScale()
 	if (pd <= 0.0f)
 		pd = 1.0f;
 
+	/* On macOS window sizes are in points, and a HighDPI display has more than one pixel
+	 * per point. Keep the requested size in points, like the native mac client did, and let
+	 * local scaling fill the window. Dividing by the pixel density would make the window a
+	 * quarter of the expected area on a Retina display. */
+	if (isHighDPIWindowsMode(_window) == MODE_MACOS)
+		pd = 1.0f;
+
 	const int targetW = static_cast<int>(std::ceil(static_cast<float>(_initialW) / pd));
 	const int targetH = static_cast<int>(std::ceil(static_cast<float>(_initialH) / pd));
 
@@ -282,7 +313,8 @@ void SdlWindow::ensureRenderTarget()
 
 	int w = 0;
 	int h = 0;
-	SDL_GetWindowSizeInPixels(_window, &w, &h);
+	if (!SDL_GetWindowSizeInPixels(_window, &w, &h))
+		return;
 	if (w <= 0 || h <= 0)
 		return;
 
@@ -474,7 +506,8 @@ rdpMonitor SdlWindow::query(SDL_Window* window, SDL_DisplayID id, bool forceAsPr
 	                   forceAsPrimary);
 }
 
-/* Dummy windows report wrong sizes on Wayland and X11, use the display. */
+/* Dummy windows report wrong sizes on Wayland and X11. Windows display data does not
+ * depend on a placed window either, so use the display for these drivers. */
 static rdpMonitor queryDisplay(SDL_DisplayID id, bool forceAsPrimary)
 {
 	SDL_Rect r = {};
@@ -509,10 +542,8 @@ SDL_Rect SdlWindow::rect(SDL_Window* window, bool forceAsPrimary)
 	if (!SDL_GetWindowSizeInPixels(window, &rect.w, &rect.h))
 		return {};
 
-	const auto flags = SDL_GetWindowFlags(window);
-	const auto mask = SDL_WINDOW_FULLSCREEN;
-	const auto fs = (flags & mask) == mask;
-	if (tryFallback(fs))
+	const bool placeholder = (rect.w < 200) || (rect.h < 200);
+	if (placeholder && tryFallback(true))
 	{
 		/* On wlroots compositors (Sway, river, etc.), windows that are hidden/unmapped
 		 * don't get their actual display dimensions. The dummy window returns its creation size
@@ -539,13 +570,22 @@ SDL_Rect SdlWindow::rect(SDL_Window* window, bool forceAsPrimary)
 			rect.w = displayBounds.w;
 			rect.h = displayBounds.h;
 
-			const float contentScale = SDL_GetDisplayContentScale(displayID);
-			if (contentScale > 1.0f)
+			float factor = 1.0f;
+			const auto mode = SDL_GetCurrentDisplayMode(displayID);
+			if (mode && (mode->pixel_density > 1.0f))
+				factor = mode->pixel_density;
+			else
+			{
+				const float contentScale = SDL_GetDisplayContentScale(displayID);
+				if (contentScale > 1.0f)
+					factor = contentScale;
+			}
+			if (factor > 1.0f)
 			{
 				const auto fw = static_cast<float>(rect.w);
 				const auto fh = static_cast<float>(rect.h);
-				rect.w = static_cast<int>(std::roundf(fw * contentScale));
-				rect.h = static_cast<int>(std::roundf(fh * contentScale));
+				rect.w = static_cast<int>(std::roundf(fw * factor));
+				rect.h = static_cast<int>(std::roundf(fh * factor));
 			}
 		}
 	}
@@ -647,7 +687,7 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
 	return true;
 }
 
-void SdlWindow::updateSurface()
+void SdlWindow::updateSurface(const SdlOverlay* overlay)
 {
 	if (!_renderer)
 		return;
@@ -659,8 +699,105 @@ void SdlWindow::updateSurface()
 		return;
 	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
 		return;
+	drawVideoOverlays();
+	/* over the picture, never into it */
+	if (overlay && overlay->drawn())
+		drawOverlay(*overlay);
 	if (!SDL_RenderPresent(_renderer))
 		return;
+}
+
+void SdlWindow::drawVideoOverlays()
+{
+	for (const auto& entry : _videoOverlays)
+	{
+		const auto& o = entry.second;
+		if (!o.visible || !o.texture || (o.dst.w <= 0) || (o.dst.h <= 0))
+			continue;
+		if (o.clip.empty())
+		{
+			std::ignore = SDL_RenderTexture(_renderer, o.texture, nullptr, &o.dst);
+			continue;
+		}
+		/* each visible part, with the part of the texture it shows */
+		const float sx = static_cast<float>(o.w) / o.dst.w;
+		const float sy = static_cast<float>(o.h) / o.dst.h;
+		for (const auto& c : o.clip)
+		{
+			SDL_FRect part{};
+			if (!SDL_GetRectIntersectionFloat(&c, &o.dst, &part))
+				continue;
+			const SDL_FRect src{ (part.x - o.dst.x) * sx, (part.y - o.dst.y) * sy, part.w * sx,
+				                 part.h * sy };
+			std::ignore = SDL_RenderTexture(_renderer, o.texture, &src, &part);
+		}
+	}
+}
+
+bool SdlWindow::setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w, int h,
+                                const SDL_FRect& dst, const std::vector<SDL_FRect>& clip,
+                                bool visible)
+{
+	if (!_renderer || (w <= 0) || (h <= 0))
+		return false;
+	auto& o = _videoOverlays[id];
+	if (!o.texture || (o.w != w) || (o.h != h))
+	{
+		if (o.texture)
+			SDL_DestroyTexture(o.texture);
+		o.texture =
+		    SDL_CreateTexture(_renderer, SDL_PIXELFORMAT_BGRA32, SDL_TEXTUREACCESS_STREAMING, w, h);
+		if (!o.texture)
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_CreateTexture: %s", SDL_GetError());
+			_videoOverlays.erase(id);
+			return false;
+		}
+		/* the video is opaque: its alpha is not for us to blend */
+		std::ignore = SDL_SetTextureBlendMode(o.texture, SDL_BLENDMODE_NONE);
+		o.w = w;
+		o.h = h;
+	}
+	if (pixels && !SDL_UpdateTexture(o.texture, nullptr, pixels, pitch))
+	{
+		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+		return false;
+	}
+	o.dst = dst;
+	o.clip = clip;
+	o.visible = visible;
+	return true;
+}
+
+void SdlWindow::pruneVideoOverlays(const std::function<bool(Uint64)>& keep)
+{
+	for (auto it = _videoOverlays.begin(); it != _videoOverlays.end();)
+	{
+		if (keep(it->first))
+			++it;
+		else
+		{
+			SDL_DestroyTexture(it->second.texture);
+			it = _videoOverlays.erase(it);
+		}
+	}
+}
+
+const char* SdlWindow::rendererName() const
+{
+	return _renderer ? SDL_GetRendererName(_renderer) : nullptr;
+}
+
+void SdlWindow::drawOverlay(const SdlOverlay& overlay)
+{
+	if (!_overlayPainter)
+		_overlayPainter = std::make_unique<SdlOverlayPainter>(_renderer);
+
+	int w = 0;
+	int h = 0;
+	if (!SDL_GetCurrentRenderOutputSize(_renderer, &w, &h))
+		return;
+	_overlayPainter->draw(overlay, w, h, SDL_GetWindowDisplayScale(_window));
 }
 
 bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
@@ -685,7 +822,8 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 
 	int ww = 0;
 	int wh = 0;
-	SDL_GetWindowSizeInPixels(_window, &ww, &wh);
+	if (!SDL_GetWindowSizeInPixels(_window, &ww, &wh))
+		return false;
 	/* The visible frame; the ring outside it (the resize band) stays fully transparent. */
 	const SDL_FRect frame = { static_cast<float>(inset.x), static_cast<float>(inset.y),
 		                      static_cast<float>(ww - inset.x - inset.w),
@@ -743,6 +881,7 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 	if (!SDL_SetRenderTarget(_renderer, nullptr))
 		return false;
 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
+	drawVideoOverlays();
 	std::ignore = SDL_RenderPresent(_renderer);
 	return true;
 }
@@ -775,7 +914,7 @@ SdlWindow SdlWindow::create(SDL_DisplayID id, const std::string& title, Uint32 f
 SdlWindow SdlWindow::create(SDL_DisplayID id, const std::string& title, Uint32 flags,
                             const SDL_Rect& rect)
 {
-	return SdlWindow{ id, title, rect, flags };
+	return SdlWindow{ id, title, rect, flags, true };
 }
 
 /* Popup constructor: positioned relative to the parent origin. */
@@ -803,6 +942,16 @@ SdlWindow::SdlWindow(SDL_Window* parent, const SDL_Rect& rect, bool transparent,
 	SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, rect.h);
 	/* Hidden until first paint, like the app constructor. */
 	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+
+	auto isHighDpi = true;
+	if (parent)
+	{
+		auto flags = SDL_GetWindowFlags(parent);
+		if ((flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) != 0)
+			isHighDpi = true;
+	}
+
+	SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, isHighDpi);
 
 	_window = SDL_CreateWindowWithProperties(props);
 	SDL_DestroyProperties(props);
@@ -859,24 +1008,44 @@ static SDL_Window* createDummy(SDL_DisplayID id)
 
 rdpMonitor SdlWindow::query(SDL_DisplayID id, bool forceAsPrimary)
 {
-	if (sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver())
+	if (sdl::utils::isWaylandDriver() || sdl::utils::isX11Driver() || sdl::utils::isWindowsDriver())
 		return queryDisplay(id, forceAsPrimary);
 
+	const auto start = SDL_GetTicks();
 	std::unique_ptr<SDL_Window, void (*)(SDL_Window*)> window(createDummy(id), SDL_DestroyWindow);
 	if (!window)
+	{
+		SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "display %" PRIu32 ": no window to measure it: %s", id,
+		            SDL_GetError());
 		return {};
+	}
 
 	std::unique_ptr<SDL_Renderer, void (*)(SDL_Renderer*)> renderer(
 	    SDL_CreateRenderer(window.get(), nullptr), SDL_DestroyRenderer);
 
+	const auto created = SDL_GetTicks();
 	if (!SDL_SyncWindow(window.get()))
-		return {};
+	{
+		/* SDL gives up on a window operation still pending (the fullscreen transition, slow on
+		 * a busy macOS): the window's size is not final, so measure the display itself, as on
+		 * Wayland and X11. */
+		SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
+		            "display %" PRIu32
+		            ": the window to measure it did not settle (created in %" PRIu64
+		            " ms, waited %" PRIu64 " ms), measuring the display",
+		            id, created - start, SDL_GetTicks() - created);
+		sdl::probe::flushEvents();
+		return queryDisplay(id, forceAsPrimary);
+	}
 
-	SDL_Event event{};
-	while (SDL_PollEvent(&event))
-		;
+	sdl::probe::flushEvents();
 
-	return query(window.get(), id, forceAsPrimary);
+	const auto monitor = query(window.get(), id, forceAsPrimary);
+	SDL_LogDebug(SDL_LOG_CATEGORY_VIDEO,
+	             "display %" PRIu32 ": measured %" PRId32 "x%" PRId32 " by a window in %" PRIu64
+	             " ms (created in %" PRIu64 " ms)",
+	             id, monitor.width, monitor.height, SDL_GetTicks() - start, created - start);
+	return monitor;
 }
 
 SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
@@ -891,9 +1060,7 @@ SDL_Rect SdlWindow::rect(SDL_DisplayID id, bool forceAsPrimary)
 	if (!SDL_SyncWindow(window.get()))
 		return {};
 
-	SDL_Event event{};
-	while (SDL_PollEvent(&event))
-		;
+	sdl::probe::flushEvents();
 
 	return rect(window.get(), forceAsPrimary);
 }
@@ -920,29 +1087,8 @@ bool SdlWindow::tryFallback(bool isFullscreen)
 	if ((driver == nullptr) || (strcmp(driver, "wayland") != 0))
 		return false;
 
-	/* Check XDG_SESSION_DESKTOP and XDG_CURRENT_DESKTOP for wlroots-based
-	 * compositors. The original check only matched Sway, but other wlroots
-	 * compositors (Hyprland, river, etc.) have the same dummy-window sizing
-	 * behavior where hidden/unmapped windows return 64x64 instead of the
-	 * display size. Use strstr for substring matching since XDG_CURRENT_DESKTOP
-	 * can be a colon-separated list (e.g. "sway:wlroots", "Hyprland").
-	 */
-	auto isWlrootsCompositor = [](const char* value) -> bool
-	{
-		if (!value)
-			return false;
-		if (strstr(value, "sway") || strstr(value, "Sway") || strstr(value, "Hyprland") ||
-		    strstr(value, "hyprland") || strstr(value, "river") || strstr(value, "wlroots"))
-			return true;
-		return false;
-	};
-
-	const auto xdg_session = SDL_getenv("XDG_SESSION_DESKTOP");
-	if (isWlrootsCompositor(xdg_session))
-		return isFullscreen;
-
-	const auto xdg_desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-	if (isWlrootsCompositor(xdg_desktop))
+	/* These compositors report hidden/unmapped windows as 64x64, not the display size. */
+	if (sdl::utils::isTilingCompositor())
 		return isFullscreen;
 
 	return false;

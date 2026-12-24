@@ -2981,8 +2981,9 @@ WINPR_ATTR_NODISCARD static LONG WINAPI PCSC_SCardGetAttrib(SCARDHANDLE hCard, D
 				PCSC_DWORD cbAtrLen = 0;
 				PCSC_DWORD dwProtocol = 0;
 				PCSC_DWORD cchReaderLen = 0;
-				status = g_PCSC.pfnSCardStatus(hCard, nullptr, &cchReaderLen, &dwState, &dwProtocol,
-				                               nullptr, &cbAtrLen);
+				const PCSC_LONG rc = g_PCSC.pfnSCardStatus(hCard, nullptr, &cchReaderLen, &dwState,
+				                                           &dwProtocol, nullptr, &cbAtrLen);
+				status = PCSC_MapErrorCodeToWinSCard(rc);
 
 				if (status == SCARD_S_SUCCESS)
 				{
@@ -3480,7 +3481,7 @@ static LONG WINAPI PCSC_SCardAudit(SCARDCONTEXT hContext, DWORD dwEvent)
 
 #ifdef __MACOSX__
 WINPR_ATTR_NODISCARD
-unsigned int determineMacOSXVersion(void)
+static unsigned int determineMacOSXVersion(void)
 {
 	int mib[2];
 	size_t len = 0;
@@ -3539,6 +3540,9 @@ unsigned int determineMacOSXVersion(void)
 					goto fail;
 
 				break;
+
+			default:
+				goto fail;
 		}
 
 		tok = strtok_s(nullptr, ".", &context);

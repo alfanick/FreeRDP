@@ -55,7 +55,15 @@ BOOL winpr_InitOnceExecuteOnce(PINIT_ONCE InitOnce, PINIT_ONCE_FN InitFn, PVOID 
 {
 	for (;;)
 	{
-		switch ((ULONG_PTR)InitOnce->Ptr & 3)
+		/* atomic read (full barrier), pairs with the atomic stores below, so a thread that sees the
+		 * completed state also sees everything InitFn wrote */
+		union
+		{
+			void* pv;
+			ULONG_PTR up;
+		} cnv;
+		cnv.pv = InterlockedCompareExchangePointer(&InitOnce->Ptr, nullptr, nullptr);
+		switch (cnv.up & 3u)
 		{
 			case 2:
 				/* already completed successfully */
@@ -75,12 +83,15 @@ BOOL winpr_InitOnceExecuteOnce(PINIT_ONCE InitOnce, PINIT_ONCE_FN InitFn, PVOID 
 				if (InitFn(InitOnce, Parameter, Context))
 				{
 					/* success */
-					InitOnce->Ptr = (PVOID)2;
-					return TRUE;
+					void* ptr =
+					    InterlockedCompareExchangePointer(&InitOnce->Ptr, (PVOID)2, (PVOID)1);
+					return ptr == (PVOID)1;
 				}
 
 				/* the init function returned an error,  reset the status */
-				InitOnce->Ptr = (PVOID)0;
+				void* ptr = InterlockedCompareExchangePointer(&InitOnce->Ptr, (PVOID)0, (PVOID)1);
+				if (ptr != (PVOID)1)
+					WLog_ERR(TAG, "unexpected return %p, expected %p", ptr, (PVOID)1);
 				return FALSE;
 
 			case 1:

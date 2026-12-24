@@ -20,10 +20,10 @@ Expect exactly one primary key with the fingerprint above. Signing subkeys have 
 
 ## Verify the bootstrap or release assets
 
-To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses the first release. Run this from the same temporary directory.
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.2.0. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
 
 ```bash
-version=0.1.0
+version=0.2.0
 release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
 (
   set -euo pipefail
@@ -94,6 +94,8 @@ Confirm the expected key when prompted. DNF verifies repository metadata and pac
 
 ## Enable, update or remove
 
-Run `console-rdp setup` in your graphical session to configure and start sharing. Your package manager will handle future updates. Follow the [removal instructions](install.md#removal) to disable the user service and remove the repository.
+Run `console-rdp setup` in your graphical session to configure and start sharing. Your package manager handles future updates. Follow the [removal instructions](install.md#removal) to disable the user service and remove the repository.
+
+**Starting with 0.2.0, upgrades restart running Console RDP user services.** Finish file transfers before updating. Connected clients must reconnect. Stopped units stay stopped. The APT hook skips a reinstall of the same version. Fedora’s systemd RPM integration can restart an active unit on an explicit reinstall as well. See [upgrading](install.md#upgrading) for service checks.
 
 Each product release includes the matching source and dependency inventories. See the [source license](../../LICENSE) and [distribution notices](../../packaging/console-rdp/NOTICE) for terms covering the binaries, FFmpeg linkage and individual components.

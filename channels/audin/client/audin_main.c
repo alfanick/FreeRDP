@@ -254,6 +254,7 @@ static UINT audin_process_formats(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* c
 	Stream_Seek(out, 9);
 
 	/* SoundFormats (variable) */
+	size_t compatible = 0;
 	for (UINT32 i = 0; i < NumFormats; i++)
 	{
 		AUDIO_FORMAT format = WINPR_C_ARRAY_INIT;
@@ -272,6 +273,7 @@ static UINT audin_process_formats(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* c
 			continue;
 		}
 
+		compatible++;
 		if (freerdp_dsp_supports_format(&format, TRUE) ||
 		    audin->device->FormatSupported(audin->device, &format))
 		{
@@ -289,6 +291,16 @@ static UINT audin_process_formats(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* c
 		{
 			audio_format_free(&format);
 		}
+	}
+
+	if (compatible == 0)
+	{
+		WLog_Print(audin->log, WLOG_WARN,
+		           "server offers no format matching /microphone format:%s (%" PRIu16
+		           "),rate:%" PRIu32 ",channel:%" PRIu16 ", audio input disabled",
+		           audio_format_get_tag_string(audin->fixed_format->wFormatTag),
+		           audin->fixed_format->wFormatTag, audin->fixed_format->nSamplesPerSec,
+		           audin->fixed_format->nChannels);
 	}
 
 	if ((error = audin_send_incoming_data_pdu(callback)))
@@ -476,6 +488,9 @@ static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callb
 	{
 		/* Default sample rates supported by most backends. */
 		const UINT32 samplerates[] = { format.nSamplesPerSec, 96000, 48000, 44100, 22050 };
+		/* The negotiated channel count first, then stereo and mono: some backends (mac) only
+		 * capture stereo, and the DSP converts to the negotiated channel count. */
+		const UINT16 channels[] = { audin->format->nChannels, 2, 1 };
 		BOOL test = FALSE;
 
 		format.wFormatTag = WAVE_FORMAT_PCM;
@@ -484,9 +499,11 @@ static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callb
 		for (size_t x = 0; x < ARRAYSIZE(samplerates); x++)
 		{
 			format.nSamplesPerSec = samplerates[x];
-			for (UINT16 y = audin->format->nChannels; y > 0; y--)
+			for (size_t y = 0; y < ARRAYSIZE(channels); y++)
 			{
-				format.nChannels = y;
+				if (channels[y] == 0)
+					continue;
+				format.nChannels = channels[y];
 				format.nBlockAlign = 2 * format.nChannels;
 				test = IFCALLRESULT(FALSE, audin->device->FormatSupported, audin->device, &format);
 				if (test)
@@ -496,10 +513,24 @@ static BOOL audin_open_device(AUDIN_PLUGIN* audin, AUDIN_CHANNEL_CALLBACK* callb
 				break;
 		}
 		if (!test)
+		{
+			WLog_Print(audin->log, WLOG_ERROR,
+			           "the microphone supports none of the formats tried for %s, %" PRIu32
+			           " Hz, %" PRIu16 " channels",
+			           audio_format_get_tag_string(audin->format->wFormatTag),
+			           audin->format->nSamplesPerSec, audin->format->nChannels);
 			return FALSE;
+		}
 	}
 
-	IFCALLRET(audin->device->SetFormat, error, audin->device, &format, audin->FramesPerPacket);
+	/* FramesPerPacket is server provided (and 0 until the first Open PDU). The backends capture
+	 * that many frames in one, often blocking, read and can only be stopped in between:
+	 * never more than 1 s, and 10 ms if there is no size. */
+	UINT32 frames = MIN(audin->FramesPerPacket, format.nSamplesPerSec);
+	if (frames == 0)
+		frames = MAX(format.nSamplesPerSec / 100, 1);
+
+	IFCALLRET(audin->device->SetFormat, error, audin->device, &format, frames);
 
 	if (error != CHANNEL_RC_OK)
 	{
@@ -1121,6 +1152,9 @@ FREERDP_ENTRY_POINT(UINT VCAPITYPE audin_DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* p
 #endif
 #if defined(__EMSCRIPTEN__)
 		{ "emscripten", "" },
+#endif
+#if defined(WITH_SDL_AUDIO)
+		{ "sdl", "" },
 #endif
 		{ nullptr, nullptr }
 	};

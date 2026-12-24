@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Channels
@@ -50,14 +49,6 @@ enum
 	DVC_OPEN_STATE_CLOSED = 3
 };
 
-enum
-{
-	WTS_SYNC_NONE,
-	WTS_SYNC_WAITING,
-	WTS_SYNC_ACTIVE,
-	WTS_SYNC_DECLINED
-};
-
 struct rdp_peer_channel
 {
 	WTSVirtualChannelManager* vcm;
@@ -71,8 +62,8 @@ struct rdp_peer_channel
 
 	wStream* receiveData;
 	wMessageQueue* queue;
+	LONG queuedBytes; /* client data in queue that was not read yet, see wts_queue_receive_data */
 
-	mt_dvc_kind route; /* protected by writeLock or dynamicVirtualChannels */
 	BYTE dvc_open_state;
 	INT32 creationStatus;
 	UINT32 dvc_total_length;
@@ -80,6 +71,16 @@ struct rdp_peer_channel
 
 	char channelName[128];
 	CRITICAL_SECTION writeLock;
+
+	/* True if this channel uses the reliable UDP tunnel; subsequent writes use the tunnel.
+	 * Modify while holding the dynamicVirtualChannels lock. If the channel is already
+	 * writable, also hold the writeLock to ensure no messages cross the switch from
+	 * TCP to the tunnel. */
+	BOOL tunnel;
+	/* True once the Close Request is posted; set while holding the writeLock. Soft-Sync
+	 * excludes the channel from this point forward. Only the tunnel code sets this. */
+	BOOL closing;
+
 	size_t offset;
 	size_t total;
 };
@@ -101,13 +102,9 @@ struct WTSVirtualChannelManager
 	void* dvc_creation_status_userdata;
 
 	wHashTable* dynamicVirtualChannels;
-	BOOL tunnelReady;
-	UINT32 tunnelChunk;
-	UINT64 syncWaitSince;
-	UINT32 syncState;
-	wQueue* syncBacklog;
-	size_t syncBytes;
-	BOOL tunnelHooks;
+
+	/* Routes dynamic channels over the reliable UDP tunnel; see server_tunnel.c. */
+	struct s_wts_tunnel* tunnel;
 };
 
 WINPR_ATTR_NODISCARD

@@ -23,13 +23,16 @@
 #include <string.h>
 
 #include <freerdp/crypto/crypto.h>
+#include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include "../crypto/privatekey.h"
 #include <freerdp/utils/http.h>
 #include <freerdp/utils/aad.h>
+#include <freerdp/utils/helpers.h>
 
 #include <winpr/crypto.h>
 #include <winpr/json.h>
+#include <winpr/rpc.h>
 
 #include "transport.h"
 #include "rdp.h"
@@ -44,42 +47,24 @@ struct rdp_aad
 	rdpPrivateKey* key;
 	char* kid;
 	char* nonce;
-	char* hostname;
+	GUID armDeviceId;
+	char* resourceUri;
 	char* scope;
 	wLog* log;
 };
 
 #ifdef WITH_AAD
 
+WINPR_ATTR_NODISCARD
 static BOOL aad_fetch_wellknown(wLog* log, rdpContext* context);
+
+WINPR_ATTR_NODISCARD
 static BOOL get_encoded_rsa_params(wLog* wlog, rdpPrivateKey* key, char** e, char** n);
+
+WINPR_ATTR_NODISCARD
 static BOOL generate_pop_key(rdpAad* aad);
 
-WINPR_ATTR_FORMAT_ARG(2, 3)
-static SSIZE_T stream_sprintf(wStream* s, WINPR_FORMAT_ARG const char* fmt, ...)
-{
-	va_list ap = WINPR_C_ARRAY_INIT;
-	va_start(ap, fmt);
-	const int rc = vsnprintf(nullptr, 0, fmt, ap);
-	va_end(ap);
-
-	if (rc < 0)
-		return rc;
-
-	if (!Stream_EnsureRemainingCapacity(s, (size_t)rc + 1ull))
-		return -1;
-
-	char* ptr = Stream_PointerAs(s, char);
-	va_start(ap, fmt);
-	const int rc2 = vsnprintf(ptr, WINPR_ASSERTING_INT_CAST(size_t, rc) + 1, fmt, ap);
-	va_end(ap);
-	if (rc != rc2)
-		return -23;
-	if (!Stream_SafeSeek(s, (size_t)rc2))
-		return -3;
-	return rc2;
-}
-
+WINPR_ATTR_NODISCARD
 static BOOL json_get_object(wLog* wlog, WINPR_JSON* json, const char* key, WINPR_JSON** obj)
 {
 	WINPR_ASSERT(json);
@@ -101,7 +86,8 @@ static BOOL json_get_object(wLog* wlog, WINPR_JSON* json, const char* key, WINPR
 	return TRUE;
 }
 
-static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, double* result)
+WINPR_ATTR_NODISCARD
+static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, INT64* result)
 {
 	BOOL rc = FALSE;
 	WINPR_JSON* prop = nullptr;
@@ -114,13 +100,14 @@ static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, doubl
 		goto fail;
 	}
 
-	*result = WINPR_JSON_GetNumberValue(prop);
+	*result = WINPR_JSON_GetIntegerValue(prop);
 
 	rc = TRUE;
 fail:
 	return rc;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL json_get_const_string(wLog* wlog, WINPR_JSON* json, const char* key,
                                   const char** result)
 {
@@ -151,6 +138,7 @@ fail:
 	return rc;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL json_get_string_alloc(wLog* wlog, WINPR_JSON* json, const char* key, char** result)
 {
 	const char* str = nullptr;
@@ -163,6 +151,7 @@ static BOOL json_get_string_alloc(wLog* wlog, WINPR_JSON* json, const char* key,
 	return *result != nullptr;
 }
 
+WINPR_ATTR_NODISCARD
 static inline const char* aad_auth_result_to_string(DWORD code)
 {
 #define ERROR_CASE(cd, x)   \
@@ -181,6 +170,7 @@ static inline const char* aad_auth_result_to_string(DWORD code)
 	return "Unknown error";
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL ensure_wellknown(rdpContext* context)
 {
 	if (context->rdp->wellknown)
@@ -195,6 +185,7 @@ static BOOL ensure_wellknown(rdpContext* context)
 	return context->rdp->wellknown != nullptr;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL aad_get_nonce(rdpAad* aad)
 {
 	BOOL ret = FALSE;
@@ -226,8 +217,8 @@ static BOOL aad_get_nonce(rdpAad* aad)
 		return FALSE;
 	}
 
-	if (!freerdp_http_request(url, "grant_type=srv_challenge", &resp_code, &response,
-	                          &response_length))
+	if (!freerdp_http_request_context(aad->rdpcontext, url, "grant_type=srv_challenge", &resp_code,
+	                                  &response, &response_length))
 	{
 		WLog_Print(aad->log, WLOG_ERROR, "nonce request failed");
 		goto fail;
@@ -261,6 +252,90 @@ fail:
 	return ret;
 }
 
+BOOL aad_set_arm_device_id(rdpAad* aad, const char* deviceId)
+{
+	WINPR_ASSERT(aad);
+	if (deviceId && *deviceId)
+	{
+		char text[37] = WINPR_C_ARRAY_INIT;
+		size_t len = strlen(deviceId);
+		if ((len == sizeof(text) + 1) && (deviceId[0] == '{') && (deviceId[len - 1] == '}'))
+		{
+			deviceId++;
+			len -= 2;
+		}
+		if (len == sizeof(text) - 1)
+		{
+			RPC_STATUS status = RPC_S_OK;
+			memcpy(text, deviceId, len);
+			if ((UuidFromStringA((RPC_CSTR)text, &aad->armDeviceId) == RPC_S_OK) &&
+			    !UuidIsNil(&aad->armDeviceId, &status))
+				return TRUE;
+		}
+		WLog_Print(aad->log, WLOG_WARN,
+		           "Ignoring invalid ARM deviceId; using the hostname for RDS AAD");
+	}
+	return UuidCreateNil(&aad->armDeviceId) == RPC_S_OK;
+}
+
+/* The issuer is "CN = MS-Organization-P2P-Access [<year>]"; the year varies, so match that
+ * exact form, not just a prefix. */
+WINPR_ATTR_NODISCARD
+static BOOL aad_is_p2p_access_issuer(const char* issuer)
+{
+	const char prefix[] = "CN = MS-Organization-P2P-Access [";
+	const size_t plen = sizeof(prefix) - 1;
+
+	if (!issuer || (strncmp(issuer, prefix, plen) != 0))
+		return FALSE;
+
+	const char* year = &issuer[plen];
+	for (size_t x = 0; x < 4; x++)
+	{
+		if ((year[x] < '0') || (year[x] > '9'))
+			return FALSE;
+	}
+	return (year[4] == ']') && (year[5] == '\0');
+}
+
+/* A Microsoft Entra joined host answering PROTOCOL_RDSAAD presents a certificate issued by
+ * "MS-Organization-P2P-Access [<year>]" with subject "DC=<tenant id>, CN=<device id>".
+ * The token can be requested for .../id/<device id> or .../name/<hostname>; some hosts
+ * reject the latter with SEC_E_INVALID_TOKEN. Use the device id from the server certificate
+ * kept by the TLS handshake when nothing more specific was configured. */
+static void aad_detect_device_id_from_server_certificate(rdpAad* aad)
+{
+	WINPR_ASSERT(aad);
+	WINPR_ASSERT(aad->rdpcontext);
+
+	const rdpSettings* remoteSettings = freerdp_get_remote_settings(aad->rdpcontext);
+	const rdpCertificate* cert =
+	    remoteSettings ? freerdp_settings_get_pointer(remoteSettings, FreeRDP_RdpServerCertificate)
+	                   : nullptr;
+	if (!cert)
+		return;
+
+	char* issuer = freerdp_certificate_get_issuer(cert);
+	char* deviceId = nullptr;
+	if (aad_is_p2p_access_issuer(issuer))
+		deviceId = freerdp_certificate_get_common_name(cert, nullptr);
+
+	if (deviceId)
+	{
+		if (aad_set_arm_device_id(aad, deviceId))
+		{
+			RPC_STATUS status = RPC_S_OK;
+			if (!UuidIsNil(&aad->armDeviceId, &status))
+				WLog_Print(aad->log, WLOG_DEBUG,
+				           "Using Entra device id %s from the server certificate [%s] for RDS AAD",
+				           deviceId, issuer);
+		}
+	}
+
+	free(deviceId);
+	free(issuer);
+}
+
 int aad_client_begin(rdpAad* aad)
 {
 	size_t size = 0;
@@ -271,31 +346,37 @@ int aad_client_begin(rdpAad* aad)
 	rdpSettings* settings = aad->rdpcontext->settings;
 	WINPR_ASSERT(settings);
 
-	/* Get the host part of the hostname */
-	const char* hostname = freerdp_settings_get_string(settings, FreeRDP_AadServerHostname);
-	if (!hostname)
-		hostname = freerdp_settings_get_server_name(settings);
-	if (!hostname)
+	char deviceId[37] = WINPR_C_ARRAY_INIT;
+	RPC_STATUS status = RPC_S_OK;
+	const char* target = freerdp_settings_get_string(settings, FreeRDP_AadServerHostname);
+	if (!target && UuidIsNil(&aad->armDeviceId, &status))
+		aad_detect_device_id_from_server_certificate(aad);
+	const BOOL byId = !target && !UuidIsNil(&aad->armDeviceId, &status);
+	if (!target)
+		target = byId ? freerdp_guid2str(&aad->armDeviceId, deviceId, sizeof(deviceId))
+		              : freerdp_settings_get_server_name(settings);
+	if (!target)
 	{
-		WLog_Print(aad->log, WLOG_ERROR, "hostname == nullptr");
+		WLog_Print(aad->log, WLOG_ERROR, "Missing RDS AAD target");
 		return -1;
 	}
 
-	aad->hostname = _strdup(hostname);
-	if (!aad->hostname)
-	{
-		WLog_Print(aad->log, WLOG_ERROR, "_strdup(hostname) == nullptr");
+	/* MS-RDPBCGR: the token scope and the signed assertion identify the same resource. */
+	const size_t len = strcspn(target, ".");
+	free(aad->resourceUri);
+	aad->resourceUri = nullptr;
+	if ((len > INT_MAX) || (winpr_asprintf(&aad->resourceUri, &size,
+	                                       "ms-device-service://termsrv.wvd.microsoft.com/%s/%.*s",
+	                                       byId ? "id" : "name", (int)len, target) <= 0))
 		return -1;
-	}
 
-	char* p = strchr(aad->hostname, '.');
-	if (p)
-		*p = '\0';
-
-	if (winpr_asprintf(&aad->scope, &size,
-	                   "ms-device-service%%3A%%2F%%2Ftermsrv.wvd.microsoft.com%%2Fname%%2F%s%%"
-	                   "2Fuser_impersonation",
-	                   aad->hostname) <= 0)
+	char* encoded = winpr_str_url_encode(aad->resourceUri, size);
+	if (!encoded)
+		return -1;
+	free(aad->scope);
+	const int rc = winpr_asprintf(&aad->scope, &size, "%s%%2Fuser_impersonation", encoded);
+	free(encoded);
+	if (rc <= 0)
 		return -1;
 
 	if (!generate_pop_key(aad))
@@ -330,23 +411,49 @@ int aad_client_begin(rdpAad* aad)
 	return 1;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* aad_create_jws_header(rdpAad* aad)
 {
 	WINPR_ASSERT(aad);
 
-	/* Construct the base64url encoded JWS header */
-	char* buffer = nullptr;
 	size_t bufferlen = 0;
-	const int length =
-	    winpr_asprintf(&buffer, &bufferlen, "{\"alg\":\"RS256\",\"kid\":\"%s\"}", aad->kid);
-	if (length < 0)
+	char* buffer = nullptr;
+	char* jws_header = nullptr;
+	WINPR_JSON* json = WINPR_JSON_CreateObject();
+	if (!json)
 		return nullptr;
 
-	char* jws_header = crypto_base64url_encode((const BYTE*)buffer, bufferlen);
-	free(buffer);
+	if (!WINPR_JSON_AddStringToObject(json, "alg", "RS256"))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "kid", aad->kid))
+		goto fail;
+
+	buffer = WINPR_JSON_PrintUnformatted(json);
+	if (!buffer)
+		goto fail;
+	bufferlen = strlen(buffer);
+
+	jws_header = crypto_base64url_encode((const BYTE*)buffer, bufferlen);
+fail:
+	WINPR_JSON_Delete(json);
+	winpr_znfree(buffer, bufferlen);
 	return jws_header;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
+static char* aad_create_jws_claims(rdpAad* aad)
+{
+	WINPR_JSON* claims = WINPR_JSON_CreateObject();
+	char* claimstr = nullptr;
+	if (!claims)
+		return nullptr;
+	if (WINPR_JSON_AddStringToObject(claims, "aad_nonce", aad->nonce))
+		claimstr = WINPR_JSON_PrintUnformatted(claims);
+	WINPR_JSON_Delete(claims);
+	return claimstr;
+}
+
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 {
 	const time_t ts = time(nullptr);
@@ -358,31 +465,60 @@ static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 	if (!get_encoded_rsa_params(aad->log, aad->key, &e, &n))
 		return nullptr;
 
-	/* Construct the base64url encoded JWS payload */
-	char* buffer = nullptr;
 	size_t bufferlen = 0;
-	const int length =
-	    winpr_asprintf(&buffer, &bufferlen,
-	                   "{"
-	                   "\"ts\":\"%li\","
-	                   "\"at\":\"%s\","
-	                   "\"u\":\"ms-device-service://termsrv.wvd.microsoft.com/name/%s\","
-	                   "\"nonce\":\"%s\","
-	                   "\"cnf\":{\"jwk\":{\"kty\":\"RSA\",\"e\":\"%s\",\"n\":\"%s\"}},"
-	                   "\"client_claims\":\"{\\\"aad_nonce\\\":\\\"%s\\\"}\""
-	                   "}",
-	                   ts, aad->access_token, aad->hostname, ts_nonce, e, n, aad->nonce);
-	free(e);
-	free(n);
+	char* buffer = nullptr;
+	char* jws_payload = nullptr;
+	char* claimstr = nullptr;
+	/* Construct the base64url encoded JWS payload */
+	WINPR_JSON* json = WINPR_JSON_CreateObject();
+	if (!json)
+		goto fail;
 
-	if (length < 0)
-		return nullptr;
+	if (!WINPR_JSON_AddIntegerToObject(json, "ts", ts))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "at", aad->access_token))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "u", aad->resourceUri))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "nonce", ts_nonce))
+		goto fail;
 
-	char* jws_payload = crypto_base64url_encode((BYTE*)buffer, bufferlen);
-	free(buffer);
+	claimstr = aad_create_jws_claims(aad);
+	if (!claimstr)
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "client_claims", claimstr))
+		goto fail;
+
+	WINPR_JSON* cnf = WINPR_JSON_AddObjectToObject(json, "cnf");
+	if (!cnf)
+		goto fail;
+
+	WINPR_JSON* jwk = WINPR_JSON_AddObjectToObject(cnf, "jwk");
+	if (!jwk)
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(jwk, "kty", "RSA"))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(jwk, "e", e))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(jwk, "n", n))
+		goto fail;
+
+	buffer = WINPR_JSON_PrintUnformatted(json);
+	if (!buffer)
+		goto fail;
+	bufferlen = strlen(buffer);
+
+	jws_payload = crypto_base64url_encode((BYTE*)buffer, bufferlen);
+fail:
+	WINPR_JSON_Delete(json);
+	winpr_znfree(buffer, bufferlen);
+	winpr_zfree(e);
+	winpr_zfree(n);
+	winpr_zfree(claimstr);
 	return jws_payload;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL aad_update_digest(rdpAad* aad, WINPR_DIGEST_CTX* ctx, const char* what)
 {
 	WINPR_ASSERT(aad);
@@ -398,6 +534,7 @@ static BOOL aad_update_digest(rdpAad* aad, WINPR_DIGEST_CTX* ctx, const char* wh
 	return TRUE;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* aad_final_digest(rdpAad* aad, WINPR_DIGEST_CTX* ctx)
 {
 	char* jws_signature = nullptr;
@@ -445,6 +582,7 @@ fail:
 	return jws_signature;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* aad_create_jws_signature(rdpAad* aad, const char* jws_header, const char* jws_payload)
 {
 	char* jws_signature = nullptr;
@@ -471,12 +609,35 @@ fail:
 	return jws_signature;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
+static char* create_rdp_assertion(const char* header, const char* payload, const char* signature)
+{
+	char* str = nullptr;
+	char* buffer = nullptr;
+	size_t blen = 0;
+
+	winpr_asprintf(&buffer, &blen, "%s.%s.%s", header, payload, signature);
+	WINPR_JSON* json = WINPR_JSON_CreateObject();
+	if (!json || !buffer)
+		goto fail;
+
+	if (!WINPR_JSON_AddStringToObject(json, "rdp_assertion", buffer))
+		goto fail;
+	str = WINPR_JSON_PrintUnformatted(json);
+fail:
+	WINPR_JSON_Delete(json);
+	winpr_znfree(buffer, blen);
+	return str;
+}
+
+WINPR_ATTR_NODISCARD
 static int aad_send_auth_request(rdpAad* aad, const char* ts_nonce)
 {
 	int ret = -1;
 	char* jws_header = nullptr;
 	char* jws_payload = nullptr;
 	char* jws_signature = nullptr;
+	char* jws_assertion = nullptr;
 
 	WINPR_ASSERT(aad);
 	WINPR_ASSERT(ts_nonce);
@@ -501,8 +662,15 @@ static int aad_send_auth_request(rdpAad* aad, const char* ts_nonce)
 		goto fail;
 
 	/* Construct the Authentication Request PDU with the JWS as the RDP Assertion */
-	if (stream_sprintf(s, "{\"rdp_assertion\":\"%s.%s.%s\"}", jws_header, jws_payload,
-	                   jws_signature) < 0)
+	jws_assertion = create_rdp_assertion(jws_header, jws_payload, jws_signature);
+	if (!jws_assertion)
+		goto fail;
+
+	const size_t len = strlen(jws_assertion);
+	if (!Stream_EnsureRemainingCapacity(s, len))
+		goto fail;
+	Stream_Write(s, jws_assertion, len);
+	if (!Stream_EnsureRemainingCapacity(s, 1))
 		goto fail;
 
 	/* Include null terminator in PDU */
@@ -526,13 +694,15 @@ static int aad_send_auth_request(rdpAad* aad, const char* ts_nonce)
 
 fail:
 	Stream_Free(s, TRUE);
-	free(jws_header);
-	free(jws_payload);
-	free(jws_signature);
+	winpr_zfree(jws_header);
+	winpr_zfree(jws_payload);
+	winpr_zfree(jws_signature);
+	winpr_zfree(jws_assertion);
 
 	return ret;
 }
 
+WINPR_ATTR_NODISCARD
 static int aad_parse_state_initial(rdpAad* aad, wStream* s)
 {
 	const char* jstr = Stream_PointerAs(s, char);
@@ -561,11 +731,11 @@ fail:
 	return ret;
 }
 
+WINPR_ATTR_NODISCARD
 static int aad_parse_state_auth(rdpAad* aad, wStream* s)
 {
 	int rc = -1;
-	double result = 0;
-	DWORD error_code = 0;
+	INT64 result = 0;
 	WINPR_JSON* json = nullptr;
 	const char* jstr = Stream_PointerAs(s, char);
 	const size_t jlength = Stream_GetRemainingLength(s);
@@ -583,8 +753,14 @@ static int aad_parse_state_auth(rdpAad* aad, wStream* s)
 
 	if (!json_get_number(aad->log, json, "authentication_result", &result))
 		goto fail;
-	error_code = (DWORD)result;
 
+	if ((result > INT32_MAX) || (result < INT32_MIN))
+	{
+		WLog_Print(aad->log, WLOG_ERROR, "Authentication result out of range: %" PRId64, result);
+		goto fail;
+	}
+
+	const DWORD error_code = (DWORD)result;
 	if (error_code != S_OK)
 	{
 		WLog_Print(aad->log, WLOG_ERROR, "Authentication result: %s (0x%08" PRIx32 ")",
@@ -616,12 +792,14 @@ int aad_recv(rdpAad* aad, wStream* s)
 	}
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL generate_rsa_2048(rdpAad* aad)
 {
 	WINPR_ASSERT(aad);
 	return freerdp_key_generate(aad->key, "RSA", 1, 2048);
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* generate_rsa_digest_base64_str(rdpAad* aad, const char* input, size_t ilen)
 {
 	char* b64 = nullptr;
@@ -661,22 +839,64 @@ fail:
 	return b64;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL generate_json_base64_str(rdpAad* aad, const char* b64_hash)
 {
 	WINPR_ASSERT(aad);
 
+	free(aad->kid);
+	aad->kid = nullptr;
 	char* buffer = nullptr;
 	size_t blen = 0;
-	const int length = winpr_asprintf(&buffer, &blen, "{\"kid\":\"%s\"}", b64_hash);
-	if (length < 0)
+
+	WINPR_JSON* json = WINPR_JSON_CreateObject();
+	if (!json)
 		return FALSE;
 
+	if (!WINPR_JSON_AddStringToObject(json, "kid", b64_hash))
+		goto fail;
+
+	buffer = WINPR_JSON_PrintUnformatted(json);
+	if (!buffer)
+		goto fail;
+
+	blen = strlen(buffer);
+
 	/* Finally, base64url encode the JSON text to form the kid */
-	free(aad->kid);
-	aad->kid = crypto_base64url_encode((const BYTE*)buffer, (size_t)length);
-	free(buffer);
+
+	aad->kid = crypto_base64url_encode((const BYTE*)buffer, blen);
+
+fail:
+	WINPR_JSON_Delete(json);
+	winpr_znfree(buffer, blen);
 
 	return aad->kid != nullptr;
+}
+
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
+static char* json_rsa_param(const char* e, const char* n)
+{
+	WINPR_ASSERT(e);
+	WINPR_ASSERT(n);
+
+	char* str = nullptr;
+	WINPR_JSON* json = WINPR_JSON_CreateObject();
+	if (!json)
+		return nullptr;
+
+	/* RFC 7638 JWK thumbprint: members MUST be in lexicographic order (e, kty, n).
+	 * cJSON and json-c serialize in insertion order, so any other order produces a
+	 * kid the server cannot match to the assertion's jwk and AAD auth is rejected. */
+	if (!WINPR_JSON_AddStringToObject(json, "e", e))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "kty", "RSA"))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "n", n))
+		goto fail;
+	str = WINPR_JSON_PrintUnformatted(json);
+fail:
+	WINPR_JSON_Delete(json);
+	return str;
 }
 
 BOOL generate_pop_key(rdpAad* aad)
@@ -697,30 +917,28 @@ BOOL generate_pop_key(rdpAad* aad)
 	if (!get_encoded_rsa_params(aad->log, aad->key, &e, &n))
 		goto fail;
 
-	{
-		size_t blen = 0;
-		const int alen =
-		    winpr_asprintf(&buffer, &blen, "{\"e\":\"%s\",\"kty\":\"RSA\",\"n\":\"%s\"}", e, n);
-		if (alen < 0)
-			goto fail;
+	buffer = json_rsa_param(e, n);
+	if (!buffer)
+		goto fail;
+	const size_t blen = strlen(buffer);
 
-		/* Hash the encoded public key */
-		b64_hash = generate_rsa_digest_base64_str(aad, buffer, blen);
-		if (!b64_hash)
-			goto fail;
-	}
+	/* Hash the encoded public key */
+	b64_hash = generate_rsa_digest_base64_str(aad, buffer, blen);
+	if (!b64_hash)
+		goto fail;
 
 	/* Encode a JSON object with a single property "kid" whose value is the encoded hash */
 	ret = generate_json_base64_str(aad, b64_hash);
 
 fail:
-	free(b64_hash);
-	free(buffer);
-	free(e);
-	free(n);
+	winpr_zfree(b64_hash);
+	winpr_zfree(buffer);
+	winpr_zfree(e);
+	winpr_zfree(n);
 	return ret;
 }
 
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* bn_to_base64_url(wLog* wlog, rdpPrivateKey* key, enum FREERDP_KEY_PARAM param)
 {
 	WINPR_ASSERT(wlog);
@@ -772,8 +990,8 @@ BOOL get_encoded_rsa_params(wLog* wlog, rdpPrivateKey* key, char** pe, char** pn
 fail:
 	if (!rc)
 	{
-		free(e);
-		free(n);
+		winpr_zfree(e);
+		winpr_zfree(n);
 	}
 	else
 	{
@@ -790,7 +1008,7 @@ int aad_client_begin(rdpAad* aad)
 	return -1;
 }
 
-int aad_recv(rdpAad* aad, wStream* s)
+int aad_recv(rdpAad* aad, WINPR_ATTR_UNUSED wStream* s)
 {
 	WINPR_ASSERT(aad);
 	WLog_Print(aad->log, WLOG_ERROR, "AAD security not compiled in, aborting!");
@@ -833,7 +1051,7 @@ void aad_free(rdpAad* aad)
 	if (!aad)
 		return;
 
-	free(aad->hostname);
+	free(aad->resourceUri);
 	free(aad->scope);
 	free(aad->nonce);
 	free(aad->access_token);
@@ -894,6 +1112,7 @@ cleanup:
 	return token;
 }
 
+#if defined(WITH_AAD)
 BOOL aad_fetch_wellknown(wLog* log, rdpContext* context)
 {
 	WINPR_ASSERT(context);
@@ -911,9 +1130,10 @@ BOOL aad_fetch_wellknown(wLog* log, rdpContext* context)
 	const char* tenantid = "common";
 	if (useTenant)
 		tenantid = freerdp_settings_get_string(context->settings, FreeRDP_GatewayAvdAadtenantid);
-	rdp->wellknown = freerdp_utils_aad_get_wellknown(log, base, tenantid);
+	rdp->wellknown = freerdp_utils_aad_get_wellknown_context(context, log, base, tenantid);
 	return rdp->wellknown != nullptr;
 }
+#endif
 
 const char* freerdp_utils_aad_get_wellknown_string(rdpContext* context, AAD_WELLKNOWN_VALUES which)
 {
@@ -1008,13 +1228,15 @@ WINPR_JSON* freerdp_utils_aad_get_wellknown_custom_object(rdpContext* context, c
 	return WINPR_JSON_GetObjectItemCaseSensitive(context->rdp->wellknown, which);
 }
 
-WINPR_ATTR_MALLOC(WINPR_JSON_Delete, 1)
-WINPR_ATTR_NODISCARD
+#if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
 WINPR_JSON* freerdp_utils_aad_get_wellknown(wLog* log, const char* base, const char* tenantid)
 {
 	WINPR_ASSERT(base);
 	WINPR_ASSERT(tenantid);
 
+	WLog_Print(log, WLOG_ERROR,
+	           "This function is deprecated, use freerdp_utils_aad_get_wellknown_context instead. "
+	           "Certificate checks are not properly performed when using this function");
 	char* str = nullptr;
 	size_t len = 0;
 	winpr_asprintf(&str, &len, "https://%s/%s/v2.0/.well-known/openid-configuration", base,
@@ -1041,11 +1263,54 @@ WINPR_JSON* freerdp_utils_aad_get_wellknown(wLog* log, const char* base, const c
 	free(str);
 
 	WINPR_JSON* json = WINPR_JSON_ParseWithLength((const char*)response, response_length);
-	free(response);
 
 	if (!json)
 		WLog_Print(log, WLOG_ERROR, "failed to parse response as JSON: %s",
 		           WINPR_JSON_GetErrorPtr());
+	free(response);
+
+	return json;
+}
+#endif
+
+WINPR_JSON* freerdp_utils_aad_get_wellknown_context(rdpContext* context, wLog* log,
+                                                    const char* base, const char* tenantid)
+{
+	WINPR_ASSERT(base);
+	WINPR_ASSERT(tenantid);
+
+	char* str = nullptr;
+	size_t len = 0;
+	winpr_asprintf(&str, &len, "https://%s/%s/v2.0/.well-known/openid-configuration", base,
+	               tenantid);
+
+	if (!str)
+	{
+		WLog_Print(log, WLOG_ERROR, "failed to create request URL for tenantid='%s'", tenantid);
+		return nullptr;
+	}
+
+	BYTE* response = nullptr;
+	long resp_code = 0;
+	size_t response_length = 0;
+	const BOOL rc = freerdp_http_request_context(context, str, nullptr, &resp_code, &response,
+	                                             &response_length);
+	if (!rc || (resp_code != HTTP_STATUS_OK))
+	{
+		WLog_Print(log, WLOG_ERROR, "request for '%s' failed with: %s", str,
+		           freerdp_http_status_string(resp_code));
+		free(str);
+		free(response);
+		return nullptr;
+	}
+	free(str);
+
+	WINPR_JSON* json = WINPR_JSON_ParseWithLength((const char*)response, response_length);
+
+	if (!json)
+		WLog_Print(log, WLOG_ERROR, "failed to parse response as JSON: %s",
+		           WINPR_JSON_GetErrorPtr());
+	free(response);
 
 	return json;
 }

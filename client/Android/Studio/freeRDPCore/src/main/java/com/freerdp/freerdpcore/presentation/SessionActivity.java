@@ -322,7 +322,8 @@ public class SessionActivity extends AppCompatActivity
 		if (hasFocus)
 		{
 			hideSystemBars();
-			mClipboardManager.getPrimaryClipManually();
+			if (isClipboardEnabled())
+				mClipboardManager.getPrimaryClipManually();
 		}
 	}
 
@@ -388,7 +389,8 @@ public class SessionActivity extends AppCompatActivity
 		mClipboardManager.removeClipboardboardChangedListener(this);
 
 		// free session
-		GlobalApp.freeSession(session.getInstance());
+		if (session != null)
+			GlobalApp.freeSession(session.getInstance());
 
 		session = null;
 	}
@@ -572,7 +574,16 @@ public class SessionActivity extends AppCompatActivity
 		}
 
 		// RECORD_AUDIO / CAMERA: only if the matching redirect is enabled.
+
 		java.util.ArrayList<String> needed = new java.util.ArrayList<>();
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN)
+		{
+			final String permission = Manifest.permission.ACCESS_LOCAL_NETWORK;
+
+			if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED)
+				needed.add(permission);
+		}
+
 		if (bookmark.getAdvancedSettings().getRedirectMicrophone() &&
 		    checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
 		        PackageManager.PERMISSION_GRANTED)
@@ -867,14 +878,21 @@ public class SessionActivity extends AppCompatActivity
 
 	@Override public void OnRemoteClipboardChanged(String data)
 	{
-		Log.v(TAG, "OnRemoteClipboardChanged: " + data);
-		mClipboardManager.setClipboardData(data);
+		if (isClipboardEnabled())
+			mClipboardManager.setClipboardData(data);
+	}
+
+	@Override public void OnRemoteClipboardHtmlChanged(String text, String html)
+	{
+		if (isClipboardEnabled())
+			mClipboardManager.setClipboardHtml(text, html);
 	}
 
 	@Override public void OnRemoteClipboardImageChanged(byte[] data)
 	{
 		Log.v(TAG, "OnRemoteClipboardImageChanged: " + data.length + " bytes");
-		mClipboardManager.setClipboardImage(data);
+		if (isClipboardEnabled())
+			mClipboardManager.setClipboardImage(data);
 	}
 
 	@Override public void OnPointerSet(int[] pixels, int width, int height, int hotX, int hotY)
@@ -940,18 +958,30 @@ public class SessionActivity extends AppCompatActivity
 		return inputManager != null && inputManager.onGenericMotionEvent(e);
 	}
 
+	private boolean isClipboardEnabled()
+	{
+		if (session == null || session.getBookmark() == null)
+			return false;
+		return session.getBookmark().getAdvancedSettings().getRedirectClipboard();
+	}
+
 	// ****************************************************************************
 	// ClipboardManagerProxy.OnClipboardChangedListener
 	@Override public void onClipboardChanged(String data)
 	{
-		Log.v(TAG, "onClipboardChanged: " + data);
-		if (session != null)
+		if (session != null && isClipboardEnabled())
 			LibFreeRDP.sendClipboardData(session.getInstance(), data);
+	}
+
+	@Override public void onClipboardHtmlChanged(String text, String html)
+	{
+		if (session != null && isClipboardEnabled())
+			LibFreeRDP.sendClipboardHtmlData(session.getInstance(), text, html);
 	}
 
 	@Override public void onClipboardImageChanged(byte[] data, String mimeType)
 	{
-		if (session != null && data != null)
+		if (session != null && data != null && isClipboardEnabled())
 			LibFreeRDP.sendClipboardImageData(session.getInstance(), data, mimeType);
 	}
 

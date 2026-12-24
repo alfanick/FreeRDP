@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * AV1 Bitmap Compression
@@ -25,6 +26,7 @@
 #include <freerdp/api.h>
 #include <freerdp/types.h>
 #include <freerdp/channels/rdpgfx.h>
+#include <freerdp/codec/decode_result.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -45,8 +47,12 @@ extern "C"
 	{
 		FREERDP_AV1_CONTEXT_OPTION_PROFILE,
 		FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
-		FREERDP_AV1_CONTEXT_OPTION_BITRATE,
-		FREERDP_AV1_CONTEXT_OPTION_USAGETYPE
+		FREERDP_AV1_CONTEXT_OPTION_BITRATE, /**< kbit/s, can change between frames */
+		FREERDP_AV1_CONTEXT_OPTION_USAGETYPE,
+		FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, /**< the quality of FREERDP_AV1_Q and FREERDP_AV1_CQ,
+		                                          1 to 63 (lower is better); 0 leaves libaom's */
+		FREERDP_AV1_CONTEXT_OPTION_THREADS,  /**< encoder threads, 0 for up to 4 */
+		FREERDP_AV1_CONTEXT_OPTION_SPEED     /**< libaom's cpu-used, 0 (slowest) to 12 */
 	} FREERDP_AV1_CONTEXT_OPTION;
 
 	WINPR_ATTR_NODISCARD
@@ -74,6 +80,18 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width,
 	                                           UINT32 height);
+
+	/** @brief Get the result of the last freerdp_av1_decompress()
+	 *
+	 *  @param av1 The decoder context
+	 *  @param result Where to store the result
+	 *
+	 *  @return \b TRUE if the result was stored, \b FALSE for invalid arguments
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_av1_context_get_last_decode(const FREERDP_AV1_CONTEXT* av1,
+	                                                     FREERDP_DECODE_RESULT* result);
 
 	FREERDP_API void freerdp_av1_context_free(FREERDP_AV1_CONTEXT* av1);
 

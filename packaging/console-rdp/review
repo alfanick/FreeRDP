@@ -5,9 +5,13 @@ input=$(mktemp)
 trap 'rm -f "$input"' EXIT
 gh api --paginate 'repos/FreeRDP/FreeRDP/security-advisories?per_page=100' |
   jq -sr 'add | map(select(.withdrawn_at == null and .updated_at > "2026-11-10T08:35:10Z"))
-      | .[] | [.ghsa_id, .updated_at] | @tsv' | LC_ALL=C sort -u > "$input"
+      | .[] | [.ghsa_id, .updated_at, (.vulnerabilities | map(.patched_versions // "unfixed") | unique | join(","))]
+      | @tsv' | LC_ALL=C sort -u > "$input"
 test -s "$input"
-diff -u <(cut -f1-2 packaging/console-rdp/reviewed.tsv) "$input" || {
+ledger=packaging/console-rdp/reviewed.tsv
+# Columns: advisory, last change, upstream patched version(s), review decision.
+awk -F '\t' 'NF != 4 || !$4 { exit 1 }' "$ledger"
+diff -u <(cut -f1-3 "$ledger") "$input" || {
   echo 'Review all changed advisories and apply relevant upstream fixes before releasing.' >&2
   exit 1
 }

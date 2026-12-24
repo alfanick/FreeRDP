@@ -5,10 +5,14 @@ disable_warnings_for_directory(${CMAKE_CURRENT_BINARY_DIR})
 
 set(DRIVER ${MODULE_NAME}.c)
 
-set(TESTS TestClipboardFormats.c)
+set(TESTS TestClipboardFormats.c TestClipboardSynthesizer.c)
 
 if(BUILD_TESTING_INTERNAL)
   list(APPEND TESTS TestUri.c)
+endif()
+
+if(WINPR_UTILS_IMAGE_DIBv5)
+  list(APPEND TESTS TestClipboardDIBv5.c)
 endif()
 
 set(TEST_CLIP_PNG "${CMAKE_SOURCE_DIR}/resources/FreeRDP_Icon.png")

@@ -10,16 +10,13 @@
 
 #import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
-#import <objc/runtime.h>
 #import "RDPSessionViewController.h"
 #import "RDPSessionToolbar.h"
-#import "RDPOverlayStyle.h"
 #import "RDPKeyboard.h"
 #import "Utils.h"
 #import "Toast+UIView.h"
 #import "ConnectionParams.h"
 
-#define TOOLBAR_HEIGHT 44
 #define KEYBOARD_CURSOR_MARGIN 44.0
 
 @interface RDPSessionViewController (Private)
@@ -30,9 +27,15 @@
 - (void)centerSessionViewInViewport;
 - (void)setKeyboardOverlap:(CGFloat)overlap;
 - (CGRect)sessionViewportFrame;
+- (void)installHingeInteraction;
+- (BOOL)hasHinge;
+- (BOOL)isHingeOpen;
 - (void)showConnectingViewWithText:(NSString *)text;
 - (void)hideConnectingView;
 - (void)endBackgroundTask;
+- (void)scheduleRemoteResize;
+- (void)cancelRemoteResize;
+- (void)sendRemoteResize;
 - (CGPoint)remotePositionForSessionViewPosition:(CGPoint)position;
 - (CGPoint)sessionViewPositionForRemotePosition:(CGPoint)position;
 - (CGPoint)clampedSessionViewCursorPosition:(CGPoint)position;
@@ -105,21 +108,11 @@
 	// load default view and set background color and resizing mask
 	[super loadView];
 
-	// let pointer input pass through the session toolbar to the remote session
-	object_setClass(_session_toolbar, [RDPSessionToolbar class]);
-	[(RDPSessionToolbar *)_session_toolbar setPassthroughView:_session_scrollview];
-	if (RDPSupportLiquidGlass() == NO)
-	{
-		// before ios 26, the gray background has been displayed in toolbar
-		UIToolbarAppearance *appearance = [[[UIToolbarAppearance alloc] init] autorelease];
-
-		// set transparent background
-		[appearance configureWithTransparentBackground];
-		[_session_toolbar setStandardAppearance:appearance];
-		[_session_toolbar setCompactAppearance:appearance];
-		[_session_toolbar setScrollEdgeAppearance:appearance];
-		[_session_toolbar setCompactScrollEdgeAppearance:appearance];
-	}
+	// session toolbar (hidden); pointer input passes through it to the remote session
+	_session_toolbar = [[RDPSessionToolbar alloc] initWithTarget:self];
+	[_session_toolbar setPassthroughView:_session_scrollview];
+	[_session_toolbar setAlpha:0.0];
+	[[self view] addSubview:_session_toolbar];
 
 	// init keyboard toolbar
 	_keyboard_toolbar = [[RDPKeyboardToolbarView alloc] initWithTarget:self];
@@ -142,10 +135,6 @@
 
 	// init gesture recognizers
 	[self initGestureRecognizers];
-
-	// hide session toolbar
-	[_session_toolbar
-	    setFrame:CGRectMake(0.0, -TOOLBAR_HEIGHT, [[self view] bounds].size.width, TOOLBAR_HEIGHT)];
 }
 
 // Implement viewDidLoad to do additional setup after loading the view, typically from a nib.
@@ -164,6 +153,8 @@
 	[_session_scrollview setAlwaysBounceHorizontal:NO];
 	[_session_scrollview setAlwaysBounceVertical:NO];
 	[_session_scrollview setBounces:NO];
+
+	[self installHingeInteraction];
 }
 
 - (void)viewDidLayoutSubviews
@@ -172,10 +163,14 @@
 
 	CGRect viewportFrame = [self sessionViewportFrame];
 	[_session_scrollview setFrame:viewportFrame];
+	[_session_toolbar updatePositionAnimated:NO];
 
 	CGSize viewportSize = [_session_scrollview bounds].size;
 	if (!CGSizeEqualToSize(viewportSize, _last_session_viewport_size))
+	{
 		[self fitSessionViewToViewport];
+		[self scheduleRemoteResize];
+	}
 	else
 		[self centerSessionViewInViewport];
 }
@@ -265,6 +260,7 @@
 		{
 			[_session resume];
 			[self sessionBitmapContextDidChange:_session];
+			[self scheduleRemoteResize];
 		}
 		else
 			[_session connect];
@@ -307,6 +303,7 @@
 
 	[_advanced_keyboard_view release];
 	[_keyboard_toolbar release];
+	[_session_toolbar release];
 	[_sent_text release];
 	[_session release];
 	[super dealloc];
@@ -472,6 +469,14 @@
 	[self hideConnectingView];
 }
 
+- (void)sessionDidActivateDisplayControl:(RDPSession *)session
+{
+	(void)session;
+	// a request made before the (re)connected channel was ready got dropped
+	_requested_remote_size = CGSizeZero;
+	[self scheduleRemoteResize];
+}
+
 - (void)sessionDidConnect:(RDPSession *)session
 {
 	// register keyboard notification handlers
@@ -519,6 +524,10 @@
 
 	[self hideConnectingView];
 
+	// not on every bitmap change: with dynamic resolution that happens whenever the view resizes
+	[_session setToolbarVisible:YES];
+	[self showSessionToolbar:[_session toolbarVisible]];
+
 	// check if session settings changed ...
 	// The 2nd width check is to ignore changes in resolution settings due to the RDVH display bug
 	// (refer to RDPSEssion.m for more details)
@@ -551,6 +560,7 @@
 {
 	[self hideConnectingView];
 	[self endBackgroundTask];
+	[self cancelRemoteResize];
 
 	// return to bookmark list
 	[[self navigationController] popViewControllerAnimated:YES];
@@ -573,11 +583,8 @@
 	_has_cursor_view_position = NO;
 	_has_user_moved_cursor = NO;
 	_last_session_viewport_size = CGSizeZero;
+	_requested_remote_size = CGSizeZero;
 	[self fitSessionViewToViewport];
-
-	// show toolbar
-	[_session setToolbarVisible:YES];
-	[self showSessionToolbar:[_session toolbarVisible]];
 }
 
 - (void)sessionBitmapContextDidChange:(RDPSession *)session
@@ -755,11 +762,14 @@
 {
 	// set remote resolution that matches the on-screen viewport.
 	CGSize size = [self sessionViewportFrame].size;
-	UIScreen *screen = [[self view] window] ? [[[self view] window] screen] : [UIScreen mainScreen];
-	CGFloat scale =
-	    [screen respondsToSelector:@selector(nativeScale)] ? [screen nativeScale] : [screen scale];
+	// not the main screen: the scene can move between displays (iphone duo, external display)
+	UIScreen *screen = [[[[self view] window] windowScene] screen];
+	CGFloat scale = screen ? [screen nativeScale] : [[self traitCollection] displayScale];
 	if (scale <= 0.0f)
 		scale = 1.0f;
+
+	// 'Automatic (75%/50%)': a smaller remote desktop drawn scaled up, so its text looks larger
+	scale *= FitScreenScale([[session params] intForKey:@"screen_resolution_type"]);
 
 	size.width = ceilf(size.width * scale);
 	size.height = ceilf(size.height * scale);
@@ -772,8 +782,9 @@
 		size.height = floorf(size.height * downscale);
 	}
 
-	size.width = MAX(64.0f, size.width);
-	size.height = MAX(64.0f, size.height);
+	size.width = (UINT32)MAX(200.0f, size.width) & ~1u;
+	size.height = (UINT32)MAX(200.0f, size.height) & ~1u;
+
 	return size;
 }
 
@@ -864,6 +875,12 @@
 	[[RDPKeyboard getSharedRDPKeyboard] sendTabKeyStroke];
 }
 
+- (IBAction)pressBackspaceKey:(id)sender
+{
+	[self commitTextInput];
+	[[RDPKeyboard getSharedRDPKeyboard] sendBackspaceKeyStroke];
+}
+
 #pragma mark -
 #pragma mark event handlers
 
@@ -882,7 +899,22 @@
 
 - (IBAction)disconnectSession:(id)sender
 {
-	[_session disconnect];
+	(void)sender;
+	UIAlertController *alert = [UIAlertController
+	    alertControllerWithTitle:NSLocalizedString(@"Disconnect from this session?",
+	                                               @"Disconnect confirmation title")
+	                     message:nil
+	              preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"Cancel", @"Cancel Button")
+	                                          style:UIAlertActionStyleCancel
+	                                        handler:nil]];
+	[alert addAction:[UIAlertAction
+	                     actionWithTitle:NSLocalizedString(@"Disconnect", @"Disconnect Button")
+	                               style:UIAlertActionStyleDestructive
+	                             handler:^(UIAlertAction *action) {
+		                             [_session disconnect];
+	                             }]];
+	[self presentViewController:alert animated:YES completion:nil];
 }
 
 - (IBAction)cancelButtonPressed:(id)sender
@@ -922,6 +954,9 @@
 	CGRect coveredArea = CGRectIntersection([_session_scrollview frame], keyboardFrame);
 
 	[self setKeyboardOverlap:CGRectGetHeight(coveredArea)];
+	CGFloat obscured = CGRectGetMaxY([[self view] bounds]) - CGRectGetMinY(keyboardFrame);
+	[_session_toolbar setObscuredHeight:MAX(obscured, 0.0) animated:YES];
+	[_session_toolbar setKeyboardActive:[self isKeyboardActive]];
 }
 
 - (void)keyboardWillHide:(NSNotification *)notification
@@ -929,6 +964,7 @@
 	(void)notification;
 	[self centerSessionViewInViewport];
 	[self setKeyboardOverlap:0.0];
+	[_session_toolbar setObscuredHeight:0.0 animated:YES];
 }
 
 - (void)keyboardDidHide:(NSNotification *)notification
@@ -936,6 +972,8 @@
 	// release adanced keyboard view
 	if (![self isKeyboardActive])
 		[self destroyAdvancedKeyboard];
+
+	[_session_toolbar setKeyboardActive:[self isKeyboardActive]];
 
 	// resume capturing the hardware keyboard once the on-screen keyboard is gone
 	if (![self isKeyboardActive] && [_session_view hardwareKeyboardActive])
@@ -973,11 +1011,17 @@
 	    [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:^{
 		    [self endBackgroundTask];
 	    }];
+
+	// ios lays the window out in other orientations for the app switcher snapshots
+	[self cancelRemoteResize];
 }
 
 - (void)applicationWillEnterForeground:(NSNotification *)notification
 {
 	[self endBackgroundTask];
+
+	// the device may have been rotated while the app was in the background
+	[self scheduleRemoteResize];
 }
 
 #pragma mark -
@@ -1219,6 +1263,50 @@
 	_background_task = UIBackgroundTaskInvalid;
 }
 
+- (void)scheduleRemoteResize
+{
+	// a fixed resolution bookmark keeps its remote size
+	if (!IsFitScreenOption([[_session params] intForKey:@"screen_resolution_type"]))
+		return;
+
+	// wait until the size settles, e.g. while a window is dragged or the device unfolds
+	[self cancelRemoteResize];
+	[self performSelector:@selector(sendRemoteResize) withObject:nil afterDelay:0.5];
+}
+
+- (void)cancelRemoteResize
+{
+	[NSObject cancelPreviousPerformRequestsWithTarget:self
+	                                         selector:@selector(sendRemoteResize)
+	                                           object:nil];
+}
+
+- (void)sendRemoteResize
+{
+	UIWindowScene *scene = [[[self view] window] windowScene];
+	if (!scene || [scene activationState] == UISceneActivationStateBackground)
+		return;
+
+	CGSize size = [self sizeForFitScreenForSession:_session];
+
+	// check pending resize (server will resize soon)
+	CGSize current = _requested_remote_size;
+	if (CGSizeEqualToSize(current, CGSizeZero))
+	{
+		// no pending
+		rdpSettings *settings = [_session getSessionParams];
+		current = CGSizeMake(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+		                     freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+	}
+
+	// ignore same size
+	if (CGSizeEqualToSize(size, current))
+		return;
+
+	_requested_remote_size = size;
+	[_session sendMonitorLayoutWithSize:size];
+}
+
 - (CGRect)sessionViewportFrame
 {
 	// use full screen (ipad or 'Avoid Screen Edges' disabled)
@@ -1226,7 +1314,64 @@
 		return [[self view] bounds];
 
 	// if 'Avoid Screen Edges' enabled (only for iphone)
-	return UIEdgeInsetsInsetRect([[self view] bounds], [[self view] safeAreaInsets]);
+	UIEdgeInsets insets = [[self view] safeAreaInsets];
+	CGRect bounds = [[self view] bounds];
+
+	// landscape or iphone duo --> fill the home indicator area
+	if ([self hasHinge] || bounds.size.width > bounds.size.height)
+		insets.bottom = 0.0f;
+
+	// opened iphone duo --> set gap at right side band
+	if ([self isHingeOpen] && insets.right > insets.left)
+		insets.left = insets.right;
+
+	return UIEdgeInsetsInsetRect(bounds, insets);
+}
+
+- (void)installHingeInteraction
+{
+#if defined(__IPHONE_27_1) && (__IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_27_1)
+	if (@available(iOS 27.1, *))
+	{
+		__block RDPSessionViewController *weakSelf = self;
+		UIHingeInteraction *interaction = [[UIHingeInteraction alloc]
+		    initWithUpdateHandler:^(UIHingeInteraction *hingeInteraction,
+		                            UIHingeInteractionUpdate *update) {
+			    (void)hingeInteraction;
+			    UIHinge *hinge = [update hinge];
+
+			    // this device is not iphone duo (other iphones report a hinge with unknown status)
+			    if (!hinge || [hinge status] == UIHingeStatusUnknown)
+				    return;
+
+			    weakSelf->_has_hinge = YES;
+
+			    UIHingeStatus hingeStatus = [hinge status];
+			    BOOL open = (hingeStatus == UIHingeStatusPartiallyOpen ||
+			                 hingeStatus == UIHingeStatusFullyOpen);
+			    if (weakSelf->_hinge_open == open)
+				    return;
+
+			    weakSelf->_hinge_open = open;
+			    [[weakSelf view] setNeedsLayout];
+		    }];
+
+		[[self view] addInteraction:interaction];
+		[interaction release];
+	}
+#endif
+}
+
+// return YES (iphone duo)
+// return NO (other devices)
+- (BOOL)hasHinge
+{
+	return _has_hinge;
+}
+
+- (BOOL)isHingeOpen
+{
+	return _hinge_open;
 }
 
 - (void)fitSessionViewToViewport
@@ -1297,39 +1442,12 @@
 	if (_session_toolbar_visible == show)
 		return;
 
-	// Offset by the safe-area insets so the toolbar/buttons are not hidden behind
-	// the status bar / notch / Dynamic Island on modern devices (and side notch
-	// in landscape).
-	UIEdgeInsets safe = [[self view] safeAreaInsets];
-	// devices without a notch (e.g. iPad) have no top inset once the status bar is hidden,
-	// so keep at least the system margin to the top edge
-	safe.top = MAX(safe.top, [self systemMinimumLayoutMargins].leading);
-	CGFloat toolbarWidth = [[self view] bounds].size.width - safe.left - safe.right;
-
-	if (show)
-	{
-		[UIView animateWithDuration:0.4
-		                      delay:0.0
-		                    options:UIViewAnimationOptionCurveLinear
-		                 animations:^{
-			                 [_session_toolbar setFrame:CGRectMake(safe.left, safe.top,
-			                                                       toolbarWidth, TOOLBAR_HEIGHT)];
-		                 }
-		                 completion:nil];
-		_session_toolbar_visible = YES;
-	}
-	else
-	{
-		[UIView animateWithDuration:0.4
-		                      delay:0.0
-		                    options:UIViewAnimationOptionCurveLinear
-		                 animations:^{
-			                 [_session_toolbar setFrame:CGRectMake(safe.left, -TOOLBAR_HEIGHT,
-			                                                       toolbarWidth, TOOLBAR_HEIGHT)];
-		                 }
-		                 completion:nil];
-		_session_toolbar_visible = NO;
-	}
+	// a transparent toolbar takes no touches
+	_session_toolbar_visible = show;
+	[UIView animateWithDuration:0.25
+	                 animations:^{
+		                 [_session_toolbar setAlpha:show ? 1.0 : 0.0];
+	                 }];
 }
 
 - (void)initGestureRecognizers

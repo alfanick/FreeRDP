@@ -116,6 +116,8 @@ static BOOL planar(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, const RFX_R
 		return FALSE;
 	const UINT rc = gfx->SurfaceCommand(gfx, &plane);
 	free(plane.data);
+	if (rc == CHANNEL_RC_OK)
+		e->perf.sentCodecId = plane.codecId;
 	e->perf.planar++;
 	e->perf.frameBytes += plane.length;
 	return rc == CHANNEL_RC_OK;
@@ -267,7 +269,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	const UINT64 now = GetTickCount64();
 	if (!p->pending || now < p->deadline || p->forceRefresh || !p->codec)
 		return TRUE;
-	const BOOL avc = !strncmp(p->codec, "AVC", 3);
+	const BOOL avc =
+	    !strncmp(p->codec, "AVC", 3) || !strcmp(p->codec, "AV1") || !strcmp(p->codec, "HEVC420");
 	if (!avc && !e->gfxSnapshotValid)
 		return TRUE;
 	const UINT32 width = avc ? p->width : e->gfxSnapshotWidth;
@@ -376,8 +379,12 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		if (e->progressive)
 			progressive_invalidate(e->progressive, &region);
 	}
-	else if (gfx->SurfaceFrameCommand(gfx, &cmd, &start, &end) != CHANNEL_RC_OK)
-		goto out;
+	else
+	{
+		if (gfx->SurfaceFrameCommand(gfx, &cmd, &start, &end) != CHANNEL_RC_OK)
+			goto out;
+		p->sentCodecId = cmd.codecId;
+	}
 	for (UINT16 i = 0; i < n; i++)
 		mark(p, index_of(width, &tiles[i]),
 		     kind != 3 && p->quality == 2 &&

@@ -51,6 +51,8 @@
 #include "rdpsnd_common.h"
 #include "rdpsnd_main.h"
 
+#define MAX_MESSAGES_QUEUED 1024ull
+
 struct rdpsnd_plugin
 {
 	IWTSPlugin iface;
@@ -71,6 +73,7 @@ struct rdpsnd_plugin
 	BYTE cBlockNo;
 	UINT16 wQualityMode;
 	UINT16 wCurrentFormatNo;
+	BOOL FormatUpdateSinceOpened;
 
 	AUDIO_FORMAT* ServerFormats;
 	UINT16 NumberOfServerFormats;
@@ -177,6 +180,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	rdpsnd->NumberOfClientFormats = 0;
 	rdpsnd->ClientFormats = nullptr;
 
+	rdpsnd->FormatUpdateSinceOpened = TRUE;
 	if (!rdpsnd->NumberOfServerFormats)
 		return;
 
@@ -185,6 +189,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	if (!rdpsnd->ClientFormats || !rdpsnd->device)
 		return;
 
+	size_t compatible = 0;
 	for (UINT16 index = 0; index < rdpsnd->NumberOfServerFormats; index++)
 	{
 		const AUDIO_FORMAT* serverFormat = &rdpsnd->ServerFormats[index];
@@ -192,6 +197,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 		if (!audio_format_compatible(rdpsnd->fixed_format, serverFormat))
 			continue;
 
+		compatible++;
 		WINPR_ASSERT(rdpsnd->device->FormatSupported);
 		if (freerdp_dsp_supports_format(serverFormat, FALSE) ||
 		    rdpsnd->device->FormatSupported(rdpsnd->device, serverFormat))
@@ -199,6 +205,17 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 			AUDIO_FORMAT* clientFormat = &rdpsnd->ClientFormats[rdpsnd->NumberOfClientFormats++];
 			audio_format_copy(serverFormat, clientFormat);
 		}
+	}
+
+	if (compatible == 0)
+	{
+		WLog_Print(rdpsnd->log, WLOG_WARN,
+		           "%s server offers no format matching /sound format:%s (%" PRIu16
+		           "),rate:%" PRIu32 ",channel:%" PRIu16 ", audio output disabled",
+		           rdpsnd_is_dyn_str(rdpsnd->dynamic),
+		           audio_format_get_tag_string(rdpsnd->fixed_format->wFormatTag),
+		           rdpsnd->fixed_format->wFormatTag, rdpsnd->fixed_format->nSamplesPerSec,
+		           rdpsnd->fixed_format->nChannels);
 	}
 }
 
@@ -421,12 +438,16 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 		return FALSE;
 	WINPR_ASSERT(format);
 
-	if (!rdpsnd->isOpen || (wFormatNo != rdpsnd->wCurrentFormatNo))
+	if (!rdpsnd->isOpen || (wFormatNo != rdpsnd->wCurrentFormatNo) ||
+	    rdpsnd->FormatUpdateSinceOpened)
 	{
 		BOOL rc = 0;
 		BOOL supported = 0;
 		AUDIO_FORMAT deviceFormat = *format;
 
+		/* The device and the decoder are torn down for the new format, so the old state is
+		 * void even if opening fails below: the next wave must open and reset again. */
+		rdpsnd->isOpen = FALSE;
 		IFCALL(rdpsnd->device->Close, rdpsnd->device);
 		supported = IFCALLRESULT(FALSE, rdpsnd->device->FormatSupported, rdpsnd->device, format);
 
@@ -459,6 +480,7 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 
 		rdpsnd->isOpen = TRUE;
 		rdpsnd->wCurrentFormatNo = wFormatNo;
+		rdpsnd->FormatUpdateSinceOpened = FALSE;
 		rdpsnd->startPlayTime = 0;
 		rdpsnd->totalPlaySize = 0;
 	}
@@ -1157,6 +1179,9 @@ static UINT rdpsnd_process_connect(rdpsndPlugin* rdpsnd)
 #if defined(__EMSCRIPTEN__)
 		{ "emscripten", "" },
 #endif
+#if defined(WITH_SDL_AUDIO)
+		{ "sdl", "" },
+#endif
 		{ "fake", "" }
 	};
 	const ADDIN_ARGV* args = nullptr;
@@ -1252,6 +1277,22 @@ UINT rdpsnd_virtual_channel_write(rdpsndPlugin* rdpsnd, wStream* s)
 	return status;
 }
 
+/* Takes ownership of s on success */
+WINPR_ATTR_NODISCARD
+static BOOL rdpsnd_queue_pdu(rdpsndPlugin* rdpsnd, wStream* s)
+{
+	WINPR_ASSERT(rdpsnd);
+
+	while (MessageQueue_Size(rdpsnd->queue) > MAX_MESSAGES_QUEUED)
+	{
+		Sleep(1);
+		if (freerdp_shall_disconnect_context(rdpsnd->rdpcontext))
+			return FALSE;
+	}
+
+	return MessageQueue_Post(rdpsnd->queue, nullptr, 0, s, nullptr);
+}
+
 /**
  * Function description
  *
@@ -1303,7 +1344,7 @@ static UINT rdpsnd_virtual_channel_event_data_received(rdpsndPlugin* plugin, voi
 
 		if (plugin->async)
 		{
-			if (!MessageQueue_Post(plugin->queue, nullptr, 0, plugin->data_in, nullptr))
+			if (!rdpsnd_queue_pdu(plugin, plugin->data_in))
 				return ERROR_INTERNAL_ERROR;
 			plugin->data_in = nullptr;
 		}
@@ -1499,6 +1540,25 @@ static UINT rdpsnd_virtual_channel_event_disconnected(rdpsndPlugin* rdpsnd)
 
 	cleanup_internals(rdpsnd);
 	return error;
+}
+
+/* CHANNEL_EVENT_DETACHED means the session is taken over by another instance:
+ * release the audio hardware so it can be acquired there, but keep the
+ * protocol state. rdpsnd_ensure_device_is_open() lazily reopens the device
+ * once the channel is attached again and new waves arrive. */
+static void rdpsnd_yield_device(rdpsndPlugin* rdpsnd)
+{
+	WINPR_ASSERT(rdpsnd);
+
+	if (rdpsnd->async)
+		EnterCriticalSection(&rdpsnd->asyncLock);
+
+	rdpsnd->isOpen = FALSE;
+	if (rdpsnd->device)
+		IFCALL(rdpsnd->device->Close, rdpsnd->device);
+
+	if (rdpsnd->async)
+		LeaveCriticalSection(&rdpsnd->asyncLock);
 }
 
 static void queue_free(void* obj)
@@ -1699,6 +1759,7 @@ static VOID VCAPITYPE rdpsnd_virtual_channel_init_event_ex(LPVOID lpUserParam, L
 
 		case CHANNEL_EVENT_DETACHED:
 			plugin->attached = FALSE;
+			rdpsnd_yield_device(plugin);
 			break;
 
 		default:
@@ -1839,7 +1900,7 @@ static UINT rdpsnd_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 
 	if (plugin->async)
 	{
-		if (!MessageQueue_Post(plugin->queue, nullptr, 0, copy, nullptr))
+		if (!rdpsnd_queue_pdu(plugin, copy))
 		{
 			Stream_Release(copy);
 			return ERROR_INTERNAL_ERROR;

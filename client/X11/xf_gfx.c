@@ -60,9 +60,6 @@ static UINT xf_OutputUpdate(xfContext* xfc, xfGfxSurface* surface)
 	surfaceRect.top = 0;
 	surfaceRect.right = WINPR_ASSERTING_INT_CAST(UINT16, surface->gdi.mappedWidth);
 	surfaceRect.bottom = WINPR_ASSERTING_INT_CAST(UINT16, surface->gdi.mappedHeight);
-	LogDynAndXSetClipMask(xfc->log, xfc->display, xfc->gc, None);
-	LogDynAndXSetFunction(xfc->log, xfc->display, xfc->gc, GXcopy);
-	LogDynAndXSetFillStyle(xfc->log, xfc->display, xfc->gc, FillSolid);
 	if (!region16_intersect_rect(&(surface->gdi.invalidRegion), &(surface->gdi.invalidRegion),
 	                             &surfaceRect))
 		return ERROR_INTERNAL_ERROR;
@@ -76,6 +73,9 @@ static UINT xf_OutputUpdate(xfContext* xfc, xfGfxSurface* surface)
 		return CHANNEL_RC_OK;
 
 	xf_lock_x11(xfc);
+	LogDynAndXSetClipMask(xfc->log, xfc->display, xfc->gc, None);
+	LogDynAndXSetFunction(xfc->log, xfc->display, xfc->gc, GXcopy);
+	LogDynAndXSetFillStyle(xfc->log, xfc->display, xfc->gc, FillSolid);
 	for (UINT32 x = 0; x < nbRects; x++)
 	{
 		const RECTANGLE_16* rect = &rects[x];
@@ -103,7 +103,7 @@ static UINT xf_OutputUpdate(xfContext* xfc, xfGfxSurface* surface)
 			                   WINPR_ASSERTING_INT_CAST(int, nYSrc),
 			                   WINPR_ASSERTING_INT_CAST(int, nXDst),
 			                   WINPR_ASSERTING_INT_CAST(int, nYDst), dwidth, dheight);
-			(void)xf_rail_paint_surface(xfc, surface->gdi.windowId, rect);
+			(void)xf_rail_paint_surface(xfc, surface->gdi.windowId, rect, TRUE, FALSE);
 		}
 		else
 #ifdef WITH_XRENDER
@@ -299,6 +299,9 @@ static void DestroySurface(xfGfxSurface* surface)
 #if defined(WITH_GFX_AV1)
 	freerdp_av1_context_free(surface->gdi.av1);
 #endif
+#if defined(WITH_GFX_AV2)
+	freerdp_av2_context_free(surface->gdi.av2);
+#endif
 	if (surface->image)
 	{
 		surface->image->data = nullptr;
@@ -366,15 +369,18 @@ static UINT xf_CreateSurface(RdpgfxClientContext* context,
 	}
 
 	const UINT32 pad = WINPR_ASSERTING_INT_CAST(uint32_t, xfc->scanline_pad);
-	if (surface->gdi.width > UINT32_MAX / FreeRDPGetBytesPerPixel(surface->gdi.format) - 16 - pad)
+	if (surface->gdi.width > UINT32_MAX / FreeRDPGetBytesPerPixel(surface->gdi.format) - 64 - pad)
+		goto fail;
+	if (surface->gdi.height > UINT32_MAX - 64)
 		goto fail;
 
 	/* Align to multiples of 16, but also add additional 16 bytes so SIMD implementations do not
 	 * accidentally read out of bound */
 	surface->gdi.scanline = surface->gdi.width * FreeRDPGetBytesPerPixel(surface->gdi.format);
-	surface->gdi.scanline = x11_pad_scanline(surface->gdi.scanline, pad) + 16ul;
+	surface->gdi.scanline = x11_pad_scanline(surface->gdi.scanline, pad) + 64ul;
 
-	surface->gdi.data = (BYTE*)winpr_aligned_calloc(surface->gdi.scanline, surface->gdi.height, 16);
+	surface->gdi.data =
+	    (BYTE*)winpr_aligned_calloc(surface->gdi.scanline, surface->gdi.height + 4ull, 16);
 
 	if (!surface->gdi.data)
 	{
@@ -470,7 +476,7 @@ static void xf_DetachWindowFromSurface(RdpgfxClientContext* context, const gdiGf
 	xfContext* xfc = (xfContext*)gdi->context;
 	WINPR_ASSERT(xfc);
 
-	xfAppWindow* appWindow = xf_rail_get_window(xfc, surface->windowId, FALSE);
+	xfAppWindow* appWindow = xf_rail_get_window(xfc, surface->windowId, FALSE, FALSE);
 	if (appWindow && (appWindow->surfaceId == surface->surfaceId))
 	{
 		/* With software GDI the window image wraps the surface data */
@@ -478,7 +484,7 @@ static void xf_DetachWindowFromSurface(RdpgfxClientContext* context, const gdiGf
 		appWindow->surfaceId = UINT32_MAX;
 		appWindow->surfaceStale = FALSE;
 	}
-	xf_rail_return_window(appWindow, FALSE);
+	xf_rail_return_window(appWindow, FALSE, FALSE);
 }
 
 /**
@@ -564,7 +570,7 @@ static UINT xf_UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurfa
 	WINPR_ASSERT(gdi->context);
 
 	if (freerdp_settings_get_bool(gdi->context->settings, FreeRDP_RemoteApplicationMode))
-		return xf_AppUpdateWindowFromSurface(xfc, surface);
+		return xf_AppUpdateWindowFromSurface(xfc, surface, FALSE, FALSE);
 
 	WLog_WARN(TAG, "function not implemented");
 	return CHANNEL_RC_OK;
@@ -572,17 +578,12 @@ static UINT xf_UpdateWindowFromSurface(RdpgfxClientContext* context, gdiGfxSurfa
 
 void xf_graphics_pipeline_init(xfContext* xfc, RdpgfxClientContext* gfx)
 {
-	rdpGdi* gdi = nullptr;
 	const rdpSettings* settings = nullptr;
 	WINPR_ASSERT(xfc);
 	WINPR_ASSERT(gfx);
 
 	settings = xfc->common.context.settings;
 	WINPR_ASSERT(settings);
-
-	gdi = xfc->common.context.gdi;
-
-	gdi_graphics_pipeline_init(gdi, gfx);
 
 	if (!freerdp_settings_get_bool(settings, FreeRDP_SoftwareGdi))
 	{
@@ -599,10 +600,8 @@ void xf_graphics_pipeline_init(xfContext* xfc, RdpgfxClientContext* gfx)
 	gfx->UpdateWindowFromSurface = xf_UpdateWindowFromSurface;
 }
 
-void xf_graphics_pipeline_uninit(xfContext* xfc, RdpgfxClientContext* gfx)
+void xf_graphics_pipeline_uninit(WINPR_ATTR_UNUSED xfContext* xfc,
+                                 WINPR_ATTR_UNUSED RdpgfxClientContext* gfx)
 {
 	WINPR_ASSERT(xfc);
-
-	rdpGdi* gdi = xfc->common.context.gdi;
-	gdi_graphics_pipeline_uninit(gdi, gfx);
 }

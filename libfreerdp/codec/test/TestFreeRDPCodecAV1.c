@@ -1,5 +1,7 @@
+/* Modified by the Console RDP project, 2026. */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
@@ -69,6 +71,234 @@ fail:
 	freerdp_av1_context_free(enc);
 	freerdp_av1_context_free(dec);
 	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
+/* A short stream at a desktop size, a bar moving over a gradient: every frame decodes, through
+ * whichever backend is active (a hardware decoder too: they don't take tiny pictures), and the
+ * picture stays close to the source. */
+static BOOL testSequence(uint32_t width, uint32_t height, uint32_t profile)
+{
+	const uint32_t format = PIXEL_FORMAT_BGRX32;
+	const uint32_t bpp = FreeRDPGetBytesPerPixel(format);
+	const uint32_t stride = width * bpp;
+	BOOL rc = FALSE;
+	uint8_t* src = calloc(stride, height);
+	uint8_t* out = calloc(stride, height);
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	if (!src || !out || !enc || !dec)
+		goto fail;
+
+	if (!freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+	if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile))
+		goto fail;
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	for (uint32_t frame = 0; frame < 8; frame++)
+	{
+		const uint32_t barLeft = frame * (width / 16);
+		for (uint32_t y = 0; y < height; y++)
+		{
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const BOOL bar = (x >= barLeft) && (x < barLeft + width / 8);
+				const BYTE r = bar ? 0xE0 : (BYTE)(x * 255 / width);
+				const BYTE g = bar ? 0x30 : (BYTE)(y * 255 / height);
+				const BYTE b = bar ? 0x40 : 0x80;
+				if (!FreeRDPWriteColor(&src[y * stride + x * bpp], format,
+				                       FreeRDPGetColor(format, r, g, b, 0xFF)))
+					goto fail;
+			}
+		}
+
+		uint8_t* dst = nullptr;
+		uint32_t dstsize = 0;
+		if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+		                         &meta) < 0)
+			goto fail;
+		if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect,
+		                           1) < 0)
+		{
+			(void)fprintf(stderr, "[%s] frame %" PRIu32 " did not decode\n", __func__, frame);
+			goto fail;
+		}
+
+		UINT64 sum = 0;
+		for (uint32_t y = 0; y < height; y++)
+		{
+			for (uint32_t x = 0; x < width; x++)
+			{
+				BYTE r1 = 0;
+				BYTE g1 = 0;
+				BYTE b1 = 0;
+				BYTE r2 = 0;
+				BYTE g2 = 0;
+				BYTE b2 = 0;
+				FreeRDPSplitColor(FreeRDPReadColor(&src[y * stride + x * bpp], format), format, &r1,
+				                  &g1, &b1, nullptr, nullptr);
+				FreeRDPSplitColor(FreeRDPReadColor(&out[y * stride + x * bpp], format), format, &r2,
+				                  &g2, &b2, nullptr, nullptr);
+				sum += (UINT64)abs(r1 - r2) + (UINT64)abs(g1 - g2) + (UINT64)abs(b1 - b2);
+			}
+		}
+		const double mean = (double)sum / (3.0 * width * height);
+		(void)fprintf(stderr,
+		              "[%s] %" PRIu32 "x%" PRIu32 " profile %" PRIu32 " frame %" PRIu32 ": %" PRIu32
+		              " bytes, mean colour difference %.2f\n",
+		              __func__, width, height, profile, frame, dstsize, mean);
+		if (mean > 8.0)
+			goto fail;
+	}
+	rc = TRUE;
+
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL checkLastDecode(FREERDP_AV1_CONTEXT* dec, FREERDP_DECODE_STATUS status)
+{
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &result))
+		return FALSE;
+#if defined(WITH_DAV1D)
+	const char* backend = "dav1d";
+#else
+	const char* backend = "libaom";
+#endif
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	/* A Mac with an AV1 decoder in hardware: VideoToolbox takes the stream first */
+	if (result.backend && (strcmp(result.backend, "VideoToolbox") == 0))
+		backend = "VideoToolbox";
+#endif
+	if ((result.status != status) || !result.backend || (strcmp(result.backend, backend) != 0))
+	{
+		(void)fprintf(stderr, "[%s] got status %d backend %s, expected status %d backend %s\n",
+		              __func__, result.status, result.backend, status, backend);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* The return value says nothing about pictures, the last decode must: what was decoded, what was
+ * only taken and what was refused. */
+WINPR_ATTR_NODISCARD
+static BOOL testLastDecode(void)
+{
+	BOOL rc = FALSE;
+	const UINT32 format = PIXEL_FORMAT_BGRA32;
+	const UINT32 width = 64;
+	const UINT32 height = 64;
+	void* src = nullptr;
+	void* out = nullptr;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	RDPGFX_H264_METABLOCK meta2 = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	if (!enc || !dec || !freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+
+	FREERDP_DECODE_RESULT none = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &none) || (none.status != FREERDP_DECODE_NONE))
+		goto fail;
+	if (freerdp_av1_context_get_last_decode(dec, nullptr) ||
+	    freerdp_av1_context_get_last_decode(nullptr, &none))
+		goto fail;
+
+	uint32_t stride = 0;
+	uint32_t ostride = 0;
+	src = allocRGB(format, width, height, &stride);
+	out = allocRGB(format, width, height, &ostride);
+	if (!src || !out || (stride != ostride))
+		goto fail;
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	uint8_t* dst = nullptr;
+	uint32_t dstsize = 0;
+
+	if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+	                         &meta) < 0)
+		goto fail;
+	if (!dst || (dstsize < 4))
+		goto fail;
+
+	/* The stream starts with a temporal delimiter and the sequence header, no picture in them.
+	 * dav1d takes that, libaom refuses a temporal unit without a frame. */
+	const size_t headers = 4ull + dst[3];
+	if ((dst[0] != 0x12) || (dst[1] != 0) || (dst[2] != 0x0a) || (dst[3] >= 0x80) ||
+	    (headers >= dstsize))
+		goto fail;
+	const INT32 res = freerdp_av1_decompress(dec, dst, (UINT32)headers, out, format, stride, width,
+	                                         height, &rect, 1);
+#if defined(WITH_DAV1D)
+	FREERDP_DECODE_STATUS headersStatus = FREERDP_DECODE_NO_PICTURE;
+#else
+	FREERDP_DECODE_STATUS headersStatus = FREERDP_DECODE_FAILED;
+#endif
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	/* VideoToolbox opens its session on the sequence header and shows nothing */
+	FREERDP_DECODE_RESULT first = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &first))
+		goto fail;
+	if (first.backend && (strcmp(first.backend, "VideoToolbox") == 0))
+		headersStatus = FREERDP_DECODE_NO_PICTURE;
+#endif
+	if (((res >= 0) != (headersStatus == FREERDP_DECODE_NO_PICTURE)) ||
+	    !checkLastDecode(dec, headersStatus))
+		goto fail;
+
+	/* cut inside of the frame, the size of its OBU says more: refused */
+	if (freerdp_av1_decompress(dec, dst, dstsize / 2, out, format, stride, width, height, &rect,
+	                           1) >= 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_FAILED))
+		goto fail;
+
+	/* cut right after the first header byte */
+	if (freerdp_av1_decompress(dec, dst, 1, out, format, stride, width, height, &rect, 1) >= 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_FAILED))
+		goto fail;
+
+	/* the whole key frame */
+	if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE))
+		goto fail;
+
+	/* the next frame is predicted from the first one */
+	if (winpr_RAND(src, 64) < 0)
+		goto fail;
+	if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+	                         &meta2) < 0)
+		goto fail;
+	if (!dst || (dstsize == 0))
+		goto fail;
+	if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE))
+		goto fail;
+
+	rc = TRUE;
+fail:
+	if (!rc)
+		(void)fprintf(stderr, "[%s] failed\n", __func__);
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free_h264_metablock(&meta2);
 	free(src);
 	free(out);
 	return rc;
@@ -156,6 +386,137 @@ fail:
 	return rc;
 }
 
+/* The tuning options: kept before the first reset, checked, applied by it, and a frame comes
+ * out in constant quality; out of range values are refused. */
+static BOOL testTuning(uint32_t width, uint32_t height)
+{
+	BOOL rc = FALSE;
+	void* src = nullptr;
+	void* out = nullptr;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	if (!enc || !dec)
+		goto fail;
+
+	const struct
+	{
+		FREERDP_AV1_CONTEXT_OPTION option;
+		UINT32 value;
+		UINT32 bad;
+	} options[] = {
+		{ FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 28, 64 },
+		{ FREERDP_AV1_CONTEXT_OPTION_THREADS, 2, 65 },
+		{ FREERDP_AV1_CONTEXT_OPTION_SPEED, 10, 13 },
+	};
+	if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL, FREERDP_AV1_Q))
+		goto fail;
+	for (size_t x = 0; x < ARRAYSIZE(options); x++)
+	{
+		if (freerdp_av1_context_set_option(enc, options[x].option, options[x].bad) ||
+		    !freerdp_av1_context_set_option(enc, options[x].option, options[x].value) ||
+		    (freerdp_av1_context_get_option(enc, options[x].option) != options[x].value))
+			goto fail;
+	}
+
+	if (!freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+	if (freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL) !=
+	    FREERDP_AV1_Q)
+		goto fail;
+
+	uint32_t stride = 0;
+	uint32_t ostride = 0;
+	src = allocRGB(PIXEL_FORMAT_BGRA32, width, height, &stride);
+	out = allocRGB(PIXEL_FORMAT_BGRA32, width, height, &ostride);
+	if (!src || !out || (stride != ostride))
+		goto fail;
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	for (size_t frame = 0; frame < 3; frame++)
+	{
+		/* the next frames after a change once the encoder runs: it starts again, the last one
+		 * in constrained quality, the quality up to a bit rate */
+		if ((frame == 1) &&
+		    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 32))
+			goto fail;
+		if ((frame == 2) &&
+		    (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, 500) ||
+		     !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
+		                                     FREERDP_AV1_CQ) ||
+		     (freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_RATECONTROL) !=
+		      FREERDP_AV1_CQ)))
+			goto fail;
+		uint8_t* dst = nullptr;
+		uint32_t dstsize = 0;
+		if ((freerdp_av1_compress(enc, src, PIXEL_FORMAT_BGRA32, stride, width, height, &rect, &dst,
+		                          &dstsize, &meta) < 0) ||
+		    (dstsize == 0) || !dst)
+			goto fail;
+		free_h264_metablock(&meta);
+		if (freerdp_av1_decompress(dec, dst, dstsize, out, PIXEL_FORMAT_BGRA32, stride, width,
+		                           height, &rect, 1) < 0)
+			goto fail;
+	}
+	rc = TRUE;
+
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
+/* Change rate between frames. The second input has white pixels everywhere but
+ * only the left half is damaged. Reinitializing libaom would turn both halves white. */
+static BOOL testLiveRate(void)
+{
+	const UINT32 width = 128;
+	const UINT32 height = 64;
+	const UINT32 stride = 4 * width;
+	const RECTANGLE_16 full = { 0, 0, width, height };
+	const RECTANGLE_16 left = { 0, 0, width / 2, height };
+	const UINT32 rates[] = { 4000, 1000 };
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	BYTE* src = calloc(height, stride);
+	BYTE* out = calloc(height, stride);
+	BOOL ok = FALSE;
+	if (!src || !out || !enc || !dec ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, rates[0]) ||
+	    !freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+	for (size_t x = 0; x < ARRAYSIZE(rates); x++)
+	{
+		BYTE* packet = nullptr;
+		UINT32 size = 0;
+		memset(src, x ? 230 : 20, height * stride);
+		if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, rates[x]) ||
+		    freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE) != rates[x] ||
+		    freerdp_av1_compress(enc, src, PIXEL_FORMAT_BGRX32, stride, width, height,
+		                         x ? &left : &full, &packet, &size, &meta) <= 0 ||
+		    !size || freerdp_av1_decompress(dec, packet, size, out, PIXEL_FORMAT_BGRX32, stride,
+		                                    width, height, &full, 1) < 0)
+			goto fail;
+		free_h264_metablock(&meta);
+	}
+	ok = out[32 * stride + 32 * 4] > 180 && out[32 * stride + 96 * 4] < 70 &&
+	     !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, 0) &&
+	     freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE) == rates[1];
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return ok;
+}
+
 int TestFreeRDPCodecAV1(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -176,6 +537,15 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 	}
 
 	if (!testYUV444Colours(64, 64))
+		return -1;
+
+	if (!testSequence(1280, 720, 0) || !testSequence(1280, 720, 1))
+		return -1;
+
+	if (!testTuning(128, 64) || !testLiveRate())
+		return -1;
+
+	if (!testLastDecode())
 		return -1;
 
 	return 0;

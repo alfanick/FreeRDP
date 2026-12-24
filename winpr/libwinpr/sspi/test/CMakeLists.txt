@@ -11,11 +11,25 @@ set(${MODULE_PREFIX}_TESTS
     TestInitializeSecurityContext.c
     TestAcquireCredentialsHandle.c
     TestCredSSP.c
+    TestSspiTSSSP.c
+    TestCredSSPTSRequest.c
+    TestNtlmRguardSecrets.c
+    TestSspiCredSSP.c
     #TestSchannel.c
     TestSspiNTLM.c
     TestSspiPasswordHash.c
     TestCredentialZeroing.c
 )
+
+if(NOT WIN32)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestNegotiateLoopback)
+endif()
+
+# Includes Kerberos/kerberos.c directly to reach the static SSPI entry points.
+if(BUILD_TESTING_INTERNAL AND WITH_KRB5 AND KRB5_FLAVOUR STREQUAL "MIT")
+  list(APPEND ${MODULE_PREFIX}_TESTS TestKerberosWrap.c)
+  set(TEST_SSPI_KERBEROS_INTERNAL ON)
+endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
@@ -30,6 +44,20 @@ if(WIN32)
 endif()
 
 target_link_libraries(${MODULE_NAME} PRIVATE ${${MODULE_PREFIX}_LIBS} winpr)
+
+# TestNegotiateLoopback skips its Kerberos cases when WinPR has no Kerberos support
+# (e.g. the default macOS configuration), instead of failing them.
+if(WITH_KRB5)
+  target_compile_definitions(${MODULE_NAME} PRIVATE TEST_SSPI_WITH_KRB5)
+endif()
+
+if(TEST_SSPI_KERBEROS_INTERNAL)
+  target_compile_definitions(${MODULE_NAME} PRIVATE WITH_KRB5 WITH_KRB5_MIT)
+  target_include_directories(${MODULE_NAME} SYSTEM PRIVATE ${KRB5_INCLUDEDIR} ${KRB5_INCLUDE_DIRS})
+  target_compile_options(${MODULE_NAME} PRIVATE ${KRB5_CFLAGS})
+  target_link_directories(${MODULE_NAME} PRIVATE ${KRB5_LIBRARY_DIRS})
+  target_link_libraries(${MODULE_NAME} PRIVATE ${KRB5_LIBRARIES} ${KRB5_LIBRARY})
+endif()
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "winpr")

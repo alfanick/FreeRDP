@@ -8,7 +8,7 @@ tag=console-rdp-v$version
 prepare_key "${1:---release}"
 dir=${2:-dist}
 cp setup.sh "$p/runtime/console-rdp-setup.py" "$dir/"
-git archive --prefix="console-rdp-$version/" --format=tar.gz -o "$dir/console-rdp-$version.tar.gz" HEAD
+"$p/archive" "$dir/console-rdp-$version.tar.gz"
 if [[ ${1:-} == --test ]]; then
   sed -i "s/^    readonly fingerprint=.*/    readonly fingerprint=$GPG_FINGERPRINT/" "$dir/setup.sh"
 else

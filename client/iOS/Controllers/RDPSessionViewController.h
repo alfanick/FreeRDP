@@ -16,6 +16,8 @@
 #import "AdvancedKeyboardView.h"
 #import "RDPKeyboardToolbarView.h"
 
+@class RDPSessionToolbar;
+
 @interface RDPSessionViewController
     : UIViewController <RDPSessionDelegate, AdvancedKeyboardDelegate, RDPKeyboardDelegate,
                         UIScrollViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate,
@@ -28,7 +30,7 @@
 	IBOutlet RDPSessionView *_session_view;
 
 	// rdp session toolbar
-	IBOutlet UIToolbar *_session_toolbar;
+	RDPSessionToolbar *_session_toolbar;
 	BOOL _session_toolbar_visible;
 
 	// dummy text field used to display the keyboard
@@ -57,6 +59,14 @@
 	CGFloat _keyboard_height_portrait;
 	CGFloat _keyboard_height_landscape;
 	CGSize _last_session_viewport_size;
+
+	// iphone duo: the session also fills the home indicator area in portrait
+	BOOL _has_hinge;
+	// iphone duo: unfolded (hinge partially or fully open)
+	BOOL _hinge_open;
+
+	// sent but not applied by the server yet
+	CGSize _requested_remote_size;
 
 	CGPoint _prev_long_press_position;
 	CGPoint _cursor_view_position;

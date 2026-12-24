@@ -38,6 +38,10 @@ int TestShadowPerformance(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* ar
 	enc.perf.quality = 2;
 	if (shadow_performance_level(&enc, 16) != 0 || shadow_performance_level(&enc, 100) != 2)
 		return -1;
+	enc.perf.sentCodecId = RDPGFX_CODECID_AVC420;
+	shadow_performance_clear(&enc);
+	if (enc.perf.sentCodecId != 0)
+		return -1;
 	shadow_performance_close(&enc);
 	return 0;
 }

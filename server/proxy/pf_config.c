@@ -20,6 +20,7 @@
  * limitations under the License.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <winpr/crt.h>
@@ -40,6 +41,7 @@
 #include <freerdp/channels/disp.h>
 #include <freerdp/channels/rail.h>
 #include <freerdp/channels/rdpei.h>
+#include <freerdp/channels/ainput.h>
 #include <freerdp/channels/tsmf.h>
 #include <freerdp/channels/video.h>
 #include <freerdp/channels/rdpecam.h>
@@ -57,6 +59,9 @@
 #define CONFIG_PRINT_UINT16(config, key) WLog_INFO(TAG, "\t\t%s: %" PRIu16 "", #key, (config)->key)
 #define CONFIG_PRINT_UINT32(config, key) WLog_INFO(TAG, "\t\t%s: %" PRIu32 "", #key, (config)->key)
 
+/* Time in milliseconds a peer has to finish the connection sequence, 0 to disable */
+#define PROXY_DEFAULT_HANDSHAKE_TIMEOUT_MS 30000
+
 static const char* bool_str_true = "true";
 static const char* bool_str_false = "false";
 
@@ -70,6 +75,7 @@ static const char* section_server = "Server";
 static const char* key_host = "Host";
 static const char* key_port = "Port";
 static const char* key_sam_file = "SamFile";
+static const char* key_handshake_timeout = "HandshakeTimeout"; /** @since version 3.34.0 */
 
 static const char* section_target = "Target";
 static const char* key_target_fixed = "FixedTarget";
@@ -135,22 +141,6 @@ static const char* key_cert_content = "CertificateContent";
 
 WINPR_ATTR_MALLOC(free, 1)
 static char* pf_config_decode_base64(const char* data, const char* name, size_t* pLength);
-
-WINPR_ATTR_MALLOC(CommandLineParserFree, 1)
-WINPR_ATTR_NODISCARD
-static char** pf_config_parse_comma_separated_list(const char* list, size_t* count)
-{
-	if (!list || !count)
-		return nullptr;
-
-	if (strlen(list) == 0)
-	{
-		*count = 0;
-		return nullptr;
-	}
-
-	return CommandLineParseCommaSeparatedValues(list, count);
-}
 
 WINPR_ATTR_NODISCARD
 static BOOL pf_config_get_uint16(wIniFile* ini, const char* section, const char* key,
@@ -248,6 +238,44 @@ static const char* pf_config_get_str(wIniFile* ini, const char* section, const c
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL pf_config_get_list(wIniFile* ini, const char* section, const char* key, char*** list,
+                               size_t* count)
+{
+	WINPR_ASSERT(list);
+	WINPR_ASSERT(count);
+
+	*list = nullptr;
+	*count = 0;
+
+	const char* value = pf_config_get_str(ini, section, key, FALSE);
+	if (!value || (strlen(value) == 0))
+		return TRUE;
+
+	*list = CommandLineParseCommaSeparatedValues(value, count);
+	if (!*list)
+	{
+		WLog_ERR(TAG, "failed to parse list '%s' for key '%s.%s'.", value, section, key);
+		return FALSE;
+	}
+
+	/* Names are compared exactly, so surrounding white space or left over quotes never match */
+	for (size_t x = 0; x < *count; x++)
+	{
+		const char* name = (*list)[x];
+		const size_t len = strlen(name);
+		if ((len > 0) && (isspace((unsigned char)name[0]) ||
+		                  isspace((unsigned char)name[len - 1]) || strpbrk(name, "\"'")))
+		{
+			WLog_ERR(TAG, "invalid white space or quote in '%s' for key '%s.%s'.", name, section,
+			         key);
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL pf_config_copy_string(char** dst, const char* src)
 {
 	WINPR_ASSERT(dst);
@@ -278,6 +306,10 @@ static BOOL pf_config_load_server(wIniFile* ini, proxyConfig* config)
 	}
 
 	if (!pf_config_get_uint16(ini, section_server, key_port, &config->Port, FALSE))
+		return FALSE;
+
+	if (!pf_config_get_uint32(ini, section_server, key_handshake_timeout,
+	                          &config->ServerHandshakeTimeout, FALSE))
 		return FALSE;
 
 	const char* sam = pf_config_get_str(ini, section_server, key_sam_file, FALSE);
@@ -518,12 +550,12 @@ static BOOL pf_config_load_channels(wIniFile* ini, proxyConfig* config)
 	config->RemoteApp = pf_config_get_bool(ini, section_channels, key_channels_rails, FALSE);
 	config->PassthroughIsBlacklist =
 	    pf_config_get_bool(ini, section_channels, key_channels_blacklist, FALSE);
-	config->Passthrough = pf_config_parse_comma_separated_list(
-	    pf_config_get_str(ini, section_channels, key_channels_pass, FALSE),
-	    &config->PassthroughCount);
-	config->Intercept = pf_config_parse_comma_separated_list(
-	    pf_config_get_str(ini, section_channels, key_channels_intercept, FALSE),
-	    &config->InterceptCount);
+	if (!pf_config_get_list(ini, section_channels, key_channels_pass, &config->Passthrough,
+	                        &config->PassthroughCount))
+		return FALSE;
+	if (!pf_config_get_list(ini, section_channels, key_channels_intercept, &config->Intercept,
+	                        &config->InterceptCount))
+		return FALSE;
 
 	return TRUE;
 }
@@ -567,17 +599,13 @@ static BOOL pf_config_load_security(wIniFile* ini, proxyConfig* config)
 WINPR_ATTR_NODISCARD
 static BOOL pf_config_load_modules(wIniFile* ini, proxyConfig* config)
 {
-	const char* modules_to_load = nullptr;
-	const char* required_modules = nullptr;
-
-	modules_to_load = pf_config_get_str(ini, section_plugins, key_plugins_modules, FALSE);
-	required_modules = pf_config_get_str(ini, section_plugins, key_plugins_required, FALSE);
-
 	WINPR_ASSERT(config);
-	config->Modules = pf_config_parse_comma_separated_list(modules_to_load, &config->ModulesCount);
-
-	config->RequiredPlugins =
-	    pf_config_parse_comma_separated_list(required_modules, &config->RequiredPluginsCount);
+	if (!pf_config_get_list(ini, section_plugins, key_plugins_modules, &config->Modules,
+	                        &config->ModulesCount))
+		return FALSE;
+	if (!pf_config_get_list(ini, section_plugins, key_plugins_required, &config->RequiredPlugins,
+	                        &config->RequiredPluginsCount))
+		return FALSE;
 	return TRUE;
 }
 
@@ -635,7 +663,7 @@ char* pf_config_decode_base64(const char* data, const char* name, size_t* pLengt
 			}
 		}
 
-		*pLength = length + 1;
+		*pLength = length;
 		return _strdup(data);
 	}
 
@@ -772,6 +800,7 @@ proxyConfig* server_config_load_ini(wIniFile* ini)
 	{
 		/* Set default values != 0 */
 		config->TargetTlsSecLevel = 1;
+		config->ServerHandshakeTimeout = PROXY_DEFAULT_HANDSHAKE_TIMEOUT_MS;
 
 		/* Load from ini */
 		if (!pf_config_load_server(ini, config))
@@ -825,6 +854,9 @@ BOOL pf_server_config_dump(const char* file)
 		goto fail;
 	if (IniFile_SetKeyValueString(ini, section_server, key_sam_file,
 	                              "optional/path/some/file.sam") < 0)
+		goto fail;
+	if (IniFile_SetKeyValueInt(ini, section_server, key_handshake_timeout,
+	                           PROXY_DEFAULT_HANDSHAKE_TIMEOUT_MS) < 0)
 		goto fail;
 
 	/* Target configuration */
@@ -1057,6 +1089,7 @@ void pf_server_config_print(const proxyConfig* config)
 	CONFIG_PRINT_STR(config, Host);
 	CONFIG_PRINT_STR(config, SamFile);
 	CONFIG_PRINT_UINT16(config, Port);
+	CONFIG_PRINT_UINT32(config, ServerHandshakeTimeout);
 
 	if (config->FixedTarget)
 	{
@@ -1213,8 +1246,9 @@ static BOOL pf_config_copy_string_n(char** dst, const char* src, size_t size)
 
 	if (src && (size > 0))
 	{
-		WINPR_ASSERT(strnlen(src, size) == size - 1);
-		*dst = calloc(size, sizeof(char));
+		if (size > SIZE_MAX - 1)
+			return FALSE;
+		*dst = calloc(size + 1ull, sizeof(char));
 		if (!*dst)
 			return FALSE;
 		memcpy(*dst, src, size);
@@ -1522,6 +1556,9 @@ static BOOL config_plugin_dynamic_channel_create(proxyPlugin* plugin,
 		else if (strncmp(AUDIN_DVC_CHANNEL_NAME, channel->channel_name,
 		                 sizeof(AUDIN_DVC_CHANNEL_NAME)) == 0)
 			accept = cfg->AudioInput;
+		else if (strncmp(AINPUT_DVC_CHANNEL_NAME, channel->channel_name,
+		                 sizeof(AINPUT_DVC_CHANNEL_NAME)) == 0)
+			accept = cfg->Mouse;
 		else if (strncmp(RDPEI_DVC_CHANNEL_NAME, channel->channel_name,
 		                 sizeof(RDPEI_DVC_CHANNEL_NAME)) == 0)
 			accept = cfg->Multitouch;
@@ -1534,8 +1571,10 @@ static BOOL config_plugin_dynamic_channel_create(proxyPlugin* plugin,
 		else if (strncmp(VIDEO_DATA_DVC_CHANNEL_NAME, channel->channel_name,
 		                 sizeof(VIDEO_DATA_DVC_CHANNEL_NAME)) == 0)
 			accept = cfg->VideoRedirection;
-		else if (strncmp(RDPECAM_DVC_CHANNEL_NAME, channel->channel_name,
-		                 sizeof(RDPECAM_DVC_CHANNEL_NAME)) == 0)
+		/* The per device channels have client chosen names that are only announced on the
+		 * enumerator channel, so filter that one. */
+		else if (strncmp(RDPECAM_CONTROL_DVC_CHANNEL_NAME, channel->channel_name,
+		                 sizeof(RDPECAM_CONTROL_DVC_CHANNEL_NAME)) == 0)
 			accept = cfg->CameraRedirection;
 	}
 
@@ -1544,24 +1583,14 @@ static BOOL config_plugin_dynamic_channel_create(proxyPlugin* plugin,
 	return accept;
 }
 
-WINPR_ATTR_NODISCARD
-static BOOL config_plugin_channel_create(proxyPlugin* plugin, WINPR_ATTR_UNUSED proxyData* pdata,
-                                         void* param)
+BOOL pf_config_static_channel_allowed(const proxyConfig* cfg, const char* name)
 {
-	BOOL accept = 0;
-	const proxyChannelDataEventInfo* channel = (const proxyChannelDataEventInfo*)(param);
+	BOOL accept = FALSE;
 
-	WINPR_ASSERT(plugin);
-	WINPR_ASSERT(pdata);
-	WINPR_ASSERT(channel);
-
-	const struct config_plugin_data* custom = plugin->custom;
-	WINPR_ASSERT(custom);
-
-	const proxyConfig* cfg = custom->config;
 	WINPR_ASSERT(cfg);
+	WINPR_ASSERT(name);
 
-	pf_utils_channel_mode rc = pf_utils_get_channel_mode(cfg, channel->channel_name);
+	pf_utils_channel_mode rc = pf_utils_get_channel_mode(cfg, name);
 	switch (rc)
 	{
 		case PF_UTILS_CHANNEL_INTERCEPT:
@@ -1575,23 +1604,38 @@ static BOOL config_plugin_channel_create(proxyPlugin* plugin, WINPR_ATTR_UNUSED 
 	}
 	if (accept)
 	{
-		if (strncmp(CLIPRDR_SVC_CHANNEL_NAME, channel->channel_name,
-		            sizeof(CLIPRDR_SVC_CHANNEL_NAME)) == 0)
+		if (strncmp(CLIPRDR_SVC_CHANNEL_NAME, name, sizeof(CLIPRDR_SVC_CHANNEL_NAME)) == 0)
 			accept = cfg->Clipboard;
-		else if (strncmp(RDPSND_CHANNEL_NAME, channel->channel_name, sizeof(RDPSND_CHANNEL_NAME)) ==
-		         0)
+		else if (strncmp(RDPSND_CHANNEL_NAME, name, sizeof(RDPSND_CHANNEL_NAME)) == 0)
 			accept = cfg->AudioOutput;
-		else if (strncmp(RDPDR_SVC_CHANNEL_NAME, channel->channel_name,
-		                 sizeof(RDPDR_SVC_CHANNEL_NAME)) == 0)
+		else if (strncmp(RDPDR_SVC_CHANNEL_NAME, name, sizeof(RDPDR_SVC_CHANNEL_NAME)) == 0)
 			accept = cfg->DeviceRedirection;
-		else if (strncmp(DISP_DVC_CHANNEL_NAME, channel->channel_name,
-		                 sizeof(DISP_DVC_CHANNEL_NAME)) == 0)
+		else if (strncmp(DISP_DVC_CHANNEL_NAME, name, sizeof(DISP_DVC_CHANNEL_NAME)) == 0)
 			accept = cfg->DisplayControl;
-		else if (strncmp(RAIL_SVC_CHANNEL_NAME, channel->channel_name,
-		                 sizeof(RAIL_SVC_CHANNEL_NAME)) == 0)
+		else if (strncmp(RAIL_SVC_CHANNEL_NAME, name, sizeof(RAIL_SVC_CHANNEL_NAME)) == 0)
 			accept = cfg->RemoteApp;
 	}
 
+	return accept;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL config_plugin_channel_create(proxyPlugin* plugin, WINPR_ATTR_UNUSED proxyData* pdata,
+                                         void* param)
+{
+	const proxyChannelDataEventInfo* channel = (const proxyChannelDataEventInfo*)(param);
+
+	WINPR_ASSERT(plugin);
+	WINPR_ASSERT(pdata);
+	WINPR_ASSERT(channel);
+
+	const struct config_plugin_data* custom = plugin->custom;
+	WINPR_ASSERT(custom);
+
+	const proxyConfig* cfg = custom->config;
+	WINPR_ASSERT(cfg);
+
+	const BOOL accept = pf_config_static_channel_allowed(cfg, channel->channel_name);
 	WLog_DBG(TAG, "%s [static]: %s", channel->channel_name, boolstr(accept));
 	return accept;
 }

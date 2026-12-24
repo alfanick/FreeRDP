@@ -119,11 +119,25 @@ installwithrpath(
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "WinPR/Tools")
 
+if(BUILD_TESTING AND OPENSSL_FOUND)
+  add_subdirectory(makecert/test)
+endif()
+
 # Add all command line utilities
 option(WITH_WINPR_TOOLS_CLI "Build winpr-tools cli programs" ON)
 if(WITH_WINPR_TOOLS_CLI)
   add_subdirectory(makecert-cli)
   add_subdirectory(hash-cli)
+endif()
+
+# The lsa4posix daemon backs the WinPR LSA client and TSSSP package on non-Windows.
+include(CMakeDependentOption)
+cmake_dependent_option(WITH_LSA4POSIX "Build the per-user lsa4posix daemon" OFF "NOT WIN32;WITH_WINPR_TOOLS_CLI" OFF)
+if(WITH_LSA4POSIX)
+  # The daemon services the [MS-RDPEAR] redirected calls through rdpear-common, so the rdpear
+  # channel must be built. winpr is configured before channels/, so forcing it here takes effect.
+  set(CHANNEL_RDPEAR ON CACHE BOOL "Build the rdpear channel (required by WITH_LSA4POSIX)" FORCE)
+  add_subdirectory(lsa4posix)
 endif()
 
 # Do not set Requires.Private if not a static build

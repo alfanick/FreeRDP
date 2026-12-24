@@ -46,7 +46,8 @@ static BOOL pf_server_refresh_rect(rdpContext* context, BYTE count, const RECTAN
 	WINPR_ASSERT(ps->pdata);
 
 	pClientContext* pc = proxy_data_get_client_context(ps->pdata);
-	WINPR_ASSERT(pc);
+	if (!pc)
+		return FALSE;
 
 	/* The proxy client thread owns the connection to the server, only it may send on it */
 	RECTANGLE_16* copy = nullptr;
@@ -54,12 +55,17 @@ static BOOL pf_server_refresh_rect(rdpContext* context, BYTE count, const RECTAN
 	{
 		copy = calloc(count, sizeof(RECTANGLE_16));
 		if (!copy)
+		{
+			proxy_data_return_client_context(ps->pdata, pc);
 			return FALSE;
+		}
 
 		CopyMemory(copy, areas, sizeof(RECTANGLE_16) * count);
 	}
 
-	return pf_client_post_message(pc, MakeMessageId(Update, RefreshRect), count, copy);
+	BOOL rc = pf_client_post_message(pc, MakeMessageId(Update, RefreshRect), count, copy);
+	proxy_data_return_client_context(ps->pdata, pc);
+	return rc;
 }
 
 WINPR_ATTR_NODISCARD
@@ -70,7 +76,8 @@ static BOOL pf_server_suppress_output(rdpContext* context, BYTE allow, const REC
 	WINPR_ASSERT(ps->pdata);
 
 	pClientContext* pc = proxy_data_get_client_context(ps->pdata);
-	WINPR_ASSERT(pc);
+	if (!pc)
+		return FALSE;
 
 	/* The proxy client thread owns the connection to the server, only it may send on it */
 	RECTANGLE_16* copy = nullptr;
@@ -78,12 +85,17 @@ static BOOL pf_server_suppress_output(rdpContext* context, BYTE allow, const REC
 	{
 		copy = calloc(1, sizeof(RECTANGLE_16));
 		if (!copy)
+		{
+			proxy_data_return_client_context(ps->pdata, pc);
 			return FALSE;
+		}
 
 		CopyMemory(copy, area, sizeof(RECTANGLE_16));
 	}
 
-	return pf_client_post_message(pc, MakeMessageId(Update, SuppressOutput), allow, copy);
+	BOOL rc = pf_client_post_message(pc, MakeMessageId(Update, SuppressOutput), allow, copy);
+	proxy_data_return_client_context(ps->pdata, pc);
+	return rc;
 }
 
 BOOL pf_client_process_update_message(pClientContext* pc, const wMessage* msg)

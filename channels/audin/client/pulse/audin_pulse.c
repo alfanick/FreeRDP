@@ -362,17 +362,23 @@ static UINT audin_pulse_close(IAudinDevice* device)
 	if (!pulse)
 		return ERROR_INVALID_PARAMETER;
 
+	/* Stream callbacks run with the mainloop lock held, so once it is released here no
+	 * capture callback is running and none will use receive/user_data again. */
+	pa_threaded_mainloop_lock(pulse->mainloop);
 	if (pulse->stream)
 	{
-		pa_threaded_mainloop_lock(pulse->mainloop);
+		/* pa_stream_disconnect only requests the removal: data that arrives before the
+		 * server confirms it would still be passed to the read callback. */
+		pa_stream_set_read_callback(pulse->stream, nullptr, nullptr);
+		pa_stream_set_state_callback(pulse->stream, nullptr, nullptr);
 		pa_stream_disconnect(pulse->stream);
 		pa_stream_unref(pulse->stream);
 		pulse->stream = nullptr;
-		pa_threaded_mainloop_unlock(pulse->mainloop);
 	}
 
 	pulse->receive = nullptr;
 	pulse->user_data = nullptr;
+	pa_threaded_mainloop_unlock(pulse->mainloop);
 	return CHANNEL_RC_OK;
 }
 
@@ -396,8 +402,6 @@ static UINT audin_pulse_open(IAudinDevice* device, AudinReceive receive, void* u
 	if (!pulse->sample_spec.rate || pulse->stream)
 		return ERROR_INVALID_PARAMETER;
 
-	pulse->receive = receive;
-	pulse->user_data = user_data;
 	pa_threaded_mainloop_lock(pulse->mainloop);
 	pulse->stream = pa_stream_new(pulse->context, pulse->stream_name, &pulse->sample_spec, nullptr);
 
@@ -413,11 +417,18 @@ static UINT audin_pulse_open(IAudinDevice* device, AudinReceive receive, void* u
 	pulse->bytes_per_frame = pa_frame_size(&pulse->sample_spec);
 	pa_stream_set_state_callback(pulse->stream, audin_pulse_stream_state_callback, pulse);
 	pa_stream_set_read_callback(pulse->stream, audin_pulse_stream_request_callback, pulse);
-	buffer_attr.maxlength = (UINT32)-1;
-	buffer_attr.tlength = (UINT32)-1;
-	buffer_attr.prebuf = (UINT32)-1;
-	buffer_attr.minreq = (UINT32)-1;
+	buffer_attr.maxlength = UINT32_MAX;
+	buffer_attr.tlength = UINT32_MAX;
+	buffer_attr.prebuf = UINT32_MAX;
+	buffer_attr.minreq = UINT32_MAX;
 	/* 500ms latency */
+	if ((pulse->bytes_per_frame == 0) || (pulse->frames_per_packet == 0) ||
+	    (pulse->bytes_per_frame > UINT32_MAX / pulse->frames_per_packet))
+	{
+		pa_threaded_mainloop_unlock(pulse->mainloop);
+		return CHANNEL_RC_BAD_INIT_HANDLE;
+	}
+
 	const size_t frag = pulse->bytes_per_frame * pulse->frames_per_packet;
 	WINPR_ASSERT(frag <= UINT32_MAX);
 	buffer_attr.fragsize = (uint32_t)frag;
@@ -435,6 +446,10 @@ static UINT audin_pulse_open(IAudinDevice* device, AudinReceive receive, void* u
 		const int rc = pa_context_errno(pulse->context);
 		return (UINT)rc;
 	}
+
+	/* Only a connected stream delivers data, a failed open must not leave these set. */
+	pulse->receive = receive;
+	pulse->user_data = user_data;
 
 	while (pulse->stream)
 	{

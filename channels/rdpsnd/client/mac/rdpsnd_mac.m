@@ -37,6 +37,12 @@
 
 #include "rdpsnd_main.h"
 
+/* macOS 27 deprecates the AVAudioEngine/AVAudioPlayerNode calls without error reporting */
+#if defined(MAC_OS_VERSION_27_0) && defined(MAC_OS_X_VERSION_MIN_REQUIRED) && \
+    (MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_27_0)
+#define RDPSND_MAC_AVAUDIO_WITH_ERROR
+#endif
+
 typedef struct
 {
 	rdpsndDevicePlugin device;
@@ -148,9 +154,22 @@ static BOOL rdpsnd_mac_connect_player(rdpsndMacPlugin *mac)
 		return FALSE;
 	}
 
+#if defined(RDPSND_MAC_AVAUDIO_WITH_ERROR)
+	NSError *error = nil;
+	const BOOL rc = [mac->engine connect:mac->player
+	                                  to:mac->engine.mainMixerNode
+	                              format:format
+	                               error:&error];
+	[format release];
+	if (!rc)
+		WLog_ERR(TAG, "AVAudioEngine::connect() failed %s",
+		         [error.localizedDescription UTF8String]);
+	return rc;
+#else
 	[mac->engine connect:mac->player to:mac->engine.mainMixerNode format:format];
 	[format release];
 	return TRUE;
+#endif
 }
 
 static BOOL rdpsnd_mac_open(rdpsndDevicePlugin *device, const AUDIO_FORMAT *format, UINT32 latency)
@@ -191,9 +210,17 @@ static BOOL rdpsnd_mac_open(rdpsndDevicePlugin *device, const AUDIO_FORMAT *form
 		if (!mac->engine)
 			return FALSE;
 
-		err = AudioUnitSetProperty(mac->engine.outputNode.audioUnit,
-		                           kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
-		                           0, &outputDeviceID, sizeof(outputDeviceID));
+		AudioUnit outputUnit = mac->engine.outputNode.audioUnit;
+		if (!outputUnit)
+		{
+			rdpsnd_mac_release(mac);
+			WLog_ERR(TAG, "AVAudioEngine::outputNode has no audio unit");
+			return FALSE;
+		}
+
+		err = AudioUnitSetProperty(outputUnit, kAudioOutputUnitProperty_CurrentDevice,
+		                           kAudioUnitScope_Global, 0, &outputDeviceID,
+		                           sizeof(outputDeviceID));
 		if (err)
 		{
 			rdpsnd_mac_release(mac);
@@ -284,19 +311,17 @@ static BOOL rdpsnd_mac_set_volume(rdpsndDevicePlugin *device, UINT32 value)
 {
 	@autoreleasepool
 	{
-		Float32 fVolume;
-		UINT16 volumeLeft;
-		UINT16 volumeRight;
 		rdpsndMacPlugin *mac = (rdpsndMacPlugin *)device;
 
 		if (!mac->player)
 			return FALSE;
 
-		volumeLeft = (value & 0xFFFF);
-		volumeRight = ((value >> 16) & 0xFFFF);
-		fVolume = ((float)volumeLeft) / 65535.0f;
+		const UINT16 volumeLeft = (value & 0xFFFF);
+		const UINT16 volumeRight = ((value >> 16) & 0xFFFF);
+		const Float32 fVolumeLeft = ((float)volumeLeft) / 65535.0f;
+		const Float32 fVolumeRight = ((float)volumeRight) / 65535.0f;
 
-		mac->player.volume = fVolume;
+		mac->player.volume = (fVolumeLeft + fVolumeRight) / 2.0f;
 
 		return TRUE;
 	}
@@ -329,7 +354,17 @@ static void rdpsnd_mac_start(rdpsndDevicePlugin *device)
 
 		if (!mac->isPlaying)
 		{
+#if defined(RDPSND_MAC_AVAUDIO_WITH_ERROR)
+			NSError *error = nil;
+			if (![mac->player playAndReturnError:&error])
+			{
+				WLog_ERR(TAG, "AVAudioPlayerNode::play() failed %s",
+				         [error.localizedDescription UTF8String]);
+				return;
+			}
+#else
 			[mac->player play];
+#endif
 
 			mac->isPlaying = TRUE;
 			mac->diff = 100; /* Initial latency, corrected after first sample is played. */
@@ -341,24 +376,28 @@ static UINT rdpsnd_mac_play(rdpsndDevicePlugin *device, const BYTE *data, size_t
 {
 	@autoreleasepool
 	{
+		WINPR_ASSERT(device);
+		WINPR_ASSERT(data || (size == 0));
+
 		rdpsndMacPlugin *mac = (rdpsndMacPlugin *)device;
-		AVAudioPCMBuffer *buffer;
-		AVAudioFormat *format;
-		float *const *db;
-		size_t step;
-		AVAudioFrameCount count;
-		UINT64 start = GetTickCount64();
+		const UINT64 start = GetTickCount64();
 
 		if (!mac->isOpen)
 			return 0;
 
-		step = 2 * mac->format.nChannels;
+		if (mac->format.nChannels == 0)
+			return 0;
 
-		count = size / step;
-		format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-		                                          sampleRate:mac->format.nSamplesPerSec
-		                                            channels:mac->format.nChannels
-		                                         interleaved:NO];
+		const size_t step = 2ull * mac->format.nChannels;
+		if (size > UINT32_MAX / step)
+			return 0;
+
+		const AVAudioFrameCount count = WINPR_ASSERTING_INT_CAST(AVAudioFrameCount, size / step);
+		AVAudioFormat *format =
+		    [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+		                                     sampleRate:mac->format.nSamplesPerSec
+		                                       channels:mac->format.nChannels
+		                                    interleaved:NO];
 
 		if (!format)
 		{
@@ -366,7 +405,8 @@ static UINT rdpsnd_mac_play(rdpsndDevicePlugin *device, const BYTE *data, size_t
 			return 0;
 		}
 
-		buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:count];
+		AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format
+		                                                         frameCapacity:count];
 		[format release];
 
 		if (!buffer)
@@ -376,7 +416,7 @@ static UINT rdpsnd_mac_play(rdpsndDevicePlugin *device, const BYTE *data, size_t
 		}
 
 		buffer.frameLength = buffer.frameCapacity;
-		db = buffer.floatChannelData;
+		float *const *db = buffer.floatChannelData;
 
 		for (size_t pos = 0; pos < count; pos++)
 		{
@@ -414,7 +454,7 @@ static UINT rdpsnd_mac_play(rdpsndDevicePlugin *device, const BYTE *data, size_t
 
 		[buffer release];
 
-		return mac->diff > UINT_MAX ? UINT_MAX : mac->diff;
+		return mac->diff > UINT_MAX ? UINT_MAX : WINPR_ASSERTING_INT_CAST(UINT, mac->diff);
 	}
 }
 

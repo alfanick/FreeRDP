@@ -28,9 +28,10 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "a", COMMAND_LINE_VALUE_REQUIRED, "<addin>[,<options>]", nullptr, nullptr, -1, "addin",
 	  "Addin" },
 	{ "azure", COMMAND_LINE_VALUE_REQUIRED,
-	  "[tenantid:<id>],[use-tenantid[:[on|off]],[ad:<url>]"
+	  ",[use-login-hint[:[on|off]],[tenantid:<id>],[use-tenantid[:[on|off]],[ad:<url>]"
 	  "[avd-access:<format string>],[avd-token:<format string>],[avd-scope:<format string>],"
-	  "[user-agent:<string>],[auth-helper:<path|autodetect>]",
+	  "[user-agent:<string>],[auth-helper:<path|autodetect>],"
+	  "cloud:[commercial|usgov|<name from aad-clouds.json>]",
 	  nullptr, nullptr, -1, nullptr, "AzureAD options" },
 	{ "action-script", COMMAND_LINE_VALUE_REQUIRED, "<file-name>", "~/.config/freerdp/action.sh",
 	  nullptr, -1, nullptr, "Action script" },
@@ -40,7 +41,7 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "desktop composition" },
 	{ "app", COMMAND_LINE_VALUE_REQUIRED,
 	  "program:[<path>|<||alias>],cmd:<command>,file:<filename>,guid:<guid>,icon:<filename>,name:<"
-	  "name>,workdir:<directory>,hidef:[on|off]",
+	  "name>,workdir:<directory>,hidef:[on|off],command-pipe[:on|off]",
 	  nullptr, nullptr, -1, nullptr, "Remote application program" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "app-cmd", COMMAND_LINE_VALUE_REQUIRED, "<parameters>", nullptr, nullptr, -1, nullptr,
@@ -124,6 +125,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "connect-child-session", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, "",
 	  "connect to child session (win32)" },
 #endif
+	{ "client-address", COMMAND_LINE_VALUE_REQUIRED, "<address>", nullptr, nullptr, -1, nullptr,
+	  "User-specified client address to send in Client Info PDU" },
 	{ "client-build-number", COMMAND_LINE_VALUE_REQUIRED, "<number>", nullptr, nullptr, -1, nullptr,
 	  "Client Build Number sent to server (influences smartcard behaviour, see [MS-RDPESC])" },
 	{ "client-hostname", COMMAND_LINE_VALUE_REQUIRED, "<name>", nullptr, nullptr, -1, nullptr,
@@ -197,7 +200,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "g:<gateway>[:<port>],u:<user>,d:<domain>,p:<password>,usage-method:["
 	  "direct|detect],access-token:<"
 	  "token>,type:[rpc|http[,no-websockets][,extauth-sspi-ntlm]|auto[,no-websockets][,extauth-"
-	  "sspi-ntlm]]|arm,url:<wss://url>,bearer:<oauth2-bearer-token>,timeout:<1-600000 ms>",
+	  "sspi-ntlm]]|arm,url:<wss://url>,bearer:<oauth2-bearer-token>,timeout:<1-600000 ms>,udp[:on|"
+	  "off]",
 	  nullptr, nullptr, -1, "gw", "Gateway Hostname" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "g", COMMAND_LINE_VALUE_REQUIRED, "<gateway>[:<port>]", nullptr, nullptr, -1, nullptr,
@@ -212,25 +216,28 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Geometry tracking channel" },
 	{ "gestures", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Consume multitouch input locally" },
-#ifdef WITH_GFX_H264
 	{ "gfx", COMMAND_LINE_VALUE_OPTIONAL,
-	  "[[progressive[:on|off]|RFX[:on|off]|AVC420[:on|off]AVC444[:on|off]],mask:<value>,small-"
-	  "cache[:on|off],thin-client[:on|off],progressive[:on|"
+	  "[[progressive[:on|off]|RFX[:on|off]"
+#ifdef WITH_GFX_H264
+	  "|AVC420[:on|off]AVC444[:on|off]"
+	  "|AVC-mixed[:on|off]"
+#endif
+	  "],mask:<value>,small-cache[:on|off],thin-client[:on|off],progressive[:on|"
 	  "off],frame-ack[:on|off]"
 #if defined(WITH_GFX_AV1)
-	  ",AV1[:on|off|i444|i420]]"
+	  ",AV1[:on|off|i444|i420]"
 #endif
-	  ,
+#if defined(WITH_GFX_AV2)
+	  ",AV2[:on|off|i444|i420]"
+#endif
+#if defined(WITH_GFX_AZURE)
+	  ",HEVC[:on|off|i420|i444]"
+#endif
+	  "]",
 	  nullptr, nullptr, -1, nullptr, "RDP8 graphics pipeline" },
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-h264", COMMAND_LINE_VALUE_OPTIONAL, "[[AVC420|AVC444],mask:<value>]", nullptr, nullptr,
 	  -1, nullptr, "[DEPRECATED, use /gfx:avc420] RDP8.1 graphics pipeline using H264 codec" },
-#endif
-#else
-	{ "gfx", COMMAND_LINE_VALUE_OPTIONAL,
-	  "[progressive[:on|off]|RFX[:on|off]|AVC420[:on|off]AVC444[:on|off]],mask:<value>,small-cache["
-	  ":on|off],thin-client[:on|off],progressive[:on|off]]",
-	  nullptr, nullptr, -1, nullptr, "RDP8 graphics pipeline" },
 #endif
 #if defined(WITH_FREERDP_DEPRECATED_COMMANDLINE)
 	{ "gfx-progressive", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
@@ -319,7 +326,8 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "load-balance-info", COMMAND_LINE_VALUE_REQUIRED, "<info-string>", nullptr, nullptr, -1,
 	  nullptr, "Load balance info" },
 	{ "list", COMMAND_LINE_VALUE_REQUIRED | COMMAND_LINE_PRINT,
-	  "[kbd|kbd-scancode|kbd-lang[:<value>]|smartcard[:[pkinit-anchors:<path>][,pkcs11-module:<"
+	  "[kbd|kbd-scancode|kbd-lang[:<value>]|clouds|smartcard[:[pkinit-anchors:<path>][,pkcs11-"
+	  "module:<"
 	  "name>]]|"
 	  "monitor|tune|timezones]",
 	  "List available options for subcommand", nullptr, -1, nullptr,
@@ -343,8 +351,12 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	{ "monitor-list", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT, nullptr, nullptr, nullptr, -1,
 	  nullptr, "[DEPRECATED, use /list:monitor] List detected monitors" },
 #endif
-	{ "monitors", COMMAND_LINE_VALUE_REQUIRED, "<id>[,<id>[,...]]", nullptr, nullptr, -1, nullptr,
-	  "[experimental] Select monitors to use (only effective in fullscreen or multimonitor mode)" },
+	{ "monitors", COMMAND_LINE_VALUE_REQUIRED, "<id>[:<desktop>[:<device>]][,...]", nullptr,
+	  nullptr, -1, nullptr,
+	  "[experimental] Select monitors to use (only effective in fullscreen or multimonitor mode). "
+	  "IDs are shown by /list:monitor. Optionally override the remote scale of a monitor: "
+	  "desktop 100..500, device 100, 140 or 180 (default 100). A monitor without a scale keeps "
+	  "the detected value. Cannot be combined with /scale-desktop or /scale-device" },
 	{ "mouse-motion", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "Send mouse motion events" },
 	{ "mouse-relative", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
@@ -467,6 +479,13 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 #endif
 	{ "server-name", COMMAND_LINE_VALUE_REQUIRED, "<name>", nullptr, nullptr, -1, nullptr,
 	  "User-specified server name to use for validation (TLS, Kerberos)" },
+#if defined(WITH_LIBSMB2)
+	{ "shadow", COMMAND_LINE_VALUE_REQUIRED, "<session-id>[,control][,noconsent]", nullptr, nullptr,
+	  -1, nullptr,
+	  "Shadow (view) a session of the server, like mstsc /shadow, keeping its user logged in. "
+	  "control: take control of keyboard and mouse; noconsent: do not ask the session user "
+	  "(needs the server's shadow policy to allow it)" },
+#endif
 	{ "shell", COMMAND_LINE_VALUE_REQUIRED, "<shell>", nullptr, nullptr, -1, nullptr,
 	  "Alternate shell" },
 	{ "shell-dir", COMMAND_LINE_VALUE_REQUIRED, "<dir>", nullptr, nullptr, -1, nullptr,

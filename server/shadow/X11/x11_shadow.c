@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -32,7 +32,9 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/XKBlib.h>
 
+#include <winpr/endian.h>
 #include <winpr/crt.h>
 #include <winpr/assert.h>
 #include <winpr/cast.h>
@@ -47,11 +49,31 @@
 #include <freerdp/codec/region.h>
 
 #include "x11_shadow.h"
+#include "../shadow_subsystem.h"
 
 #define TAG SERVER_TAG("shadow.x11")
 
 WINPR_ATTR_NODISCARD
 static UINT32 x11_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitors);
+static int x11_shadow_subsystem_uninit(rdpShadowSubsystem* sub);
+
+/* The X11 root window spans the virtual screen. Keep subsystem->width/height
+ * as the root dimensions for capture and only maintain the monitor topology
+ * here; the common shadow code derives the shared surface geometry from it. */
+WINPR_ATTR_NODISCARD
+static BOOL x11_shadow_update_virtual_screen(x11ShadowSubsystem* subsystem)
+{
+	WINPR_ASSERT(subsystem);
+
+	rdpShadowSubsystem* common = &subsystem->common;
+	common->useVirtualScreen = FALSE;
+	if (!shadow_subsystem_update_virtual_screen(common))
+		return FALSE;
+
+	if (common->server && (common->server->selectedMonitor == UINT32_MAX))
+		common->useVirtualScreen = TRUE;
+	return TRUE;
+}
 
 #ifdef WITH_PAM
 
@@ -160,6 +182,7 @@ WINPR_ATTR_NODISCARD
 static int x11_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowClient* client,
                                        const char* user, const char* domain, const char* password)
 {
+	int rc = -1;
 	int pam_status = 0;
 	SHADOW_PAM_AUTH_INFO info = WINPR_C_ARRAY_INIT;
 	WINPR_UNUSED(subsystem);
@@ -178,7 +201,7 @@ static int x11_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowC
 	if (pam_status != PAM_SUCCESS)
 	{
 		WLog_ERR(TAG, "pam_start failure: %s", pam_strerror(info.handle, pam_status));
-		return -1;
+		goto fail;
 	}
 
 	pam_status = pam_authenticate(info.handle, 0);
@@ -186,7 +209,7 @@ static int x11_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowC
 	if (pam_status != PAM_SUCCESS)
 	{
 		WLog_ERR(TAG, "pam_authenticate failure: %s", pam_strerror(info.handle, pam_status));
-		return -1;
+		goto fail;
 	}
 
 	pam_status = pam_acct_mgmt(info.handle, 0);
@@ -194,10 +217,19 @@ static int x11_shadow_pam_authenticate(rdpShadowSubsystem* subsystem, rdpShadowC
 	if (pam_status != PAM_SUCCESS)
 	{
 		WLog_ERR(TAG, "pam_acct_mgmt failure: %s", pam_strerror(info.handle, pam_status));
-		return -1;
+		goto fail;
 	}
 
-	return 1;
+	rc = 1;
+fail:
+	if (info.handle)
+	{
+		const int res = pam_end(info.handle, pam_status);
+		if (res != PAM_SUCCESS)
+			WLog_WARN(TAG, "pam_end failure: %s", pam_strerror(info.handle, pam_status));
+	}
+	free(info.service_name);
+	return rc;
 }
 
 #endif
@@ -854,8 +886,8 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 		const int num = (int)subsystem->scaleNum;
 		const int den = (int)subsystem->scaleDen;
 		subsystem->cursorOnMonitor = x >= surface->x && y >= surface->y &&
-		    x - surface->x < (rect->right - rect->left) * den / num &&
-		    y - surface->y < (rect->bottom - rect->top) * den / num;
+		                             x - surface->x < (rect->right - rect->left) * den / num &&
+		                             y - surface->y < (rect->bottom - rect->top) * den / num;
 		x = rect->left + MAX(0, x - surface->x) * num / den;
 		y = rect->top + MAX(0, y - surface->y) * num / den;
 		x = MIN(x, rect->right - 1);
@@ -1010,9 +1042,10 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	subsystem->refreshSurface = TRUE;
 	monitor->right = monitor->left + (INT32)remoteWidth - 1;
 	monitor->bottom = monitor->top + (INT32)remoteHeight - 1;
-	WLog_INFO(TAG, "Remote surface %" PRIu32 "x%" PRIu32 ", content %" PRIu32 "x%" PRIu32
-	               " at %" PRIu16 ",%" PRIu16, remoteWidth, remoteHeight, contentWidth,
-	          contentHeight, rect->left, rect->top);
+	WLog_INFO(TAG,
+	          "Remote surface %" PRIu32 "x%" PRIu32 ", content %" PRIu32 "x%" PRIu32 " at %" PRIu16
+	          ",%" PRIu16,
+	          remoteWidth, remoteHeight, contentWidth, contentHeight, rect->left, rect->top);
 	return TRUE;
 }
 
@@ -1033,8 +1066,8 @@ static void x11_half_rgb30(XImage* image)
 		UINT32* dst = (UINT32*)(image->data + (size_t)y * stride);
 		for (int x = 0; x < image->width / 2; x++)
 		{
-			const UINT64 sum = x11_unpack_rgb30(a[2*x]) + x11_unpack_rgb30(a[2*x+1]) +
-			                   x11_unpack_rgb30(b[2*x]) + x11_unpack_rgb30(b[2*x+1]);
+			const UINT64 sum = x11_unpack_rgb30(a[2 * x]) + x11_unpack_rgb30(a[2 * x + 1]) +
+			                   x11_unpack_rgb30(b[2 * x]) + x11_unpack_rgb30(b[2 * x + 1]);
 			dst[x] = 0xff000000U | (UINT32)((sum >> 20) & 0xff0000U) |
 			         (UINT32)((sum >> 12) & 0xff00U) | (UINT32)((sum >> 4) & 0xffU);
 		}
@@ -1102,8 +1135,9 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 		XLockDisplay(subsystem->display);
 		EnterCriticalSection(&server->surface->lock);
 		EnterCriticalSection(&server->lobby->lock);
-		const BOOL resized =
-		    x11_shadow_set_geometry(subsystem) && shadow_screen_resize(server->screen);
+		const BOOL resized = x11_shadow_set_geometry(subsystem) &&
+		                     x11_shadow_update_virtual_screen(subsystem) &&
+		                     shadow_screen_resize(server->screen);
 		if (resized)
 		{
 			/* realloc can leave the old picture in the new black bars. */
@@ -1168,8 +1202,8 @@ static void x11_shadow_release_image(x11ShadowSubsystem* sub)
 static BOOL x11_shadow_alloc_image(x11ShadowSubsystem* sub, UINT32 width, UINT32 height)
 {
 	XShmSegmentInfo* info = &sub->fb_shm_info;
-	XImage* image = XShmCreateImage(sub->display, sub->visual, sub->depth, ZPixmap, nullptr,
-	                               info, width, height);
+	XImage* image = XShmCreateImage(sub->display, sub->visual, sub->depth, ZPixmap, nullptr, info,
+	                                width, height);
 	if (!image)
 		return FALSE;
 	info->readOnly = False;
@@ -1205,12 +1239,12 @@ static XImage* x11_shadow_read_image(x11ShadowSubsystem* sub, const rdpShadowSur
 	const UINT32 height = (sub->content.bottom - sub->content.top) * sub->scaleDen / sub->scaleNum;
 	if (sub->use_xshm)
 	{
-		if (sub->fb_image && ((UINT32)sub->fb_image->width != width ||
-		                      (UINT32)sub->fb_image->height != height))
+		if (sub->fb_image &&
+		    ((UINT32)sub->fb_image->width != width || (UINT32)sub->fb_image->height != height))
 			x11_shadow_release_image(sub);
 		if ((sub->fb_image || x11_shadow_alloc_image(sub, width, height)) &&
-		    XShmGetImage(sub->display, sub->root_window, sub->fb_image, surface->x,
-		                 surface->y, AllPlanes))
+		    XShmGetImage(sub->display, sub->root_window, sub->fb_image, surface->x, surface->y,
+		                 AllPlanes))
 			return sub->fb_image;
 		x11_shadow_release_image(sub);
 		sub->use_xshm = FALSE;
@@ -1253,8 +1287,8 @@ static void CALLBACK x11_shadow_convert_band(WINPR_ATTR_UNUSED PTP_CALLBACK_INST
 		for (UINT32 x = 0; x < width; x++)
 		{
 			const UINT32 v = src[x];
-			row[x] = 0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) |
-			         ((v >> 2) & 0xffu);
+			row[x] =
+			    0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) | ((v >> 2) & 0xffu);
 		}
 		x11_shadow_overlay_cursor(sub, (BYTE*)row, sizeof(row), width, 1, r->left, r->top + y);
 		if (memcmp(row, dst, width * sizeof(UINT32)) == 0)
@@ -1275,7 +1309,7 @@ static void CALLBACK x11_shadow_convert_band(WINPR_ATTR_UNUSED PTP_CALLBACK_INST
 	}
 	if (y1)
 		band->changed = (RECTANGLE_16){ (UINT16)(x0 + r->left), (UINT16)(y0 + r->top),
-		                               (UINT16)(x1 + r->left), (UINT16)(y1 + r->top) };
+			                            (UINT16)(x1 + r->left), (UINT16)(y1 + r->top) };
 }
 
 static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* surface,
@@ -1284,8 +1318,8 @@ static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* s
 	const RECTANGLE_16* r = &sub->content;
 	const UINT32 width = r->right - r->left;
 	const UINT32 height = r->bottom - r->top;
-	if (width != (UINT32)image->width || height != (UINT32)image->height ||
-	    width > 4096 || r->right > surface->width || r->bottom > surface->height)
+	if (width != (UINT32)image->width || height != (UINT32)image->height || width > 4096 ||
+	    r->right > surface->width || r->bottom > surface->height)
 		return -1;
 
 	x11CaptureBand bands[4] = WINPR_C_ARRAY_INIT;
@@ -1399,8 +1433,8 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 			{
 				/* Compare only the picture. Converted RGB30 has a constant
 				 * opaque X byte, so the fast BGRX memcmp is exact. */
-				const BYTE* data = surface->data + (size_t)rect->top * surface->scanline +
-				                   (size_t)rect->left * 4;
+				const BYTE* data =
+				    surface->data + (size_t)rect->top * surface->scanline + (size_t)rect->left * 4;
 				const UINT32 format = image->depth == 30 ? surface->format : subsystem->format;
 				status = shadow_capture_compare_with_format(
 				    data, surface->format, surface->scanline, contentWidth, contentHeight,
@@ -1532,10 +1566,11 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 		if (!empty)
 		{
-			const BOOL alreadyCopied = image->depth == 30 && subsystem->scaleDen == 1 &&
-			                           image->width <= 4096;
-			const BOOL success = alreadyCopied || x11_shadow_surface_update_contents(
-			    surface, subsystem->format, image, &subsystem->content);
+			const BOOL alreadyCopied =
+			    image->depth == 30 && subsystem->scaleDen == 1 && image->width <= 4096;
+			const BOOL success =
+			    alreadyCopied || x11_shadow_surface_update_contents(surface, subsystem->format,
+			                                                        image, &subsystem->content);
 			if (!success)
 				goto fail_capture;
 			subsystem->refreshSurface = FALSE;
@@ -1603,6 +1638,7 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 	wMessagePipe* MsgPipe = nullptr;
 	MsgPipe = subsystem->common.MsgPipe;
 	nCount = 0;
+	events[nCount++] = subsystem->stopEvent;
 	events[nCount++] = subsystem->common.event;
 	events[nCount++] = MessageQueue_Event(MsgPipe->In);
 	subsystem->common.captureFrameRate = 16;
@@ -1615,6 +1651,9 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 		const DWORD dwTimeout =
 		    (DWORD)((cTime > frameTime) ? 0 : MIN(UINT32_MAX, frameTime - cTime));
 		status = WaitForMultipleObjects(nCount, events, FALSE, dwTimeout);
+
+		if (WaitForSingleObject(subsystem->stopEvent, 0) == WAIT_OBJECT_0)
+			break;
 
 		if (WaitForSingleObject(MessageQueue_Event(MsgPipe->In), 0) == WAIT_OBJECT_0)
 		{
@@ -1752,6 +1791,28 @@ static int x11_shadow_xinerama_init(x11ShadowSubsystem* subsystem)
 #endif
 }
 
+#ifdef WITH_XDAMAGE
+static void x11_shadow_xdamage_uninit(x11ShadowSubsystem* subsystem)
+{
+	if (!subsystem || !subsystem->display)
+		return;
+
+#ifdef WITH_XFIXES
+	if (subsystem->xdamage_region)
+	{
+		XFixesDestroyRegion(subsystem->display, subsystem->xdamage_region);
+		subsystem->xdamage_region = None;
+	}
+#endif
+
+	if (subsystem->xdamage)
+	{
+		XDamageDestroy(subsystem->display, subsystem->xdamage);
+		subsystem->xdamage = None;
+	}
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static int x11_shadow_xdamage_init(x11ShadowSubsystem* subsystem)
 {
@@ -1784,7 +1845,10 @@ static int x11_shadow_xdamage_init(x11ShadowSubsystem* subsystem)
 	subsystem->xdamage_region = XFixesCreateRegion(subsystem->display, nullptr, 0);
 
 	if (!subsystem->xdamage_region)
+	{
+		x11_shadow_xdamage_uninit(subsystem);
 		return -1;
+	}
 
 #endif
 	return 1;
@@ -1885,6 +1949,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	int pf_count = 0;
 	int vi_count = 0;
 	int nextensions = 0;
+	int status = -1;
 	XVisualInfo xtemplate = WINPR_C_ARRAY_INIT;
 	XPixmapFormatValues* pf = nullptr;
 
@@ -1896,10 +1961,13 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	subsystem->common.numMonitors = x11_shadow_enum_monitors(subsystem->common.monitors, 16);
 	const int rc = x11_shadow_subsystem_base_init(subsystem);
 	if (rc < 0)
-		return rc;
+	{
+		status = rc;
+		goto fail;
+	}
 
 	if (!x11_shadow_set_geometry(subsystem))
-		return -1;
+		goto fail;
 	subsystem->format = (ImageByteOrder(subsystem->display) == LSBFirst) ? PIXEL_FORMAT_BGRA32
 	                                                                     : PIXEL_FORMAT_ARGB32;
 
@@ -1908,22 +1976,22 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 		const Visual* vis = DefaultVisualOfScreen(subsystem->screen);
 		if (ImageByteOrder(subsystem->display) != LSBFirst || vis->red_mask != 0x3ff00000 ||
 		    vis->green_mask != 0x000ffc00 || vis->blue_mask != 0x000003ff)
-			return -1;
-		subsystem->use_xshm = XShmQueryExtension(subsystem->display) &&
-		                      !getenv("FREERDP_SHADOW_NO_SHM");
+			goto fail;
+		subsystem->use_xshm =
+		    XShmQueryExtension(subsystem->display) && !getenv("FREERDP_SHADOW_NO_SHM");
 		WLog_INFO(TAG, "Converting XRGB2101010 to BGRA8 for RDP");
 	}
 	else if ((subsystem->depth != 24) && (subsystem->depth != 32))
 	{
 		WLog_ERR(TAG, "unsupported X11 server color depth: %" PRIu32, subsystem->depth);
-		return -1;
+		goto fail;
 	}
 
 	{
 		char** extensions = XListExtensions(subsystem->display, &nextensions);
 
 		if (!extensions || (nextensions < 0))
-			return -1;
+			goto fail;
 
 		for (int i = 0; i < nextensions; i++)
 		{
@@ -1943,7 +2011,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 		if (!pfs)
 		{
 			WLog_ERR(TAG, "XListPixmapFormats failed");
-			return -1;
+			goto fail;
 		}
 
 		for (int i = 0; i < pf_count; i++)
@@ -1971,7 +2039,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 		if (!vis)
 		{
 			WLog_ERR(TAG, "XGetVisualInfo failed");
-			return -1;
+			goto fail;
 		}
 
 		for (int i = 0; i < vi_count; i++)
@@ -1995,15 +2063,15 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	    winpr_aligned_calloc(4ULL * subsystem->cursorMaxWidth, subsystem->cursorMaxHeight, 16);
 
 	if (!subsystem->cursorPixels)
-		return -1;
+		goto fail;
 
 #ifdef WITH_XFIXES
 	const char* cursor = getenv("FREERDP_SHADOW_CURSOR");
 	subsystem->overlayCursor = subsystem->depth == 30 && cursor && strcmp(cursor, "1") == 0;
 #endif
-	const int rc1 = x11_shadow_query_cursor(subsystem, TRUE);
-	if (rc1 < 0)
-		return rc1;
+	/* an X server can have no cursor image for now, the next cursor change brings one */
+	if (x11_shadow_query_cursor(subsystem, TRUE) < 0)
+		WLog_WARN(TAG, "the X server has no cursor image, starting without one");
 
 	if (subsystem->use_xfixes)
 	{
@@ -2025,25 +2093,45 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 
 	if (!(subsystem->common.event =
 	          CreateFileDescriptorEvent(nullptr, FALSE, FALSE, subsystem->xfds, WINPR_FD_READ)))
-		return -1;
+		goto fail;
 
-	{
-		MONITOR_DEF* virtualScreen = &(subsystem->common.virtualScreen);
-		virtualScreen->left = 0;
-		virtualScreen->top = 0;
-		WINPR_ASSERT(subsystem->width <= INT32_MAX);
-		WINPR_ASSERT(subsystem->height <= INT32_MAX);
-		virtualScreen->right = (INT32)subsystem->width - 1;
-		virtualScreen->bottom = (INT32)subsystem->height - 1;
-		virtualScreen->flags = 1;
-		WLog_INFO(TAG,
-		          "X11 Extensions: XFixes: %" PRId32 " Xinerama: %" PRId32 " XDamage: %" PRId32
-		          " XShm: %" PRId32 "",
-		          subsystem->use_xfixes, subsystem->use_xinerama, subsystem->use_xdamage,
-		          subsystem->use_xshm);
-	}
+	if (!x11_shadow_update_virtual_screen(subsystem))
+		goto fail;
+
+	WLog_INFO(TAG,
+	          "X11 Extensions: XFixes: %" PRId32 " Xinerama: %" PRId32 " XDamage: %" PRId32
+	          " XShm: %" PRId32 "",
+	          subsystem->use_xfixes, subsystem->use_xinerama, subsystem->use_xdamage,
+	          subsystem->use_xshm);
 
 	return 1;
+
+fail:
+	/* The subsystem entry points have no partial-init state. Reuse the
+	 * idempotent teardown so a failure here cannot depend on the caller
+	 * remembering to destroy half-initialized X11 resources. */
+	(void)x11_shadow_subsystem_uninit(sub);
+	return status;
+}
+
+static void x11_shadow_capture_thread_stop(x11ShadowSubsystem* subsystem)
+{
+	WINPR_ASSERT(subsystem);
+	if (subsystem->stopEvent)
+		(void)SetEvent(subsystem->stopEvent);
+
+	if (subsystem->thread)
+	{
+		(void)WaitForSingleObject(subsystem->thread, INFINITE);
+		(void)CloseHandle(subsystem->thread);
+		subsystem->thread = nullptr;
+	}
+
+	if (subsystem->stopEvent)
+	{
+		(void)CloseHandle(subsystem->stopEvent);
+		subsystem->stopEvent = nullptr;
+	}
 }
 
 static int x11_shadow_subsystem_uninit(rdpShadowSubsystem* sub)
@@ -2053,17 +2141,25 @@ static int x11_shadow_subsystem_uninit(rdpShadowSubsystem* sub)
 	if (!subsystem)
 		return -1;
 
-	if (subsystem->display)
-	{
-		x11_shadow_release_image(subsystem);
-		XCloseDisplay(subsystem->display);
-		subsystem->display = nullptr;
-	}
+	/* Normally the capture thread is joined in Stop, before the server core
+	 * releases screen and capture state. Keep this idempotent fallback for
+	 * partial init/error lifetimes that never reached Stop. */
+	x11_shadow_capture_thread_stop(subsystem);
 
 	if (subsystem->common.event)
 	{
 		(void)CloseHandle(subsystem->common.event);
 		subsystem->common.event = nullptr;
+	}
+
+	if (subsystem->display)
+	{
+#if defined(WITH_XDAMAGE)
+		x11_shadow_xdamage_uninit(subsystem);
+#endif
+		x11_shadow_release_image(subsystem);
+		XCloseDisplay(subsystem->display);
+		subsystem->display = nullptr;
 	}
 
 	if (subsystem->cursorPixels)
@@ -2083,10 +2179,20 @@ static int x11_shadow_subsystem_start(rdpShadowSubsystem* sub)
 	if (!subsystem)
 		return -1;
 
-	if (!(subsystem->thread =
-	          CreateThread(nullptr, 0, x11_shadow_subsystem_thread, (void*)subsystem, 0, nullptr)))
+	if (subsystem->thread)
+		return 1; /* already started */
+
+	subsystem->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!subsystem->stopEvent)
+		return -1;
+
+	subsystem->thread =
+	    CreateThread(nullptr, 0, x11_shadow_subsystem_thread, (void*)subsystem, 0, nullptr);
+	if (!subsystem->thread)
 	{
 		WLog_ERR(TAG, "Failed to create thread");
+		(void)CloseHandle(subsystem->stopEvent);
+		subsystem->stopEvent = nullptr;
 		return -1;
 	}
 
@@ -2101,15 +2207,7 @@ static int x11_shadow_subsystem_stop(rdpShadowSubsystem* sub)
 	if (!subsystem)
 		return -1;
 
-	if (subsystem->thread)
-	{
-		if (MessageQueue_PostQuit(subsystem->common.MsgPipe->In, 0))
-			(void)WaitForSingleObject(subsystem->thread, INFINITE);
-
-		(void)CloseHandle(subsystem->thread);
-		subsystem->thread = nullptr;
-	}
-
+	x11_shadow_capture_thread_stop(subsystem);
 	return 1;
 }
 
@@ -2131,7 +2229,9 @@ static rdpShadowSubsystem* x11_shadow_subsystem_new(void)
 	subsystem->common.RelMouseEvent = x11_shadow_input_rel_mouse_event;
 	subsystem->common.ExtendedMouseEvent = x11_shadow_input_extended_mouse_event;
 	subsystem->composite = FALSE;
-	subsystem->use_xshm = FALSE;
+	subsystem->fb_shm_info.shmid = -1;
+	subsystem->fb_shm_info.shmaddr = (char*)-1;
+	subsystem->use_xshm = FALSE; /* temporarily disabled */
 	subsystem->use_xfixes = TRUE;
 	subsystem->use_xdamage = FALSE;
 	subsystem->use_xinerama = TRUE;

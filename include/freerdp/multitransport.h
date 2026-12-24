@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Multitransport (UDP) tunnels
@@ -18,8 +18,8 @@
 
 #ifndef FREERDP_MULTITRANSPORT_H
 #define FREERDP_MULTITRANSPORT_H
-#define FREERDP_HAS_SERVER_MULTITRANSPORT 1
 
+#include <freerdp/config.h>
 #include <freerdp/api.h>
 #include <freerdp/types.h>
 #include <freerdp/freerdp.h>
@@ -40,9 +40,11 @@ extern "C"
 		UINT64 gfxBytes, cameraBytes, audioBytes, microphoneBytes;
 	} FreeRDP_MultitransportStats;
 
+#if defined(WITH_RDPEUDP_SERVER)
+#define FREERDP_HAS_SERVER_MULTITRANSPORT 1
 	/** Enable reliable multitransport on an accepted TCP peer before Initialize.
 	 * The address must be numeric, non-wildcard and match the TCP local address.
-	 * An optional interface name requires kernel device binding. Any failure
+	 * The interface requires kernel device binding. Any failure
 	 * leaves the peer TCP-only. Media enables eligible audio and camera DVCs. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_multitransport_server_enable(rdpContext* context,
@@ -52,6 +54,8 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
 	                                                         FreeRDP_MultitransportStats* stats);
+
+#endif
 
 	/** @brief State of a client side multitransport tunnel
 	 *  @since version 3.33.0

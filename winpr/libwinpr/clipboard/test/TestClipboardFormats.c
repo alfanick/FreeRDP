@@ -57,7 +57,7 @@ static void* test_ClipboardGetDataFn(const char* file, const char* func, size_t 
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL test_dib_to_bmp(const BYTE* dib, size_t dibSize, size_t expectedOffset)
+static BOOL test_dib_to_bmp(const BYTE* dib, size_t dibSize)
 {
 	BOOL rc = FALSE;
 
@@ -97,6 +97,13 @@ static BOOL test_dib_to_bmp(const BYTE* dib, size_t dibSize, size_t expectedOffs
 	rc = (winpr_image_read_buffer(image, bmp, bmpSize) > 0);
 	if (!rc)
 		test_log("winpr_image_read_buffer failed");
+	else if ((image->bytesPerPixel > 4) ||
+	         (memcmp(image->data, &dib[dibSize - 4], image->bytesPerPixel) != 0))
+	{
+		/* The test DIBs end with the single pixel of a 1x1 bitmap */
+		test_log("the pixel was not taken from the DIB's pixel data");
+		rc = FALSE;
+	}
 	winpr_image_free(image, TRUE);
 
 fail_bmp:
@@ -106,7 +113,8 @@ fail:
 	return rc;
 }
 
-static void write_dib_info_header(wStream* s, UINT32 size, UINT16 bpp, UINT32 compression)
+static void write_dib_info_header_ex(wStream* s, UINT32 size, UINT16 bpp, UINT32 compression,
+                                     UINT32 clrUsed)
 {
 	WINPR_ASSERT(s);
 
@@ -117,7 +125,14 @@ static void write_dib_info_header(wStream* s, UINT32 size, UINT16 bpp, UINT32 co
 	Stream_Write_UINT16(s, bpp);
 	Stream_Write_UINT32(s, compression);
 	Stream_Write_UINT32(s, 4); /* image size */
-	Stream_Zero(s, 16);        /* resolution and palette metadata */
+	Stream_Zero(s, 8);         /* resolution */
+	Stream_Write_UINT32(s, clrUsed);
+	Stream_Write_UINT32(s, 0); /* biClrImportant */
+}
+
+static void write_dib_info_header(wStream* s, UINT32 size, UINT16 bpp, UINT32 compression)
+{
+	write_dib_info_header_ex(s, size, bpp, compression, 0);
 }
 
 WINPR_ATTR_NODISCARD
@@ -136,7 +151,7 @@ static BOOL test_dib_offsets(void)
 	Stream_Write_UINT32(s, 0xFF000000); /* alpha mask */
 	Stream_Zero(s, sizeof(BITMAPV4HEADER) - Stream_GetPosition(s));
 	Stream_Write_UINT32(s, 0xFF123456); /* pixel */
-	if (!test_dib_to_bmp(v4, sizeof(v4), sizeof(WINPR_BITMAP_FILE_HEADER) + sizeof(BITMAPV4HEADER)))
+	if (!test_dib_to_bmp(v4, sizeof(v4)))
 		return FALSE;
 
 	BYTE bitfields[sizeof(BITMAPINFOHEADER) + 3 * sizeof(DWORD) + 4] = WINPR_C_ARRAY_INIT;
@@ -148,9 +163,32 @@ static BOOL test_dib_offsets(void)
 	Stream_Write_UINT32(s, 0x0000FF00); /* green mask */
 	Stream_Write_UINT32(s, 0x000000FF); /* blue mask */
 	Stream_Write_UINT32(s, 0xFF123456); /* pixel */
-	if (!test_dib_to_bmp(bitfields, sizeof(bitfields),
-	                     sizeof(WINPR_BITMAP_FILE_HEADER) + sizeof(BITMAPINFOHEADER) +
-	                         3 * sizeof(DWORD)))
+	if (!test_dib_to_bmp(bitfields, sizeof(bitfields)))
+		return FALSE;
+
+	/* More than 8 bpp: an optional color table of biClrUsed entries precedes the pixels */
+	BYTE rgbTable[sizeof(BITMAPINFOHEADER) + 2 * sizeof(RGBQUAD) + 4] = WINPR_C_ARRAY_INIT;
+	s = Stream_StaticInit(&sbuffer, rgbTable, sizeof(rgbTable));
+	if (!s)
+		return FALSE;
+	write_dib_info_header_ex(s, sizeof(BITMAPINFOHEADER), 24, BI_RGB, 2);
+	Stream_Zero(s, 2 * sizeof(RGBQUAD));
+	Stream_Write_UINT32(s, 0x00123456); /* pixel row */
+	if (!test_dib_to_bmp(rgbTable, sizeof(rgbTable)))
+		return FALSE;
+
+	BYTE bitfieldsTable[sizeof(BITMAPINFOHEADER) + 3 * sizeof(DWORD) + sizeof(RGBQUAD) + 4] =
+	    WINPR_C_ARRAY_INIT;
+	s = Stream_StaticInit(&sbuffer, bitfieldsTable, sizeof(bitfieldsTable));
+	if (!s)
+		return FALSE;
+	write_dib_info_header_ex(s, sizeof(BITMAPINFOHEADER), 32, BI_BITFIELDS, 1);
+	Stream_Write_UINT32(s, 0x00FF0000); /* red mask */
+	Stream_Write_UINT32(s, 0x0000FF00); /* green mask */
+	Stream_Write_UINT32(s, 0x000000FF); /* blue mask */
+	Stream_Zero(s, sizeof(RGBQUAD));
+	Stream_Write_UINT32(s, 0xFF123456); /* pixel */
+	if (!test_dib_to_bmp(bitfieldsTable, sizeof(bitfieldsTable)))
 		return FALSE;
 
 	BYTE paletted[sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD) + 4] = WINPR_C_ARRAY_INIT;
@@ -160,9 +198,7 @@ static BOOL test_dib_offsets(void)
 	write_dib_info_header(s, sizeof(BITMAPINFOHEADER), 8, BI_RGB);
 	Stream_Zero(s, 256 * sizeof(RGBQUAD));
 	Stream_Write_UINT32(s, 0); /* pixel row */
-	return test_dib_to_bmp(paletted, sizeof(paletted),
-	                       sizeof(WINPR_BITMAP_FILE_HEADER) + sizeof(BITMAPINFOHEADER) +
-	                           256 * sizeof(RGBQUAD));
+	return test_dib_to_bmp(paletted, sizeof(paletted));
 }
 
 WINPR_ATTR_NODISCARD
@@ -417,6 +453,62 @@ fail:
 	return rc;
 }
 
+/* a top level name that could leave basePath or start another line must fail the conversion */
+WINPR_ATTR_NODISCARD
+static BOOL test_file_descriptors_to_uri_list_reject(void)
+{
+	BOOL rc = FALSE;
+	char basePath[] = "/tmp/frdp-test";
+	const char* names[] = { "..", "../../etc/passwd", ".", "", "a/b.txt", "a.txt\r\nfile:///x" };
+
+	struct
+	{
+		UINT32 count;
+		FILEDESCRIPTORW dsc[2];
+	} data = WINPR_C_ARRAY_INIT;
+
+	wClipboard* clipboard = ClipboardCreate();
+	if (!clipboard)
+		return FALSE;
+
+	wClipboardDelegate* delegate = ClipboardGetDelegate(clipboard);
+	if (!delegate)
+		goto fail;
+	delegate->basePath = basePath;
+
+	const UINT32 srcId = ClipboardRegisterFormat(clipboard, "FileGroupDescriptorW");
+	const UINT32 dstId = ClipboardRegisterFormat(clipboard, "text/uri-list");
+
+	/* data must be little endian */
+	winpr_Data_Write_UINT32(&data.count, ARRAYSIZE(data.dsc));
+	if (!set_descriptor_name(&data.dsc[0], "a.txt", nullptr))
+		goto fail;
+
+	for (size_t x = 0; x < ARRAYSIZE(names); x++)
+	{
+		if (!set_descriptor_name(&data.dsc[1], names[x], nullptr))
+			goto fail;
+		if (!test_ClipboardSetData(clipboard, srcId, &data, sizeof(data)))
+			goto fail;
+
+		UINT32 size = 0;
+		char* uris = ClipboardGetData(clipboard, dstId, &size);
+		if (uris)
+		{
+			test_log("name '%s' was not rejected, got text/uri-list: '%s'", names[x], uris);
+			free(uris);
+			goto fail;
+		}
+	}
+
+	rc = TRUE;
+fail:
+	if (!rc)
+		test_log("FileGroupDescriptorW -> text/uri-list rejection failed");
+	ClipboardDestroy(clipboard);
+	return rc;
+}
+
 /* image/bmp from the clipboard has a plain BITMAPINFOHEADER and is stored bottom-up */
 WINPR_ATTR_NODISCARD
 static BOOL test_is_plain_bmp(const BYTE* bmp, size_t size)
@@ -586,6 +678,93 @@ fail:
 	return rc;
 }
 
+/* UTF-16 text/html grows when it is converted to UTF-8 for "HTML Format" */
+WINPR_ATTR_NODISCARD
+static BOOL test_html_utf16(void)
+{
+	BOOL rc = FALSE;
+	char* html = nullptr;
+	UINT32 size = 0;
+	const size_t count = 300;
+	const char cjk[] = "\xe4\xb8\xad"; /* U+4E2D, 2 bytes in UTF-16, 3 bytes in UTF-8 */
+	WCHAR src[1 + 3 + 300 + 4] = WINPR_C_ARRAY_INIT;
+	size_t pos = 0;
+
+	src[pos++] = 0xFEFF; /* BOM, serialized as FF FE */
+	for (const char* c = "<b>"; *c; c++)
+		src[pos++] = (WCHAR)*c;
+	for (size_t x = 0; x < count; x++)
+		src[pos++] = 0x4E2D;
+	for (const char* c = "</b>"; *c; c++)
+		src[pos++] = (WCHAR)*c;
+	WINPR_ASSERT(pos == ARRAYSIZE(src));
+
+	char* expected = calloc(count + 1, sizeof(cjk) + 8);
+	const size_t esize = (count + 1ull) * (sizeof(cjk) + 8ull);
+	if (!expected)
+		return FALSE;
+	if (!winpr_str_append("<b>", expected, esize, ""))
+		goto fail;
+	for (size_t x = 0; x < count; x++)
+	{
+		if (!winpr_str_append(cjk, expected, esize, ""))
+			goto fail;
+	}
+	if (!winpr_str_append("</b>", expected, esize, ""))
+		goto fail;
+
+	wClipboard* clipboard = ClipboardCreate();
+	if (!clipboard)
+		goto fail;
+
+	const UINT32 idHtml = ClipboardRegisterFormat(clipboard, "text/html");
+	const UINT32 idMsHtml = ClipboardRegisterFormat(clipboard, "HTML Format");
+	if (!test_ClipboardSetData(clipboard, idHtml, src, sizeof(src)))
+		goto fail;
+
+	html = test_ClipboardGetData(clipboard, idMsHtml, &size);
+	if (!html)
+	{
+		test_log("text/html to HTML Format failed");
+		goto fail;
+	}
+	if ((size == 0) || (strnlen(html, size) + 1 != size))
+	{
+		test_log("HTML Format size %" PRIu32 " does not match the data", size);
+		goto fail;
+	}
+
+	const char* start = strstr(html, "<!--StartFragment-->");
+	const char* end = strstr(html, "<!--EndFragment-->");
+	const char* endHtml = strstr(html, "EndHTML:");
+	const char* endFragment = strstr(html, "EndFragment:");
+	if (!start || !end || !endHtml || !endFragment)
+	{
+		test_log("HTML Format is incomplete: %s", html);
+		goto fail;
+	}
+	start += strlen("<!--StartFragment-->");
+	if (((size_t)(end - start) != strlen(expected)) ||
+	    (strncmp(start, expected, strlen(expected)) != 0))
+	{
+		test_log("HTML Format does not contain the whole fragment");
+		goto fail;
+	}
+	if ((strtoul(endFragment + strlen("EndFragment:"), nullptr, 10) != (size_t)(end - html)) ||
+	    (strtoul(endHtml + strlen("EndHTML:"), nullptr, 10) != size - 1))
+	{
+		test_log("HTML Format offsets are wrong: %s", html);
+		goto fail;
+	}
+
+	rc = TRUE;
+fail:
+	free(html);
+	free(expected);
+	ClipboardDestroy(clipboard);
+	return rc;
+}
+
 static BOOL test_cf_locale(void)
 {
 	BOOL rc = FALSE;
@@ -641,7 +820,13 @@ int TestClipboardFormats(int argc, char* argv[])
 	if (!test_text_conversion())
 		return -1;
 
+	if (!test_html_utf16())
+		return -1;
+
 	if (!test_file_descriptors_to_uri_list())
+		return -1;
+
+	if (!test_file_descriptors_to_uri_list_reject())
 		return -1;
 
 	wClipboard* clipboard = ClipboardCreate();

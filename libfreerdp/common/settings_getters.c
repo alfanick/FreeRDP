@@ -63,6 +63,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_AadSecurity:
 			return settings->AadSecurity;
 
+		case FreeRDP_AadUseLoginHint:
+			return settings->AadUseLoginHint;
+
 		case FreeRDP_AllowCacheWaitingList:
 			return settings->AllowCacheWaitingList;
 
@@ -282,6 +285,18 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_GfxCodecAV1:
 			return settings->GfxCodecAV1;
 
+		case FreeRDP_GfxCodecAV2:
+			return settings->GfxCodecAV2;
+
+		case FreeRDP_GfxCodecAVCMM:
+			return settings->GfxCodecAVCMM;
+
+		case FreeRDP_GfxCodecHEVC:
+			return settings->GfxCodecHEVC;
+
+		case FreeRDP_GfxCodecHEVC444:
+			return settings->GfxCodecHEVC444;
+
 		case FreeRDP_GfxH264:
 			return settings->GfxH264;
 
@@ -471,6 +486,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_RemoteAppLanguageBarSupported:
 			return settings->RemoteAppLanguageBarSupported;
 
+		case FreeRDP_RemoteApplicationExecFromPipe:
+			return settings->RemoteApplicationExecFromPipe;
+
 		case FreeRDP_RemoteApplicationMode:
 			return settings->RemoteApplicationMode;
 
@@ -494,6 +512,15 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 
 		case FreeRDP_RemoteFxOnly:
 			return settings->RemoteFxOnly;
+
+		case FreeRDP_RemoteShadowControl:
+			return settings->RemoteShadowControl;
+
+		case FreeRDP_RemoteShadowMode:
+			return settings->RemoteShadowMode;
+
+		case FreeRDP_RemoteShadowNoConsentPrompt:
+			return settings->RemoteShadowNoConsentPrompt;
 
 		case FreeRDP_RestrictedAdminModeRequired:
 			return settings->RestrictedAdminModeRequired;
@@ -680,6 +707,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 	{
 		case FreeRDP_AadSecurity:
 			settings->AadSecurity = cnv.c;
+			break;
+
+		case FreeRDP_AadUseLoginHint:
+			settings->AadUseLoginHint = cnv.c;
 			break;
 
 		case FreeRDP_AllowCacheWaitingList:
@@ -974,6 +1005,22 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->GfxCodecAV1 = cnv.c;
 			break;
 
+		case FreeRDP_GfxCodecAV2:
+			settings->GfxCodecAV2 = cnv.c;
+			break;
+
+		case FreeRDP_GfxCodecAVCMM:
+			settings->GfxCodecAVCMM = cnv.c;
+			break;
+
+		case FreeRDP_GfxCodecHEVC:
+			settings->GfxCodecHEVC = cnv.c;
+			break;
+
+		case FreeRDP_GfxCodecHEVC444:
+			settings->GfxCodecHEVC444 = cnv.c;
+			break;
+
 		case FreeRDP_GfxH264:
 			settings->GfxH264 = cnv.c;
 			break;
@@ -1226,6 +1273,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->RemoteAppLanguageBarSupported = cnv.c;
 			break;
 
+		case FreeRDP_RemoteApplicationExecFromPipe:
+			settings->RemoteApplicationExecFromPipe = cnv.c;
+			break;
+
 		case FreeRDP_RemoteApplicationMode:
 			settings->RemoteApplicationMode = cnv.c;
 			break;
@@ -1256,6 +1307,18 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_RemoteFxOnly:
 			settings->RemoteFxOnly = cnv.c;
+			break;
+
+		case FreeRDP_RemoteShadowControl:
+			settings->RemoteShadowControl = cnv.c;
+			break;
+
+		case FreeRDP_RemoteShadowMode:
+			settings->RemoteShadowMode = cnv.c;
+			break;
+
+		case FreeRDP_RemoteShadowNoConsentPrompt:
+			settings->RemoteShadowNoConsentPrompt = cnv.c;
 			break;
 
 		case FreeRDP_RestrictedAdminModeRequired:
@@ -1801,6 +1864,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_GfxCodecAV1Profile:
 			return settings->GfxCodecAV1Profile;
 
+		case FreeRDP_GfxCodecAV2Profile:
+			return settings->GfxCodecAV2Profile;
+
 		case FreeRDP_GlyphSupportLevel:
 			return settings->GlyphSupportLevel;
 
@@ -1965,6 +2031,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 
 		case FreeRDP_RemoteFxRlgrMode:
 			return settings->RemoteFxRlgrMode;
+
+		case FreeRDP_RemoteShadowSessionId:
+			return settings->RemoteShadowSessionId;
 
 		case FreeRDP_RemoteWndSupportLevel:
 			return settings->RemoteWndSupportLevel;
@@ -2274,6 +2343,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->GfxCodecAV1Profile = cnv.c;
 			break;
 
+		case FreeRDP_GfxCodecAV2Profile:
+			settings->GfxCodecAV2Profile = cnv.c;
+			break;
+
 		case FreeRDP_GlyphSupportLevel:
 			settings->GlyphSupportLevel = cnv.c;
 			break;
@@ -2492,6 +2565,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_RemoteFxRlgrMode:
 			settings->RemoteFxRlgrMode = cnv.c;
+			break;
+
+		case FreeRDP_RemoteShadowSessionId:
+			settings->RemoteShadowSessionId = cnv.c;
 			break;
 
 		case FreeRDP_RemoteWndSupportLevel:
@@ -2980,6 +3057,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
 		case FreeRDP_KeyboardRemappingList:
 			return settings->KeyboardRemappingList;
 
+		case FreeRDP_LicenseStorePath:
+			return settings->LicenseStorePath;
+
 		case FreeRDP_NtlmSamFile:
 			return settings->NtlmSamFile;
 
@@ -3099,6 +3179,9 @@ const char* freerdp_settings_get_string(WINPR_ATTR_UNUSED const rdpSettings* set
 
 		case FreeRDP_TransportDumpFile:
 			return settings->TransportDumpFile;
+
+		case FreeRDP_UserSpecifiedClientAddress:
+			return settings->UserSpecifiedClientAddress;
 
 		case FreeRDP_UserSpecifiedServerName:
 			return settings->UserSpecifiedServerName;
@@ -3327,6 +3410,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
 		case FreeRDP_KeyboardRemappingList:
 			return settings->KeyboardRemappingList;
 
+		case FreeRDP_LicenseStorePath:
+			return settings->LicenseStorePath;
+
 		case FreeRDP_NtlmSamFile:
 			return settings->NtlmSamFile;
 
@@ -3446,6 +3532,9 @@ char* freerdp_settings_get_string_writable(rdpSettings* settings, FreeRDP_Settin
 
 		case FreeRDP_TransportDumpFile:
 			return settings->TransportDumpFile;
+
+		case FreeRDP_UserSpecifiedClientAddress:
+			return settings->UserSpecifiedClientAddress;
 
 		case FreeRDP_UserSpecifiedServerName:
 			return settings->UserSpecifiedServerName;
@@ -3686,6 +3775,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
 		case FreeRDP_KeyboardRemappingList:
 			return update_string_(&settings->KeyboardRemappingList, cnv.c, len);
 
+		case FreeRDP_LicenseStorePath:
+			return update_string_(&settings->LicenseStorePath, cnv.c, len);
+
 		case FreeRDP_NtlmSamFile:
 			return update_string_(&settings->NtlmSamFile, cnv.c, len);
 
@@ -3805,6 +3897,9 @@ BOOL freerdp_settings_set_string_(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_TransportDumpFile:
 			return update_string_(&settings->TransportDumpFile, cnv.c, len);
+
+		case FreeRDP_UserSpecifiedClientAddress:
+			return update_string_(&settings->UserSpecifiedClientAddress, cnv.c, len);
 
 		case FreeRDP_UserSpecifiedServerName:
 			return update_string_(&settings->UserSpecifiedServerName, cnv.c, len);
@@ -4064,6 +4159,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
 		case FreeRDP_KeyboardRemappingList:
 			return update_string_copy_(&settings->KeyboardRemappingList, cnv.cc, len, cleanup);
 
+		case FreeRDP_LicenseStorePath:
+			return update_string_copy_(&settings->LicenseStorePath, cnv.cc, len, cleanup);
+
 		case FreeRDP_NtlmSamFile:
 			return update_string_copy_(&settings->NtlmSamFile, cnv.cc, len, cleanup);
 
@@ -4186,6 +4284,9 @@ BOOL freerdp_settings_set_string_copy_(WINPR_ATTR_UNUSED rdpSettings* settings,
 		case FreeRDP_TransportDumpFile:
 			return update_string_copy_(&settings->TransportDumpFile, cnv.cc, len, cleanup);
 
+		case FreeRDP_UserSpecifiedClientAddress:
+			return update_string_copy_(&settings->UserSpecifiedClientAddress, cnv.cc, len, cleanup);
+
 		case FreeRDP_UserSpecifiedServerName:
 			return update_string_copy_(&settings->UserSpecifiedServerName, cnv.cc, len, cleanup);
 
@@ -4250,6 +4351,9 @@ void* freerdp_settings_get_pointer_writable(rdpSettings* settings, FreeRDP_Setti
 
 		case FreeRDP_MonitorIds:
 			return (void*)settings->MonitorIds;
+
+		case FreeRDP_MonitorScales:
+			return (void*)settings->MonitorScales;
 
 		case FreeRDP_OrderSupport:
 			return (void*)settings->OrderSupport;
@@ -4377,6 +4481,10 @@ BOOL freerdp_settings_set_pointer(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_MonitorIds:
 			settings->MonitorIds = (UINT32*)cnv.v;
+			break;
+
+		case FreeRDP_MonitorScales:
+			settings->MonitorScales = (rdpMonitorScale*)cnv.v;
 			break;
 
 		case FreeRDP_OrderSupport:

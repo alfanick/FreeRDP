@@ -1,4 +1,4 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -189,8 +189,12 @@ int main(int argc, char** argv)
 		  "hide mouse cursor in RDP client." },
 		{ "monitors", COMMAND_LINE_VALUE_OPTIONAL, "<0,1,2...>", nullptr, nullptr, -1, nullptr,
 		  "Select or list monitors" },
+		{ "subsystem", COMMAND_LINE_VALUE_OPTIONAL, "<name>[,<name>...]", nullptr, nullptr, -1,
+		  nullptr, "Subsystems to try, in this order, or list them" },
 		{ "max-connections", COMMAND_LINE_VALUE_REQUIRED, "<number>", nullptr, nullptr, -1, nullptr,
 		  "maximum connections allowed to server, 0 to deactivate" },
+		{ "max-frame-rate", COMMAND_LINE_VALUE_REQUIRED, "<1-240>", nullptr, nullptr, -1, nullptr,
+		  "maximum frame rate each encoder aims for (default: 32)" },
 		{ "mouse-relative", COMMAND_LINE_VALUE_BOOL, nullptr, nullptr, nullptr, -1, nullptr,
 		  "enable support for relative mouse events" },
 		{ "rect", COMMAND_LINE_VALUE_REQUIRED, "<x,y,w,h>", nullptr, nullptr, -1, nullptr,
@@ -231,9 +235,17 @@ int main(int argc, char** argv)
 		  "Allow RFX surface bits" },
 		{ "gfx", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 		  "Allow GFX pipeline" },
+#if defined(WITH_RDPEUDP_SERVER)
+		{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
+		  "[experimental] Offer clients the UDP multitransport tunnel" },
+#endif
 #if defined(WITH_GFX_AV1)
 		{ "gfx-av1", COMMAND_LINE_VALUE_OPTIONAL, "[:profile:[low|high|0|1]|off]", BoolValueTrue,
 		  nullptr, -1, nullptr, "Allow GFX pipeline AV1 codec extension" },
+#endif
+#if defined(WITH_GFX_AV2)
+		{ "gfx-av2", COMMAND_LINE_VALUE_OPTIONAL, "[:profile:[low|high|0|1]|off]", BoolValueTrue,
+		  nullptr, -1, nullptr, "Allow GFX pipeline AV2 codec extension" },
 #endif
 		{ "gfx-progressive", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 		  "Allow GFX progressive codec" },
@@ -245,6 +257,15 @@ int main(int argc, char** argv)
 		  "Allow GFX AVC420 codec" },
 		{ "gfx-avc444", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 		  "Allow GFX AVC444 codec" },
+		{ "codec", COMMAND_LINE_VALUE_REQUIRED, "<codec>:<key>:<value>[,<codec>:<key>:<value>...]",
+		  nullptr, nullptr, -1, nullptr,
+		  "Encoder settings, bit rates in kbit/s: h264:rate-control:vbr|cqp, h264:bitrate, "
+		  "h264:qp:<0-51>; av1 and av2: rate-control:vbr|cbr|cq|q, bitrate; hevc: "
+		  "rate-control:vbr, bitrate (a codec not built in is refused)" },
+#if defined(WITH_GFX_AZURE)
+		{ "gfx-hevc", COMMAND_LINE_VALUE_OPTIONAL, "[on|off|i420|i444]", BoolValueTrue, nullptr, -1,
+		  nullptr, "Allow GFX pipeline HEVC codec extension" },
+#endif
 		{ "bitmap-compat", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 		  "Limit BitmapUpdate to 1 rectangle (fixes broken windows 11 24H2 clients)" },
 		{ "version", COMMAND_LINE_VALUE_FLAG | COMMAND_LINE_PRINT_VERSION, nullptr, nullptr,
@@ -277,7 +298,17 @@ int main(int argc, char** argv)
 		    !freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE))
 			goto fail;
 
-		/* By default allow all GFX modes.
+		/* The experimental extensions require explicit opt-in. */
+#if defined(WITH_GFX_AV1)
+		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, FALSE))
+			goto fail;
+#endif
+#if defined(WITH_GFX_AZURE)
+		if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, FALSE) ||
+		    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444, FALSE))
+			goto fail;
+#endif
+		/* By default allow standard GFX modes.
 		 * This can be changed with command line flags [+|-]gfx-CODEC
 		 */
 		if (!freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||

@@ -426,34 +426,52 @@ static int transport_bio_simple_free(BIO* bio)
 	return 1;
 }
 
-BIO_METHOD* BIO_s_simple_socket(void)
+static BOOL CALLBACK bio_register(WINPR_ATTR_UNUSED PINIT_ONCE InitOnce, PVOID Parameter,
+                                  WINPR_ATTR_UNUSED PVOID* Context)
+{
+	BIO_METHOD** methods = (BIO_METHOD**)Parameter;
+	WINPR_ASSERT(methods);
+
+	BIO_METHOD* bio_methods = BIO_meth_new(BIO_TYPE_SIMPLE, "SimpleSocket");
+	*methods = bio_methods;
+	if (!bio_methods)
+		return FALSE;
+
+	BIO_meth_set_write(bio_methods, transport_bio_simple_write);
+	BIO_meth_set_read(bio_methods, transport_bio_simple_read);
+	BIO_meth_set_puts(bio_methods, transport_bio_simple_puts);
+	BIO_meth_set_gets(bio_methods, transport_bio_simple_gets);
+	BIO_meth_set_ctrl(bio_methods, transport_bio_simple_ctrl);
+	BIO_meth_set_create(bio_methods, transport_bio_simple_new);
+	BIO_meth_set_destroy(bio_methods, transport_bio_simple_free);
+	return TRUE;
+}
+
+const BIO_METHOD* BIO_s_simple_socket(void)
 {
 	static BIO_METHOD* bio_methods = nullptr;
-
-	if (bio_methods == nullptr)
-	{
-		if (!(bio_methods = BIO_meth_new(BIO_TYPE_SIMPLE, "SimpleSocket")))
-			return nullptr;
-
-		BIO_meth_set_write(bio_methods, transport_bio_simple_write);
-		BIO_meth_set_read(bio_methods, transport_bio_simple_read);
-		BIO_meth_set_puts(bio_methods, transport_bio_simple_puts);
-		BIO_meth_set_gets(bio_methods, transport_bio_simple_gets);
-		BIO_meth_set_ctrl(bio_methods, transport_bio_simple_ctrl);
-		BIO_meth_set_create(bio_methods, transport_bio_simple_new);
-		BIO_meth_set_destroy(bio_methods, transport_bio_simple_free);
-	}
-
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	if (!InitOnceExecuteOnce(&once, bio_register, (void*)&bio_methods, nullptr))
+		return nullptr;
 	return bio_methods;
 }
 
 /* Buffered Socket BIO */
+
+/* The writers of PDUs wait for the xmit buffer to drain (see transport_default_write) or add
+ * nothing before it is empty. Nobody waits for the replies written while reading, e.g. the
+ * TLS 1.3 KeyUpdate response OpenSSL writes for each request of the peer (see BIO_set_replying):
+ * when more than this was added to a buffer that the peer does not let drain, the write fails,
+ * which closes the connection. */
+#define BUFFERED_REPLY_LIMIT (64ULL * 1024ULL)
 
 typedef struct
 {
 	BIO* bufferedBio;
 	BOOL readBlocked;
 	BOOL writeBlocked;
+	BOOL replying;
+	size_t replyBytes; /* replies written since the xmit buffer was last empty */
 	RingBuffer xmitBuffer;
 } WINPR_BIO_BUFFERED_SOCKET;
 
@@ -470,6 +488,9 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 	WINPR_ASSERT(ptr);
 	if (num < 0)
 		return num;
+
+	if (ptr->replying && buf && (num > 0))
+		ptr->replyBytes += (size_t)num;
 
 	ptr->writeBlocked = FALSE;
 	BIO_clear_flags(bio, BIO_FLAGS_WRITE);
@@ -506,6 +527,16 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 
 				if (BIO_should_write(next_bio))
 				{
+					if (ptr->replyBytes > BUFFERED_REPLY_LIMIT)
+					{
+						WLog_ERR(TAG,
+						         "the peer does not read, %" PRIuz " bytes of output are pending",
+						         ringbuffer_used(&ptr->xmitBuffer) - committedBytes);
+						BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
+						ret = -1; /* fatal error */
+						goto out;
+					}
+
 					BIO_set_flags(bio, BIO_FLAGS_WRITE);
 					ptr->writeBlocked = TRUE;
 					goto out; /* EWOULDBLOCK */
@@ -519,6 +550,8 @@ static int transport_bio_buffered_write(BIO* bio, const char* buf, int num)
 			}
 		}
 	}
+
+	ptr->replyBytes = 0;
 
 out:
 	ringbuffer_commit_read_bytes(&ptr->xmitBuffer, committedBytes);
@@ -600,6 +633,11 @@ static long transport_bio_buffered_ctrl(BIO* bio, int cmd, long arg1, void* arg2
 			status = (int)ptr->writeBlocked;
 			break;
 
+		case BIO_C_SET_REPLYING:
+			ptr->replying = (arg1 != 0);
+			status = 1;
+			break;
+
 		default:
 			status = BIO_ctrl(BIO_next(bio), cmd, arg1, arg2);
 			break;
@@ -641,28 +679,37 @@ static int transport_bio_buffered_free(BIO* bio)
 	return 1;
 }
 
-BIO_METHOD* BIO_s_buffered_socket(void)
+static BOOL CALLBACK bio_socket_register(WINPR_ATTR_UNUSED PINIT_ONCE InitOnce, PVOID Parameter,
+                                         WINPR_ATTR_UNUSED PVOID* Context)
+{
+	BIO_METHOD** methods = (BIO_METHOD**)Parameter;
+	WINPR_ASSERT(methods);
+
+	BIO_METHOD* bio_methods = BIO_meth_new(BIO_TYPE_BUFFERED, "BufferedSocket");
+	*methods = bio_methods;
+	if (!bio_methods)
+		return FALSE;
+	BIO_meth_set_write(bio_methods, transport_bio_buffered_write);
+	BIO_meth_set_read(bio_methods, transport_bio_buffered_read);
+	BIO_meth_set_puts(bio_methods, transport_bio_buffered_puts);
+	BIO_meth_set_gets(bio_methods, transport_bio_buffered_gets);
+	BIO_meth_set_ctrl(bio_methods, transport_bio_buffered_ctrl);
+	BIO_meth_set_create(bio_methods, transport_bio_buffered_new);
+	BIO_meth_set_destroy(bio_methods, transport_bio_buffered_free);
+	return TRUE;
+}
+
+const BIO_METHOD* BIO_s_buffered_socket(void)
 {
 	static BIO_METHOD* bio_methods = nullptr;
-
-	if (bio_methods == nullptr)
-	{
-		if (!(bio_methods = BIO_meth_new(BIO_TYPE_BUFFERED, "BufferedSocket")))
-			return nullptr;
-
-		BIO_meth_set_write(bio_methods, transport_bio_buffered_write);
-		BIO_meth_set_read(bio_methods, transport_bio_buffered_read);
-		BIO_meth_set_puts(bio_methods, transport_bio_buffered_puts);
-		BIO_meth_set_gets(bio_methods, transport_bio_buffered_gets);
-		BIO_meth_set_ctrl(bio_methods, transport_bio_buffered_ctrl);
-		BIO_meth_set_create(bio_methods, transport_bio_buffered_new);
-		BIO_meth_set_destroy(bio_methods, transport_bio_buffered_free);
-	}
-
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	if (!InitOnceExecuteOnce(&once, bio_socket_register, (void*)&bio_methods, nullptr))
+		return nullptr;
 	return bio_methods;
 }
 
-char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* pIPv6)
+char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* pIPv6, char* buffer,
+                                    size_t len)
 {
 	char ipAddress[INET6_ADDRSTRLEN + 1] = WINPR_C_ARRAY_INIT;
 	const struct sockaddr_in6* sockaddr_ipv6 = (const struct sockaddr_in6*)addr;
@@ -702,6 +749,11 @@ char* freerdp_tcp_address_to_string(const struct sockaddr_storage* addr, BOOL* p
 		*pIPv6 = (sockaddr_ipv4->sin_family == AF_INET6);
 	}
 
+	if (buffer && (len > 0))
+	{
+		strncpy(buffer, ipAddress, MIN(len, ARRAYSIZE(ipAddress)));
+		return buffer;
+	}
 	return _strdup(ipAddress);
 }
 
@@ -718,8 +770,11 @@ static bool freerdp_tcp_get_ip_address(rdpSettings* settings, int sockfd)
 		return false;
 	if (getsockname(sockfd, (struct sockaddr*)&saddr, &length) != 0)
 		return false;
-	settings->ClientAddress = freerdp_tcp_address_to_string(&saddr, &settings->IPv6Enabled);
-	return settings->ClientAddress != nullptr;
+
+	char buffer[INET6_ADDRSTRLEN + 1] = WINPR_C_ARRAY_INIT;
+	const char* cac =
+	    freerdp_tcp_address_to_string(&saddr, &settings->IPv6Enabled, buffer, ARRAYSIZE(buffer));
+	return freerdp_settings_set_string(settings, FreeRDP_ClientAddress, cac);
 }
 
 char* freerdp_tcp_get_peer_address(SOCKET sockfd)
@@ -732,7 +787,7 @@ char* freerdp_tcp_get_peer_address(SOCKET sockfd)
 		return nullptr;
 	}
 
-	return freerdp_tcp_address_to_string(&saddr, nullptr);
+	return freerdp_tcp_address_to_string(&saddr, nullptr, nullptr, 0);
 }
 
 static int freerdp_uds_connect(const char* path)
@@ -794,6 +849,15 @@ struct addrinfo* freerdp_tcp_resolve_host(const char* hostname, int port, int ai
 	return result;
 }
 
+/* A name that resolves clears the error of an earlier try, except a stop: CONNECT_CANCELLED, set
+ * while this connect runs (a termination signal, a quit), must survive the connect it aborts, or
+ * the client reports a failed connection (and shows an error) instead of the user's stop. */
+static void freerdp_tcp_clear_last_error(rdpContext* context)
+{
+	if (freerdp_get_last_error(context) != FREERDP_ERROR_CONNECT_CANCELLED)
+		freerdp_set_last_error_log(context, FREERDP_ERROR_SUCCESS);
+}
+
 static BOOL freerdp_tcp_is_hostname_resolvable(rdpContext* context, const char* hostname)
 {
 	struct addrinfo* result = freerdp_tcp_resolve_host(hostname, -1, 0);
@@ -805,7 +869,7 @@ static BOOL freerdp_tcp_is_hostname_resolvable(rdpContext* context, const char* 
 		return FALSE;
 	}
 
-	freerdp_set_last_error_log(context, 0);
+	freerdp_tcp_clear_last_error(context);
 	freeaddrinfo(result);
 	return TRUE;
 }
@@ -912,13 +976,15 @@ static void peer_free(t_peer* peer)
 	if (peer->s != INVALID_SOCKET)
 		closesocket(peer->s);
 
-	freeaddrinfo(peer->addr);
+	/* addr may point into the list, result is its head; musl's freeaddrinfo crashes on NULL */
+	if (peer->result)
+		freeaddrinfo(peer->result);
 	memset(peer, 0, sizeof(t_peer));
 	peer->s = INVALID_SOCKET;
 }
 
 static int freerdp_tcp_connect_multi(rdpContext* context, char** hostnames, const UINT32* ports,
-                                     UINT32 count, UINT16 port, WINPR_ATTR_UNUSED UINT32 timeout)
+                                     UINT32 count, UINT16 port, UINT32 timeout)
 {
 	UINT32 sindex = count;
 	SOCKET sockfd = INVALID_SOCKET;
@@ -935,11 +1001,15 @@ static int freerdp_tcp_connect_multi(rdpContext* context, char** hostnames, cons
 		return -1;
 	}
 
+	/* calloc leaves 0, a valid descriptor: an address that does not resolve must not close it */
+	for (UINT32 index = 0; index < count; index++)
+		peers[index].s = INVALID_SOCKET;
+
 	for (UINT32 index = 0; index < count; index++)
 	{
 		int curPort = port;
 
-		if (ports)
+		if (ports && (ports[index] != 0))
 			curPort = WINPR_ASSERTING_INT_CAST(int, ports[index]);
 
 		result = freerdp_tcp_resolve_host(hostnames[index], curPort, 0);
@@ -975,22 +1045,26 @@ static int freerdp_tcp_connect_multi(rdpContext* context, char** hostnames, cons
 
 	for (UINT32 index = 0; index < count; index++)
 	{
-		sockfd = peers[index].s;
+		const SOCKET s = peers[index].s;
 		addr = peers[index].addr;
 
-		if ((sockfd == INVALID_SOCKET) || (!addr))
+		if ((s == INVALID_SOCKET) || (!addr))
 			continue;
 
-		/* blocking tcp connect */
-		const int rc =
-		    _connect(sockfd, addr->ai_addr, WINPR_ASSERTING_INT_CAST(int, addr->ai_addrlen));
-
-		if (rc >= 0)
+		/* An unreachable address (e.g. an IPv6 link-local one from a remote assistance
+		 * invitation) must not block the others for the system connect timeout. */
+		if (freerdp_tcp_connect_timeout(context, (int)s, addr->ai_addr, addr->ai_addrlen, timeout))
 		{
 			/* connection success */
 			sindex = index;
 			break;
 		}
+
+		/* a late answer on a socket that timed out must not complete a connection */
+		closesocket(peers[index].s);
+		peers[index].s = INVALID_SOCKET;
+		if (utils_abort_event_is_set(context->rdp))
+			break;
 	}
 
 	if (sindex < count)
@@ -1191,7 +1265,8 @@ fail:
 	return -1;
 }
 
-static int freerdp_vsock_connect(rdpContext* context, const char* hostname, int port)
+static int freerdp_vsock_connect(WINPR_ATTR_UNUSED rdpContext* context, const char* hostname,
+                                 WINPR_ATTR_UNUSED int port)
 {
 #if defined(HAVE_AF_VSOCK_H)
 	int sockfd = socket(AF_VSOCK, SOCK_STREAM, 0);
@@ -1207,7 +1282,7 @@ static int freerdp_vsock_connect(rdpContext* context, const char* hostname, int 
 	struct sockaddr_vm addr = WINPR_C_ARRAY_INIT;
 
 	addr.svm_family = AF_VSOCK;
-	addr.svm_port = WINPR_ASSERTING_INT_CAST(typeof(addr.svm_port), port);
+	addr.svm_port = WINPR_ASSERTING_INT_CAST(__typeof__(addr.svm_port), port);
 
 	errno = 0;
 	char* ptr = nullptr;
@@ -1220,7 +1295,7 @@ static int freerdp_vsock_connect(rdpContext* context, const char* hostname, int 
 		close(sockfd);
 		return -1;
 	}
-	addr.svm_cid = WINPR_ASSERTING_INT_CAST(typeof(addr.svm_cid), val);
+	addr.svm_cid = WINPR_ASSERTING_INT_CAST(__typeof__(addr.svm_cid), val);
 	if (addr.svm_cid == 2)
 	{
 		addr.svm_flags = VMADDR_FLAG_TO_HOST;
@@ -1243,7 +1318,8 @@ static void log_connection_address(const char* hostname, struct addrinfo* addr)
 	WINPR_ASSERT(addr);
 
 	char* peerAddress = freerdp_tcp_address_to_string(
-	    WINPR_PACKED_ALIGN_CAST(const struct sockaddr_storage*, addr->ai_addr), nullptr);
+	    WINPR_PACKED_ALIGN_CAST(const struct sockaddr_storage*, addr->ai_addr), nullptr, nullptr,
+	    0);
 	if (peerAddress)
 		WLog_DBG(TAG, "resolved %s: try to connect to %s", hostname, peerAddress);
 	free(peerAddress);
@@ -1260,7 +1336,7 @@ static int freerdp_host_connect(rdpContext* context, const char* hostname, int p
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_DNS_NAME_NOT_FOUND);
 		return -1;
 	}
-	freerdp_set_last_error_log(context, 0);
+	freerdp_tcp_clear_last_error(context);
 
 	/* By default we take the first returned entry.
 	 * If PreferIPv6OverIPv4 = TRUE we reorder addresses by preference:
@@ -1338,7 +1414,13 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
 		sockfd = freerdp_vsock_connect(context, vsock, port);
 	else
 	{
-		if (!settings->GatewayEnabled)
+		/* TargetNetAddresses are alternate addresses of the RDP server. With a gateway or a
+		 * proxy hostname:port is the gateway or the proxy, not the server, so it must not be
+		 * replaced by one of them (the proxy handshake and credentials would go to the server). */
+		const UINT32 proxyType = freerdp_settings_get_uint32(settings, FreeRDP_ProxyType);
+		const BOOL viaProxy = (proxyType != PROXY_TYPE_NONE) && (proxyType != PROXY_TYPE_IGNORE);
+
+		if (!settings->GatewayEnabled && !viaProxy)
 		{
 			if (!freerdp_tcp_is_hostname_resolvable(context, hostname) ||
 			    settings->RemoteAssistanceMode)
@@ -1353,7 +1435,8 @@ int freerdp_tcp_default_connect(rdpContext* context, rdpSettings* settings, cons
 			}
 		}
 
-		if (sockfd <= 0)
+		/* after an abort the fallback would only replace CONNECT_CANCELLED by another error */
+		if ((sockfd <= 0) && !utils_abort_event_is_set(context->rdp))
 			sockfd = freerdp_host_connect(context, hostname, port, timeout);
 	}
 

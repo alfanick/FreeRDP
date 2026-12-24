@@ -55,7 +55,7 @@ static BOOL send_channel(WINPR_ATTR_UNUSED freerdp_peer* peer, UINT16 id, const 
 		wire.dynamic = (id == DYN_ID);
 		return TRUE;
 	}
-	if (p[0] != SNDC_WAVE2 || n <= 16 || p[8] != wire.packets || wire.dynamic != (id == DYN_ID))
+	if (p[0] != SNDC_WAVE2 || n <= 16 || p[8] != (BYTE)(wire.packets + 1) || wire.dynamic != (id == DYN_ID))
 		return FALSE;
 	wire.packets++;
 	wire.bytes += n - 16;

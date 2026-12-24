@@ -1525,10 +1525,15 @@ static DWORD WINAPI xf_client_thread(LPVOID param)
 			nCount += tmp;
 		}
 
+		DWORD timeout = INFINITE;
 		if (xfc->window)
+		{
+			/* advances the floatbar slide, wakes up in time for the next frame while sliding */
 			xf_floatbar_hide_and_show(xfc->window->floatbar);
+			timeout = xf_floatbar_get_wait_timeout(xfc->window->floatbar);
+		}
 
-		waitStatus = WaitForMultipleObjects(nCount, handles, FALSE, INFINITE);
+		waitStatus = WaitForMultipleObjects(nCount, handles, FALSE, timeout);
 
 		if (waitStatus == WAIT_FAILED)
 			break;
@@ -1789,6 +1794,19 @@ BOOL xf_setup_x11(xfContext* xfc)
 		XSynchronize(xfc->display, TRUE);
 	}
 	def_error_handler = XSetErrorHandler(xf_error_handler_ex);
+
+	/* With detectable auto repeat the X server sends a held key as KeyPress events only, without
+	 * the KeyRelease it would otherwise put before each repeated press. A release is then always a
+	 * real release: two presses of the same key within the same millisecond (a barcode scanner
+	 * typing "00") are two keystrokes, not a held key. */
+	{
+		Bool supported = False;
+		(void)XkbSetDetectableAutoRepeat(xfc->display, True, &supported);
+		xfc->detectable_autorepeat = (supported != False);
+		if (!supported)
+			WLog_WARN(TAG, "detectable auto repeat not supported by the X server, guessing "
+			               "held keys from the event time");
+	}
 
 	xfc->mutex = CreateMutex(nullptr, FALSE, nullptr);
 

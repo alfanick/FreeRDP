@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP Settings
@@ -27,6 +26,7 @@
 #include <freerdp/crypto/certificate.h>
 
 #include <ctype.h>
+#include <stdint.h>
 
 #include <winpr/crt.h>
 #include <winpr/file.h>
@@ -47,6 +47,7 @@
 #include "../core/utils.h"
 #include "../crypto/certificate.h"
 #include "../crypto/privatekey.h"
+#include "../core/aad_cloud.h"
 #include "capabilities.h"
 
 #define TAG FREERDP_TAG("settings")
@@ -372,28 +373,28 @@ static void settings_server_load_hkey_local_machine(rdpSettings* settings)
 
 #if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
 	{
-		HKEY hKey = nullptr;
-
 		char* key = freerdp_getApplicatonDetailsRegKey(SERVER_KEY);
-		if (!key)
-			return;
+		if (key)
+		{
+			HKEY hKey = nullptr;
+			const LONG status =
+			    RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_64KEY, &hKey);
+			free(key);
 
-		const LONG status =
-		    RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_64KEY, &hKey);
-		free(key);
+			if (status == ERROR_SUCCESS)
+			{
+				WLog_WARN(TAG, "HKLM.reg is deprecated since 3.33.0. ATTENTION Use %s instead",
+				          config);
 
-		if (status != ERROR_SUCCESS)
-			return;
+				settings_reg_query_bool(settings, FreeRDP_ExtSecurity, hKey, _T("ExtSecurity"));
+				settings_reg_query_bool(settings, FreeRDP_NlaSecurity, hKey, _T("NlaSecurity"));
+				settings_reg_query_bool(settings, FreeRDP_TlsSecurity, hKey, _T("TlsSecurity"));
+				settings_reg_query_dword(settings, FreeRDP_TlsSecLevel, hKey, _T("TlsSecLevel"));
+				settings_reg_query_bool(settings, FreeRDP_RdpSecurity, hKey, _T("RdpSecurity"));
 
-		WLog_WARN(TAG, "HKLM.reg is deprecated since 3.33.0. ATTENTION Use %s instead", config);
-
-		settings_reg_query_bool(settings, FreeRDP_ExtSecurity, hKey, _T("ExtSecurity"));
-		settings_reg_query_bool(settings, FreeRDP_NlaSecurity, hKey, _T("NlaSecurity"));
-		settings_reg_query_bool(settings, FreeRDP_TlsSecurity, hKey, _T("TlsSecurity"));
-		settings_reg_query_dword(settings, FreeRDP_TlsSecLevel, hKey, _T("TlsSecLevel"));
-		settings_reg_query_bool(settings, FreeRDP_RdpSecurity, hKey, _T("RdpSecurity"));
-
-		RegCloseKey(hKey);
+				RegCloseKey(hKey);
+			}
+		}
 	}
 #endif
 
@@ -522,12 +523,24 @@ WINPR_ATTR_MALLOC(alloc_free, 1)
 WINPR_ATTR_NODISCARD
 static UINT32** alloc_array(size_t count)
 {
-	// NOLINTNEXTLINE(clang-analyzer-unix.MallocSizeof)
-	BYTE* array = calloc(count * sizeof(uintptr_t), count * sizeof(UINT32));
+	if (count == 0)
+		return nullptr;
+	if ((count > SIZE_MAX / sizeof(UINT32*)) || (count > SIZE_MAX / count))
+		return nullptr;
+
+	const size_t rowBytes = count * sizeof(UINT32*);
+	const size_t elements = count * count;
+	if (elements > (SIZE_MAX - rowBytes) / sizeof(UINT32))
+		return nullptr;
+
+	BYTE* array = calloc(rowBytes + elements * sizeof(UINT32), 1);
+	if (!array)
+		return nullptr;
+
 	UINT32** dst = WINPR_PACKED_ALIGN_CAST(UINT32**, array);
-	UINT32* val = WINPR_PACKED_ALIGN_CAST(UINT32*, (array + count * sizeof(uintptr_t)));
+	UINT32* val = WINPR_PACKED_ALIGN_CAST(UINT32*, (array + rowBytes));
 	for (size_t x = 0; x < count; x++)
-		dst[x] = &val[x];
+		dst[x] = &val[x * count];
 
 	return dst;
 }
@@ -537,100 +550,58 @@ static UINT32** alloc_array(size_t count)
  * 1. be connected to another monitor (edges touch but don't overlap or have gaps)
  * 2. all monitors need to be connected so there are no separate groups.
  *
- * So, what we do here is we use dijkstra algorithm to find a path from any start node
- * (lazy as we are we always use the first in the array) to each other node.
+ * The adjacency matrix is unweighted, so a depth-first search from any start node
+ * (lazy as we are we always use the first in the array) is enough to check that.
  */
-static BOOL find_path_exists_with_dijkstra(UINT32** graph, size_t count, UINT32 start)
+static BOOL graph_is_connected(UINT32** graph, size_t count, size_t start)
 {
 	if (count < 1)
 		return FALSE;
 
 	WINPR_ASSERT(start < count);
 
-	UINT32** cost = alloc_array(count);
-	WINPR_ASSERT(cost);
-
-	UINT32* distance = calloc(count, sizeof(UINT32));
-	WINPR_ASSERT(distance);
-
+	size_t seen = 0;
 	UINT32* visited = calloc(count, sizeof(UINT32));
-	WINPR_ASSERT(visited);
+	size_t* stack = calloc(count, sizeof(size_t));
+	if (!visited || !stack)
+		goto fail;
 
-	UINT32* parent = calloc(count, sizeof(UINT32));
-	WINPR_ASSERT(parent);
-
-	for (size_t x = 0; x < count; x++)
-	{
-		for (size_t y = 0; y < count; y++)
-		{
-			if (graph[x][y] == 0)
-				cost[x][y] = UINT32_MAX;
-			else
-				cost[x][y] = graph[x][y];
-		}
-	}
-
-	for (UINT32 x = 0; x < count; x++)
-	{
-		distance[x] = cost[start][x];
-		parent[x] = start;
-		visited[x] = 0;
-	}
-
-	distance[start] = 0;
+	size_t top = 0;
+	stack[top++] = start;
 	visited[start] = 1;
+	seen = 1;
 
-	size_t pos = 1;
-	UINT32 nextnode = UINT32_MAX;
-	while (pos < count - 1)
+	while (top > 0)
 	{
-		UINT32 mindistance = UINT32_MAX;
-
-		for (UINT32 x = 0; x < count; x++)
+		const size_t node = stack[--top];
+		for (size_t x = 0; x < count; x++)
 		{
-			if ((distance[x] < mindistance) && !visited[x])
-			{
-				mindistance = distance[x];
-				nextnode = x;
-			}
-		}
+			if (visited[x] || (graph[node][x] == 0))
+				continue;
 
-		visited[nextnode] = 1;
-
-		for (size_t y = 0; y < count; y++)
-		{
-			if (!visited[y])
-			{
-				UINT32 dist = mindistance + cost[nextnode][y];
-				if (dist < distance[y])
-				{
-					distance[y] = dist;
-					parent[y] = nextnode;
-				}
-			}
+			visited[x] = 1;
+			seen++;
+			stack[top++] = x;
 		}
-		pos++;
 	}
 
-	BOOL rc = TRUE;
-	for (size_t x = 0; x < count; x++)
+	const BOOL rc = seen == count;
+	if (!rc)
 	{
-		if (x != start)
+		for (size_t x = 0; x < count; x++)
 		{
-			if (distance[x] == UINT32_MAX)
+			if (!visited[x])
 			{
-				WLog_ERR(TAG, "monitor %" PRIu32 " not connected with monitor %" PRIuz, start, x);
-				rc = FALSE;
+				WLog_ERR(TAG, "monitor %" PRIuz " not connected with monitor %" PRIuz, start, x);
 				break;
 			}
 		}
 	}
-	alloc_free(cost);
-	free(distance);
-	free(visited);
-	free(parent);
 
-	return rc;
+fail:
+	free(visited);
+	free(stack);
+	return seen == count;
 }
 
 static BOOL freerdp_settings_client_monitors_have_gaps(const rdpSettings* settings)
@@ -641,7 +612,8 @@ static BOOL freerdp_settings_client_monitors_have_gaps(const rdpSettings* settin
 		return FALSE;
 
 	UINT32** graph = alloc_array(count);
-	WINPR_ASSERT(graph);
+	if (!graph)
+		return TRUE;
 
 	for (UINT32 x = 0; x < count; x++)
 	{
@@ -651,7 +623,7 @@ static BOOL freerdp_settings_client_monitors_have_gaps(const rdpSettings* settin
 			goto fail;
 	}
 
-	rc = !find_path_exists_with_dijkstra(graph, count, 0);
+	rc = !graph_is_connected(graph, count, 0);
 
 fail:
 	alloc_free(graph);
@@ -786,6 +758,59 @@ static BOOL freerdp_settings_client_monitors_check_primary_and_origin(const rdpS
 	return rc;
 }
 
+/* See [MS-RDPBCGR] 2.2.1.3.10.1: the server ignores both scales of a monitor if either is out of
+ * range.
+ * https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8fb3a83c-f3e2-4a81-8824-8173af03b6bc
+ */
+static void freerdp_settings_client_monitors_check_attributes(const rdpSettings* settings,
+                                                              wLog* log)
+{
+	if (!freerdp_settings_get_bool(settings, FreeRDP_HasMonitorAttributes))
+		return;
+
+	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+	for (UINT32 x = 0; x < count; x++)
+	{
+		const rdpMonitor* monitor =
+		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, x);
+		WINPR_ASSERT(monitor);
+
+		const UINT32 desktop = monitor->attributes.desktopScaleFactor;
+		const UINT32 device = monitor->attributes.deviceScaleFactor;
+		if ((desktop < 100) || (desktop > 500) ||
+		    ((device != 100) && (device != 140) && (device != 180)))
+			WLog_Print(log, WLOG_WARN,
+			           "Monitor %" PRIu32 ": desktopScale %" PRIu32 ", deviceScale %" PRIu32
+			           " out of range, the server ignores both",
+			           x, desktop, device);
+	}
+}
+
+static BOOL freerdp_settings_client_monitor_scales_valid(const rdpSettings* settings, wLog* log)
+{
+	const UINT64 mask = freerdp_settings_get_uint64(settings, FreeRDP_MonitorOverrideFlags);
+	if ((mask & (FREERDP_MONITOR_OVERRIDE_DESKTOP_SCALE | FREERDP_MONITOR_OVERRIDE_DEVICE_SCALE)) ==
+	    0)
+		return TRUE;
+	if (!freerdp_settings_get_pointer(settings, FreeRDP_MonitorScales))
+		return TRUE;
+
+	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_NumMonitorIds);
+	for (UINT32 x = 0; x < count; x++)
+	{
+		const rdpMonitorScale* scale =
+		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorScales, x);
+		if (scale && (scale->desktopScaleFactor != 0))
+		{
+			WLog_Print(log, WLOG_ERROR,
+			           "Inconsistent settings: per-monitor scale factors cannot be combined with "
+			           "global desktop or device scale overrides.");
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 {
 	wLog* log = WLog_Get(TAG);
@@ -797,6 +822,7 @@ BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 		rc = FALSE;
 	if (!freerdp_settings_client_monitors_check_primary_and_origin(settings))
 		rc = FALSE;
+	freerdp_settings_client_monitors_check_attributes(settings, log);
 	if (!rc)
 	{
 		DWORD level = WLOG_ERROR;
@@ -811,6 +837,9 @@ BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 		log_monitor_configuration(settings, log, level);
 		rc = FALSE;
 	}
+
+	if (!freerdp_settings_client_monitor_scales_valid(settings, log))
+		rc = FALSE;
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled))
 	{
@@ -922,6 +951,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		goto out_fail;
 	if (!server && !remote)
 	{
+		if (!freerdp_settings_set_bool(settings, FreeRDP_AadUseLoginHint, TRUE))
+			goto out_fail;
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayHttpUserAgent,
 		                                 FREERDP_USER_AGENT))
 			goto out_fail;
@@ -934,19 +965,12 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAccessTokenFormat,
 		                                 "ms-appx-web%%3a%%2f%%2fMicrosoft.AAD.BrokerPlugin%%2f%s"))
 			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAccessAadFormat,
-		                                 "https%%3A%%2F%%2F%s%%2F%s%%2Foauth2%%2Fnativeclient"))
-			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdScope,
-		                                 "https%3A%2F%2Fwww.wvd.microsoft.com%2F.default%20openid%"
-		                                 "20profile%20offline_access"))
 
+		if (!freerdp_utils_aad_apply_known_configuration(settings, "commercial"))
 			goto out_fail;
+
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdClientID,
 		                                 "a85cf173-4192-42f8-81fa-777a763e6e2c"))
-			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAzureActiveDirectory,
-		                                 "login.microsoftonline.com"))
 			goto out_fail;
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAadtenantid, "common"))
 			goto out_fail;
@@ -1042,7 +1066,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_bool(settings, FreeRDP_Fullscreen, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GrabKeyboard, TRUE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_Decorations, TRUE) ||
-	    !freerdp_settings_set_uint32(settings, FreeRDP_RdpVersion, RDP_VERSION_10_12) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_RdpVersion,
+	                                 remote ? 0 : RDP_VERSION_10_12) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_AadSecurity, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, TRUE) ||
@@ -1123,22 +1148,23 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, 0))
 		goto out_fail;
 
-	/* Servers opt in per peer after an exclusive, address-checked bind. */
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
-	                                 server ? 0 : TRANSPORT_TYPE_UDP_FECR))
+	                                 TRANSPORT_TYPE_UDP_FECR))
 		goto out_fail;
 	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
 	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
 	 * Initiate Multitransport Requests, as a client built without UDP does. */
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, !server))
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
 		goto out_fail;
-	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, !server))
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))
 		goto out_fail;
 
 	if (!settings_init_computer_name(settings))
 		goto out_fail;
 
-	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, nullptr, 1))
+	/* a peer's certificate is nullptr until it sends one */
+	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, nullptr,
+	                                      remote ? 0 : 1))
 		goto out_fail;
 
 	if (!freerdp_capability_buffer_resize(settings, 32, FALSE))
@@ -1298,6 +1324,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, TRUE) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile, 1) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, TRUE) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile, 1) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxSendQoeAck, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE))
 		goto out_fail;
@@ -1335,7 +1363,7 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 			goto out_fail;
 
 		if (!freerdp_settings_set_bool(settings, FreeRDP_DynamicDaylightTimeDisabled,
-		                               dynamic.DynamicDaylightTimeDisabled))
+		                               dynamic.DynamicDaylightTimeDisabled != 0))
 			goto out_fail;
 	}
 
@@ -1398,16 +1426,23 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		goto out_fail;
 
 	{
-		const BOOL enable = freerdp_settings_get_bool(settings, FreeRDP_ServerMode);
+		const BOOL isServer = freerdp_settings_get_bool(settings, FreeRDP_ServerMode);
 		{
-			const FreeRDP_Settings_Keys_Bool keys[] = { FreeRDP_SupportGraphicsPipeline,
-				                                        FreeRDP_SupportStatusInfoPdu,
-				                                        FreeRDP_SupportErrorInfoPdu,
-				                                        FreeRDP_SupportAsymetricKeys };
+			struct keypairs
+			{
+				FreeRDP_Settings_Keys_Bool key;
+				BOOL val;
+			};
+
+			const struct keypairs keys[] = { { FreeRDP_SupportGraphicsPipeline, isServer },
+				                             { FreeRDP_SupportStatusInfoPdu, TRUE },
+				                             { FreeRDP_SupportErrorInfoPdu, TRUE },
+				                             { FreeRDP_SupportAsymetricKeys, TRUE } };
 
 			for (size_t x = 0; x < ARRAYSIZE(keys); x++)
 			{
-				if (!freerdp_settings_set_bool(settings, keys[x], enable))
+				const struct keypairs* cur = &keys[x];
+				if (!freerdp_settings_set_bool(settings, cur->key, cur->val))
 					goto out_fail;
 			}
 		}
@@ -1424,7 +1459,7 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 
 	char buffer[64] = WINPR_C_ARRAY_INIT;
 	if (!freerdp_settings_set_string(settings, FreeRDP_CorrelationId,
-	                                 guid2str(&corrId, buffer, sizeof(buffer))))
+	                                 freerdp_guid2str(&corrId, buffer, sizeof(buffer))))
 		goto out_fail;
 
 	if (!settings_load_hkey_local_machine(settings))
@@ -1455,9 +1490,7 @@ static void freerdp_settings_free_internal(rdpSettings* settings)
 
 static void freerdp_settings_free_internal_ensure_reset(rdpSettings* settings)
 {
-	settings->ServerLicenseProductIssuersCount = 0;
-	settings->ServerLicenseProductIssuers = nullptr;
-
+	freerdp_server_license_issuers_free(settings);
 	settings->ReceivedCapabilitiesSize = 0;
 }
 
@@ -1491,6 +1524,7 @@ static BOOL freerdp_settings_int_buffer_copy(rdpSettings* dst, const rdpSettings
 		{ FreeRDP_ServerCertificateLength, FreeRDP_ServerCertificate },
 		{ FreeRDP_ChannelDefArraySize, FreeRDP_ChannelDefArray },
 		{ FreeRDP_NumMonitorIds, FreeRDP_MonitorIds },
+		{ FreeRDP_NumMonitorIds, FreeRDP_MonitorScales },
 		{ FreeRDP_BitmapCacheV2NumCells, FreeRDP_BitmapCacheV2CellInfo },
 		{ FreeRDP_RedirectionPasswordLength, FreeRDP_RedirectionPassword },
 		{ FreeRDP_RedirectionTsvUrlLength, FreeRDP_RedirectionTsvUrl },
@@ -1939,5 +1973,34 @@ BOOL freerdp_settings_enforce_consistency(rdpSettings* settings)
 			          "Gateway enabled but GatewayHostname is empty, deactivating gateway support");
 		}
 	}
+
+	if (!freerdp_settings_get_bool(settings, FreeRDP_ServerMode))
+	{
+		const char* licenses = freerdp_settings_get_string(settings, FreeRDP_LicenseStorePath);
+		if (!licenses)
+		{
+			const char* config = freerdp_settings_get_string(settings, FreeRDP_ConfigPath);
+			if (!config)
+			{
+				WLog_ERR(TAG, "ConfigPath missing, can not continue.");
+				return FALSE;
+			}
+			char* path = GetCombinedPath(config, "licenses");
+			if (!path)
+			{
+				WLog_ERR(TAG, "Failed to create license store path from config path %s", config);
+				return FALSE;
+			}
+			const BOOL rc = freerdp_settings_set_string(settings, FreeRDP_LicenseStorePath, path);
+			if (!rc)
+			{
+				WLog_ERR(TAG, "Failed to update LicenseStorePath to %s", path);
+				winpr_zfree(path);
+				return FALSE;
+			}
+			winpr_zfree(path);
+		}
+	}
+
 	return TRUE;
 }

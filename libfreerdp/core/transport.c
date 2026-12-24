@@ -1,4 +1,3 @@
-/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Network Transport Layer
@@ -26,6 +25,7 @@
 
 #include <winpr/crt.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/print.h>
 #include <winpr/stream.h>
 #include <winpr/winsock.h>
@@ -58,8 +58,7 @@
 #include "state.h"
 #include "childsession.h"
 
-#include "gateway/rdg.h"
-#include "gateway/wst.h"
+#include "gateway/gateway.h"
 #include "gateway/arm.h"
 
 #define TAG FREERDP_TAG("core.transport")
@@ -70,12 +69,12 @@ struct rdp_transport
 {
 	TRANSPORT_LAYER layer;
 	BIO* frontBio;
-	rdpRdg* rdg;
-	rdpTsg* tsg;
-	rdpWst* wst;
+	rdpGateway* gateway;
+	BOOL gatewayRedirectPending;
 	rdpTls* tls;
 	rdpContext* context;
 	rdpNla* nla;
+	rdpTsssp* tsssp;
 	void* ReceiveExtra;
 	wStream* ReceiveBuffer;
 	TransportRecv ReceiveCallback;
@@ -347,7 +346,7 @@ static BOOL transport_default_connect_tls(rdpTransport* transport)
 
 	tls->hostname = settings->ServerHostname;
 	tls->serverName = settings->UserSpecifiedServerName;
-	tls->port = WINPR_ASSERTING_INT_CAST(int32_t, MIN(UINT16_MAX, settings->ServerPort));
+	tls->port = WINPR_ASSERTING_INT_CAST(UINT16, MIN(UINT16_MAX, settings->ServerPort));
 
 	if (tls->port == 0)
 		tls->port = 3389;
@@ -522,6 +521,45 @@ BOOL transport_connect_aad(rdpTransport* transport)
 	return rdp_client_transition_to_state(rdp, CONNECTION_STATE_AAD);
 }
 
+BOOL transport_connect_tsssp(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+
+	rdpContext* context = transport_get_context(transport);
+	WINPR_ASSERT(context);
+
+	rdpRdp* rdp = context->rdp;
+	WINPR_ASSERT(rdp);
+
+	/* FreeRDP's TLS layer does the handshake and owns TLS for the whole session.
+	 * The TSSSP tokens are sent inside it as TSRequest PDUs, as with NLA. */
+	if (!transport_connect_tls(transport))
+		return FALSE;
+
+	rdpTsssp* tsssp = tsssp_new(context, transport);
+	if (!tsssp)
+		return FALSE;
+
+	/* The transport owns the context; the RDPEAR channel uses it later. */
+	if (!transport_set_tsssp(transport, tsssp))
+		return FALSE;
+
+	transport_set_nla_mode(transport, TRUE);
+
+	if (tsssp_client_begin(tsssp) < 0)
+	{
+		WLog_Print(transport->log, WLOG_ERROR, "TSSSP begin failed");
+
+		freerdp_set_last_error_if_not(context, FREERDP_ERROR_AUTHENTICATION_FAILED);
+
+		transport_set_nla_mode(transport, FALSE);
+		(void)transport_set_tsssp(transport, nullptr);
+		return FALSE;
+	}
+
+	return rdp_client_transition_to_state(rdp, CONNECTION_STATE_NLA);
+}
+
 static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 {
 	switch (freerdp_get_last_error(context))
@@ -531,6 +569,51 @@ static BOOL transport_can_retry(const rdpContext* context, BOOL status)
 		default:
 			return !status;
 	}
+}
+
+static void transport_attach_gateway_front_bio(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(transport->gateway);
+
+	transport->frontBio = gateway_get_front_bio_and_take_ownership(transport->gateway);
+	WINPR_ASSERT(transport->frontBio);
+	transport->layer = TRANSPORT_LAYER_TSG;
+}
+
+/** @return 1 when connected, 0 when this gateway failed (another one may be tried), -1 when the
+ *          gateway could not even be created. */
+WINPR_ATTR_NODISCARD
+static int transport_connect_gateway(rdpTransport* transport, GATEWAY_TYPE type,
+                                     const char* hostname, UINT16 port, DWORD timeout,
+                                     BOOL* rpcFallback)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(!transport->gateway);
+
+	/* Store the gateway before connecting: the RPC client looks the TSG up via
+	 * transport_get_tsg while the tunnel is being established. */
+	transport->gateway = gateway_new(transport, type);
+	if (!transport->gateway)
+	{
+		WLog_Print(transport->log, WLOG_ERROR, "creating the %s gateway failed",
+		           gateway_type_string(type));
+		return -1;
+	}
+
+	/* RPC is the fallback after RDG, reset the error condition from RDG */
+	if (type == GATEWAY_TYPE_TSG)
+		freerdp_set_last_error_log(transport->context, FREERDP_ERROR_SUCCESS);
+
+	if (!gateway_connect(transport->gateway, hostname, port, timeout, rpcFallback))
+	{
+		gateway_free(transport->gateway);
+		transport->gateway = nullptr;
+		return 0;
+	}
+
+	transport_attach_gateway_front_bio(transport);
+	return 1;
 }
 
 BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 port, DWORD timeout)
@@ -544,89 +627,55 @@ BOOL transport_connect(rdpTransport* transport, const char* hostname, UINT16 por
 	rdpSettings* settings = context->settings;
 	WINPR_ASSERT(settings);
 
+	if (transport->gatewayRedirectPending)
+	{
+		transport->gatewayRedirectPending = FALSE;
+		if (transport->GatewayEnabled && gateway_redirect_matches(transport->gateway, settings))
+		{
+			if (!gateway_reopen_for_redirect(transport->gateway, hostname, port, timeout))
+			{
+				gateway_free(transport->gateway);
+				transport->gateway = nullptr;
+				return FALSE;
+			}
+
+			transport_attach_gateway_front_bio(transport);
+			return TRUE;
+		}
+
+		gateway_free(transport->gateway);
+		transport->gateway = nullptr;
+	}
+
 	BOOL rpcFallback = !settings->GatewayHttpTransport;
 
 	if (transport->GatewayEnabled)
 	{
+		int rc = 0;
 		if (settings->GatewayUrl)
-		{
-			WINPR_ASSERT(!transport->wst);
-			transport->wst = wst_new(context);
+			rc = transport_connect_gateway(transport, GATEWAY_TYPE_WST, hostname, port, timeout,
+			                               nullptr);
+		if (rc < 0)
+			return FALSE;
+		status = rc > 0;
 
-			if (!transport->wst)
-			{
-				WLog_Print(transport->log, WLOG_ERROR, "wst_new failed");
-				return FALSE;
-			}
-
-			status = wst_connect(transport->wst, timeout);
-
-			if (status)
-			{
-				transport->frontBio = wst_get_front_bio_and_take_ownership(transport->wst);
-				WINPR_ASSERT(transport->frontBio);
-				BIO_set_nonblock(transport->frontBio, 0);
-				transport->layer = TRANSPORT_LAYER_TSG;
-				status = TRUE;
-			}
-			else
-			{
-				wst_free(transport->wst);
-				transport->wst = nullptr;
-			}
-		}
 		if (transport_can_retry(transport->context, status) && settings->GatewayHttpTransport)
 		{
-			WINPR_ASSERT(!transport->rdg);
-			transport->rdg = rdg_new(context);
-
-			if (!transport->rdg)
-			{
-				WLog_Print(transport->log, WLOG_ERROR, "rdg_new failed");
+			rc = transport_connect_gateway(transport, GATEWAY_TYPE_RDG, hostname, port, timeout,
+			                               &rpcFallback);
+			if (rc < 0)
 				return FALSE;
-			}
-
-			status = rdg_connect(transport->rdg, timeout, &rpcFallback);
-
-			if (status)
-			{
-				transport->frontBio = rdg_get_front_bio_and_take_ownership(transport->rdg);
-				WINPR_ASSERT(transport->frontBio);
-				BIO_set_nonblock(transport->frontBio, 0);
-				transport->layer = TRANSPORT_LAYER_TSG;
-				status = TRUE;
-			}
-			else
-			{
-				rdg_free(transport->rdg);
-				transport->rdg = nullptr;
-			}
+			status = rc > 0;
 		}
 
 		if (transport_can_retry(transport->context, status) && settings->GatewayRpcTransport &&
 		    rpcFallback)
 		{
-			WINPR_ASSERT(!transport->tsg);
-			transport->tsg = tsg_new(transport);
-
-			if (!transport->tsg)
+			rc = transport_connect_gateway(transport, GATEWAY_TYPE_TSG, hostname, port, timeout,
+			                               nullptr);
+			if (rc < 0)
 				return FALSE;
-
-			/* Reset error condition from RDG */
-			freerdp_set_last_error_log(context, FREERDP_ERROR_SUCCESS);
-			status = tsg_connect(transport->tsg, hostname, port, timeout);
-
-			if (status)
-			{
-				transport->frontBio = tsg_get_bio(transport->tsg);
-				transport->layer = TRANSPORT_LAYER_TSG;
-				status = TRUE;
-			}
-			else
-			{
-				tsg_free(transport->tsg);
-				transport->tsg = nullptr;
-			}
+			status = rc > 0;
 		}
 	}
 	else
@@ -1127,9 +1176,21 @@ static int transport_default_read_pdu(rdpTransport* transport, wStream* s)
 	 * reading in one byte at a time until we encounter the terminating null byte */
 	if (transport->AadMode)
 	{
+		/* The only PDUs received in this mode (server nonce and authentication result) are
+		 * small JSON objects. As there is no length indicator, limit the size ourselves just
+		 * like the length checks do for all other PDU types. */
+		const size_t maxPduLength = 64ull * 1024ull * 1024ull;
 		BYTE c = '\0';
 		do
 		{
+			if (Stream_GetPosition(s) >= maxPduLength)
+			{
+				WLog_Print(transport->log, WLOG_ERROR,
+				           "RDS AAD - invalid pduLength: no terminator within %" PRIuz " bytes",
+				           maxPduLength);
+				return -1;
+			}
+
 			const SSIZE_T rc = transport_read_layer(transport, &c, 1);
 			if (rc != 1)
 				return (rc == 0) ? 0 : -1;
@@ -1223,6 +1284,10 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 	if (!rdp)
 		goto fail;
 
+	WINPR_ASSERT(context->settings);
+	const UINT32 writeTimeout =
+	    freerdp_settings_get_uint32(context->settings, FreeRDP_TcpAckTimeout);
+
 	EnterCriticalSection(&(transport->WriteLock));
 	if (!transport->frontBio)
 		goto out_cleanup;
@@ -1237,6 +1302,11 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 			rdp->outBytes += length;
 			WLog_Packet(transport->log, WLOG_TRACE, Stream_Buffer(s), length, WLOG_PACKET_OUTBOUND);
 		}
+
+		/* Half-dead connections (no RST, peer receive window stuck at zero)
+		 * make blocking writes retry forever in the loop below. Use the TCP ACK
+		 * timeout as the no-progress deadline so the connection can be torn down. */
+		UINT64 writeLastProgress = GetTickCount64();
 
 		while (length > 0)
 		{
@@ -1264,9 +1334,38 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 					goto out_cleanup;
 				}
 
-				if (BIO_wait_write(transport->frontBio, 100) < 0)
+				/* blocking must not outlive the connection: the peer may never let us continue */
+				if (freerdp_shall_disconnect_context(context))
+				{
+					status = -1;
+					goto out_cleanup;
+				}
+
+				/* Wait for what the BIO asked for: a TLS BIO that has to read first (e.g. a
+				 * renegotiation) only makes progress once the peer has sent something, and
+				 * the socket stays writable all that time. */
+				if (BIO_should_read(transport->frontBio) && !BIO_should_write(transport->frontBio))
+				{
+					if (BIO_wait_read(transport->frontBio, 100) < 0)
+					{
+						WLog_ERR_BIO(transport, "BIO_wait_read", transport->frontBio);
+						status = -1;
+						goto out_cleanup;
+					}
+				}
+				else if (BIO_wait_write(transport->frontBio, 100) < 0)
 				{
 					WLog_ERR_BIO(transport, "BIO_wait_write", transport->frontBio);
+					status = -1;
+					goto out_cleanup;
+				}
+
+				if ((GetTickCount64() - writeLastProgress) > writeTimeout)
+				{
+					WLog_Print(transport->log, WLOG_ERROR,
+					           "write stalled for over %" PRIu32
+					           " ms without progress, treating connection as broken",
+					           writeTimeout);
 					status = -1;
 					goto out_cleanup;
 				}
@@ -1274,14 +1373,32 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 				continue;
 			}
 
+			writeLastProgress = GetTickCount64();
+
 			WINPR_ASSERT(context->settings);
 			if (transport->blocking || context->settings->WaitForOutputBufferFlush)
 			{
 				while (BIO_write_blocked(transport->frontBio))
 				{
+					if (freerdp_shall_disconnect_context(context))
+					{
+						status = -1;
+						goto out_cleanup;
+					}
+
 					if (BIO_wait_write(transport->frontBio, 100) < 0)
 					{
 						WLog_Print(transport->log, WLOG_ERROR, "error when selecting for write");
+						status = -1;
+						goto out_cleanup;
+					}
+
+					if ((GetTickCount64() - writeLastProgress) > writeTimeout)
+					{
+						WLog_Print(transport->log, WLOG_ERROR,
+						           "write flush stalled for over %" PRIu32
+						           " ms, treating connection as broken",
+						           writeTimeout);
 						status = -1;
 						goto out_cleanup;
 					}
@@ -1315,6 +1432,11 @@ out_cleanup:
 		/* A write error indicates that the peer has dropped the connection */
 		transport->layer = TRANSPORT_LAYER_CLOSED;
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		/* Wake the thread that reads: transport_check_fds() then reports the closed layer and
+		 * the client can reconnect. A socket that fails writing does not always wake a reader:
+		 * a WebSocket closed by the client stays CLOSING, without a close event, until the
+		 * browser gives up its closing handshake (60 s in Chromium). */
+		(void)SetEvent(transport->rereadEvent);
 	}
 
 	LeaveCriticalSection(&(transport->WriteLock));
@@ -1341,8 +1463,8 @@ static BOOL transport_default_get_public_key(rdpTransport* transport, const BYTE
 	return TRUE;
 }
 
-static BOOL transport_get_address(rdpTransport* transport, struct sockaddr_storage* address,
-                                  size_t* length, BOOL local)
+BOOL transport_get_peer_address(rdpTransport* transport, struct sockaddr_storage* address,
+                                size_t* length)
 {
 	WINPR_ASSERT(transport);
 	WINPR_ASSERT(address);
@@ -1363,23 +1485,47 @@ static BOOL transport_get_address(rdpTransport* transport, struct sockaddr_stora
 	}
 
 	socklen_t len = sizeof(*address);
-	if ((local ? getsockname(sockfd, (struct sockaddr*)address, &len)
-	           : getpeername(sockfd, (struct sockaddr*)address, &len)) != 0)
+	if (getpeername(sockfd, (struct sockaddr*)address, &len) != 0)
 		return FALSE;
 	*length = len;
 	return TRUE;
 }
 
-BOOL transport_get_peer_address(rdpTransport* transport, struct sockaddr_storage* address,
-                                size_t* length)
+BOOL transport_get_gateway_udp_info(rdpTransport* transport, rdpGatewayUdpInfo* info)
 {
-	return transport_get_address(transport, address, length, FALSE);
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(info);
+	if (!transport->GatewayEnabled || !transport->gateway)
+		return FALSE;
+	return gateway_get_udp_info(transport->gateway, info);
 }
 
 BOOL transport_get_local_address(rdpTransport* transport, struct sockaddr_storage* address,
                                  size_t* length)
 {
-	return transport_get_address(transport, address, length, TRUE);
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(address);
+	WINPR_ASSERT(length);
+
+	if (transport->GatewayEnabled)
+		return FALSE;
+
+	int sockfd = -1;
+	if (transport->frontBio)
+		(void)BIO_get_fd(transport->frontBio, &sockfd);
+	if ((sockfd < 0) && transport->tls && transport->tls->underlying)
+		(void)BIO_get_fd(transport->tls->underlying, &sockfd);
+	if (sockfd < 0)
+	{
+		WLog_Print(transport->log, WLOG_DEBUG, "could not find a socket for the local address");
+		return FALSE;
+	}
+
+	socklen_t len = WINPR_ASSERTING_INT_CAST(socklen_t, sizeof(*address));
+	if (getsockname(sockfd, (struct sockaddr*)address, &len) != 0)
+		return FALSE;
+	*length = WINPR_ASSERTING_INT_CAST(size_t, len);
+	return TRUE;
 }
 
 DWORD transport_get_event_handles(rdpTransport* transport, HANDLE* events, DWORD count)
@@ -1434,30 +1580,10 @@ DWORD transport_get_event_handles(rdpTransport* transport, HANDLE* events, DWORD
 	}
 	else
 	{
-		if (transport->rdg)
+		if (transport->gateway)
 		{
 			const DWORD tmp =
-			    rdg_get_event_handles(transport->rdg, &events[nCount], count - nCount);
-
-			if (tmp == 0)
-				return 0;
-
-			nCount += tmp;
-		}
-		else if (transport->tsg)
-		{
-			const DWORD tmp =
-			    tsg_get_event_handles(transport->tsg, &events[nCount], count - nCount);
-
-			if (tmp == 0)
-				return 0;
-
-			nCount += tmp;
-		}
-		else if (transport->wst)
-		{
-			const DWORD tmp =
-			    wst_get_event_handles(transport->wst, &events[nCount], count - nCount);
+			    gateway_get_event_handles(transport->gateway, &events[nCount], count - nCount);
 
 			if (tmp == 0)
 				return 0;
@@ -1533,6 +1659,9 @@ int transport_check_fds(rdpTransport* transport)
 	{
 		WLog_Print(transport->log, WLOG_DEBUG, "transport_check_fds: transport layer closed");
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		/* set by a failed write; the next connection must not find it set */
+		transport->haveMoreBytesToRead = FALSE;
+		(void)ResetEvent(transport->rereadEvent);
 		return -1;
 	}
 
@@ -1705,6 +1834,44 @@ void transport_set_aad_mode(rdpTransport* transport, BOOL AadMode)
 	transport->AadMode = AadMode;
 }
 
+static BOOL transport_default_disconnect(rdpTransport* transport);
+
+rdpGateway* transport_take_gateway_for_redirect(rdpTransport* transport)
+{
+	/* Only a gateway owned by the default transport implementation, carrying the connection
+	 * directly or under session TLS, can be taken out of it. */
+	if (!transport || !transport->gateway ||
+	    (transport->io.TransportDisconnect != transport_default_disconnect) ||
+	    (transport->layer != TRANSPORT_LAYER_TSG && transport->layer != TRANSPORT_LAYER_TSG_TLS))
+		return nullptr;
+
+	EnterCriticalSection(&transport->ReadLock);
+	EnterCriticalSection(&transport->WriteLock);
+	rdpGateway* gateway = nullptr;
+	if (gateway_detach_for_redirect(transport->gateway))
+	{
+		gateway = transport->gateway;
+		transport->gateway = nullptr;
+	}
+	LeaveCriticalSection(&transport->WriteLock);
+	LeaveCriticalSection(&transport->ReadLock);
+	return gateway;
+}
+
+void transport_stage_gateway_redirect(rdpTransport* transport, rdpGateway* gateway)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(!transport->gateway);
+	transport->gateway = gateway;
+	transport->gatewayRedirectPending = TRUE;
+}
+
+BOOL transport_has_gateway_redirect(const rdpTransport* transport)
+{
+	return transport && transport->gatewayRedirectPending &&
+	       gateway_redirect_matches(transport->gateway, transport->context->settings);
+}
+
 BOOL transport_disconnect(rdpTransport* transport)
 {
 	if (!transport)
@@ -1732,27 +1899,16 @@ static BOOL transport_default_disconnect(rdpTransport* transport)
 			BIO_free_all(transport->frontBio);
 	}
 
-	if (transport->tsg)
-	{
-		tsg_free(transport->tsg);
-		transport->tsg = nullptr;
-	}
-
-	if (transport->rdg)
-	{
-		rdg_free(transport->rdg);
-		transport->rdg = nullptr;
-	}
-
-	if (transport->wst)
-	{
-		wst_free(transport->wst);
-		transport->wst = nullptr;
-	}
+	gateway_free(transport->gateway);
+	transport->gateway = nullptr;
 
 	transport->frontBio = nullptr;
 	transport->layer = TRANSPORT_LAYER_TCP;
 	transport->earlyUserAuth = FALSE;
+	/* The TSSSP context is bound to the TLS session that just went away. */
+	tsssp_free(transport->tsssp);
+	transport->tsssp = nullptr;
+	transport->gatewayRedirectPending = FALSE;
 	LeaveCriticalSection(&(transport->WriteLock));
 	LeaveCriticalSection(&(transport->ReadLock));
 	return status;
@@ -1857,6 +2013,7 @@ void transport_free(rdpTransport* transport)
 		EnterCriticalSection(&(transport->WriteLock));
 
 	nla_free(transport->nla);
+	tsssp_free(transport->tsssp);
 	StreamPool_Free(transport->ReceivePool);
 	(void)CloseHandle(transport->connectedEvent);
 	(void)CloseHandle(transport->rereadEvent);
@@ -1930,18 +2087,53 @@ rdpTls* transport_get_tls(rdpTransport* transport)
 	return transport->tls;
 }
 
+BOOL transport_set_tsssp(rdpTransport* transport, rdpTsssp* tsssp)
+{
+	WINPR_ASSERT(transport);
+	tsssp_free(transport->tsssp);
+	transport->tsssp = tsssp;
+	return TRUE;
+}
+
+rdpTsssp* transport_get_tsssp(rdpTransport* transport)
+{
+	WINPR_ASSERT(transport);
+	return transport->tsssp;
+}
+
+BOOL freerdp_tsssp_get_context(rdpContext* context, UINT64* pTsPkgContext)
+{
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(pTsPkgContext);
+
+	rdpTransport* transport = freerdp_get_transport(context);
+	if (!transport)
+		return FALSE;
+
+	/* Channels call this from their own thread, and transport_disconnect frees
+	 * the context with both locks held. */
+	EnterCriticalSection(&(transport->ReadLock));
+	const BOOL rc = tsssp_get_package_context(transport->tsssp, pTsPkgContext);
+	LeaveCriticalSection(&(transport->ReadLock));
+	return rc;
+}
+
 BOOL transport_set_tsg(rdpTransport* transport, rdpTsg* tsg)
 {
 	WINPR_ASSERT(transport);
-	tsg_free(transport->tsg);
-	transport->tsg = tsg;
-	return TRUE;
+	gateway_free(transport->gateway);
+	transport->gateway = nullptr;
+	transport->gatewayRedirectPending = FALSE;
+	if (!tsg)
+		return TRUE;
+	transport->gateway = gateway_wrap(transport->context, GATEWAY_TYPE_TSG, tsg);
+	return transport->gateway != nullptr;
 }
 
 rdpTsg* transport_get_tsg(rdpTransport* transport)
 {
 	WINPR_ASSERT(transport);
-	return transport->tsg;
+	return gateway_get_tsg(transport->gateway);
 }
 
 wStream* transport_take_from_pool(rdpTransport* transport, size_t size)
@@ -2239,6 +2431,10 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 			status = -1;
 			break;
 
+		case BIO_CTRL_EOF:
+			status = -1;
+			break;
+
 		default:
 			WLog_ERR(TAG, "Unsupported BIO_CTRL %d", cmd);
 			winpr_log_backtrace(TAG, WLOG_ERROR, 20);
@@ -2274,23 +2470,32 @@ static int transport_layer_bio_free(BIO* bio)
 	return 1;
 }
 
-BIO_METHOD* BIO_s_transport_layer(void)
+static BOOL CALLBACK bio_transport_register(WINPR_ATTR_UNUSED PINIT_ONCE InitOnce, PVOID Parameter,
+                                            WINPR_ATTR_UNUSED PVOID* Context)
+{
+	BIO_METHOD** methods = (BIO_METHOD**)Parameter;
+	WINPR_ASSERT(methods);
+
+	BIO_METHOD* bio_methods = BIO_meth_new(BIO_TYPE_SIMPLE, "TransportLayer");
+	*methods = bio_methods;
+	if (!bio_methods)
+		return FALSE;
+
+	BIO_meth_set_write(bio_methods, transport_layer_bio_write);
+	BIO_meth_set_read(bio_methods, transport_layer_bio_read);
+	BIO_meth_set_puts(bio_methods, transport_layer_bio_puts);
+	BIO_meth_set_gets(bio_methods, transport_layer_bio_gets);
+	BIO_meth_set_ctrl(bio_methods, transport_layer_bio_ctrl);
+	BIO_meth_set_create(bio_methods, transport_layer_bio_new);
+	BIO_meth_set_destroy(bio_methods, transport_layer_bio_free);
+	return TRUE;
+}
+
+const BIO_METHOD* BIO_s_transport_layer(void)
 {
 	static BIO_METHOD* bio_methods = nullptr;
-
-	if (bio_methods == nullptr)
-	{
-		if (!(bio_methods = BIO_meth_new(BIO_TYPE_SIMPLE, "TransportLayer")))
-			return nullptr;
-
-		BIO_meth_set_write(bio_methods, transport_layer_bio_write);
-		BIO_meth_set_read(bio_methods, transport_layer_bio_read);
-		BIO_meth_set_puts(bio_methods, transport_layer_bio_puts);
-		BIO_meth_set_gets(bio_methods, transport_layer_bio_gets);
-		BIO_meth_set_ctrl(bio_methods, transport_layer_bio_ctrl);
-		BIO_meth_set_create(bio_methods, transport_layer_bio_new);
-		BIO_meth_set_destroy(bio_methods, transport_layer_bio_free);
-	}
-
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	if (!InitOnceExecuteOnce(&once, bio_transport_register, (void*)&bio_methods, nullptr))
+		return nullptr;
 	return bio_methods;
 }

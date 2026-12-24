@@ -23,14 +23,21 @@ set(${MODULE_PREFIX}_TESTS
     TestASN1.c
     TestSAM.c
     TestWLog.c
+    TestWLogIndependent.c
     TestWLogCallback.c
+    TestWLogTags.c
     TestHashTable.c
     TestBufferPool.c
     TestStreamPool.c
     TestMessageQueue.c
     TestMessagePipe.c
     TestI18n.c
+    TestCom.c
 )
+
+if(WINPR_UTILS_IMAGE_DIBv5 AND BUILD_TESTING_INTERNAL)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestDIBv5.c)
+endif()
 
 if(WITH_WINPR_JSON)
   list(APPEND ${MODULE_PREFIX}_TESTS TestCommandLineToCommaSeparatedValues.c TestJson.c)
@@ -54,7 +61,10 @@ target_link_libraries(${MODULE_NAME} PRIVATE winpr)
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "winpr")
 
-target_compile_definitions(${MODULE_NAME} PRIVATE TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(
+  ${MODULE_NAME} PRIVATE TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+                         TEST_STREAMPOOL_SIZE_LIMIT=${STREAMPOOL_SIZE_LIMIT}
+)
 set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
 
 foreach(test ${${MODULE_PREFIX}_TESTS})

@@ -26,6 +26,11 @@
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
+
+#include "../crypto/tls.h"
+#include "../core/utils.h"
+#include "../core/tcp.h"
 
 #include <freerdp/log.h>
 #define TAG FREERDP_TAG("utils.http")
@@ -87,11 +92,98 @@ static int get_line(BIO* bio, char* buffer, size_t size)
 #endif
 }
 
+WINPR_ATTR_NODISCARD
+static int get_line_context(rdpContext* context, BIO* bio, char* buffer, size_t size)
+{
+	while (TRUE)
+	{
+		/* session terminated, abort */
+		if (freerdp_shall_disconnect_context(context))
+			return -1;
+
+		const int rc = get_line(bio, buffer, size);
+		if (rc <= 0)
+		{
+			if (BIO_should_retry(bio))
+			{
+				BIO_wait_read(bio, 10);
+				continue;
+			}
+		}
+		return rc;
+	}
+}
+
+#if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
+/* Split the authority of a URL (host, host:port or [IPv6]:port) into
+ * host:         the bare host name or address, used for SNI and the certificate check
+ * connect_host: the host as BIO_set_conn_hostname() expects it (an IPv6 address in brackets)
+ * port:         the port, 443 if the authority does not name one */
+WINPR_ATTR_NODISCARD
+static BOOL split_authority(const char* authority, char** host, char** connect_host, char** port)
+{
+	const char* begin = authority;
+	const char* end = nullptr;
+	const char* sep = nullptr;
+
+	WINPR_ASSERT(authority);
+	WINPR_ASSERT(host);
+	WINPR_ASSERT(connect_host);
+	WINPR_ASSERT(port);
+
+	*host = nullptr;
+	*connect_host = nullptr;
+	*port = nullptr;
+
+	if (*begin == '[')
+	{
+		begin++;
+		end = strchr(begin, ']');
+		if (!end || ((end[1] != ':') && (end[1] != '\0')))
+			return FALSE;
+		if (end[1] == ':')
+			sep = &end[1];
+	}
+	else
+	{
+		sep = strchr(begin, ':');
+		end = sep ? sep : &begin[strlen(begin)];
+	}
+
+	const char* portstr = (sep && (sep[1] != '\0')) ? &sep[1] : "443";
+	const size_t portlen = strlen(portstr);
+	if ((end == begin) || (portlen > 5) || (strspn(portstr, "0123456789") != portlen))
+		return FALSE;
+
+	const unsigned long portnum = strtoul(portstr, nullptr, 10);
+	if ((portnum == 0) || (portnum > UINT16_MAX))
+		return FALSE;
+
+	*host = strndup(begin, WINPR_ASSERTING_INT_CAST(size_t, end - begin));
+	*connect_host = strndup(authority, sep ? WINPR_ASSERTING_INT_CAST(size_t, sep - authority)
+	                                       : strlen(authority));
+	*port = _strdup(portstr);
+	if (!*host || !*connect_host || !*port)
+	{
+		free(*host);
+		free(*connect_host);
+		free(*port);
+		*host = nullptr;
+		*connect_host = nullptr;
+		*port = nullptr;
+		return FALSE;
+	}
+	return TRUE;
+}
+
 BOOL freerdp_http_request(const char* url, const char* body, long* status_code, BYTE** response,
                           size_t* response_length)
 {
 	BOOL ret = FALSE;
 	char* hostname = nullptr;
+	char* host = nullptr;
+	char* connect_host = nullptr;
+	char* port = nullptr;
 	const char* path = nullptr;
 	char* headers = nullptr;
 	size_t size = 0;
@@ -110,6 +202,8 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 
 	*response = nullptr;
 
+	WLog_WARN(TAG, "This function is deprecated, use freerdp_http_request_context instead. "
+	               "Certificate checks are not properly performed when using this function");
 	if (!url || strnlen(url, 8) < 8 || strncmp(url, "https://", 8) != 0 ||
 	    !(path = strchr(url + 8, '/')))
 	{
@@ -122,7 +216,13 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 		hostname = strndup(&url[8], len);
 	}
 	if (!hostname)
-		return FALSE;
+		goto out;
+
+	if (!split_authority(hostname, &host, &connect_host, &port))
+	{
+		WLog_Print(log, WLOG_ERROR, "invalid host or port in url provided");
+		goto out;
+	}
 
 	{
 		size_t blen = 0;
@@ -130,18 +230,12 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 		{
 			blen = strlen(body);
 			if (winpr_asprintf(&headers, &size, post_header_fmt, path, hostname, blen) < 0)
-			{
-				free(hostname);
-				return FALSE;
-			}
+				goto out;
 		}
 		else
 		{
 			if (winpr_asprintf(&headers, &size, get_header_fmt, path, hostname) < 0)
-			{
-				free(hostname);
-				return FALSE;
-			}
+				goto out;
 		}
 
 		ssl_ctx = SSL_CTX_new(TLS_client_method());
@@ -169,13 +263,13 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 			goto out;
 		}
 
-		if (BIO_set_conn_port(bio, "https") <= 0)
+		if (BIO_set_conn_port(bio, port) <= 0)
 		{
 			log_errors(log, "could not set port");
 			goto out;
 		}
 
-		if (!BIO_set_conn_hostname(bio, hostname))
+		if (!BIO_set_conn_hostname(bio, connect_host))
 		{
 			log_errors(log, "could not set hostname");
 			goto out;
@@ -188,9 +282,38 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 			goto out;
 		}
 
-		if (!SSL_set_tlsext_host_name(ssl, hostname))
 		{
-			log_errors(log, "could not set sni hostname");
+			X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+			if (!param)
+			{
+				log_errors(log, "could not get ssl verify parameters");
+				goto out;
+			}
+
+			/* An address is checked against the certificate's IP address entries and is not
+			 * sent as SNI (RFC 6066), a host name is checked against its DNS names. */
+			if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1)
+			{
+				X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+				if (X509_VERIFY_PARAM_set1_host(param, host, 0) != 1)
+				{
+					log_errors(log, "could not set the host name to verify");
+					goto out;
+				}
+
+				if (!SSL_set_tlsext_host_name(ssl, host))
+				{
+					log_errors(log, "could not set sni hostname");
+					goto out;
+				}
+			}
+		}
+
+		/* Connect and verify the certificate before anything is sent. */
+		ERR_clear_error();
+		if (BIO_do_handshake(bio) <= 0)
+		{
+			log_errors(log, "could not establish a verified tls connection");
 			goto out;
 		}
 
@@ -319,9 +442,194 @@ out:
 		*response_length = 0;
 	}
 	free(hostname);
+	free(host);
+	free(connect_host);
+	free(port);
 	free(headers);
 	BIO_free_all(bio);
 	SSL_CTX_free(ssl_ctx);
+	return ret;
+}
+#endif
+
+BOOL freerdp_http_request_context(rdpContext* context, const char* url, const char* body,
+                                  long* status_code, BYTE** response, size_t* response_length)
+{
+	BOOL ret = FALSE;
+	char* hostname = nullptr;
+	const char* path = nullptr;
+	char* headers = nullptr;
+	size_t size = 0;
+	int status = 0;
+	char buffer[1024] = WINPR_C_ARRAY_INIT;
+
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(status_code);
+	WINPR_ASSERT(response);
+	WINPR_ASSERT(response_length);
+	const rdpSettings* settings = context->settings;
+
+	wLog* log = WLog_Get(TAG);
+	WINPR_ASSERT(log);
+
+	*response = nullptr;
+
+	rdpTls* tls = freerdp_tls_new(context);
+	if (!tls || !url || strnlen(url, 8) < 8 || strncmp(url, "https://", 8) != 0 ||
+	    !(path = strchr(url + 8, '/')))
+	{
+		WLog_Print(log, WLOG_ERROR, "invalid url provided");
+		goto out;
+	}
+
+	{
+		const size_t len = WINPR_ASSERTING_INT_CAST(size_t, path - (url + 8));
+		hostname = strndup(&url[8], len);
+	}
+	if (!hostname)
+		goto out;
+
+	{
+		size_t blen = 0;
+		if (body)
+		{
+			blen = strlen(body);
+			if (winpr_asprintf(&headers, &size, post_header_fmt, path, hostname, blen) < 0)
+				goto out;
+		}
+		else
+		{
+			if (winpr_asprintf(&headers, &size, get_header_fmt, path, hostname) < 0)
+				goto out;
+		}
+
+		tls->hostname = hostname;
+		tls->port = 443;
+		tls->isHttpRequest = TRUE;
+		UINT32 TcpConnectTimeout = freerdp_settings_get_uint32(settings, FreeRDP_TcpConnectTimeout);
+		if (!utils_tls_connect(context, tls, log, hostname, tls->port, FALSE, TcpConnectTimeout))
+			goto out;
+
+		{
+			const size_t hlen = strnlen(headers, size);
+			if (hlen > INT32_MAX)
+				goto out;
+			WLog_Print(log, WLOG_DEBUG, "headers:\n%s", headers);
+			const int rc = freerdp_tls_write_all(tls, headers, hlen);
+			if ((rc < 0) || ((size_t)rc < hlen))
+				goto out;
+		}
+
+		if (body)
+		{
+			WLog_Print(log, WLOG_DEBUG, "body:\n%s", body);
+
+			if (blen > INT_MAX)
+			{
+				WLog_Print(log, WLOG_ERROR, "body too long!");
+				goto out;
+			}
+
+			const int rc = freerdp_tls_write_all(tls, body, blen);
+			if ((rc < 0) || ((size_t)rc < blen))
+				goto out;
+		}
+	}
+
+	BIO* bio = tls->bio;
+	status = get_line_context(context, bio, buffer, sizeof(buffer));
+	if (status <= 0)
+	{
+		log_errors(log, "could not read response");
+		goto out;
+	}
+
+	const char header[9] = { 'H', 'T', 'T', 'P', '/', '1', '.', '1', ' ' };
+	if ((status < (INT64)sizeof(header)) || (strncmp(header, buffer, sizeof(header)) != 0))
+	{
+		WLog_Print(log, WLOG_ERROR, "invalid HTTP status header");
+		goto out;
+	}
+
+	errno = 0;
+	*status_code = strtol(&buffer[sizeof(header)], nullptr, 0);
+	if (errno != 0)
+	{
+		char ebuffer[256] = WINPR_C_ARRAY_INIT;
+		WLog_Print(log, WLOG_ERROR, "invalid HTTP status line: %s [%d]",
+		           winpr_strerror(errno, ebuffer, sizeof(ebuffer)), errno);
+		goto out;
+	}
+
+	do
+	{
+		status = get_line_context(context, bio, buffer, sizeof(buffer));
+		if (status <= 0)
+		{
+			log_errors(log, "could not read response");
+			goto out;
+		}
+
+		char* val = nullptr;
+		char* name = strtok_s(buffer, ":", &val);
+		if (name && (_stricmp(name, "content-length") == 0))
+		{
+			errno = 0;
+			*response_length = strtoul(val, nullptr, 10);
+			if (errno)
+			{
+				char ebuffer[256] = WINPR_C_ARRAY_INIT;
+				WLog_Print(log, WLOG_ERROR, "could not parse content length (%s): %s [%d]", val,
+				           winpr_strerror(errno, ebuffer, sizeof(ebuffer)), errno);
+				goto out;
+			}
+		}
+	} while (strcmp(buffer, "\r\n") != 0);
+
+	if (*response_length > 0)
+	{
+		if (*response_length > INT_MAX)
+		{
+			WLog_Print(log, WLOG_ERROR, "response too long!");
+			goto out;
+		}
+
+		*response = calloc(1, *response_length + 1);
+		if (!*response)
+			goto out;
+
+		BYTE* p = *response;
+		size_t left = *response_length;
+		while (left > 0)
+		{
+			const int rd = (left < INT32_MAX) ? (int)left : INT32_MAX;
+			status = BIO_read(bio, p, rd);
+			if (status <= 0)
+			{
+				log_errors(log, "could not read response");
+				goto out;
+			}
+			p += status;
+			if ((size_t)status > left)
+				break;
+			left -= (size_t)status;
+		}
+	}
+
+	WLog_Print(log, WLOG_DEBUG, "response[%" PRIuz "]:\n%s", *response_length,
+	           (const char*)(*response));
+	ret = TRUE;
+
+out:
+	if (!ret)
+	{
+		free(*response);
+		*response = nullptr;
+		*response_length = 0;
+	}
+	free(hostname);
+	free(headers);
+	freerdp_tls_free(tls);
 	return ret;
 }
 

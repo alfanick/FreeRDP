@@ -80,14 +80,22 @@ def check(build, work, stack, args):
         run("nft", "add", "table", "inet", "test")
         run("nft", "add chain inet test input { type filter hook input priority 0; }")
         run("nft", "add rule inet test input udp dport 39382 drop")
+    video = args.codec in ("av1", "hevc", "auto")
+    mode = args.prefer or (args.codec if video else "off")
     env = dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_ADAPTIVE="1",
+               FREERDP_SHADOW_EXPERIMENTAL_CODEC=mode,
                FREERDP_SHADOW_CONTROL="1", FREERDP_SHADOW_KBPS=str(args.kbps),
                FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_UDP=str(int(udp)),
                FREERDP_SHADOW_HWACCEL="auto" if args.vaapi else "0",
                FREERDP_SHADOW_AVC444=str(int(args.codec == "444")))
-    server = [build / "server/shadow/cli/freerdp-shadow-cli", "/port:39382", "/monitors:0",
+    server = [args.server or build / "server/shadow/cli/freerdp-shadow-cli", "/port:39382", "/monitors:0",
               "/sec:nla", f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
               "/max-connections:1"]
+    if args.prefer:
+        # A restricted client like Windows App may decline both extensions.
+        tool = Path(__file__).resolve().parents[1] / "tools" / "rdpctl"
+        run(sys.executable, tool, "codec", mode)
+        env["FREERDP_SHADOW_EXPERIMENTAL_CODEC"] = "off"
     if args.network == "lan":
         for addr, dev in [(None, interface), ("0.0.0.0", interface), ("[::]", interface),
                           ("[::1", interface), ("[::1]extra", interface),
@@ -101,6 +109,12 @@ def check(build, work, stack, args):
     drive = []
     mount = work / "rdp-drives"
     if args.drives:
+        # Exercise both possible leftovers after an interrupted package
+        # restart. FUSE auto_unmount can leave the mkdtemp directory in place.
+        previous = work / "rdp-drives-old123"
+        if args.drives == "rw":
+            previous.mkdir(mode=0o700)
+        mount.symlink_to(previous)
         fixture = work / "fixture"
         prepare(fixture)
         env.update(FREERDP_SHADOW_DRIVES="rw" if args.drives == "rw" else "1",
@@ -108,8 +122,11 @@ def check(build, work, stack, args):
         drive = [f"/drive:rdptest,{fixture}"]
     shadow = start(*server, f"/bind-address:{ip}", env=dict(env, FREERDP_SHADOW_INTERFACE=interface))
     await_ready(shadow, lambda: f"%{interface}".encode() in run("ss", "-lnt", "sport = :39382"))
-    gfx = {"progressive": "AVC420:off,AVC444:off,progressive:on",
+    gfx = {"progressive": "AVC420:off,AVC444:off,progressive:on" + (",HEVC:off,AV1:off" if args.prefer else ""),
            "420": "AVC420:on,AVC444:off,progressive:on",
+           "hevc": "HEVC:i420,AV1:off,AVC420:off,AVC444:off,progressive:on",
+           "av1": "AV1:i420,HEVC:off,AVC420:off,AVC444:off,progressive:on",
+           "auto": "AV1:i420,HEVC:i420,AVC420:on,AVC444:off,progressive:on",
            "444": "AVC420:on,AVC444:on,progressive:on"}[args.codec]
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
                    "/from-stdin", "/cert:ignore", "/sec:nla", "/size:3840x2160", "-clipboard",
@@ -134,14 +151,25 @@ def check(build, work, stack, args):
     if args.drives:
         await_ready(client, lambda: mount.is_symlink() and list(mount.resolve().glob("rdptest-*")),
                     "mount the isolated drive")
+        if previous.exists() or mount.readlink() == previous:
+            raise RuntimeError("drive shortcut still refers to the previous session")
         verify(mount.resolve(), args.drives == "rw")
     initial = control()
     print("Negotiated", initial["codec"], initial["transport"], "hardware", initial["hardware"], flush=True)
     if args.vaapi and not initial["hardware"]:
         raise RuntimeError("expected hardware encoder")
     if not initial["codec"].startswith({"progressive": "Progressive", "420": "AVC420",
-                                       "444": "AVC444"}[args.codec]):
+                                       "hevc": "HEVC420", "auto": "HEVC420", "av1": "AV1", "444": "AVC444"}[args.codec]):
         raise RuntimeError(f"unexpected negotiated codec {initial['codec']}")
+    if args.prefer and not video:
+        if initial["requested_codec"] != mode or not initial["fallback_reason"]:
+            raise RuntimeError(f"missing fallback telemetry {initial}")
+        run(sys.executable, ctl, "codec", "default")
+        if (work / "console-rdp-codec").exists() or control()["requested_codec"] != mode:
+            raise RuntimeError("codec overrides must only apply to new connections")
+    if video and (initial["wire_codec_id"] != (1 if args.codec == "av1" else 16)
+                  or initial["requested_codec"] != mode or initial["fallback_reason"]):
+        raise RuntimeError(f"incorrect wire codec {initial}")
     if (control("quality", "responsive")["quality"] != "responsive" or
             control("fps", "25")["target_fps"] != 25 or
             control("bandwidth", "8000")["limit_kbps"] != 8000 or
@@ -163,7 +191,7 @@ def check(build, work, stack, args):
         time.sleep(0.1)
     else:
         raise RuntimeError("idle frame queue did not drain")
-    if final["frames"] <= initial["frames"] or not final["moves"]:
+    if final["frames"] <= initial["frames"] or (not video and not final["moves"]):
         raise RuntimeError("missing motion or move commands")
     if args.transport == "udp":
         if final["transport"] != "UDP" or final["udp_gfx"] <= initial["udp_gfx"]:
@@ -182,11 +210,13 @@ def check(build, work, stack, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--prefer", choices=("hevc", "av1", "auto"), help="Set a next-connection codec with rdpctl")
+    parser.add_argument("--server", type=Path, help="Benchmark a separate installed Shadow executable")
     parser.add_argument("--transport", choices=("tcp", "udp", "blocked"), default="tcp")
     parser.add_argument("--drives", choices=("ro", "rw"))
     parser.add_argument("--network", choices=("lan", "vpn", "ipv6"), default="lan")
     parser.add_argument("--depth", type=int, choices=(24, 30), default=30)
-    parser.add_argument("--codec", choices=("progressive", "420", "444"), default="progressive")
+    parser.add_argument("--codec", choices=("progressive", "420", "444", "hevc", "av1", "auto"), default="progressive")
     parser.add_argument("--vaapi", action="store_true")
     parser.add_argument("--delay", type=int, default=0, help="one-way netem delay in milliseconds")
     parser.add_argument("--rate", type=int, default=0, help="isolated interface rate in Mbps")

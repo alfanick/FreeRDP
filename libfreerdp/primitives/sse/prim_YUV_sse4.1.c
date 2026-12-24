@@ -122,15 +122,21 @@ static inline __m128i* sse41_YUV444Pixel(__m128i* WINPR_RESTRICT dst, __m128i Yr
 	return dst;
 }
 
+/* cs is the distance between two chroma samples of one plane: 1 for YUV420, 2 for
+ * NV12, where pSrc[2] == pSrc[1] + 1 and both point into the interleaved plane. */
 static inline pstatus_t sse41_YUV420ToRGB_BGRX(const BYTE* WINPR_RESTRICT pSrc[],
                                                const UINT32* WINPR_RESTRICT srcStep,
                                                BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
-                                               const prim_size_t* WINPR_RESTRICT roi)
+                                               const prim_size_t* WINPR_RESTRICT roi,
+                                               const size_t cs)
 {
 	const UINT32 nWidth = roi->width;
 	const UINT32 nHeight = roi->height;
 	const UINT32 pad = roi->width % 16;
 	const __m128i duplicate = _mm_set_epi8(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+	/* NV12: 8 U/V pairs per load; even bytes are U, odd bytes are V */
+	const __m128i duplicateU = _mm_set_epi8(14, 14, 12, 12, 10, 10, 8, 8, 6, 6, 4, 4, 2, 2, 0, 0);
+	const __m128i duplicateV = _mm_set_epi8(15, 15, 13, 13, 11, 11, 9, 9, 7, 7, 5, 5, 3, 3, 1, 1);
 
 	for (size_t y = 0; y < nHeight; y++)
 	{
@@ -142,13 +148,14 @@ static inline pstatus_t sse41_YUV420ToRGB_BGRX(const BYTE* WINPR_RESTRICT pSrc[]
 		for (UINT32 x = 0; x < nWidth - pad; x += 16)
 		{
 			const __m128i Y = LOAD_SI128(YData);
+			/* NV12: UData is the interleaved plane, U and V both come from its 16 bytes */
 			const __m128i uRaw = LOAD_SI128(UData);
-			const __m128i vRaw = LOAD_SI128(VData);
-			const __m128i U = _mm_shuffle_epi8(uRaw, duplicate);
-			const __m128i V = _mm_shuffle_epi8(vRaw, duplicate);
+			const __m128i U = _mm_shuffle_epi8(uRaw, (cs == 2) ? duplicateU : duplicate);
+			const __m128i V = (cs == 2) ? _mm_shuffle_epi8(uRaw, duplicateV)
+			                            : _mm_shuffle_epi8(LOAD_SI128(VData), duplicate);
 			YData += 16;
-			UData += 8;
-			VData += 8;
+			UData += 8 * cs;
+			VData += 8 * cs;
 			dst = sse41_YUV444Pixel(dst, Y, U, V, 0);
 			dst = sse41_YUV444Pixel(dst, Y, U, V, 1);
 			dst = sse41_YUV444Pixel(dst, Y, U, V, 2);
@@ -165,8 +172,8 @@ static inline pstatus_t sse41_YUV420ToRGB_BGRX(const BYTE* WINPR_RESTRICT pSrc[]
 
 			if (x % 2)
 			{
-				UData++;
-				VData++;
+				UData += cs;
+				VData += cs;
 			}
 		}
 	}
@@ -182,10 +189,29 @@ static pstatus_t sse41_YUV420ToRGB(const BYTE* WINPR_RESTRICT pSrc[3], const UIN
 	{
 		case PIXEL_FORMAT_BGRX32:
 		case PIXEL_FORMAT_BGRA32:
-			return sse41_YUV420ToRGB_BGRX(pSrc, srcStep, pDst, dstStep, roi);
+			return sse41_YUV420ToRGB_BGRX(pSrc, srcStep, pDst, dstStep, roi, 1);
 
 		default:
 			return generic->YUV420ToRGB_8u_P3AC4R(pSrc, srcStep, pDst, dstStep, DstFormat, roi);
+	}
+}
+
+static pstatus_t sse41_NV12ToRGB(const BYTE* WINPR_RESTRICT pSrc[2], const UINT32 srcStep[2],
+                                 BYTE* WINPR_RESTRICT pDst, UINT32 dstStep, UINT32 DstFormat,
+                                 const prim_size_t* WINPR_RESTRICT roi)
+{
+	switch (DstFormat)
+	{
+		case PIXEL_FORMAT_BGRX32:
+		case PIXEL_FORMAT_BGRA32:
+		{
+			const BYTE* pPlanes[3] = { pSrc[0], pSrc[1], pSrc[1] + 1 };
+			const UINT32 steps[3] = { srcStep[0], srcStep[1], srcStep[1] };
+			return sse41_YUV420ToRGB_BGRX(pPlanes, steps, pDst, dstStep, roi, 2);
+		}
+
+		default:
+			return generic->NV12ToRGB_8u_P2AC4R(pSrc, srcStep, pDst, dstStep, DstFormat, roi);
 	}
 }
 
@@ -432,9 +458,20 @@ static inline pstatus_t sse41_YUV444ToRGB_8u_P3AC4R_BGRX_DOUBLE_ROW(
 		sse41_BGRX_fillRGB(dstp, Y, U, V);
 	}
 
-	for (; x < nWidth; x += 2)
+	for (; x < nWidth - nWidth % 2; x += 2)
 	{
 		BGRX_fillRGB(x, pDst, YData, UData, VData, TRUE);
+	}
+
+	for (; x < nWidth; x++)
+	{
+		for (size_t i = 0; i < 2; i++)
+		{
+			const BYTE Y = YData[i][x];
+			const BYTE U = UData[i][x];
+			const BYTE V = VData[i][x];
+			writeYUVPixel(&pDst[i][x * 4], PIXEL_FORMAT_BGRX32, Y, U, V, writePixelBGRX);
+		}
 	}
 
 	return PRIMITIVES_SUCCESS;
@@ -465,9 +502,18 @@ static inline pstatus_t sse41_YUV444ToRGB_8u_P3AC4R_BGRX_SINGLE_ROW(
     BYTE* WINPR_RESTRICT pDst, const BYTE* WINPR_RESTRICT YData, const BYTE* WINPR_RESTRICT UData,
     const BYTE* WINPR_RESTRICT VData, UINT32 nWidth)
 {
-	for (size_t x = 0; x < nWidth; x += 2)
+	size_t x = 0;
+	for (; x < nWidth - nWidth % 2; x += 2)
 	{
 		BGRX_fillRGB_single(x, pDst, YData, UData, VData, TRUE);
+	}
+
+	for (; x < nWidth; x++)
+	{
+		const BYTE Y = YData[x];
+		const BYTE U = UData[x];
+		const BYTE V = VData[x];
+		writeYUVPixel(&pDst[x * 4], PIXEL_FORMAT_BGRX32, Y, U, V, writePixelBGRX);
 	}
 
 	return PRIMITIVES_SUCCESS;
@@ -954,9 +1000,8 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			}
 			else
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 12, 10, 8, 6, 4, 2, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 12, 10, 8, 6, 4, 2, 0);
 				const __m128i ud = _mm_shuffle_epi8(ue, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, b2), ud);
 			}
@@ -971,9 +1016,8 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 
 			{
 				/* b6 */
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				const __m128i ude = _mm_shuffle_epi8(ue, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, b6), ude);
 				b6 += 8;
@@ -1032,9 +1076,8 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 			}
 			else
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 12, 10, 8, 6, 4, 2, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 12, 10, 8, 6, 4, 2, 0);
 				const __m128i vd = _mm_shuffle_epi8(ve, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, b3), vd);
 			}
@@ -1049,9 +1092,8 @@ static inline void sse41_RGBToAVC444YUV_BGRX_DOUBLE_ROW(
 
 			{
 				/* b7 */
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				const __m128i vde = _mm_shuffle_epi8(ve, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, b7), vde);
 				b7 += 8;
@@ -1242,9 +1284,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			 * 4x   2y+1  -> uChromaDst1
 			 * 4x+2 2y+1  -> vChromaDst1 */
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				const __m128i ude = _mm_shuffle_epi8(ue, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, yEvenChromaDst1), ude);
 				yEvenChromaDst1 += 8;
@@ -1252,9 +1293,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 
 			if (yLumaDstOdd)
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				const __m128i udo /* codespell:ignore udo */ = _mm_shuffle_epi8(uo, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, yOddChromaDst1),
 				                 udo); // codespell:ignore udo
@@ -1263,9 +1303,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 
 			if (yLumaDstOdd)
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 10, 6, 2, 12, 8, 4, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 10, 6, 2, 12, 8, 4, 0);
 				const __m128i ud = _mm_shuffle_epi8(uo, mask);
 				int* uDst1 = WINPR_PACKED_ALIGN_CAST(int*, uChromaDst1);
 				int* vDst1 = WINPR_PACKED_ALIGN_CAST(int*, vChromaDst1);
@@ -1283,9 +1322,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			}
 			else
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 12, 10, 8, 6, 4, 2, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 12, 10, 8, 6, 4, 2, 0);
 				const __m128i ud = _mm_shuffle_epi8(ue, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, uLumaDst), ud);
 				uLumaDst += 8;
@@ -1334,9 +1372,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			 * 4x   2y+1  -> uChromaDst2
 			 * 4x+2 2y+1  -> vChromaDst2 */
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				__m128i vde = _mm_shuffle_epi8(ve, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, yEvenChromaDst2), vde);
 				yEvenChromaDst2 += 8;
@@ -1344,9 +1381,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 
 			if (yLumaDstOdd)
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 15, 13, 11, 9, 7, 5, 3, 1);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 15,
+				                                 13, 11, 9, 7, 5, 3, 1);
 				__m128i vdo = _mm_shuffle_epi8(vo, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, yOddChromaDst2), vdo);
 				yOddChromaDst2 += 8;
@@ -1354,9 +1390,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 
 			if (yLumaDstOdd)
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 10, 6, 2, 12, 8, 4, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 10, 6, 2, 12, 8, 4, 0);
 				const __m128i vd = _mm_shuffle_epi8(vo, mask);
 				int* uDst2 = WINPR_PACKED_ALIGN_CAST(int*, uChromaDst2);
 				int* vDst2 = WINPR_PACKED_ALIGN_CAST(int*, vChromaDst2);
@@ -1374,9 +1409,8 @@ static inline void sse41_RGBToAVC444YUVv2_BGRX_DOUBLE_ROW(
 			}
 			else
 			{
-				const __m128i mask =
-				    _mm_set_epi8((char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
-				                 (char)0x80, (char)0x80, (char)0x80, 14, 12, 10, 8, 6, 4, 2, 0);
+				const __m128i mask = mm_set_epu8(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14,
+				                                 12, 10, 8, 6, 4, 2, 0);
 				__m128i vd = _mm_shuffle_epi8(ve, mask);
 				_mm_storel_epi64(WINPR_PACKED_ALIGN_CAST(__m128i*, vLumaDst), vd);
 				vLumaDst += 8;
@@ -1462,9 +1496,31 @@ static pstatus_t sse41_RGBToAVC444YUVv2(const BYTE* WINPR_RESTRICT pSrc, UINT32 
 	}
 }
 
-static pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[], const UINT32 srcStep[],
-                                    BYTE* WINPR_RESTRICT pDstRaw[], const UINT32 dstStep[],
-                                    const RECTANGLE_16* WINPR_RESTRICT roi)
+/* Loads chroma samples x..x+15 of the U and of the V plane. For NV12 (cs == 2) pU
+ * is the interleaved plane: its 32 bytes are split into the 16 U (even bytes) and
+ * 16 V (odd bytes) samples, and pV (== pU + 1) is not read. */
+static inline void sse41_load_uv16(const BYTE* WINPR_RESTRICT pU, const BYTE* WINPR_RESTRICT pV,
+                                   size_t x, const size_t cs, __m128i* u, __m128i* v)
+{
+	if (cs == 2)
+	{
+		const __m128i split = _mm_set_epi8(15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0);
+		const __m128i lo = _mm_shuffle_epi8(LOAD_SI128(&pU[2 * x]), split);
+		const __m128i hi = _mm_shuffle_epi8(LOAD_SI128(&pU[2 * x + 16]), split);
+		*u = _mm_unpacklo_epi64(lo, hi);
+		*v = _mm_unpackhi_epi64(lo, hi);
+	}
+	else
+	{
+		*u = LOAD_SI128(&pU[x]);
+		*v = LOAD_SI128(&pV[x]);
+	}
+}
+
+static inline pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[],
+                                           const UINT32 srcStep[], BYTE* WINPR_RESTRICT pDstRaw[],
+                                           const UINT32 dstStep[],
+                                           const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
@@ -1476,8 +1532,8 @@ static pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[], const 
 	const UINT32 oddX = 1;
 	const UINT32 evenX = 0;
 	const BYTE* pSrc[3] = { pSrcRaw[0] + 1ULL * roi->top * srcStep[0] + roi->left,
-		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2,
-		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 };
+		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2 * cs,
+		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 * cs };
 	BYTE* pDst[3] = { pDstRaw[0] + 1ULL * roi->top * dstStep[0] + roi->left,
 		              pDstRaw[1] + 1ULL * roi->top * dstStep[1] + roi->left,
 		              pDstRaw[2] + 1ULL * roi->top * dstStep[2] + roi->left };
@@ -1510,8 +1566,11 @@ static pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[], const 
 			const __m128i unpackHigh = _mm_set_epi8(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
 			const __m128i unpackLow =
 			    _mm_set_epi8(15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8);
+			__m128i uSamples = _mm_setzero_si128();
+			__m128i vSamples = _mm_setzero_si128();
+			sse41_load_uv16(Um, Vm, x, cs, &uSamples, &vSamples);
 			{
-				const __m128i u = LOAD_SI128(&Um[x]);
+				const __m128i u = uSamples;
 				const __m128i uHigh = _mm_shuffle_epi8(u, unpackHigh);
 				const __m128i uLow = _mm_shuffle_epi8(u, unpackLow);
 				STORE_SI128(&pU[2ULL * x], uHigh);
@@ -1520,7 +1579,7 @@ static pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[], const 
 				STORE_SI128(&pU1[2ULL * x + 16], uLow);
 			}
 			{
-				const __m128i u = LOAD_SI128(&Vm[x]);
+				const __m128i u = vSamples;
 				const __m128i uHigh = _mm_shuffle_epi8(u, unpackHigh);
 				const __m128i uLow = _mm_shuffle_epi8(u, unpackLow);
 				STORE_SI128(&pV[2 * x], uHigh);
@@ -1534,78 +1593,48 @@ static pstatus_t sse41_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[], const 
 		{
 			const size_t val2x = 2 * x + evenX;
 			const size_t val2x1 = val2x + oddX;
-			pU[val2x] = Um[x];
-			pV[val2x] = Vm[x];
-			pU[val2x1] = Um[x];
-			pV[val2x1] = Vm[x];
-			pU1[val2x] = Um[x];
-			pV1[val2x] = Vm[x];
-			pU1[val2x1] = Um[x];
-			pV1[val2x1] = Vm[x];
+			const BYTE u = Um[x * cs];
+			const BYTE v = Vm[x * cs];
+			pU[val2x] = u;
+			pV[val2x] = v;
+			pU[val2x1] = u;
+			pV[val2x1] = v;
+			pU1[val2x] = u;
+			pV1[val2x] = v;
+			pU1[val2x1] = u;
+			pV1[val2x1] = v;
 		}
 	}
 
 	return PRIMITIVES_SUCCESS;
 }
 
-static pstatus_t sse41_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
-                                        const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDstRaw[3],
-                                        const UINT32 dstStep[3],
-                                        const RECTANGLE_16* WINPR_RESTRICT roi)
+static inline pstatus_t
+sse41_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3], const UINT32 srcStep[3],
+                       BYTE* WINPR_RESTRICT pDstRaw[3], const UINT32 dstStep[3],
+                       const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
-	const UINT32 mod = 16;
-	UINT32 uY = 0;
-	UINT32 vY = 0;
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
 	const UINT32 halfWidth = (nWidth + 1) / 2;
 	const UINT32 halfPad = halfWidth % 16;
 	const UINT32 halfHeight = (nHeight + 1) / 2;
-	const UINT32 oddY = 1;
 	const UINT32 evenY = 0;
 	const UINT32 oddX = 1;
-	/* The auxiliary frame is aligned to multiples of 16x16.
-	 * We need the padded height for B4 and B5 conversion. */
-	const UINT32 padHeight = nHeight + 16 - nHeight % 16;
 	const BYTE* pSrc[3] = { pSrcRaw[0] + 1ULL * roi->top * srcStep[0] + roi->left,
-		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2,
-		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 };
+		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2 * cs,
+		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 * cs };
 	BYTE* pDst[3] = { pDstRaw[0] + 1ULL * roi->top * dstStep[0] + roi->left,
 		              pDstRaw[1] + 1ULL * roi->top * dstStep[1] + roi->left,
 		              pDstRaw[2] + 1ULL * roi->top * dstStep[2] + roi->left };
 	const __m128i zero = _mm_setzero_si128();
-	const __m128i mask = _mm_set_epi8(0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0,
-	                                  (char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80);
+	const __m128i mask =
+	    mm_set_epu8(0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80);
 
 	/* The second half of U and V is a bit more tricky... */
 	/* B4 and B5 */
-	for (size_t y = 0; y < padHeight; y++)
-	{
-		const BYTE* Ya = pSrc[0] + 1ULL * srcStep[0] * y;
-		BYTE* pX = nullptr;
-
-		if ((y) % mod < (mod + 1) / 2)
-		{
-			const UINT32 pos = (2 * uY++ + oddY);
-
-			if (pos >= nHeight)
-				continue;
-
-			pX = pDst[1] + 1ULL * dstStep[1] * pos;
-		}
-		else
-		{
-			const UINT32 pos = (2 * vY++ + oddY);
-
-			if (pos >= nHeight)
-				continue;
-
-			pX = pDst[2] + 1ULL * dstStep[2] * pos;
-		}
-
-		if (y < nHeight)
-			memcpy(pX, Ya, nWidth);
-	}
+	prim_ChromaV1ToYUV444_B4B5(pSrcRaw[0], srcStep[0], pDstRaw[1], dstStep[1], pDstRaw[2],
+	                           dstStep[2], roi);
 
 	/* B6 and B7 */
 	for (size_t y = 0; y < halfHeight; y++)
@@ -1619,8 +1648,11 @@ static pstatus_t sse41_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
 		size_t x = 0;
 		for (; x < halfWidth - halfPad; x += 16)
 		{
+			__m128i uSamples = _mm_setzero_si128();
+			__m128i vSamples = _mm_setzero_si128();
+			sse41_load_uv16(Ua, Va, x, cs, &uSamples, &vSamples);
 			{
-				const __m128i u = LOAD_SI128(&Ua[x]);
+				const __m128i u = uSamples;
 				const __m128i u2 = _mm_unpackhi_epi8(u, zero);
 				const __m128i u1 = _mm_unpacklo_epi8(u, zero);
 				/* the mask selects the even bytes of u1/u2, which carry the
@@ -1629,7 +1661,7 @@ static pstatus_t sse41_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
 				_mm_maskmoveu_si128(u2, mask, (char*)&pU[2 * x + 17]);
 			}
 			{
-				const __m128i u = LOAD_SI128(&Va[x]);
+				const __m128i u = vSamples;
 				const __m128i u2 = _mm_unpackhi_epi8(u, zero);
 				const __m128i u1 = _mm_unpacklo_epi8(u, zero);
 				/* B7 likewise to the odd columns */
@@ -1641,18 +1673,19 @@ static pstatus_t sse41_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
 		for (; x < halfWidth; x++)
 		{
 			const size_t val2x1 = (x * 2ULL + oddX);
-			pU[val2x1] = Ua[x];
-			pV[val2x1] = Va[x];
+			pU[val2x1] = Ua[x * cs];
+			pV[val2x1] = Va[x * cs];
 		}
 	}
 
 	return PRIMITIVES_SUCCESS;
 }
 
-static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
-                                        UINT32 nTotalWidth, WINPR_ATTR_UNUSED UINT32 nTotalHeight,
-                                        BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
-                                        const RECTANGLE_16* WINPR_RESTRICT roi)
+static inline pstatus_t
+sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
+                       UINT32 nTotalWidth, WINPR_ATTR_UNUSED UINT32 nTotalHeight,
+                       BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
+                       const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
@@ -1662,16 +1695,14 @@ static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], cons
 	const UINT32 quaterWidth = (nWidth + 3) / 4;
 	const UINT32 quaterPad = quaterWidth % 16;
 	const __m128i zero = _mm_setzero_si128();
-	const __m128i mask = _mm_set_epi8((char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0,
-	                                  (char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0);
-	const __m128i mask2 = _mm_set_epi8(0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80,
-	                                   0, (char)0x80, 0, (char)0x80, 0, (char)0x80, 0, (char)0x80);
+	const __m128i mask =
+	    mm_set_epu8(0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0);
+	const __m128i mask2 =
+	    mm_set_epu8(0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80);
 	const __m128i shuffle1 =
-	    _mm_set_epi8((char)0x80, 15, (char)0x80, 14, (char)0x80, 13, (char)0x80, 12, (char)0x80, 11,
-	                 (char)0x80, 10, (char)0x80, 9, (char)0x80, 8);
+	    mm_set_epu8(0x80, 15, 0x80, 14, 0x80, 13, 0x80, 12, 0x80, 11, 0x80, 10, 0x80, 9, 0x80, 8);
 	const __m128i shuffle2 =
-	    _mm_set_epi8((char)0x80, 7, (char)0x80, 6, (char)0x80, 5, (char)0x80, 4, (char)0x80, 3,
-	                 (char)0x80, 2, (char)0x80, 1, (char)0x80, 0);
+	    mm_set_epu8(0x80, 7, 0x80, 6, 0x80, 5, 0x80, 4, 0x80, 3, 0x80, 2, 0x80, 1, 0x80, 0);
 
 	/* B4 and B5: odd UV values for width/2, height */
 	for (size_t y = 0; y < nHeight; y++)
@@ -1712,10 +1743,10 @@ static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], cons
 	/* B6 - B9 */
 	for (size_t y = 0; y < halfHeight; y++)
 	{
-		const BYTE* pUaU = pSrc[1] + srcStep[1] * (y + roi->top / 2) + roi->left / 4;
-		const BYTE* pUaV = pUaU + nTotalWidth / 4;
-		const BYTE* pVaU = pSrc[2] + srcStep[2] * (y + roi->top / 2) + roi->left / 4;
-		const BYTE* pVaV = pVaU + nTotalWidth / 4;
+		const BYTE* pUaU = pSrc[1] + srcStep[1] * (y + roi->top / 2) + roi->left / 4 * cs;
+		const BYTE* pUaV = pUaU + nTotalWidth / 4 * cs;
+		const BYTE* pVaU = pSrc[2] + srcStep[2] * (y + roi->top / 2) + roi->left / 4 * cs;
+		const BYTE* pVaV = pVaU + nTotalWidth / 4 * cs;
 		BYTE* pU = pDst[1] + dstStep[1] * (2 * y + 1 + roi->top) + roi->left;
 		BYTE* pV = pDst[2] + dstStep[2] * (2 * y + 1 + roi->top) + roi->left;
 
@@ -1723,8 +1754,9 @@ static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], cons
 		for (; x < quaterWidth - quaterPad; x += 16)
 		{
 			{
-				const __m128i uU = LOAD_SI128(&pUaU[x]);
-				const __m128i uV = LOAD_SI128(&pVaU[x]);
+				__m128i uU = _mm_setzero_si128();
+				__m128i uV = _mm_setzero_si128();
+				sse41_load_uv16(pUaU, pVaU, x, cs, &uU, &uV);
 				const __m128i uHigh = _mm_unpackhi_epi8(uU, uV);
 				const __m128i uLow = _mm_unpacklo_epi8(uU, uV);
 				const __m128i u1 = _mm_shuffle_epi8(uLow, shuffle2);
@@ -1737,8 +1769,9 @@ static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], cons
 				_mm_maskmoveu_si128(u4, mask2, (char*)&pU[4 * x + 48]);
 			}
 			{
-				const __m128i vU = LOAD_SI128(&pUaV[x]);
-				const __m128i vV = LOAD_SI128(&pVaV[x]);
+				__m128i vU = _mm_setzero_si128();
+				__m128i vV = _mm_setzero_si128();
+				sse41_load_uv16(pUaV, pVaV, x, cs, &vU, &vV);
 				const __m128i vHigh = _mm_unpackhi_epi8(vU, vV);
 				const __m128i vLow = _mm_unpacklo_epi8(vU, vV);
 				const __m128i v1 = _mm_shuffle_epi8(vLow, shuffle2);
@@ -1754,10 +1787,10 @@ static pstatus_t sse41_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], cons
 
 		for (; x < quaterWidth; x++)
 		{
-			pU[4 * x + 0] = pUaU[x];
-			pV[4 * x + 0] = pUaV[x];
-			pU[4 * x + 2] = pVaU[x];
-			pV[4 * x + 2] = pVaV[x];
+			pU[4 * x + 0] = pUaU[x * cs];
+			pV[4 * x + 0] = pUaV[x * cs];
+			pU[4 * x + 2] = pVaU[x * cs];
+			pV[4 * x + 2] = pVaV[x * cs];
 		}
 	}
 
@@ -1782,13 +1815,48 @@ static pstatus_t sse41_YUV420CombineToYUV444(avc444_frame_type type,
 	switch (type)
 	{
 		case AVC444_LUMA:
-			return sse41_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi);
+			return sse41_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
 
 		case AVC444_CHROMAv1:
-			return sse41_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi);
+			return sse41_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
 
 		case AVC444_CHROMAv2:
-			return sse41_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi);
+			return sse41_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi, 1);
+
+		default:
+			return -1;
+	}
+}
+
+static pstatus_t sse41_NV12CombineToYUV444(avc444_frame_type type,
+                                           const BYTE* WINPR_RESTRICT pSrcNV12[2],
+                                           const UINT32 srcStepNV12[2], UINT32 nWidth,
+                                           UINT32 nHeight, BYTE* WINPR_RESTRICT pDst[3],
+                                           const UINT32 dstStep[3],
+                                           const RECTANGLE_16* WINPR_RESTRICT roi)
+{
+	if (!pSrcNV12 || !pSrcNV12[0] || !pSrcNV12[1])
+		return -1;
+
+	if (!pDst || !pDst[0] || !pDst[1] || !pDst[2])
+		return -1;
+
+	if (!roi)
+		return -1;
+
+	const BYTE* pSrc[3] = { pSrcNV12[0], pSrcNV12[1], pSrcNV12[1] + 1 };
+	const UINT32 srcStep[3] = { srcStepNV12[0], srcStepNV12[1], srcStepNV12[1] };
+
+	switch (type)
+	{
+		case AVC444_LUMA:
+			return sse41_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi, 2);
+
+		case AVC444_CHROMAv1:
+			return sse41_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 2);
+
+		case AVC444_CHROMAv2:
+			return sse41_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi, 2);
 
 		default:
 			return -1;
@@ -1936,6 +2004,8 @@ void primitives_init_YUV_sse41_int(primitives_t* WINPR_RESTRICT prims)
 	prims->YUV444ToRGB_8u_P3AC4R = sse41_YUV444ToRGB_8u_P3AC4R;
 	prims->I444ToRGB_8u = sse41_I444ToRGB_8u;
 	prims->YUV420CombineToYUV444 = sse41_YUV420CombineToYUV444;
+	prims->NV12ToRGB_8u_P2AC4R = sse41_NV12ToRGB;
+	prims->NV12CombineToYUV444 = sse41_NV12CombineToYUV444;
 #else
 	WLog_VRB(PRIM_TAG, "undefined WITH_SIMD or sse41 intrinsics not available");
 	WINPR_UNUSED(prims);

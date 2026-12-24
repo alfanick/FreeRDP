@@ -89,6 +89,8 @@
 
 #include "oauth2.h"
 
+#include "rail_ipc.h"
+
 #include <freerdp/log.h>
 
 WINPR_ATTR_NODISCARD
@@ -198,6 +200,11 @@ static BOOL freerdp_client_common_new(freerdp* instance, rdpContext* context)
 		cctx->oauth2 = freerdp_oauth2_new();
 		if (!cctx->oauth2)
 			return FALSE;
+#if defined(CHANNEL_RAIL_CLIENT)
+		cctx->railIpc = rail_ipc_new();
+		if (!cctx->railIpc)
+			return FALSE;
+#endif
 	}
 
 	const BOOL rc = IFCALLRESULT(TRUE, pEntryPoints->ClientNew, instance, context);
@@ -218,6 +225,10 @@ static void freerdp_client_common_free(freerdp* instance, rdpContext* context)
 	if (requireRdpClientContext(context))
 	{
 		rdpClientContext* cctx = (rdpClientContext*)context;
+
+#if defined(CHANNEL_RAIL_CLIENT)
+		rail_ipc_free(cctx->railIpc);
+#endif
 		freerdp_oauth2_free(cctx->oauth2);
 		cctx->oauth2 = nullptr;
 	}
@@ -1387,7 +1398,8 @@ BOOL client_common_get_access_token(WINPR_ATTR_UNUSED freerdp* instance,
 
 	const char* token_ep =
 	    freerdp_utils_aad_get_wellknown_string(instance->context, AAD_WELLKNOWN_token_endpoint);
-	if (!freerdp_http_request(token_ep, request, &resp_code, &response, &response_length))
+	if (!freerdp_http_request_context(instance->context, token_ep, request, &resp_code, &response,
+	                                  &response_length))
 	{
 		WLog_ERR(TAG, "access token request failed");
 		return FALSE;
@@ -1488,8 +1500,7 @@ static BOOL client_auto_reconnect_credentials_rejected(UINT32 error)
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 numRetries,
-                                     UINT32 maxRetries)
+static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 maxRetries)
 {
 	WINPR_ASSERT(instance);
 
@@ -1497,20 +1508,21 @@ static BOOL client_auto_reconnect_do(freerdp* instance, BOOL retry, UINT32 numRe
 	while (retry)
 	{
 		/* Quit retrying if max retries has been exceeded */
-		if ((maxRetries > 0) && (numRetries >= maxRetries))
+		if ((maxRetries > 0) && (instance->CurrentReconnectCount >= maxRetries))
 		{
 			WLog_DBG(TAG, "AutoReconnect retries exceeded.");
 			return FALSE;
 		}
 
 		/* Attempt the next reconnect */
-		WLog_INFO(TAG, "Attempting reconnect (%" PRIu32 " of %" PRIu32 ")", numRetries, maxRetries);
+		WLog_INFO(TAG, "Attempting reconnect (%" PRIu32 " of %" PRIu32 ")",
+		          instance->CurrentReconnectCount, maxRetries);
 
-		const SSIZE_T delay =
-		    IFCALLRESULT(5000, instance->RetryDialog, instance, "connection", numRetries, nullptr);
+		const SSIZE_T delay = IFCALLRESULT(5000, instance->RetryDialog, instance, "connection",
+		                                   instance->CurrentReconnectCount, nullptr);
 		if (delay < 0)
 			return FALSE;
-		numRetries++;
+		instance->CurrentReconnectCount++;
 
 		if (freerdp_reconnect(instance))
 			return TRUE;
@@ -1560,15 +1572,13 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 {
 	BOOL retry = TRUE;
 	UINT32 error = 0;
-	UINT32 numRetries = 0;
-	rdpSettings* settings = nullptr;
 
 	if (!instance)
 		return FALSE;
 
 	WINPR_ASSERT(instance->context);
 
-	settings = instance->context->settings;
+	rdpSettings* settings = instance->context->settings;
 	WINPR_ASSERT(settings);
 
 	const UINT32 maxRetries =
@@ -1618,7 +1628,7 @@ BOOL client_auto_reconnect_ex(freerdp* instance, window_events_fkt_t window_even
 	HANDLE thread = nullptr;
 	if (window_events)
 		thread = CreateThread(nullptr, 0, handle_window_events, &arg, 0, nullptr);
-	const BOOL rc = client_auto_reconnect_do(instance, retry, numRetries, maxRetries);
+	const BOOL rc = client_auto_reconnect_do(instance, retry, maxRetries);
 	if (thread)
 	{
 		arg.running = FALSE;
@@ -1961,6 +1971,30 @@ static void client_encomsp_uninit(rdpClientContext* cctx, EncomspClientContext* 
 }
 #endif
 
+#if defined(CHANNEL_RAIL_CLIENT)
+static void client_rail_init(rdpClientContext* cctx, RailClientContext* rail)
+{
+	WINPR_ASSERT(cctx);
+	WINPR_ASSERT(requireRdpClientContext(&cctx->context));
+	if (!cctx || !requireRdpClientContext(&cctx->context))
+		return;
+
+	rail_ipc_attach(cctx->railIpc, rail, cctx);
+}
+
+static void client_rail_uninit(rdpClientContext* cctx, RailClientContext* rail)
+{
+	if (cctx)
+	{
+		WINPR_ASSERT(requireRdpClientContext(&cctx->context));
+		if (requireRdpClientContext(&cctx->context))
+		{
+			rail_ipc_detach(cctx->railIpc, rail, cctx);
+		}
+	}
+}
+#endif
+
 void freerdp_client_OnChannelConnectedEventHandler(void* context,
                                                    const ChannelConnectedEventArgs* e)
 {
@@ -1994,7 +2028,8 @@ void freerdp_client_OnChannelConnectedEventHandler(void* context,
 #if defined(CHANNEL_RDPGFX_CLIENT)
 	else if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0)
 	{
-		gdi_graphics_pipeline_init(cctx->context.gdi, (RdpgfxClientContext*)e->pInterface);
+		if (!gdi_graphics_pipeline_init(cctx->context.gdi, (RdpgfxClientContext*)e->pInterface))
+			WLog_ERR(TAG, "gdi_graphics_pipeline_init failed");
 	}
 #endif
 #if defined(CHANNEL_GEOMETRY_CLIENT)
@@ -2017,6 +2052,12 @@ void freerdp_client_OnChannelConnectedEventHandler(void* context,
 	else if (strcmp(e->name, ENCOMSP_SVC_CHANNEL_NAME) == 0)
 	{
 		client_encomsp_init(cctx, (EncomspClientContext*)e->pInterface);
+	}
+#endif
+#if defined(CHANNEL_RAIL_CLIENT)
+	else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0)
+	{
+		client_rail_init(cctx, (RailClientContext*)e->pInterface);
 	}
 #endif
 }
@@ -2076,6 +2117,12 @@ void freerdp_client_OnChannelDisconnectedEventHandler(void* context,
 	else if (strcmp(e->name, ENCOMSP_SVC_CHANNEL_NAME) == 0)
 	{
 		client_encomsp_uninit(cctx, (EncomspClientContext*)e->pInterface);
+	}
+#endif
+#if defined(CHANNEL_RAIL_CLIENT)
+	else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0)
+	{
+		client_rail_uninit(cctx, (RailClientContext*)e->pInterface);
 	}
 #endif
 }
@@ -2182,11 +2229,11 @@ BOOL freerdp_client_send_button_event(rdpClientContext* cctx, BOOL relative, UIN
 		return TRUE;
 
 	if (mflags & PTR_FLAGS_BUTTON1)
-		cctx->pressed_buttons[0] = mflags & PTR_FLAGS_DOWN;
+		cctx->pressed_buttons[0] = (mflags & PTR_FLAGS_DOWN) != 0;
 	if (mflags & PTR_FLAGS_BUTTON2)
-		cctx->pressed_buttons[1] = mflags & PTR_FLAGS_DOWN;
+		cctx->pressed_buttons[1] = (mflags & PTR_FLAGS_DOWN) != 0;
 	if (mflags & PTR_FLAGS_BUTTON3)
-		cctx->pressed_buttons[2] = mflags & PTR_FLAGS_DOWN;
+		cctx->pressed_buttons[2] = (mflags & PTR_FLAGS_DOWN) != 0;
 
 	if (((mflags & PTR_FLAGS_MOVE) != 0) &&
 	    !freerdp_settings_get_bool(cctx->context.settings, FreeRDP_MouseMotion))
@@ -2265,9 +2312,9 @@ BOOL freerdp_client_send_extended_button_event(rdpClientContext* cctx, BOOL rela
 		return TRUE;
 
 	if (mflags & PTR_XFLAGS_BUTTON1)
-		cctx->pressed_buttons[3] = mflags & PTR_XFLAGS_DOWN;
+		cctx->pressed_buttons[3] = (mflags & PTR_XFLAGS_DOWN) != 0;
 	if (mflags & PTR_XFLAGS_BUTTON2)
-		cctx->pressed_buttons[4] = mflags & PTR_XFLAGS_DOWN;
+		cctx->pressed_buttons[4] = (mflags & PTR_XFLAGS_DOWN) != 0;
 
 	const BOOL haveRelative =
 	    freerdp_settings_get_bool(cctx->context.settings, FreeRDP_HasRelativeMouseEvent);
@@ -3022,6 +3069,9 @@ WINPR_ATTR_MALLOC(free, 1)
 static char* get_login_hint(const rdpSettings* settings, FreeRDP_Settings_Keys_String primary,
                             FreeRDP_Settings_Keys_String secondary)
 {
+	if (!freerdp_settings_get_bool(settings, FreeRDP_AadUseLoginHint))
+		return _strdup("");
+
 	const FreeRDP_Settings_Keys_String keys[] = { primary, secondary };
 	for (size_t x = 0; x < ARRAYSIZE(keys); x++)
 	{

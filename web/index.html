@@ -94,11 +94,11 @@
       </div>
       <div class="comparison">
         <h3>What does the fork add to FreeRDP?</h3>
-        <p>Upstream X11 Shadow already shares a running desktop. Console RDP adds 10-bit X11 capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
+        <p>FreeRDP’s X11 Shadow server shares your desktop and supports reliable UDP. Console RDP adds 10-bit capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
         <h3>Why choose RDP over VNC?</h3>
         <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
         <h3>What happens on a mobile connection?</h3>
-        <p>In one test, an iPad controlling a 4K desktop switched from Wi-Fi to 5G. The server briefly stopped receiving frame acknowledgements, then streaming resumed without a reconnect. After the switch the server sent 12–16 motion frames per second using Progressive graphics over TCP. Your connection and client determine the result.</p>
+        <p>In a 0.2.0 test, Windows App on iPad stayed connected through a switch from Wi-Fi to 5G. After a brief pause, streaming resumed on the same desktop. The server sent about 31 frames per second in the final 28 seconds of the test, using Progressive over TCP. Results vary by network and workload.</p>
       </div>
     </section>
 
@@ -112,7 +112,7 @@
         </div>
         <div class="commands">
           <h3>Ubuntu, Mint, Debian and Fedora</h3>
-          <p>Run this in a desktop terminal as your regular user. The installer checks compatibility and sets up signed packages for updates through APT or DNF.</p>
+          <p>Run this in a desktop terminal as your regular user. The installer checks compatibility and sets up signed packages. <strong>Finish file transfers before upgrading.</strong> APT and DNF restart running Console RDP services. Reconnect to your desktop afterward.</p>
           <div class="terminal">
             <code>curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash</code>
           </div>
@@ -143,6 +143,11 @@
           <p>Other native RDP clients can connect. Optional hardware acceleration uses VAAPI on compatible GPUs, including supported AMD hardware. UDP and hardware acceleration have separate off switches. TCP and software graphics are available when the client or system lacks support.</p>
         </details>
         <details>
+          <summary>Can I try HEVC or AV1?</summary>
+          <p>These experimental desktop codecs are off by default. Run <code>rdpctl codec auto</code> on Linux and reconnect to try HEVC420, then AV1, then standard graphics. We tested VAAPI HEVC and software AV1 with a Linux FreeRDP client. Our iPad client offered neither codec and used Progressive.</p>
+          <p>Use <code>rdpctl codec default</code> to restore your saved preference for new connections. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">codec guide</a> for other choices.</p>
+        </details>
+        <details>
           <summary>Does my iPad continuously send camera and microphone data?</summary>
           <p>PipeWire requests a stream only when a Linux app opens the device. Close the last app using it to stop the stream. A preview or level meter can keep it active. Location requires separate setup and client support.</p>
         </details>
@@ -153,7 +158,7 @@
         </details>
         <details>
           <summary>Will this replace my existing FreeRDP or Remmina?</summary>
-          <p>Console RDP ships its own private FreeRDP runtime. Your distribution manages the regular clients separately. Run <code>console-rdp uninstall</code> to stop sharing and review the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#removal">removal options</a>.</p>
+          <p>Console RDP @VERSION@ ships a private runtime built on <a href="https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658">FreeRDP master at 8f9b706</a>. Your distribution manages the regular clients separately. Run <code>console-rdp uninstall</code> to stop sharing and review the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#removal">removal options</a>.</p>
         </details>
       </div>
     </section>

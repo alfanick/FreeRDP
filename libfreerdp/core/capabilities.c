@@ -168,12 +168,9 @@ static BOOL rdp_apply_general_capability_set(rdpSettings* settings, const rdpSet
 	WINPR_ASSERT(settings);
 	WINPR_ASSERT(src);
 
-	if (settings->ServerMode)
-	{
-		settings->OsMajorType = src->OsMajorType;
-		settings->OsMinorType = src->OsMinorType;
-	}
-
+	/* osMajorType and osMinorType stay the sender's own: they are what this side writes in its
+	 * next general capability set (a server sends one again at every reactivation), the peer's
+	 * system is in the received settings (freerdp_get_remote_settings) */
 	settings->CapsProtocolVersion = src->CapsProtocolVersion;
 	settings->NoBitmapCompressionHeader = src->NoBitmapCompressionHeader;
 	settings->LongCredentialsSupported = src->LongCredentialsSupported;
@@ -253,8 +250,8 @@ static BOOL rdp_read_general_capability_set(wLog* log, wStream* s, rdpSettings* 
 	settings->AutoReconnectionPacketSupported = (extraFlags & AUTORECONNECT_SUPPORTED) != 0;
 	settings->FastPathOutput = (extraFlags & FASTPATH_OUTPUT_SUPPORTED) != 0;
 	settings->SaltedChecksum = (extraFlags & ENC_SALTED_CHECKSUM) != 0;
-	settings->RefreshRect = refreshRectSupport;
-	settings->SuppressOutput = suppressOutputSupport;
+	settings->RefreshRect = refreshRectSupport != 0;
+	settings->SuppressOutput = suppressOutputSupport != 0;
 
 	return TRUE;
 }
@@ -429,9 +426,20 @@ static BOOL rdp_read_bitmap_capability_set(wLog* log, wStream* s, rdpSettings* s
 
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, preferredBitsPerPixel))
 		return FALSE;
-	settings->DesktopResize = desktopResizeFlag;
+	settings->DesktopResize = (desktopResizeFlag != 0);
 	settings->DesktopWidth = desktopWidth;
 	settings->DesktopHeight = desktopHeight;
+	if (settings->DesktopWidth == 0)
+	{
+		WLog_Print(log, WLOG_ERROR, "Invalid DesktopWidth=0");
+		return FALSE;
+	}
+	if (settings->DesktopHeight == 0)
+	{
+		WLog_Print(log, WLOG_ERROR, "Invalid DesktopHeight=0");
+		return FALSE;
+	}
+
 	settings->DrawAllowSkipAlpha = (drawingFlags & DRAW_ALLOW_SKIP_ALPHA) != 0;
 	settings->DrawAllowDynamicColorFidelity =
 	    (drawingFlags & DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY) != 0;
@@ -1181,7 +1189,7 @@ static BOOL rdp_write_pointer_capability_set(wLog* log, wStream* s, const rdpSet
 		return FALSE;
 
 	WINPR_ASSERT(settings);
-	const UINT32 colorPointerFlag =
+	const UINT16 colorPointerFlag =
 	    1; /* [MS-RDPBCGR] 2.2.7.1.5 Pointer Capability Set (TS_POINTER_CAPABILITYSET)
 	        * colorPointerFlag is ignored and always assumed to be TRUE */
 	Stream_Write_UINT16(s, colorPointerFlag); /* colorPointerFlag (2 bytes) */
@@ -2060,6 +2068,7 @@ static BOOL rdp_read_bitmap_cache_cell_info(wLog* log, wStream* s,
 		WLog_Print(log, WLOG_ERROR,
 		           "BITMAP_CACHE_V2_CELL_INFO::numEntries (%" PRIu32 ") > limit(%" PRIuz ")",
 		           cellInfo->numEntries, limit);
+		return FALSE;
 	}
 	cellInfo->persistent = (info & 0x80000000) ? 1 : 0;
 	return TRUE;
@@ -3413,7 +3422,7 @@ static BOOL rdp_read_codec_ts_rfx_capset(wLog* log, wStream* s, rdpSettings* set
 	if (rfxCodecId != 1)
 	{
 		WLog_Print(log, WLOG_ERROR,
-		           "[MS_RDPRFX] 2.2.1.1.1.1 TS_RFX_CAPSET::codecId[%" PRIu16 "] != 1", rfxCodecId);
+		           "[MS_RDPRFX] 2.2.1.1.1.1 TS_RFX_CAPSET::codecId[%" PRIu8 "] != 1", rfxCodecId);
 		return FALSE;
 	}
 
@@ -3602,8 +3611,8 @@ static BOOL rdp_read_bitmap_codecs_capability_set(wLog* log, wStream* s, rdpSett
 				if (colorLossLevel > 7)
 					colorLossLevel = 7;
 
-				settings->NSCodecAllowDynamicColorFidelity = fAllowDynamicFidelity;
-				settings->NSCodecAllowSubsampling = fAllowSubsampling;
+				settings->NSCodecAllowDynamicColorFidelity = fAllowDynamicFidelity != 0;
+				settings->NSCodecAllowSubsampling = fAllowSubsampling != 0;
 				settings->NSCodecColorLossLevel = colorLossLevel;
 			}
 			else if (sUuidEqual(&codecGuid, &CODEC_GUID_IGNORE))

@@ -40,6 +40,9 @@
 #ifdef WITH_SHADOW_CAMERA
 #include "X11/x11_camera.h"
 #endif
+#ifdef WITH_SHADOW_LOCATION
+#include "X11/x11_location.h"
+#endif
 
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 #include "X11/x11_clipboard.h"
@@ -3039,6 +3042,10 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	x11ShadowCamera* camera = nullptr;
 	BOOL cameraStarted = FALSE;
 #endif
+#ifdef WITH_SHADOW_LOCATION
+	x11ShadowLocation* location = nullptr;
+	BOOL locationStarted = FALSE;
+#endif
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 	x11ShadowClipboard* clipboard = nullptr;
 #endif
@@ -3276,6 +3283,14 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 						camera = x11_camera_start(client);
 					}
 #endif
+#ifdef WITH_SHADOW_LOCATION
+					if (!locationStarted && server->authentication && client->mayView &&
+					    client->mayInteract && !client->inLobby)
+					{
+						locationStarted = TRUE;
+						location = x11_location_start(client);
+					}
+#endif
 #if defined(CHANNEL_AUDIN_SERVER)
 					if (client->audin && !IFCALLRESULT(TRUE, client->audin->IsOpen, client->audin))
 					{
@@ -3429,6 +3444,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 fail:
 
+#ifdef WITH_SHADOW_LOCATION
+	x11_location_stop(location);
+#endif
 #ifdef WITH_SHADOW_CAMERA
 	x11_camera_stop(camera);
 #endif

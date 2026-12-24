@@ -48,6 +48,10 @@ extern "C"
 	WINPR_ATTR_MALLOC(ChannelPduTracker_free, 1)
 	FREERDP_API ChannelPduTracker* ChannelPduTracker_new(HANDLE vc);
 
+	/** Optional limit on the assembled PDU, in bytes. Zero means unlimited.
+	 * Set before polling. Exceeding the limit makes poll return an error. */
+	FREERDP_API void ChannelPduTracker_set_max_size(ChannelPduTracker* tracker, size_t limit);
+
 	/**
 	 * Polls the channel and return a PDU if a whole PDU was reassembled
 	 * @param tracker the ChannelPduTracker to poll a packet from

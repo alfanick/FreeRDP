@@ -1454,6 +1454,17 @@ static UINT cliprdr_server_check_event_handle(CliprdrServerContext* context)
 	return cliprdr_server_read(context);
 }
 
+BOOL cliprdr_server_set_max_pdu(CliprdrServerContext* context, size_t limit)
+{
+	if (!context || !context->handle)
+		return FALSE;
+	CliprdrServerPrivate* cliprdr = context->handle;
+	if (!cliprdr->channelPduTracker)
+		return FALSE;
+	ChannelPduTracker_set_max_size(cliprdr->channelPduTracker, limit);
+	return TRUE;
+}
+
 CliprdrServerContext* cliprdr_server_context_new(HANDLE vcm)
 {
 	CliprdrServerContext* context = (CliprdrServerContext*)calloc(1, sizeof(CliprdrServerContext));

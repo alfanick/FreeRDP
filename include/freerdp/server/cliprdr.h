@@ -140,6 +140,10 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API CliprdrServerContext* cliprdr_server_context_new(HANDLE vcm);
 
+	/** Set the receive limit (header included) after Open and before polling. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_server_set_max_pdu(CliprdrServerContext* context, size_t limit);
+
 #ifdef __cplusplus
 }
 #endif

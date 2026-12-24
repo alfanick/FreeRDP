@@ -18,6 +18,8 @@ This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP 
 | Sound | No X11 desktop playback capture | Redirects the default playback monitor to RDPSND through PulseAudio or pipewire-pulse. |
 | Microphone | No X11 virtual input device | Publishes **FreeRDP Microphone** through PipeWire. Opens AUDIN capture on demand and closes the channel after the last reader leaves. |
 | Camera | No X11 virtual video source | Publishes **FreeRDP Camera** through PipeWire with on-demand RDPECAM capture and stalled-stream recovery. Also supports an existing writable v4l2loopback output. |
+| Multiple cameras | No X11 camera selection | Can list client cameras separately, including front and rear lenses, with a 1920×1080 output option. |
+| Location | No X11 location provider | Opens the MS-RDPEL channel for one fix when a local app requests it. Includes a command-line reader. |
 
 This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
 
@@ -32,7 +34,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DWITH_OPENH264=OFF -DWITH_PULSE=ON -DWITH_PAM=OFF \
   -DCHANNEL_CLIPRDR_SERVER=ON -DCHANNEL_RDPDR_SERVER=ON \
   -DCHANNEL_RDPSND_SERVER=ON -DCHANNEL_AUDIN_SERVER=ON \
-  -DCHANNEL_RDPECAM_SERVER=ON -DWITH_CLIENT_SDL=OFF
+  -DCHANNEL_RDPECAM_SERVER=ON -DCHANNEL_LOCATION_SERVER=ON -DWITH_CLIENT_SDL=OFF
 cmake --build build --parallel --target freerdp-shadow-cli
 ```
 
@@ -81,12 +83,25 @@ Only enable features for clients you trust. Desktop sound and clipboard text can
 | `FREERDP_SHADOW_AUDIO=1` | Forward playback from the default output monitor. |
 | `FREERDP_SHADOW_MICROPHONE=1` | Create `freerdp.microphone` when the client offers compatible PCM audio. |
 | `FREERDP_SHADOW_CAMERA=pipewire` | Publish the first supported camera as `freerdp.camera`. Setting an explicit v4l2loopback output path instead enables continuous capture for that device. |
+| `FREERDP_SHADOW_CAMERA_DEVICE=all` | Publish up to four PipeWire sources. Recognized lenses appear as **FreeRDP Front Camera** and **FreeRDP Rear Camera**. Unrecognized devices get generic labels. Select a single device with `front`, `rear` or its one-based announcement number. |
+| `FREERDP_SHADOW_CAMERA_SIZE=1920x1080` | Request Full HD for PipeWire and prefer compressed modes at 25–30 fps. The output stays 1920×1080 even if the client sends a smaller frame. In multi-camera mode the default output is 1280×720. |
+| `FREERDP_SHADOW_LOCATION=1` | Allow applications running as the desktop user to request a single client location through a private Unix socket. |
 
-The server negotiates capabilities when the RDP session starts. The two PipeWire sources remain visible while idle. Opening one source requests only that stream from the client. The last reader leaving stops the corresponding capture. A browser preview or a sound settings level meter counts as a reader. Muting inside an app can leave the device open.
+The server negotiates capabilities when the RDP session starts. The PipeWire sources remain visible while idle. Opening one source requests only that stream from the client. The last reader leaving stops the corresponding capture. A browser preview or a sound settings level meter counts as a reader. Muting inside an app can leave the device open.
+
+In multi-camera mode, the server opens a device channel only after the application selects that camera. The client controls which cameras appear and whether they can operate simultaneously. If a tablet limits capture to one camera, close the first preview before switching. Front and rear labels come from client-provided names. Camera and site permissions still apply.
 
 If the PipeWire camera stops receiving decoded frames for three seconds while in use, its worker stops and reactivates the client camera. After three unsuccessful restarts, close all camera consumers and reopen the preview to try again. Camera and microphone control run on separate workers. For native depth-30 capture at 2560×1440 and above, the server splits pixel conversion across four horizontal bands.
 
 Mounting requires a private runtime directory, `/dev/fuse` and a working `fusermount3` helper. A user service with `NoNewPrivileges=yes` may prevent the helper from mounting. Aggregate drive space reporting is limited. A client may restrict which directories and devices it shares.
+
+### Request location on Linux
+
+Enable location redirection in the RDP client and allow it to use the device's location. With `FREERDP_SHADOW_LOCATION=1` set on the server, run [rdp-location](server/shadow/tools/rdp-location) to print a single JSON response. The command needs Python 3. The response contains `location.lat` and `location.lng` in degrees and `accuracy` in metres, or `null` when the client omits accuracy.
+
+Local applications can open the same stream socket at `$XDG_RUNTIME_DIR/freerdp-location.sock`, read one JSON line, then close it. Empty EOF means no fix was available. The socket accepts only peers with the desktop user's UID. **Any program running as that user can request a fix** while the session is connected. The server closes the RDP channel after a fix, reader cancellation or timeout. It neither logs nor caches coordinates. The reader can retain its own output.
+
+This interface leaves the system GeoClue service and Firefox's regular location provider unchanged. Applications that rely only on those providers continue to use their existing location source.
 
 ## Test the fork
 

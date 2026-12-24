@@ -109,7 +109,8 @@ static const struct pw_stream_events camera_events = { .version = PW_VERSION_STR
 	                                                   .process = camera_process };
 
 x11PipewireCamera* x11_pipewire_camera_new(uint32_t width, uint32_t height, uint32_t fpsNumerator,
-                                           uint32_t fpsDenominator, HANDLE changed)
+                                           uint32_t fpsDenominator, HANDLE changed,
+                                           const char* name, const char* description, bool prefer)
 {
 	if (!width || !height || (width & 1) || width > 1920 || height > 1080 || !fpsNumerator ||
 	    !fpsDenominator)
@@ -127,12 +128,12 @@ x11PipewireCamera* x11_pipewire_camera_new(uint32_t width, uint32_t height, uint
 		goto fail;
 	struct pw_properties* props = pw_properties_new(
 	    PW_KEY_MEDIA_CLASS, "Video/Source", PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_ROLE, "Camera",
-	    PW_KEY_NODE_NAME, "freerdp.camera", PW_KEY_NODE_DESCRIPTION, "FreeRDP Camera",
-	    PW_KEY_NODE_VIRTUAL, "true", NULL);
+	    PW_KEY_NODE_NAME, name, PW_KEY_NODE_DESCRIPTION, description, PW_KEY_PRIORITY_SESSION,
+	    prefer ? "1100" : "1000", PW_KEY_NODE_VIRTUAL, "true", NULL);
 	if (!props)
 		goto fail;
-	camera->stream = pw_stream_new_simple(pw_thread_loop_get_loop(camera->loop), "FreeRDP Camera",
-	                                      props, &camera_events, camera);
+	camera->stream = pw_stream_new_simple(pw_thread_loop_get_loop(camera->loop), description, props,
+	                                      &camera_events, camera);
 	if (!camera->stream)
 		goto fail;
 	uint8_t memory[512];

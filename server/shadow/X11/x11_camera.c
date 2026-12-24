@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -44,6 +45,10 @@
 #endif
 
 #define TAG SERVER_TAG("shadow.x11.camera")
+#define MAX_CAMERAS 4
+#define CAMERA_FRONT_GRACE_MS 650U
+#define CAMERA_CHANNEL_FAILED -1
+#define CAMERA_CHANNEL_READY -2
 #define MAX_SAMPLE_SIZE (8U * 1024U * 1024U)
 #define MAX_DROPPED_SAMPLES 60U
 #define CAMERA_FRAME_TIMEOUT_MS 3000U
@@ -65,19 +70,25 @@ enum camera_state
 	DEACTIVATING
 };
 
-struct x11_shadow_camera
+typedef struct
 {
-	HANDLE vcm;
-	HANDLE stop;
-	HANDLE ready;
 	HANDLE changed;
-	HANDLE thread;
-	LONG channel;
-	CamDevEnumServerContext* enumerator;
+	HANDLE event;
+	LONG* channel;
 	CameraDeviceServerContext* device;
 	enum camera_state state;
-	BYTE version;
+	enum camera_state timedState;
+	UINT64 since;
+	UINT64 retryAt;
+	UINT64 publishAt;
+	BOOL removed;
+	BOOL fullHD;
+	BOOL front;
+	char node[48];
+	char description[48];
 	BYTE stream;
+	int outputWidth;
+	int outputHeight;
 	unsigned drops;
 	unsigned restarts;
 	UINT64 lastFrame;
@@ -93,6 +104,24 @@ struct x11_shadow_camera
 	AVFrame* frame;
 	BYTE* pixels;
 	size_t size;
+} ShadowCameraDevice;
+
+/* The peer callback touches only the fixed channel IDs and shared wakeup.
+ * All device storage and protocol transitions belong to the worker. */
+struct x11_shadow_camera
+{
+	HANDLE vcm;
+	HANDLE stop;
+	HANDLE changed;
+	HANDLE thread;
+	CamDevEnumServerContext* enumerator;
+	BYTE version;
+	unsigned devices;
+	BOOL all;
+	BOOL fullHD;
+	int fd;
+	LONG channels[MAX_CAMERAS];
+	ShadowCameraDevice cameras[MAX_CAMERAS];
 };
 
 /* An operator must explicitly select an output node owned by v4l2loopback. */
@@ -116,14 +145,18 @@ static int camera_open(const char* path)
 	return fd;
 }
 
-static BOOL camera_setup_output(x11ShadowCamera* camera)
+static BOOL camera_setup_output(ShadowCameraDevice* camera)
 {
 	const CAM_MEDIA_TYPE_DESCRIPTION* m = &camera->media;
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	if (camera->fd < 0)
 	{
-		camera->pipewire = x11_pipewire_camera_new(m->Width, m->Height, m->FrameRateNumerator,
-		                                           m->FrameRateDenominator, camera->changed);
+		if (!camera->pipewire)
+			camera->pipewire = x11_pipewire_camera_new(
+			    (uint32_t)camera->outputWidth, (uint32_t)camera->outputHeight,
+			    m->FrameRateNumerator ? m->FrameRateNumerator : 30,
+			    m->FrameRateDenominator ? m->FrameRateDenominator : 1, camera->changed,
+			    camera->node, camera->description, camera->front);
 		return camera->pipewire != nullptr;
 	}
 #endif
@@ -142,12 +175,19 @@ static BOOL camera_setup_output(x11ShadowCamera* camera)
 	return TRUE;
 }
 
-static BOOL camera_prepare(x11ShadowCamera* camera)
+static BOOL camera_prepare(ShadowCameraDevice* camera)
 {
 	const CAM_MEDIA_TYPE_DESCRIPTION* m = &camera->media;
+	/* Keep the advertised source dimensions intact for RDPECAM and raw
+	 * layouts. Some mobile clients negotiate 720p but send 1080p H.264. */
+	if (!camera->outputWidth)
+	{
+		camera->outputWidth = camera->fullHD ? 1920 : (int)m->Width;
+		camera->outputHeight = camera->fullHD ? 1080 : (int)m->Height;
+	}
 	if (!camera_setup_output(camera))
 		return FALSE;
-	camera->size = (size_t)m->Width * m->Height * 2;
+	camera->size = (size_t)camera->outputWidth * (size_t)camera->outputHeight * 2;
 	camera->pixels = av_mallocz(camera->size + AV_INPUT_BUFFER_PADDING_SIZE);
 	camera->frame = av_frame_alloc();
 	if (!camera->pixels || !camera->frame)
@@ -173,7 +213,7 @@ static BOOL camera_dimensions(int width, int height)
 	       width * height <= 1920 * 1088;
 }
 
-static BOOL camera_output(x11ShadowCamera* camera)
+static BOOL camera_output(ShadowCameraDevice* camera)
 {
 	const AVFrame* frame = camera->frame;
 	if (!camera_dimensions(frame->width, frame->height) || !sws_isSupportedInput(frame->format) ||
@@ -183,8 +223,8 @@ static BOOL camera_output(x11ShadowCamera* camera)
 		          frame->height, frame->format);
 		return FALSE;
 	}
-	const int width = (int)camera->media.Width;
-	const int height = (int)camera->media.Height;
+	const int width = camera->outputWidth;
+	const int height = camera->outputHeight;
 	int w = width;
 	int h = height;
 	const int stride = width * 2;
@@ -237,7 +277,7 @@ static BOOL camera_output(x11ShadowCamera* camera)
 	return (n == (ssize_t)camera->size) || (n < 0 && (errno == EAGAIN || errno == EINTR));
 }
 
-static UINT camera_decode(x11ShadowCamera* camera, const CAM_SAMPLE_RESPONSE* sample)
+static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE* sample)
 {
 	if (!sample->SampleSize)
 		return ERROR_RETRY;
@@ -316,7 +356,7 @@ out:
 	return status;
 }
 
-static UINT camera_request(x11ShadowCamera* camera)
+static UINT camera_request(ShadowCameraDevice* camera)
 {
 	const CAM_SAMPLE_REQUEST request = { .StreamIndex = camera->stream };
 	return camera->device->SampleRequest(camera->device, &request);
@@ -324,7 +364,7 @@ static UINT camera_request(x11ShadowCamera* camera)
 
 static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPONSE* response)
 {
-	x11ShadowCamera* camera = ctx->userdata;
+	ShadowCameraDevice* camera = ctx->userdata;
 	/* An outstanding request can complete while StopStreams is in flight. */
 	if (camera->state == STOPPING)
 		return CHANNEL_RC_OK;
@@ -347,8 +387,8 @@ static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPO
 			WLog_WARN(TAG, "Too many consecutive invalid camera samples");
 			return ERROR_INVALID_DATA;
 		}
-		if (WaitForSingleObject(camera->stop, 33) != WAIT_TIMEOUT)
-			return CHANNEL_RC_OK;
+		camera->retryAt = GetTickCount64() + 33;
+		return CHANNEL_RC_OK;
 	}
 	else if (rc != CHANNEL_RC_OK)
 	{
@@ -364,7 +404,7 @@ static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPO
 static UINT camera_success(CameraDeviceServerContext* ctx,
                            WINPR_ATTR_UNUSED const CAM_SUCCESS_RESPONSE* response)
 {
-	x11ShadowCamera* camera = ctx->userdata;
+	ShadowCameraDevice* camera = ctx->userdata;
 	switch (camera->state)
 	{
 		case ACTIVATING:
@@ -392,7 +432,7 @@ static UINT camera_success(CameraDeviceServerContext* ctx,
 
 static UINT camera_streams(CameraDeviceServerContext* ctx, const CAM_STREAM_LIST_RESPONSE* response)
 {
-	x11ShadowCamera* camera = ctx->userdata;
+	ShadowCameraDevice* camera = ctx->userdata;
 	if (camera->state != GET_STREAMS)
 		return ERROR_INVALID_STATE;
 	for (size_t i = 0; i < response->N_Descriptions; i++)
@@ -409,8 +449,9 @@ static UINT camera_streams(CameraDeviceServerContext* ctx, const CAM_STREAM_LIST
 	return ERROR_NOT_SUPPORTED;
 }
 
-/* Favor compressed capture and 720p over high bandwidth raw formats. */
-static unsigned camera_score(const CAM_MEDIA_TYPE_DESCRIPTION* m)
+/* Prefer compressed video. For 1080p output avoid sacrificing the frame rate
+ * for a higher resolution when the client offers a 25-30 fps alternative. */
+static unsigned camera_score(const CAM_MEDIA_TYPE_DESCRIPTION* m, BOOL fullHD)
 {
 	if (m->Width < 16 || m->Height < 16 || m->Width > 1920 || m->Height > 1080 || (m->Width % 2) ||
 	    (m->Height % 2) || !m->FrameRateNumerator || !m->FrameRateDenominator)
@@ -435,20 +476,23 @@ static unsigned camera_score(const CAM_MEDIA_TYPE_DESCRIPTION* m)
 	const unsigned fps = m->FrameRateNumerator / m->FrameRateDenominator;
 	if (m->FrameRateNumerator > 30ULL * m->FrameRateDenominator || fps < 1)
 		return 0;
-	return score + fps - (unsigned)abs((int)m->Width - 1280) - (unsigned)abs((int)m->Height - 720);
+	if (fullHD && fps >= 25)
+		score += 4000;
+	return score + fps - (unsigned)abs((int)m->Width - (fullHD ? 1920 : 1280)) -
+	       (unsigned)abs((int)m->Height - (fullHD ? 1080 : 720));
 }
 
 static UINT camera_formats(CameraDeviceServerContext* ctx,
                            const CAM_MEDIA_TYPE_LIST_RESPONSE* response)
 {
-	x11ShadowCamera* camera = ctx->userdata;
+	ShadowCameraDevice* camera = ctx->userdata;
 	if (camera->state != GET_FORMATS)
 		return ERROR_INVALID_STATE;
 	unsigned best = 0;
 	for (size_t i = 0; i < response->N_Descriptions; i++)
 	{
 		const CAM_MEDIA_TYPE_DESCRIPTION* media = &response->MediaTypeDescriptions[i];
-		const unsigned score = camera_score(media);
+		const unsigned score = camera_score(media, camera->fullHD);
 		if (score > best)
 		{
 			camera->media = *media;
@@ -472,7 +516,7 @@ static UINT camera_formats(CameraDeviceServerContext* ctx,
 
 /* Query capabilities once. Keep the source discoverable while releasing the
  * client device between uses. Only the channel worker changes protocol state. */
-static UINT camera_update(x11ShadowCamera* camera)
+static UINT camera_update(ShadowCameraDevice* camera)
 {
 	CameraDeviceServerContext* ctx = camera->device;
 	BOOL wanted = TRUE;
@@ -491,6 +535,11 @@ static UINT camera_update(x11ShadowCamera* camera)
 	{
 		if (wanted)
 		{
+			if (camera->retryAt && GetTickCount64() >= camera->retryAt)
+			{
+				camera->retryAt = 0;
+				return camera_request(camera);
+			}
 			if (camera->fd >= 0 || GetTickCount64() - camera->lastFrame < CAMERA_FRAME_TIMEOUT_MS)
 				return CHANNEL_RC_OK;
 			camera->restarts++;
@@ -498,6 +547,7 @@ static UINT camera_update(x11ShadowCamera* camera)
 			          camera->restarts > MAX_CAMERA_RESTARTS ? "waiting for the next consumer"
 			                                                 : "restarting capture");
 		}
+		camera->retryAt = 0;
 		WLog_INFO(TAG, "Camera stream stopping");
 		camera->state = STOPPING;
 		return ctx->StopStreamsRequest(ctx, nullptr);
@@ -517,7 +567,7 @@ static UINT camera_update(x11ShadowCamera* camera)
 	req.StartStreamsInfo[0].StreamIndex = camera->stream;
 	req.StartStreamsInfo[0].MediaTypeDescription = camera->media;
 	camera->state = STARTING;
-	WLog_INFO(TAG, "Camera stream requested");
+	WLog_INFO(TAG, "Camera stream requested (%s)", camera->node);
 	return ctx->StartStreamsRequest(ctx, &req);
 }
 
@@ -551,98 +601,324 @@ static BOOL camera_name_valid(const char* name)
 	return FALSE;
 }
 
-static UINT camera_added(CamDevEnumServerContext* ctx, const CAM_DEVICE_ADDED_NOTIFICATION* notice)
+/* Device notifications arrive separately and rear cameras often come first.
+ * Keep waiting for the selected facing. Never switch to the opposite lens
+ * just because the requested one is missing. Avoid logging device IDs. */
+static const char* camera_facing(const WCHAR* name)
 {
-	x11ShadowCamera* camera = ctx->userdata;
-	if (!camera->version)
-		return ERROR_INVALID_STATE;
-	if (camera->state != ENUMERATING || !camera_name_valid(notice->VirtualChannelName))
-		return CHANNEL_RC_OK;
-	camera->device->virtualChannelName = _strdup(notice->VirtualChannelName);
-	if (!camera->device->virtualChannelName)
-		return ERROR_NOT_ENOUGH_MEMORY;
-	camera->device->protocolVersion = camera->version;
-	camera->state = OPENING;
-	return CHANNEL_RC_OK;
-}
-
-static UINT camera_removed(CamDevEnumServerContext* ctx,
-                           const CAM_DEVICE_REMOVED_NOTIFICATION* notice)
-{
-	x11ShadowCamera* camera = ctx->userdata;
-	if (camera->device->virtualChannelName &&
-	    !strcmp(notice->VirtualChannelName, camera->device->virtualChannelName))
-		(void)SetEvent(camera->stop);
-	return CHANNEL_RC_OK;
+	char text[128] = { 0 };
+	for (size_t i = 0; name && i + 1 < sizeof(text) && name[i]; i++)
+	{
+		const WCHAR c = name[i];
+		text[i] = c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c < 128 ? (char)c : ' ';
+	}
+	if (strstr(text, "front") || strstr(text, "facetime") || strstr(text, "truedepth") ||
+	    strstr(text, "selfie") || strstr(text, "przedni") || strstr(text, "vorne"))
+		return "front";
+	if (strstr(text, "rear") || strstr(text, "back") || strstr(text, "main camera") ||
+	    strstr(text, "tyln") || strstr(text, "hinten"))
+		return "rear";
+	return "unknown";
 }
 
 static UINT camera_error(CameraDeviceServerContext* ctx, const CAM_ERROR_RESPONSE* pdu)
 {
-	x11ShadowCamera* camera = ctx->userdata;
-	WLog_WARN(TAG, "Camera request failed (%u)", (unsigned)pdu->ErrorCode);
-	(void)SetEvent(camera->stop);
+	ShadowCameraDevice* camera = ctx->userdata;
+	WLog_WARN(TAG, "Camera request failed on %s (%u)", camera->node, (unsigned)pdu->ErrorCode);
+	/* A mobile device may not allow both lenses to capture at once. Keep
+	 * the source available for the next consumer in that case. */
+	if (camera->fd < 0 && (camera->state == ACTIVATING || camera->state == STARTING))
+	{
+		camera->restarts = MAX_CAMERA_RESTARTS + 1;
+		if (camera->state == STARTING)
+		{
+			camera->state = DEACTIVATING;
+			return ctx->DeactivateDeviceRequest(ctx, nullptr);
+		}
+		camera->state = DORMANT;
+		return CHANNEL_RC_OK;
+	}
+	camera->removed = TRUE;
 	return CHANNEL_RC_OK;
 }
 
 static UINT camera_sample_error(CameraDeviceServerContext* ctx,
                                 const CAM_SAMPLE_ERROR_RESPONSE* pdu)
 {
-	x11ShadowCamera* camera = ctx->userdata;
+	ShadowCameraDevice* camera = ctx->userdata;
 	if (camera->state == STOPPING)
 		return CHANNEL_RC_OK;
 	WLog_WARN(TAG, "Camera sample failed (%u)", (unsigned)pdu->ErrorCode);
-	(void)SetEvent(camera->stop);
+	camera->removed = TRUE;
 	return CHANNEL_RC_OK;
 }
 
 static BOOL camera_assigned(CameraDeviceServerContext* ctx, UINT32 id)
 {
-	x11ShadowCamera* camera = ctx->userdata;
-	(void)InterlockedExchange(&camera->channel, (LONG)id);
+	ShadowCameraDevice* camera = ctx->userdata;
+	(void)InterlockedExchange(camera->channel, (LONG)id);
 	return TRUE;
 }
 
-/* Runs on the peer thread. The worker owns all media and channel state. */
+static void camera_release(ShadowCameraDevice* camera)
+{
+	CameraDeviceServerContext* device = camera->device;
+	if (!device)
+		return;
+	(void)InterlockedExchange(camera->channel, 0);
+	if ((camera->state == STARTING || camera->state == STREAMING) &&
+	    device->StopStreamsRequest(device, nullptr))
+		WLog_WARN(TAG, "Could not stop camera stream");
+	if (camera->state >= GET_STREAMS && camera->state != DEACTIVATING &&
+	    device->DeactivateDeviceRequest(device, nullptr))
+		WLog_WARN(TAG, "Could not deactivate camera");
+	camera_device_server_context_free(device);
+#ifdef WITH_SHADOW_PIPEWIRE_CAMERA
+	x11_pipewire_camera_free(camera->pipewire);
+#endif
+	av_frame_free(&camera->frame);
+	avcodec_free_context(&camera->decoder);
+	sws_freeContext(camera->scaler);
+	av_free(camera->pixels);
+	*camera = (ShadowCameraDevice){ 0 };
+}
+
+/* Expose only local labels and stable facing names. The peer's device ID
+ * stays private even when it contains a serial number or an OS path. */
+static void camera_label(x11ShadowCamera* session, ShadowCameraDevice* camera, const char* facing)
+{
+	camera->front = !strcmp(facing, "front");
+	const char* label = camera->front             ? "Front Camera"
+	                    : !strcmp(facing, "rear") ? "Rear Camera"
+	                                              : "Camera";
+	for (unsigned i = 1; i <= MAX_CAMERAS; i++)
+	{
+		if (!session->all)
+		{
+			(void)snprintf(camera->node, sizeof(camera->node), "freerdp.camera");
+			(void)snprintf(camera->description, sizeof(camera->description), "FreeRDP Camera");
+			return;
+		}
+		if (i == 1)
+		{
+			(void)snprintf(camera->node, sizeof(camera->node), "freerdp.camera.%s", facing);
+			(void)snprintf(camera->description, sizeof(camera->description), "FreeRDP %s", label);
+		}
+		else
+		{
+			(void)snprintf(camera->node, sizeof(camera->node), "freerdp.camera.%s.%u", facing, i);
+			(void)snprintf(camera->description, sizeof(camera->description), "FreeRDP %s %u", label,
+			               i);
+		}
+		BOOL taken = FALSE;
+		for (size_t j = 0; j < MAX_CAMERAS; j++)
+		{
+			const ShadowCameraDevice* other = &session->cameras[j];
+			if (other != camera && other->device && !strcmp(camera->node, other->node))
+				taken = TRUE;
+		}
+		if (!taken)
+			return;
+	}
+}
+
+static UINT camera_added(CamDevEnumServerContext* ctx, const CAM_DEVICE_ADDED_NOTIFICATION* notice)
+{
+	x11ShadowCamera* session = ctx->userdata;
+	if (!session->version)
+		return ERROR_INVALID_STATE;
+	if (!camera_name_valid(notice->VirtualChannelName))
+		return CHANNEL_RC_OK;
+	const char* facing = camera_facing(notice->DeviceName);
+	const char* target = getenv("FREERDP_SHADOW_CAMERA_DEVICE");
+	char number[16] = { 0 };
+	(void)snprintf(number, sizeof(number), "%u", ++session->devices);
+	const BOOL matches = session->all || !target || !*target || !strcmp(target, number) ||
+	                     (strcmp(facing, "unknown") && !strcmp(target, facing));
+	size_t slot = MAX_CAMERAS;
+	for (size_t i = 0; i < (session->all ? MAX_CAMERAS : 1); i++)
+	{
+		CameraDeviceServerContext* device = session->cameras[i].device;
+		if (device && !strcmp(device->virtualChannelName, notice->VirtualChannelName))
+			return CHANNEL_RC_OK;
+		if (!device && slot == MAX_CAMERAS)
+			slot = i;
+	}
+	const BOOL selectDevice = matches && slot < MAX_CAMERAS;
+	WLog_INFO(TAG, "Camera %u facing %s, %s", session->devices, facing,
+	          selectDevice ? "selected" : "skipped");
+	if (!selectDevice)
+		return CHANNEL_RC_OK;
+	ShadowCameraDevice* camera = &session->cameras[slot];
+	CameraDeviceServerContext* device = camera_device_server_context_new(session->vcm);
+	if (!device)
+		return CHANNEL_RC_OK;
+	camera->device = device;
+	camera->channel = &session->channels[slot];
+	camera->changed = session->changed;
+	camera->fd = session->fd;
+	camera->fullHD = session->fullHD;
+	camera_label(session, camera, facing);
+	device->userdata = camera;
+	device->ChannelIdAssigned = camera_assigned;
+	device->SuccessResponse = camera_success;
+	device->ErrorResponse = camera_error;
+	device->StreamListResponse = camera_streams;
+	device->MediaTypeListResponse = camera_formats;
+	device->SampleResponse = camera_sample;
+	device->SampleErrorResponse = camera_sample_error;
+	device->protocolVersion = session->version;
+	device->virtualChannelName = _strdup(notice->VirtualChannelName);
+	if (!device->virtualChannelName)
+	{
+		camera_release(camera);
+		return CHANNEL_RC_OK;
+	}
+	/* In multi-camera mode publish the output before opening a device DVC.
+	 * Listing the sources must not acquire any physical camera. */
+	if (session->all)
+	{
+		camera->outputWidth = session->fullHD ? 1920 : 1280;
+		camera->outputHeight = session->fullHD ? 1080 : 720;
+		/* Firefox may use enumeration order instead of PipeWire priority.
+		 * Give a separately announced front lens a short head start without
+		 * delaying other channel work or losing a rear-only camera. */
+		camera->publishAt = GetTickCount64() + (camera->front ? 0 : CAMERA_FRONT_GRACE_MS);
+	}
+	return CHANNEL_RC_OK;
+}
+
+static UINT camera_removed(CamDevEnumServerContext* ctx,
+                           const CAM_DEVICE_REMOVED_NOTIFICATION* notice)
+{
+	x11ShadowCamera* session = ctx->userdata;
+	for (size_t i = 0; i < MAX_CAMERAS; i++)
+	{
+		ShadowCameraDevice* camera = &session->cameras[i];
+		if (camera->device &&
+		    !strcmp(notice->VirtualChannelName, camera->device->virtualChannelName))
+			camera->removed = TRUE;
+	}
+	return CHANNEL_RC_OK;
+}
+
+/* A callback can race removal, so match the ID and mark completion in one
+ * operation. No allocations, channel I/O or locks on the peer thread. */
 static BOOL camera_created(void* userdata, UINT32 id, INT32 status)
 {
-	x11ShadowCamera* camera = userdata;
-	if (id && id == (UINT32)InterlockedCompareExchange(&camera->channel, 0, 0))
-		(void)SetEvent(status < 0 ? camera->stop : camera->ready);
+	x11ShadowCamera* session = userdata;
+	if (!id || id > INT32_MAX)
+		return TRUE;
+	for (size_t i = 0; i < MAX_CAMERAS; i++)
+	{
+		if (InterlockedCompareExchange(&session->channels[i],
+		                               status < 0 ? CAMERA_CHANNEL_FAILED : CAMERA_CHANNEL_READY,
+		                               (LONG)id) == (LONG)id)
+		{
+			(void)SetEvent(session->changed);
+			break;
+		}
+	}
 	return TRUE;
+}
+
+static BOOL camera_step(ShadowCameraDevice* camera)
+{
+	CameraDeviceServerContext* device = camera->device;
+	if (camera->removed)
+		return FALSE;
+	if (camera->state == ENUMERATING)
+	{
+		if (camera->publishAt)
+		{
+			if (GetTickCount64() < camera->publishAt)
+				return TRUE;
+			camera->publishAt = 0;
+			if (!camera_setup_output(camera))
+				return FALSE;
+		}
+#ifdef WITH_SHADOW_PIPEWIRE_CAMERA
+		if (camera->pipewire && !x11_pipewire_camera_streaming(camera->pipewire))
+			return TRUE;
+#endif
+		camera->state = OPENING;
+		if (device->Initialize(device, TRUE) || device->Open(device) || device->Poll(device) ||
+		    !device->ChannelHandle(device, &camera->event) || !camera->event)
+			return FALSE;
+	}
+	if (camera->state == OPENING)
+	{
+		const LONG status = InterlockedCompareExchange(camera->channel, 0, 0);
+		if (status == CAMERA_CHANNEL_FAILED)
+			return FALSE;
+		if (status == CAMERA_CHANNEL_READY)
+			camera->state = DORMANT;
+	}
+	return camera_update(camera) == CHANNEL_RC_OK;
+}
+
+static DWORD camera_timeout(ShadowCameraDevice* camera)
+{
+	const UINT64 now = GetTickCount64();
+	if (camera->state != camera->timedState)
+	{
+		camera->since = now;
+		camera->timedState = camera->state;
+	}
+	if (camera->publishAt)
+		return now < camera->publishAt ? (DWORD)(camera->publishAt - now) : 0;
+	if (camera->state == DORMANT || camera->state == ENUMERATING)
+		return INFINITE;
+	UINT64 due = camera->since + CAMERA_CONTROL_TIMEOUT_MS;
+	if (camera->state == STREAMING)
+	{
+		if (camera->retryAt)
+			due = camera->retryAt;
+		else if (camera->fd >= 0)
+			return INFINITE;
+		else
+			due = camera->lastFrame + CAMERA_FRAME_TIMEOUT_MS;
+	}
+	return now < due ? (DWORD)(due - now) : 0;
 }
 
 static DWORD WINAPI camera_thread(LPVOID arg)
 {
-	x11ShadowCamera* camera = arg;
-	CamDevEnumServerContext* enumerator = camera->enumerator;
-	CameraDeviceServerContext* device = camera->device;
-	HANDLE events[5] = { camera->stop, nullptr, camera->ready, nullptr, camera->changed };
-	DWORD count = 2;
-	UINT64 since = GetTickCount64();
+	x11ShadowCamera* session = arg;
+	CamDevEnumServerContext* enumerator = session->enumerator;
+	HANDLE events[MAX_CAMERAS + 3] = { session->stop, nullptr, session->changed };
+	ShadowCameraDevice* owners[MAX_CAMERAS + 3] = { 0 };
 	if (enumerator->Initialize(enumerator, TRUE) || enumerator->Open(enumerator) ||
 	    enumerator->Poll(enumerator) || !enumerator->ChannelHandle(enumerator, &events[1]) ||
 	    !events[1])
 		goto end;
 	for (;;)
 	{
-		const enum camera_state before = camera->state;
-		const UINT64 now = GetTickCount64();
+		DWORD count = 3;
 		DWORD wait = INFINITE;
-		if (before == STREAMING)
+		for (size_t i = 0; i < MAX_CAMERAS; i++)
 		{
-			if (camera->fd < 0)
-				wait = (DWORD)(CAMERA_FRAME_TIMEOUT_MS -
-				               MIN(now - camera->lastFrame, CAMERA_FRAME_TIMEOUT_MS));
-		}
-		else if (before != DORMANT && before != ENUMERATING)
-		{
-			if (now - since >= CAMERA_CONTROL_TIMEOUT_MS)
+			ShadowCameraDevice* camera = &session->cameras[i];
+			if (!camera->device)
+				continue;
+			if (!camera_step(camera))
 			{
-				WLog_WARN(TAG, "Timed out waiting for camera control reply in state %u",
-				          (unsigned)before);
-				goto end;
+				camera_release(camera);
+				continue;
 			}
-			wait = (DWORD)(CAMERA_CONTROL_TIMEOUT_MS - (now - since));
+			const DWORD timeout = camera_timeout(camera);
+			if (!timeout && camera->state != STREAMING && !camera->publishAt)
+			{
+				WLog_WARN(TAG, "Camera control timeout on %s", camera->node);
+				camera_release(camera);
+				continue;
+			}
+			wait = MIN(wait, timeout);
+			if (camera->event)
+			{
+				events[count] = camera->event;
+				owners[count++] = camera;
+			}
 		}
 		const DWORD result = WaitForMultipleObjects(count, events, FALSE, wait);
 		switch (result)
@@ -650,56 +926,30 @@ static DWORD WINAPI camera_thread(LPVOID arg)
 			case WAIT_OBJECT_0 + 1:
 				if (enumerator->Poll(enumerator))
 					goto end;
-				if (count == 2 && camera->state == OPENING)
-				{
-					if (device->Initialize(device, TRUE) || device->Open(device) ||
-					    device->Poll(device) || !device->ChannelHandle(device, &events[3]) ||
-					    !events[3])
-						goto end;
-					count = ARRAYSIZE(events);
-				}
 				break;
 			case WAIT_OBJECT_0 + 2:
-				if (camera->state != OPENING || !ResetEvent(camera->ready))
-					goto end;
-				camera->state = DORMANT;
-				break;
-			case WAIT_OBJECT_0 + 3:
-				if (device->Poll(device))
-					goto end;
-				break;
-			case WAIT_OBJECT_0 + 4:
-				if (!ResetEvent(camera->changed))
+				if (!ResetEvent(session->changed))
 					goto end;
 				break;
 			case WAIT_TIMEOUT:
 				break;
 			default:
-				goto end;
+			{
+				const DWORD index = result - WAIT_OBJECT_0;
+				if (index < 3 || index >= count)
+					goto end;
+				ShadowCameraDevice* camera = owners[index];
+				if (camera->device->Poll(camera->device))
+					camera_release(camera);
+				break;
+			}
 		}
-		if (camera_update(camera))
-			goto end;
-		if (camera->state != before)
-			since = GetTickCount64();
 	}
 end:
-	if ((camera->state == STARTING || camera->state == STREAMING) &&
-	    device->StopStreamsRequest(device, nullptr))
-		WLog_WARN(TAG, "Could not stop camera stream");
-	if (camera->state >= GET_STREAMS && camera->state != DEACTIVATING &&
-	    device->DeactivateDeviceRequest(device, nullptr))
-		WLog_WARN(TAG, "Could not deactivate camera");
-	if (device->Close(device))
-		WLog_WARN(TAG, "Could not close camera device");
+	for (size_t i = 0; i < MAX_CAMERAS; i++)
+		camera_release(&session->cameras[i]);
 	if (enumerator->Close(enumerator))
 		WLog_WARN(TAG, "Could not close camera enumerator");
-#ifdef WITH_SHADOW_PIPEWIRE_CAMERA
-	if (camera->pipewire)
-		x11_pipewire_camera_free(camera->pipewire);
-#endif
-	if (camera->fd >= 0)
-		close(camera->fd);
-	camera->fd = -1;
 	return 0;
 }
 
@@ -733,27 +983,20 @@ x11ShadowCamera* x11_camera_start(rdpShadowClient* client)
 		return nullptr;
 	}
 	camera->fd = fd;
+	const char* size = getenv("FREERDP_SHADOW_CAMERA_SIZE");
+	camera->fullHD = fd < 0 && size && !strcmp(size, "1920x1080");
+	const char* target = getenv("FREERDP_SHADOW_CAMERA_DEVICE");
+	camera->all = fd < 0 && target && !strcmp(target, "all");
 	camera->vcm = client->vcm;
 	camera->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-	camera->ready = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->changed = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->enumerator = cam_dev_enum_server_context_new(camera->vcm);
-	camera->device = camera_device_server_context_new(camera->vcm);
-	if (!camera->stop || !camera->ready || !camera->changed || !camera->enumerator ||
-	    !camera->device)
+	if (!camera->stop || !camera->changed || !camera->enumerator)
 		goto fail;
 	camera->enumerator->userdata = camera;
 	camera->enumerator->SelectVersionRequest = camera_version;
 	camera->enumerator->DeviceAddedNotification = camera_added;
 	camera->enumerator->DeviceRemovedNotification = camera_removed;
-	camera->device->userdata = camera;
-	camera->device->ChannelIdAssigned = camera_assigned;
-	camera->device->SuccessResponse = camera_success;
-	camera->device->ErrorResponse = camera_error;
-	camera->device->StreamListResponse = camera_streams;
-	camera->device->MediaTypeListResponse = camera_formats;
-	camera->device->SampleResponse = camera_sample;
-	camera->device->SampleErrorResponse = camera_sample_error;
 	WTSVirtualChannelManagerSetDVCCreationCallback(camera->vcm, camera_created, camera);
 	camera->thread = CreateThread(nullptr, 0, camera_thread, camera, 0, nullptr);
 	if (!camera->thread)
@@ -777,20 +1020,12 @@ void x11_camera_stop(x11ShadowCamera* camera)
 	}
 	if (camera->stop)
 		(void)CloseHandle(camera->stop);
-	if (camera->ready)
-		(void)CloseHandle(camera->ready);
 	if (camera->changed)
 		(void)CloseHandle(camera->changed);
-	if (camera->device)
-		camera_device_server_context_free(camera->device);
 	if (camera->enumerator)
 		cam_dev_enum_server_context_free(camera->enumerator);
 	if (camera->fd >= 0)
 		close(camera->fd);
-	av_frame_free(&camera->frame);
-	avcodec_free_context(&camera->decoder);
-	sws_freeContext(camera->scaler);
-	av_free(camera->pixels);
 	free(camera);
 }
 

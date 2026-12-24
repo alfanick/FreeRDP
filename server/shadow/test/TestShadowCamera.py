@@ -5,6 +5,7 @@
 Build xfreerdp, freerdp-shadow-cli and winpr-hash with CHANNEL_RDPECAM_CLIENT,
 WITH_RDPECAM_MOVIE and CHANNEL_RDPECAM_SERVER enabled, plus the PipeWire and
 FFmpeg development libraries. Run python3 TestShadowCamera.py /path/to/build.
+Add --front-hd to exercise a named front camera in multi-camera mode at 1080p.
 Requires Linux unprivileged user/network namespaces, ip, ss, Xvfb, xauth,
 ffmpeg with x264, PipeWire, WirePlumber with the policy profile, GStreamer
 with pipewiresrc, stdbuf, and the corresponding command line tools.
@@ -28,10 +29,8 @@ import time
 
 
 START = b"Camera stream requested"
-FRAME = b"Camera frame 320x240, output 320x240"
 STOP = b"Camera stream stopping"
 STALL = b"Camera stream stalled"
-FRAME_SIZE = 320 * 240 * 2
 
 
 def run(*args):
@@ -57,13 +56,18 @@ def await_ready(process, probe, description="become ready"):
     raise TimeoutError(f"{process.args[0]} did not {description}")
 
 
-def check_motion(frames):
-    unique = {frames[i:i + FRAME_SIZE] for i in range(0, len(frames), FRAME_SIZE)}
-    if len(frames) != 4 * FRAME_SIZE or len(unique) < 2 or len(set(frames)) < 32:
+def check_motion(frames, frame_size):
+    unique = {frames[i:i + frame_size] for i in range(0, len(frames), frame_size)}
+    if len(frames) != 4 * frame_size or len(unique) < 2 or len(set(frames)) < 32:
         raise RuntimeError("Expected four complete YUYV frames with motion")
 
 
-def check_camera(build, work, stack):
+def check_camera(build, work, stack, front_hd):
+    width, height, fps = (1920, 1080, 30) if front_hd else (320, 240, 15)
+    size = f"{width}x{height}"
+    frame_event = f"Camera frame {size}, output {size}".encode()
+    frame_size = width * height * 2
+    node = "freerdp.camera.front" if front_hd else "freerdp.camera"
     # All network and device services below belong to the test session.
     os.environ.update(
         HOME=str(work), XDG_RUNTIME_DIR=str(work), PIPEWIRE_RUNTIME_DIR=str(work),
@@ -85,7 +89,7 @@ def check_camera(build, work, stack):
     sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",
                         "-u", "tester", "-p", password, "-f", "sam"))
     movie = work / "movie.mp4"
-    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}",
         "-t", "12", "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", movie)
 
     def start(*args, **kwargs):
@@ -111,35 +115,38 @@ def check_camera(build, work, stack):
 
     log = work / "shadow.log"
     output = stack.enter_context(log.open("wb"))
+    env = dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_CAMERA="pipewire")
+    if front_hd:
+        env.update(FREERDP_SHADOW_CAMERA_DEVICE="all", FREERDP_SHADOW_CAMERA_SIZE=size)
     shadow = start("stdbuf", "-oL", build / "server/shadow/cli/freerdp-shadow-cli",
                    f"/bind-address:{ip}", "/port:39382", "/monitors:0", "/sec:nla",
                    f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
                    "/log-level:INFO", stdout=output, stderr=subprocess.STDOUT,
-                   env=dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_CAMERA="pipewire"))
+                   env=env)
     await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
                    "/from-stdin", "/cert:ignore", "/sec:nla", "/size:1280x720", "-clipboard",
-                   f"/dvc:rdpecam,sys:movie,file:{movie}", stdin=subprocess.PIPE,
+                   f"/dvc:rdpecam,sys:movie,file:{movie},name:Front Camera", stdin=subprocess.PIPE,
                    env=dict(os.environ, DISPLAY=displays[1]))
     with client.stdin:
         client.stdin.write((password + "\n").encode())
 
     def events():
         return [event for line in log.read_bytes().splitlines()
-                for event in (START, FRAME, STOP, STALL) if event in line]
+                for event in (START, frame_event, STOP, STALL) if event in line]
 
     def check_idle(expected, seconds):
         time.sleep(seconds)
-        if b"freerdp.camera" not in run("pw-cli", "ls", "Node") or events() != expected:
+        if node.encode() not in run("pw-cli", "ls", "Node") or events() != expected:
             raise RuntimeError(f"Expected an idle camera after {expected}, got {events()}")
 
-    source = ("gst-launch-1.0", "-q", "pipewiresrc", "target-object=freerdp.camera")
-    sink = ("!", "video/x-raw,format=YUY2,width=320,height=240", "!", "fdsink", "fd=1")
-    await_ready(client, lambda: b"freerdp.camera" in run("pw-cli", "ls", "Node"))
+    source = ("gst-launch-1.0", "-q", "pipewiresrc", f"target-object={node}")
+    sink = ("!", f"video/x-raw,format=YUY2,width={width},height={height}", "!", "fdsink", "fd=1")
+    await_ready(client, lambda: node.encode() in run("pw-cli", "ls", "Node"))
     check_idle([], 0.5)
-    check_motion(run(*source, "num-buffers=4", *sink))
+    check_motion(run(*source, "num-buffers=4", *sink), frame_size)
     await_ready(shadow, lambda: STOP in events(), "stop after the first consumer exited")
-    check_idle([START, FRAME, STOP], 2)
+    check_idle([START, frame_event, STOP], 2)
 
     # A separate reader must get live frames without reconnecting RDP. Keep
     # it attached through recovery and cap its raw output even on failure.
@@ -148,43 +155,44 @@ def check_camera(build, work, stack):
         reader = start(*source, "num-buffers=240", *sink, stdout=sink_file)
 
     def read_motion(offset, expected_frames):
-        await_ready(reader, lambda: raw.stat().st_size >= offset + 4 * FRAME_SIZE
-                    and events().count(FRAME) >= expected_frames, "receive fresh camera frames")
+        await_ready(reader, lambda: raw.stat().st_size >= offset + 4 * frame_size
+                    and events().count(frame_event) >= expected_frames, "receive fresh camera frames")
         with raw.open("rb") as frames:
             frames.seek(offset)
-            check_motion(frames.read(4 * FRAME_SIZE))
+            check_motion(frames.read(4 * frame_size), frame_size)
 
     read_motion(0, 2)
-    if events() != [START, FRAME, STOP, START, FRAME]:
+    if events() != [START, frame_event, STOP, START, frame_event]:
         raise RuntimeError(f"Unexpected camera reopen sequence: {events()}")
     try:
         client.send_signal(signal.SIGSTOP)
         await_ready(shadow, lambda: STALL in events(), "detect the paused movie client")
         # Ignore any pending pre-stall frame, including a partially written one.
-        offset = ((raw.stat().st_size + FRAME_SIZE - 1) // FRAME_SIZE) * FRAME_SIZE
+        offset = ((raw.stat().st_size + frame_size - 1) // frame_size) * frame_size
     finally:
         client.send_signal(signal.SIGCONT)
     read_motion(offset, 3)
     stop(reader)
     await_ready(shadow, lambda: events().count(STOP) >= 3, "stop after recovery")
-    expected = [START, FRAME, STOP, START, FRAME, STALL, STOP, START, FRAME, STOP]
+    expected = [START, frame_event, STOP, START, frame_event, STALL, STOP, START, frame_event, STOP]
     if events() != expected:
         raise RuntimeError(f"Unexpected camera recovery sequence: {events()}")
     stop(client)
-    await_ready(shadow, lambda: b"freerdp.camera" not in run("pw-cli", "ls", "Node"))
+    await_ready(shadow, lambda: node.encode() not in run("pw-cli", "ls", "Node"))
     print("PASS RDPECAM on-demand start, stop, reopen, stall recovery and removal")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--front-hd", action="store_true")
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ns = os.readlink("/proc/self/ns/net")
     if not args.parent_net:
         os.execvp("unshare", ["unshare", "-Urn", sys.executable, __file__,
-                             str(args.build), "--parent-net", ns])
+                             *sys.argv[1:], "--parent-net", ns])
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("The camera smoke test requires its own network namespace")
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-        check_camera(args.build.resolve(), Path(tmp), stack)
+        check_camera(args.build.resolve(), Path(tmp), stack, args.front_hd)

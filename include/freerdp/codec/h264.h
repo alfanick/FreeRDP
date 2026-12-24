@@ -65,6 +65,7 @@ extern "C"
 		                                  Apple VideoToolbox ignores set and reports get when the
 		                                  system supports querying it (otherwise FALSE),
 		                                  @since version 3.11.0 */
+		H264_CONTEXT_OPTION_LOW_LATENCY_VBR, /** Limit bursts and allow live bitrate changes. */
 	} H264_CONTEXT_OPTION;
 
 	FREERDP_API void free_h264_metablock(RDPGFX_H264_METABLOCK* meta);

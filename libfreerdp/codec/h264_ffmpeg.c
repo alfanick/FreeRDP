@@ -502,6 +502,16 @@ static int set_hw_frames_ctx(H264_CONTEXT* WINPR_RESTRICT h264)
 }
 #endif
 
+/* FFmpeg's libx264 wrapper supports live ABR and VBV updates. Keep the
+ * encoder and its reference frames alive when the connection slows down. */
+static void update_live_rate(const H264_CONTEXT* h264, AVCodecContext* codec)
+{
+	codec->bit_rate = h264->BitRate;
+	codec->rc_max_rate = h264->BitRate;
+	codec->rc_buffer_size = (int)(h264->BitRate / 2u);
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 {
 	BOOL recreate = FALSE;
@@ -526,8 +536,14 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 			recreate = TRUE;
 	}
 
+	const BOOL live = h264->lowLatencyVbr && h264->RateControlMode == H264_RATECONTROL_VBR &&
+	                  (strcmp(sys->codecEncoder->name, "libx264") == 0);
 	if (!recreate)
+	{
+		if (live)
+			update_live_rate(h264, sys->codecEncoderContext);
 		return TRUE;
+	}
 
 	libavcodec_destroy_encoder_context(h264);
 
@@ -580,7 +596,10 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	else
 #endif
 	{
-		av_opt_set(sys->codecEncoderContext, "preset", "medium", AV_OPT_SEARCH_CHILDREN);
+		if (live)
+			update_live_rate(h264, sys->codecEncoderContext);
+		av_opt_set(sys->codecEncoderContext, "preset", live ? "ultrafast" : "medium",
+		           AV_OPT_SEARCH_CHILDREN);
 		sys->codecEncoderContext->pix_fmt = AV_PIX_FMT_YUV420P;
 	}
 

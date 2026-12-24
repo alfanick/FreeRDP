@@ -55,6 +55,39 @@ UINT32 shadow_encoder_inflight_frames(rdpShadowEncoder* encoder)
 	return encoder->frameId - encoder->lastAckframeId;
 }
 
+/* Use the minimum backlog across a sampling interval. One delayed ACK or
+ * a burst of packets must not collapse the capture rate. */
+static void shadow_adjust_rate(rdpShadowEncoder* encoder, UINT32 pending)
+{
+	const UINT64 now = GetTickCount64();
+	const UINT32 ceiling = encoder->server->h264BitRate;
+	const UINT32 floor = MIN(ceiling, 1500000u);
+	if (!encoder->everAcked || encoder->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT)
+		return;
+	if (!encoder->rateSamples || (now - encoder->rateWindow > 2000))
+	{
+		encoder->rateWindow = now;
+		encoder->minPending = pending;
+		encoder->rateSamples = 0;
+	}
+	encoder->minPending = MIN(encoder->minPending, pending);
+	encoder->rateSamples++;
+	if ((now - encoder->rateWindow < 750) || (encoder->rateSamples < 4))
+		return;
+	UINT32 rate = encoder->targetBitrate;
+	if (encoder->minPending >= 4)
+		rate = MAX(floor, rate - rate / 4);
+	else if (encoder->minPending <= 2)
+		rate = MIN(ceiling, rate + ceiling / 16);
+	encoder->rateSamples = 0;
+	if ((rate != encoder->targetBitrate) &&
+	    h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_BITRATE, rate))
+	{
+		encoder->targetBitrate = rate;
+		WLog_DBG(TAG, "Adaptive AVC target %" PRIu32 " bit/s", rate);
+	}
+}
+
 UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 {
 	const UINT64 inFlightFrames = shadow_encoder_inflight_frames(encoder);
@@ -64,7 +97,12 @@ UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 	 * in-progress. Note that it only works when subsystem implementation
 	 * calls shadow_encoder_preferred_fps and takes the suggestion.
 	 */
-	if (inFlightFrames > 1)
+	if (encoder->targetBitrate && encoder->h264)
+	{
+		shadow_adjust_rate(encoder, (UINT32)inFlightFrames);
+		encoder->fps = encoder->maxFps;
+	}
+	else if (inFlightFrames > 1)
 	{
 		UINT64 fps = (100 / (inFlightFrames + 1) * encoder->maxFps) / 100;
 		if (fps > encoder->maxFps)
@@ -264,6 +302,14 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	if (!h264_context_reset(encoder->h264, encoder->width, encoder->height))
 		goto fail;
 
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	if (adaptive && strcmp(adaptive, "1") == 0)
+	{
+		encoder->targetBitrate = encoder->server->h264BitRate;
+		encoder->rateSamples = 0;
+		if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_LOW_LATENCY_VBR, 1))
+			goto fail;
+	}
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_RATECONTROL,
 	                             encoder->server->h264RateControlMode))
 		goto fail;
@@ -283,6 +329,7 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	h264_context_free(encoder->h264);
+	encoder->h264 = nullptr;
 	return -1;
 }
 
@@ -511,7 +558,7 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 		return -1;
 
 	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->maxFps = MAX(32u, encoder->server->h264FrameRate);
 	encoder->frameId = 0;
 	encoder->lastAckframeId = 0;
 	encoder->lastAckTick = GetTickCount64();
@@ -607,7 +654,7 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	encoder->client = client;
 	encoder->server = server;
 	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->maxFps = MAX(32u, encoder->server->h264FrameRate);
 	encoder->lastAckTick = GetTickCount64();
 	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT; 0 turns the limit off */

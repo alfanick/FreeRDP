@@ -295,8 +295,8 @@ static BOOL x11_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShado
 		return FALSE;
 
 	x11->lastMouseClient = client;
-	x += surface->x;
-	y += surface->y;
+	const int rootX = surface->x + MIN(x, surface->width - 1) * x11->scale;
+	const int rootY = surface->y + MIN(y, surface->height - 1) * x11->scale;
 	XLockDisplay(x11->display);
 	XTestGrabControl(x11->display, True);
 
@@ -326,7 +326,7 @@ static BOOL x11_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShado
 	{
 		/* A touch client may send button coordinates without a preceding move. */
 		if (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3))
-			XTestFakeMotionEvent(x11->display, 0, x, y, CurrentTime);
+			XTestFakeMotionEvent(x11->display, 0, rootX, rootY, CurrentTime);
 
 		if (flags & PTR_FLAGS_BUTTON1)
 			button = 1;
@@ -381,7 +381,7 @@ static BOOL x11_shadow_input_rel_mouse_event(rdpShadowSubsystem* subsystem, rdpS
 	XTestGrabControl(x11->display, True);
 
 	if (flags & PTR_FLAGS_MOVE)
-		XTestFakeRelativeMotionEvent(x11->display, xDelta, yDelta, 0);
+		XTestFakeRelativeMotionEvent(x11->display, xDelta * (int)x11->scale, yDelta * (int)x11->scale, 0);
 
 	if (flags & PTR_FLAGS_BUTTON1)
 		button = 1;
@@ -435,11 +435,11 @@ static BOOL x11_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem,
 		return FALSE;
 
 	x11->lastMouseClient = client;
-	x += surface->x;
-	y += surface->y;
+	const int rootX = surface->x + MIN(x, surface->width - 1) * x11->scale;
+	const int rootY = surface->y + MIN(y, surface->height - 1) * x11->scale;
 	XLockDisplay(x11->display);
 	XTestGrabControl(x11->display, True);
-	XTestFakeMotionEvent(x11->display, 0, x, y, CurrentTime);
+	XTestFakeMotionEvent(x11->display, 0, rootX, rootY, CurrentTime);
 
 	if (flags & PTR_XFLAGS_BUTTON1)
 		button = 8;
@@ -634,8 +634,8 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 	/* Convert to offset based on current surface */
 	if (surface)
 	{
-		x -= surface->x;
-		y -= surface->y;
+		x = (x - surface->x) / (int)subsystem->scale;
+		y = (y - surface->y) / (int)subsystem->scale;
 	}
 
 	if ((x != (INT64)subsystem->common.pointerX) || (y != (INT64)subsystem->common.pointerY))
@@ -760,6 +760,53 @@ static int x11_shadow_blend_cursor(x11ShadowSubsystem* subsystem)
 }
 #endif
 
+/* Keep origins in root coordinates for XGetImage and XTest. Only the
+ * selected surface dimensions are in remote pixels. */
+static void x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
+{
+	const UINT32 index = subsystem->common.selectedMonitor;
+	subsystem->scale = 1;
+	if (index >= subsystem->common.numMonitors)
+		return;
+	const char* half = getenv("FREERDP_SHADOW_HALF");
+	if (!half || strcmp(half, "1") != 0 || subsystem->depth != 30)
+		return;
+	MONITOR_DEF* monitor = &subsystem->common.monitors[index];
+	const INT32 width = monitor->right - monitor->left + 1;
+	const INT32 height = monitor->bottom - monitor->top + 1;
+	if (width < 2 || height < 2 || (width % 2) || (height % 2))
+		return;
+	subsystem->scale = 2;
+	monitor->right = monitor->left + width / 2 - 1;
+	monitor->bottom = monitor->top + height / 2 - 1;
+	WLog_INFO(TAG, "Remote surface %" PRId32 "x%" PRId32 " (half size)", width / 2, height / 2);
+}
+
+/* Box-filter four 10-bit samples into one 8-bit channel. Pack the
+ * components with guard bits so summing cannot carry across channels. */
+static inline UINT64 x11_unpack_rgb30(UINT32 v)
+{
+	return ((UINT64)(v & 0x3ff00000U) << 12) | ((UINT64)(v & 0xffc00U) << 6) | (v & 1023U);
+}
+
+static void x11_half_rgb30(XImage* image)
+{
+	for (int y = 0; y < image->height / 2; y++)
+	{
+		const size_t stride = (size_t)image->bytes_per_line;
+		const UINT32* a = (const UINT32*)(image->data + 2ULL * y * stride);
+		const UINT32* b = (const UINT32*)(image->data + (2ULL * y + 1) * stride);
+		UINT32* dst = (UINT32*)(image->data + (size_t)y * stride);
+		for (int x = 0; x < image->width / 2; x++)
+		{
+			const UINT64 sum = x11_unpack_rgb30(a[2*x]) + x11_unpack_rgb30(a[2*x+1]) +
+			                   x11_unpack_rgb30(b[2*x]) + x11_unpack_rgb30(b[2*x+1]);
+			dst[x] = 0xff000000U | (UINT32)((sum >> 20) & 0xff0000U) |
+			         (UINT32)((sum >> 12) & 0xff00U) | (UINT32)((sum >> 4) & 0xffU);
+		}
+	}
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 {
@@ -774,6 +821,7 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 
 		/* Screen size changed. Refresh monitor definitions and trigger screen resize */
 		subsystem->common.numMonitors = x11_shadow_enum_monitors(subsystem->common.monitors, 16);
+		x11_shadow_set_geometry(subsystem);
 		if (!shadow_screen_resize(subsystem->common.server->screen))
 			return FALSE;
 
@@ -802,13 +850,78 @@ static int x11_shadow_error_handler_for_capture(Display* display, XErrorEvent* e
 	WLog_ERR(TAG, "X11 error: %s Error code: %x, request code: %x, minor code: %x", msg,
 	         event->error_code, event->request_code, event->minor_code);
 
-	/* Ignore BAD MATCH error during image capture. Abort in other case */
-	if (event->error_code != BadMatch)
-	{
-		abort();
-	}
+	/* A display resize or rejected MIT-SHM request can occur mid-frame. */
 
 	return 0;
+}
+
+/* Use a private, synchronously filled MIT-SHM image. Unlike a shared
+ * pixmap, the X server cannot race the in-place RGB30 conversion. */
+static void x11_shadow_release_image(x11ShadowSubsystem* sub)
+{
+	if (!sub->fb_image)
+		return;
+	XShmDetach(sub->display, &sub->fb_shm_info);
+	XSync(sub->display, False);
+	shmdt(sub->fb_shm_info.shmaddr);
+	sub->fb_image->data = nullptr;
+	XDestroyImage(sub->fb_image);
+	sub->fb_image = nullptr;
+}
+
+static BOOL x11_shadow_alloc_image(x11ShadowSubsystem* sub, UINT32 width, UINT32 height)
+{
+	XShmSegmentInfo* info = &sub->fb_shm_info;
+	XImage* image = XShmCreateImage(sub->display, sub->visual, sub->depth, ZPixmap, nullptr,
+	                               info, width, height);
+	if (!image)
+		return FALSE;
+	info->readOnly = False;
+	info->shmid = shmget(IPC_PRIVATE, (size_t)image->bytes_per_line * height, IPC_CREAT | 0600);
+	if (info->shmid < 0)
+		goto fail;
+	info->shmaddr = shmat(info->shmid, nullptr, 0);
+	if (info->shmaddr == (char*)-1)
+	{
+		shmctl(info->shmid, IPC_RMID, nullptr);
+		goto fail;
+	}
+	image->data = info->shmaddr;
+	const Bool attached = XShmAttach(sub->display, info);
+	XSync(sub->display, False);
+	shmctl(info->shmid, IPC_RMID, nullptr);
+	if (!attached)
+	{
+		shmdt(info->shmaddr);
+		image->data = nullptr;
+		goto fail;
+	}
+	sub->fb_image = image;
+	return TRUE;
+fail:
+	XDestroyImage(image);
+	return FALSE;
+}
+
+static XImage* x11_shadow_read_image(x11ShadowSubsystem* sub, const rdpShadowSurface* surface)
+{
+	const UINT32 width = surface->width * sub->scale;
+	const UINT32 height = surface->height * sub->scale;
+	if (sub->use_xshm)
+	{
+		if (sub->fb_image && ((UINT32)sub->fb_image->width != width ||
+		                      (UINT32)sub->fb_image->height != height))
+			x11_shadow_release_image(sub);
+		if ((sub->fb_image || x11_shadow_alloc_image(sub, width, height)) &&
+		    XShmGetImage(sub->display, sub->root_window, sub->fb_image, surface->x,
+		                 surface->y, AllPlanes))
+			return sub->fb_image;
+		x11_shadow_release_image(sub);
+		sub->use_xshm = FALSE;
+		WLog_WARN(TAG, "MIT-SHM unavailable, falling back to XGetImage");
+	}
+	return XGetImage(sub->display, sub->root_window, surface->x, surface->y, width, height,
+	                 AllPlanes, ZPixmap);
 }
 
 WINPR_ATTR_NODISCARD
@@ -827,38 +940,21 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 
 	int status = -1;
 
-#if defined(WITH_XDAMAGE)
-	if (subsystem->use_xshm)
-	{
-		XImage* image = subsystem->fb_image;
-		*ppimage = image;
-
-		XCopyArea(subsystem->display, subsystem->root_window, subsystem->fb_pixmap,
-		          subsystem->xshm_gc, 0, 0, subsystem->width, subsystem->height, 0, 0);
-
-		EnterCriticalSection(&surface->lock);
-		status = shadow_capture_compare_with_format(
-		    surface->data, surface->format, surface->scanline, surface->width, surface->height,
-		    (BYTE*)&(image->data[surface->width * 4ull]), subsystem->format,
-		    WINPR_ASSERTING_INT_CAST(UINT32, image->bytes_per_line), invalidRect);
-		LeaveCriticalSection(&surface->lock);
-	}
-	else
-#endif
 	{
 		EnterCriticalSection(&surface->lock);
-		XImage* image = XGetImage(subsystem->display, subsystem->root_window, surface->x,
-		                          surface->y, surface->width, surface->height, AllPlanes, ZPixmap);
-
+		XImage* image = x11_shadow_read_image(subsystem, surface);
 		if (image && image->depth == 30)
 		{
 			/* Convert the private XImage before both comparison and encoding.
 			 * Keep the most significant eight bits of each ten-bit component. */
 			if (image->bits_per_pixel != 32)
 			{
-				XDestroyImage(image);
+				if (image != subsystem->fb_image)
+					XDestroyImage(image);
 				image = nullptr;
 			}
+			else if (subsystem->scale == 2)
+				x11_half_rgb30(image);
 			else
 			{
 				for (int y = 0; y < image->height; y++)
@@ -970,12 +1066,12 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 * Ignore BadMatch error during image capture. The screen size may be
 		 * changed outside. We will resize to correct resolution at next frame
 		 */
-		XSetErrorHandler(x11_shadow_error_handler_for_capture);
+		XErrorHandler previous = XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
 		/* Restore the default error handler even on a failed capture. */
-		XSetErrorHandler(nullptr);
 		XSync(subsystem->display, False);
+		XSetErrorHandler(previous);
 		XUnlockDisplay(subsystem->display);
 		if (status < 0)
 			goto fail_capture;
@@ -1019,7 +1115,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 	rc = 1;
 fail_capture:
-	if (!subsystem->use_xshm && image)
+	if (image && image != subsystem->fb_image)
 		XDestroyImage(image);
 
 	return rc;
@@ -1113,7 +1209,8 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 			if (rc3 < 0)
 				break;
 			dwInterval = 1000 / subsystem->common.captureFrameRate;
-			frameTime += dwInterval;
+			/* Drop missed deadlines instead of repeatedly capturing stale frames. */
+			frameTime = MAX(frameTime + dwInterval, GetTickCount64());
 		}
 	}
 
@@ -1250,83 +1347,6 @@ static int x11_shadow_xdamage_init(x11ShadowSubsystem* subsystem)
 #endif
 }
 
-WINPR_ATTR_NODISCARD
-static int x11_shadow_xshm_init(x11ShadowSubsystem* subsystem)
-{
-	Bool pixmaps = 0;
-	int major = 0;
-	int minor = 0;
-	XGCValues values;
-
-	if (!XShmQueryExtension(subsystem->display))
-		return -1;
-
-	if (!XShmQueryVersion(subsystem->display, &major, &minor, &pixmaps))
-		return -1;
-
-	if (!pixmaps)
-		return -1;
-
-	subsystem->fb_shm_info.shmid = -1;
-	subsystem->fb_shm_info.shmaddr = (char*)-1;
-	subsystem->fb_shm_info.readOnly = False;
-	subsystem->fb_image =
-	    XShmCreateImage(subsystem->display, subsystem->visual, subsystem->depth, ZPixmap, nullptr,
-	                    &(subsystem->fb_shm_info), subsystem->width, subsystem->height);
-
-	if (!subsystem->fb_image)
-	{
-		WLog_ERR(TAG, "XShmCreateImage failed");
-		return -1;
-	}
-
-	subsystem->fb_shm_info.shmid =
-	    shmget(IPC_PRIVATE,
-	           1ull * WINPR_ASSERTING_INT_CAST(uint32_t, subsystem->fb_image->bytes_per_line) *
-	               WINPR_ASSERTING_INT_CAST(uint32_t, subsystem->fb_image->height),
-	           IPC_CREAT | 0600);
-
-	if (subsystem->fb_shm_info.shmid == -1)
-	{
-		WLog_ERR(TAG, "shmget failed");
-		return -1;
-	}
-
-	subsystem->fb_shm_info.shmaddr = shmat(subsystem->fb_shm_info.shmid, nullptr, 0);
-	subsystem->fb_image->data = subsystem->fb_shm_info.shmaddr;
-
-	if (subsystem->fb_shm_info.shmaddr == ((char*)-1))
-	{
-		WLog_ERR(TAG, "shmat failed");
-		return -1;
-	}
-
-	if (!XShmAttach(subsystem->display, &(subsystem->fb_shm_info)))
-		return -1;
-
-	XSync(subsystem->display, False);
-	shmctl(subsystem->fb_shm_info.shmid, IPC_RMID, nullptr);
-	subsystem->fb_pixmap = XShmCreatePixmap(
-	    subsystem->display, subsystem->root_window, subsystem->fb_image->data,
-	    &(subsystem->fb_shm_info), WINPR_ASSERTING_INT_CAST(uint32_t, subsystem->fb_image->width),
-	    WINPR_ASSERTING_INT_CAST(uint32_t, subsystem->fb_image->height),
-	    WINPR_ASSERTING_INT_CAST(uint32_t, subsystem->fb_image->depth));
-	XSync(subsystem->display, False);
-
-	if (!subsystem->fb_pixmap)
-		return -1;
-
-	values.subwindow_mode = IncludeInferiors;
-	values.graphics_exposures = False;
-#if defined(WITH_XDAMAGE)
-	subsystem->xshm_gc = XCreateGC(subsystem->display, subsystem->root_window,
-	                               GCSubwindowMode | GCGraphicsExposures, &values);
-	XSetFunction(subsystem->display, subsystem->xshm_gc, GXcopy);
-#endif
-	XSync(subsystem->display, False);
-	return 1;
-}
-
 UINT32 x11_shadow_enum_monitors(MONITOR_DEF* monitors, UINT32 maxMonitors)
 {
 	Display* display = nullptr;
@@ -1432,6 +1452,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	if (rc < 0)
 		return rc;
 
+	x11_shadow_set_geometry(subsystem);
 	subsystem->format = (ImageByteOrder(subsystem->display) == LSBFirst) ? PIXEL_FORMAT_BGRA32
 	                                                                     : PIXEL_FORMAT_ARGB32;
 
@@ -1441,8 +1462,8 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 		if (ImageByteOrder(subsystem->display) != LSBFirst || vis->red_mask != 0x3ff00000 ||
 		    vis->green_mask != 0x000ffc00 || vis->blue_mask != 0x000003ff)
 			return -1;
-		/* Use the XGetImage path below, never a live shared pixmap. */
-		subsystem->use_xshm = FALSE;
+		subsystem->use_xshm = XShmQueryExtension(subsystem->display) &&
+		                      !getenv("FREERDP_SHADOW_NO_SHM");
 		WLog_INFO(TAG, "Converting XRGB2101010 to BGRA8 for RDP");
 	}
 	else if ((subsystem->depth != 24) && (subsystem->depth != 32))
@@ -1545,12 +1566,6 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 			subsystem->use_xinerama = FALSE;
 	}
 
-	if (subsystem->use_xshm)
-	{
-		if (x11_shadow_xshm_init(subsystem) < 0)
-			subsystem->use_xshm = FALSE;
-	}
-
 	if (subsystem->use_xdamage)
 	{
 		if (x11_shadow_xdamage_init(subsystem) < 0)
@@ -1589,6 +1604,7 @@ static int x11_shadow_subsystem_uninit(rdpShadowSubsystem* sub)
 
 	if (subsystem->display)
 	{
+		x11_shadow_release_image(subsystem);
 		XCloseDisplay(subsystem->display);
 		subsystem->display = nullptr;
 	}
@@ -1664,7 +1680,7 @@ static rdpShadowSubsystem* x11_shadow_subsystem_new(void)
 	subsystem->common.RelMouseEvent = x11_shadow_input_rel_mouse_event;
 	subsystem->common.ExtendedMouseEvent = x11_shadow_input_extended_mouse_event;
 	subsystem->composite = FALSE;
-	subsystem->use_xshm = FALSE; /* temporarily disabled */
+	subsystem->use_xshm = FALSE;
 	subsystem->use_xfixes = TRUE;
 	subsystem->use_xdamage = FALSE;
 	subsystem->use_xinerama = TRUE;

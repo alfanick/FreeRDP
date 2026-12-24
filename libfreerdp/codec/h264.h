@@ -59,6 +59,7 @@ extern "C"
 
 		H264_RATECONTROL_MODE RateControlMode;
 		UINT32 BitRate;
+		BOOL lowLatencyVbr;
 		UINT32 FrameRate;
 		UINT32 QP;
 		UINT32 UsageType;

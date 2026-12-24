@@ -215,6 +215,28 @@ int main(int argc, char** argv)
 			goto fail;
 	}
 
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	if (adaptive && strcmp(adaptive, "1") == 0)
+	{
+		/* Reserve a little capture headroom for 30 fps on the client. */
+		server->h264FrameRate = 40;
+		if (!freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444, FALSE) ||
+		    !freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444v2, FALSE))
+			goto fail;
+		const char* limit = getenv("FREERDP_SHADOW_KBPS");
+		if (limit)
+		{
+			char* end = nullptr;
+			const unsigned long kbps = strtoul(limit, &end, 10);
+			if (!end || *end || kbps < 500 || kbps > 100000)
+			{
+				WLog_ERR(TAG, "FREERDP_SHADOW_KBPS must be between 500 and 100000");
+				status = -1;
+				goto fail;
+			}
+			server->h264BitRate = (UINT32)kbps * 1000u;
+		}
+	}
 	if ((status = shadow_server_parse_command_line(server, argc, argv, shadow_args)) < 0)
 	{
 		status = shadow_server_command_line_status_print(server, argc, argv, status, shadow_args);

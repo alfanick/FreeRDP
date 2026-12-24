@@ -60,6 +60,10 @@ struct rdp_shadow_encoder
 #endif
 	UINT32 fps;
 	UINT32 maxFps;
+	UINT32 targetBitrate;
+	UINT64 rateWindow;
+	UINT32 minPending;
+	UINT32 rateSamples;
 	BOOL frameAck;
 	UINT32 frameId;
 	UINT32 lastAckframeId;

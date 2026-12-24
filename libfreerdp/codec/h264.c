@@ -1049,6 +1049,9 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 	WINPR_ASSERT(h264);
 	switch (option)
 	{
+		case H264_CONTEXT_OPTION_LOW_LATENCY_VBR:
+			h264->lowLatencyVbr = value != 0;
+			return TRUE;
 		case H264_CONTEXT_OPTION_BITRATE:
 			h264->BitRate = value;
 			return TRUE;
@@ -1103,6 +1106,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 	WINPR_ASSERT(h264);
 	switch (option)
 	{
+		case H264_CONTEXT_OPTION_LOW_LATENCY_VBR:
+			return h264->lowLatencyVbr;
 		case H264_CONTEXT_OPTION_BITRATE:
 			return h264->BitRate;
 		case H264_CONTEXT_OPTION_FRAMERATE:

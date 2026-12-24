@@ -37,6 +37,10 @@
 #include "shadow.h"
 #include "shadow_rfx_dirty.h"
 
+#ifdef WITH_SHADOW_CAMERA
+#include "X11/x11_camera.h"
+#endif
+
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 #include "X11/x11_clipboard.h"
 #endif
@@ -2848,6 +2852,10 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	wMessage audioVolumeMsg = WINPR_C_ARRAY_INIT;
 	HANDLE ChannelEvent = nullptr;
 	void* UpdateSubscriber = nullptr;
+#ifdef WITH_SHADOW_CAMERA
+	x11ShadowCamera* camera = nullptr;
+	BOOL cameraStarted = FALSE;
+#endif
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 	x11ShadowClipboard* clipboard = nullptr;
 #endif
@@ -2950,7 +2958,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 #endif
 #ifdef WITH_SHADOW_X11_DRIVES
 				const char* mount = getenv("FREERDP_SHADOW_DRIVES");
-				if (mount && strcmp(mount, "1") == 0 && client->mayInteract)
+				if (mount && client->mayInteract &&
+				    (strcmp(mount, "1") == 0 || strcmp(mount, "rw") == 0))
 					drives = x11_drives_start(client);
 #endif
 #ifdef WITH_SHADOW_PULSE
@@ -3081,6 +3090,14 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					break;
 
 				case DRDYNVC_STATE_READY:
+#ifdef WITH_SHADOW_CAMERA
+					if (!cameraStarted && server->authentication && client->mayView &&
+					    client->mayInteract && !client->inLobby)
+					{
+						cameraStarted = TRUE;
+						camera = x11_camera_start(client);
+					}
+#endif
 #if defined(CHANNEL_AUDIN_SERVER)
 					if (client->audin && !IFCALLRESULT(TRUE, client->audin->IsOpen, client->audin))
 					{
@@ -3234,6 +3251,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 fail:
 
+#ifdef WITH_SHADOW_CAMERA
+	x11_camera_stop(camera);
+#endif
 #ifdef WITH_SHADOW_PULSE
 	x11_audio_stop(audio);
 #endif

@@ -7,10 +7,14 @@ client, run "python3 TestShadowDrives.py prepare /tmp/new-fixture" and add
 "/drive:rdptest,/tmp/new-fixture" to the test xfreerdp command. Connect to
 a server with FREERDP_SHADOW_DRIVES=1. On the server, run
 "python3 TestShadowDrives.py verify /path/to/rdp-drives-XXXXXX" with the
-mount path printed in its log. Verification only reads from the mount.
+mount path printed in its log. For FREERDP_SHADOW_DRIVES=rw use verify-rw
+instead. The latter creates and removes a fresh temporary subtree exclusively
+inside the dedicated rdptest fixture.
 """
 
 import argparse
+import errno
+import secrets
 import os
 from pathlib import Path
 
@@ -30,9 +34,47 @@ def prepare(directory):
         file.write(b"end")
 
 
-def verify(mount):
-    if not mount.is_mount() or not (os.statvfs(mount).f_flag & os.ST_RDONLY):
-        raise RuntimeError("Expected a read-only mount point")
+def test_write(drive):
+    folder = drive / ("probe-" + secrets.token_hex(10))
+    folder.mkdir()
+    source = folder / "ä.bin"
+    target = folder / "renamed.bin"
+    with source.open("xb") as file:
+        file.write(PAYLOAD)
+    if source.read_bytes() != PAYLOAD:
+        raise RuntimeError("Write mismatch")
+    with source.open("r+b") as file:
+        file.seek(123)
+        file.write(b"abc")
+        file.truncate(1024)
+    with source.open("ab") as file:
+        file.write(b"suffix")
+    expected = PAYLOAD[:123] + b"abc" + PAYLOAD[126:1024] + b"suffix"
+    if source.read_bytes() != expected:
+        raise RuntimeError("Modify, truncate or append mismatch")
+    try:
+        folder.rmdir()
+    except OSError as error:
+        if error.errno != errno.ENOTEMPTY:
+            raise
+    else:
+        raise RuntimeError("Removed a non-empty directory")
+    source.rename(target)
+    if target.read_bytes() != expected or source.exists():
+        raise RuntimeError("Rename mismatch")
+    source.write_bytes(b"replacement")
+    source.replace(target)
+    if target.read_bytes() != b"replacement":
+        raise RuntimeError("Replacement mismatch")
+    target.unlink()
+    folder.rmdir()
+    if folder.exists():
+        raise RuntimeError("Directory removal failed")
+
+
+def verify(mount, writable):
+    if not mount.is_mount() or bool(os.statvfs(mount).f_flag & os.ST_RDONLY) == writable:
+        raise RuntimeError("Expected a mount with the requested read/write mode")
     (drive,) = mount.glob("rdptest-*")
     if set(drive.iterdir()) != {
         drive / name for name in ["Folder 1", "empty", "data.bin", "sparse.bin"]
@@ -49,12 +91,17 @@ def verify(mount):
         file.seek(OFFSET - 1)
         if file.read(5) != b"\0end":
             raise RuntimeError("Read at a 64-bit offset failed")
-    print("Read-only RDPDR smoke test passed")
+    if writable:
+        test_write(drive)
+    print("Read-write" if writable else "Read-only", "RDPDR smoke test passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "verify"))
+    parser.add_argument("action", choices=("prepare", "verify", "verify-rw"))
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
-    (prepare if args.action == "prepare" else verify)(args.path)
+    if args.action == "prepare":
+        prepare(args.path)
+    else:
+        verify(args.path, args.action == "verify-rw")

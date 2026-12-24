@@ -1,4 +1,4 @@
-/* FreeRDP X11 Shadow: read-only client drives via RDPDR and FUSE 3.
+/* FreeRDP X11 Shadow: client drives via RDPDR and FUSE 3.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@
 
 #define TAG SERVER_TAG("shadow.x11.drives")
 #define MAX_DIRECTORY_ENTRIES 16384
-#define MAX_READ_SIZE (128 * 1024)
+#define MAX_IO_SIZE (128 * 1024)
 
 typedef struct
 {
@@ -52,6 +53,7 @@ struct x11_drives
 	struct fuse* fs;
 	char mountpath[PATH_MAX];
 	pthread_t thread;
+	BOOL writable;
 	BOOL mounted;
 	BOOL running;
 	pthread_mutex_t lock;
@@ -60,8 +62,8 @@ struct x11_drives
 	BOOL complete;
 	int result;
 	UINT32 fileId;
-	UINT32 readLimit;
-	char data[MAX_READ_SIZE];
+	UINT32 ioLimit;
+	char data[MAX_IO_SIZE];
 
 	UINT32 generation;
 	Drive drives[32];
@@ -70,6 +72,7 @@ struct x11_drives
 	UINT32 cachedDrive;
 	char directory[PATH_MAX];
 	UINT64 expires;
+	BOOL hasChildren;
 	size_t count;
 	size_t capacity;
 	Entry* entries;
@@ -132,6 +135,16 @@ static int status_error(UINT32 status)
 			return -ENOENT;
 		case (UINT32)STATUS_ACCESS_DENIED:
 			return -EACCES;
+		case (UINT32)STATUS_OBJECT_NAME_COLLISION:
+			return -EEXIST;
+		case (UINT32)STATUS_DIRECTORY_NOT_EMPTY:
+			return -ENOTEMPTY;
+		case (UINT32)STATUS_MEDIA_WRITE_PROTECTED:
+			return -EROFS;
+		case (UINT32)STATUS_SHARING_VIOLATION:
+			return -EBUSY;
+		case (UINT32)STATUS_DISK_FULL:
+			return -ENOSPC;
 		case (UINT32)STATUS_NOT_A_DIRECTORY:
 			return -ENOTDIR;
 		case (UINT32)STATUS_FILE_IS_A_DIRECTORY:
@@ -192,7 +205,7 @@ static void opened(RdpdrServerContext* channel, void* opaque, UINT32 status, UIN
 	pthread_mutex_unlock(&d->lock);
 }
 
-static void closed(RdpdrServerContext* channel, void* opaque, UINT32 status)
+static void completed(RdpdrServerContext* channel, void* opaque, UINT32 status)
 {
 	x11Drives* d = opaque;
 	(void)channel;
@@ -210,7 +223,7 @@ static void received(RdpdrServerContext* channel, void* opaque, UINT32 status, c
 	int rc = status_error(status);
 	if (status == STATUS_SUCCESS)
 	{
-		if (len > d->readLimit || (len && !buf))
+		if (len > d->ioLimit || (len && !buf))
 			rc = -EIO;
 		else if (len)
 		{
@@ -224,8 +237,23 @@ static void received(RdpdrServerContext* channel, void* opaque, UINT32 status, c
 	pthread_mutex_unlock(&d->lock);
 }
 
+static void written(RdpdrServerContext* channel, void* opaque, UINT32 status, UINT32 length)
+{
+	x11Drives* d = opaque;
+	(void)channel;
+	pthread_mutex_lock(&d->lock);
+	int rc = status_error(status);
+	if (rc == 0)
+		rc = (length > 0 && length <= d->ioLimit) ? (int)length : -EIO;
+	finish(d, rc);
+	pthread_mutex_unlock(&d->lock);
+}
+
 static int add_entry(x11Drives* d, const FILE_DIRECTORY_INFORMATION* info)
 {
+	/* Even names we cannot expose must count for rmdir. */
+	const BOOL hadChildren = d->hasChildren;
+	d->hasChildren = TRUE;
 	if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
 		return 0;
 #if defined(WITH_WCHAR_FILE_DIRECTORY_INFORMATION)
@@ -238,8 +266,12 @@ static int add_entry(x11Drives* d, const FILE_DIRECTORY_INFORMATION* info)
 	const char* name = info->FileName;
 #endif
 	const size_t length = strnlen(name, NAME_MAX + 1);
-	if (!length || length > NAME_MAX || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-	    strpbrk(name, "/\\:"))
+	if (!strcmp(name, ".") || !strcmp(name, ".."))
+	{
+		d->hasChildren = hadChildren;
+		return 0;
+	}
+	if (!length || length > NAME_MAX || strpbrk(name, "/\\:"))
 		return 0;
 
 	if (d->count == d->capacity)
@@ -257,6 +289,8 @@ static int add_entry(x11Drives* d, const FILE_DIRECTORY_INFORMATION* info)
 	memcpy(entry->name, name, length + 1);
 	entry->mode =
 	    (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? S_IFDIR | 0500 : S_IFREG | 0400;
+	if (d->writable && !(info->FileAttributes & FILE_ATTRIBUTE_READONLY))
+		entry->mode |= S_IWUSR;
 	entry->size = info->EndOfFile.QuadPart > 0 ? info->EndOfFile.QuadPart : 0;
 	entry->mtime = (time_t)(info->LastWriteTime.QuadPart / 10000000 - INT64_C(11644473600));
 	return 0;
@@ -288,6 +322,7 @@ static int list_directory(x11Drives* d, const Drive* drive, const char* path)
 		return -ENAMETOOLONG;
 	d->cachedDrive = 0;
 	d->count = 0;
+	d->hasChildren = FALSE;
 	d->result = 0;
 	const int rc =
 	    wait_reply(d, d->channel->DriveQueryDirectory(d->channel, d, drive->id, path), drive);
@@ -372,6 +407,8 @@ static int fs_getattr(const char* path, struct stat* st, struct fuse_file_info* 
 		rc = -ENOENT;
 	else if (*path)
 		rc = lookup(d, drive, path, st);
+	else if (d->writable)
+		st->st_mode |= S_IWUSR;
 	pthread_mutex_unlock(&d->lock);
 	return rc;
 }
@@ -414,30 +451,55 @@ static int fs_readdir(const char* path, void* buf, fuse_fill_dir_t fill, off_t o
 	return rc;
 }
 
-static int fs_open(const char* path, struct fuse_file_info* fi)
+static int open_file(const char* path, struct fuse_file_info* fi, BOOL create)
 {
 	x11Drives* d = fuse_get_context()->private_data;
-	if ((fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & (O_TRUNC | O_CREAT)))
+	const int access = fi->flags & O_ACCMODE;
+	const BOOL write = access != O_RDONLY;
+	if (!d->writable && (write || create || (fi->flags & O_TRUNC)))
 		return -EROFS;
 	pthread_mutex_lock(&d->lock);
 	const Drive* drive = resolve(d, &path);
-	struct stat st = { 0 };
 	int rc = -ENODEV;
-	if (!d->stopped && drive)
+	if (!d->stopped && drive && *path)
 	{
+		struct stat st = { 0 };
+		if (create)
+			d->cachedDrive = 0;
 		rc = lookup(d, drive, path, &st);
-		if (rc == 0 && !S_ISREG(st.st_mode))
+		if (create)
+			rc = (rc == -ENOENT) ? 0 : (rc ? rc : -EEXIST);
+		else if (rc == 0 && !S_ISREG(st.st_mode))
 			rc = -EISDIR;
 		if (rc == 0)
-			rc = wait_reply(d,
-			                d->channel->DriveOpenFile(d->channel, d, drive->id, path,
-			                                          FILE_READ_DATA, FILE_OPEN),
-			                drive);
+		{
+			UINT32 desired = (access == O_WRONLY) ? 0 : FILE_READ_DATA;
+			if (write || create || (fi->flags & O_TRUNC))
+				desired |= FILE_WRITE_DATA;
+			const UINT32 disposition =
+			    create ? FILE_CREATE : ((fi->flags & O_TRUNC) ? FILE_OVERWRITE : FILE_OPEN);
+			rc = wait_reply(
+			    d, d->channel->DriveOpenFile(d->channel, d, drive->id, path, desired, disposition),
+			    drive);
+			if (create || (fi->flags & O_TRUNC))
+				d->cachedDrive = 0;
+		}
 		if (rc == 0)
 			fi->fh = ((UINT64)drive->generation << 32) | d->fileId;
 	}
 	pthread_mutex_unlock(&d->lock);
 	return rc;
+}
+
+static int fs_open(const char* path, struct fuse_file_info* fi)
+{
+	return open_file(path, fi, FALSE);
+}
+
+static int fs_create(const char* path, mode_t mode, struct fuse_file_info* fi)
+{
+	(void)mode;
+	return open_file(path, fi, TRUE);
 }
 
 static const Drive* get_drive(x11Drives* d, UINT64 handle)
@@ -465,10 +527,10 @@ static int fs_read(const char* path, char* buf, size_t len, off_t offset, struct
 	size_t total = 0;
 	while (drive && total < len)
 	{
-		d->readLimit = (UINT32)MIN(len - total, sizeof(d->data));
+		d->ioLimit = (UINT32)MIN(len - total, sizeof(d->data));
 		rc = wait_reply(d,
 		                d->channel->DriveReadFileEx(d->channel, d, drive->id, (UINT32)fi->fh,
-		                                            d->readLimit, (UINT64)offset + total),
+		                                            d->ioLimit, (UINT64)offset + total),
 		                drive);
 		if (rc <= 0)
 			break;
@@ -477,6 +539,144 @@ static int fs_read(const char* path, char* buf, size_t len, off_t offset, struct
 	}
 	pthread_mutex_unlock(&d->lock);
 	return rc < 0 ? rc : (int)total;
+}
+
+static int fs_write(const char* path, const char* buf, size_t len, off_t offset,
+                    struct fuse_file_info* fi)
+{
+	x11Drives* d = fuse_get_context()->private_data;
+	(void)path;
+	if (!d->writable)
+		return -EROFS;
+	if (offset < 0 || len > INT_MAX)
+		return -EINVAL;
+	pthread_mutex_lock(&d->lock);
+	const Drive* drive = get_drive(d, fi->fh);
+	int rc = drive ? 0 : -ENODEV;
+	size_t total = 0;
+	while (drive && total < len)
+	{
+		d->ioLimit = (UINT32)MIN(len - total, MAX_IO_SIZE);
+		rc = wait_reply(d,
+		                d->channel->DriveWriteFileEx(d->channel, d, drive->id, (UINT32)fi->fh,
+		                                             buf + total, d->ioLimit,
+		                                             (UINT64)offset + total),
+		                drive);
+		if (rc <= 0)
+			break;
+		total += (size_t)rc;
+	}
+	d->cachedDrive = 0;
+	pthread_mutex_unlock(&d->lock);
+	return rc < 0 ? rc : (int)total;
+}
+
+/* All path mutations exclude the root and individual drive mount points.
+ * Drop directory metadata on either side of the request, including errors. */
+typedef enum
+{
+	DRIVE_MKDIR,
+	DRIVE_UNLINK,
+	DRIVE_RMDIR,
+	DRIVE_TRUNCATE,
+	DRIVE_RENAME
+} PathOperation;
+
+static int mutate(x11Drives* d, const Drive* drive, const char* path, PathOperation op,
+                  const char* target, BOOL replace, off_t size)
+{
+	if (d->stopped || !drive)
+		return -ENODEV;
+	if (!*path || !d->writable)
+		return -EROFS;
+	RdpdrServerContext* ch = d->channel;
+	struct stat st = { 0 };
+	const UINT32 id = drive->id;
+	int rc = lookup(d, drive, path, &st);
+	if (op == DRIVE_MKDIR)
+	{
+		if (!rc)
+			return -EEXIST;
+		if (rc != -ENOENT)
+			return rc;
+		return wait_reply(d, ch->DriveCreateDirectory(ch, d, id, path), drive);
+	}
+	if (rc < 0)
+		return rc;
+	switch (op)
+	{
+		case DRIVE_UNLINK:
+			if (S_ISDIR(st.st_mode))
+				return -EISDIR;
+			return wait_reply(d, ch->DriveDeleteFile(ch, d, id, path), drive);
+		case DRIVE_RMDIR:
+			if (!S_ISDIR(st.st_mode))
+				return -ENOTDIR;
+			/* Some RDP clients recursively remove folders on delete-on-close.
+			 * Never issue that request for a nonempty or unreadable folder. */
+			rc = list_directory(d, drive, path);
+			if (rc)
+				return rc;
+			if (d->hasChildren)
+				return -ENOTEMPTY;
+			return wait_reply(d, ch->DriveDeleteDirectory(ch, d, id, path), drive);
+		case DRIVE_TRUNCATE:
+			if (!S_ISREG(st.st_mode))
+				return -EISDIR;
+			return wait_reply(d, ch->DriveSetFileSize(ch, d, id, path, (UINT64)size), drive);
+		case DRIVE_RENAME:
+			if (resolve(d, &target) != drive)
+				return -EXDEV;
+			if (!*target)
+				return -EROFS;
+			return wait_reply(d, ch->DriveRenameFileEx(ch, d, id, path, target, replace), drive);
+		default:
+			return -EINVAL;
+	}
+}
+
+static int change_path(const char* path, PathOperation op, const char* target, BOOL replace,
+                       off_t size)
+{
+	x11Drives* d = fuse_get_context()->private_data;
+	pthread_mutex_lock(&d->lock);
+	const Drive* drive = resolve(d, &path);
+	d->cachedDrive = 0;
+	const int rc = mutate(d, drive, path, op, target, replace, size);
+	d->cachedDrive = 0;
+	pthread_mutex_unlock(&d->lock);
+	return rc;
+}
+
+static int fs_mkdir(const char* path, mode_t mode)
+{
+	(void)mode;
+	return change_path(path, DRIVE_MKDIR, NULL, FALSE, 0);
+}
+
+static int fs_unlink(const char* path)
+{
+	return change_path(path, DRIVE_UNLINK, NULL, FALSE, 0);
+}
+
+static int fs_rmdir(const char* path)
+{
+	return change_path(path, DRIVE_RMDIR, NULL, FALSE, 0);
+}
+
+static int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi)
+{
+	(void)fi;
+	if (size < 0)
+		return -EINVAL;
+	return change_path(path, DRIVE_TRUNCATE, NULL, FALSE, size);
+}
+
+static int fs_rename(const char* path, const char* newpath, unsigned int flags)
+{
+	if (flags & ~(unsigned int)RENAME_NOREPLACE)
+		return -EINVAL;
+	return change_path(path, DRIVE_RENAME, newpath, !(flags & RENAME_NOREPLACE), 0);
 }
 
 static int fs_release(const char* path, struct fuse_file_info* fi)
@@ -497,6 +697,13 @@ static const struct fuse_operations drive_operations = {
 	.getattr = fs_getattr,
 	.readdir = fs_readdir,
 	.open = fs_open,
+	.create = fs_create,
+	.mkdir = fs_mkdir,
+	.unlink = fs_unlink,
+	.rmdir = fs_rmdir,
+	.truncate = fs_truncate,
+	.rename = fs_rename,
+	.write = fs_write,
 	.read = fs_read,
 	.release = fs_release,
 };
@@ -524,9 +731,11 @@ static BOOL create_mount(x11Drives* d)
 		return FALSE;
 
 	char program[] = "rdp-drives";
-	char options[] = "-oro,noexec,nosuid,nodev,default_permissions,auto_unmount,fsname=rdp-drives";
-	char* argv[] = { program, options, NULL };
-	struct fuse_args args = FUSE_ARGS_INIT(2, argv);
+	char options[] = "-onoexec,nosuid,nodev,default_permissions,auto_unmount,fsname=rdp-drives";
+	char readonly[] = "-oro";
+	char readwrite[] = "-orw";
+	char* argv[] = { program, options, d->writable ? readwrite : readonly, NULL };
+	struct fuse_args args = FUSE_ARGS_INIT(3, argv);
 	d->fs = fuse_new(&args, &drive_operations, sizeof(drive_operations), d);
 	fuse_opt_free_args(&args);
 	if (!d->fs || fuse_mount(d->fs, d->mountpath) != 0)
@@ -538,7 +747,8 @@ static BOOL create_mount(x11Drives* d)
 	if (pthread_create(&d->thread, NULL, drive_loop, d) != 0)
 		return FALSE;
 	d->running = TRUE;
-	WLog_INFO(TAG, "Read-only client drives at %s", d->mountpath);
+	WLog_INFO(TAG, "%s client drives at %s", d->writable ? "Read-write" : "Read-only",
+	          d->mountpath);
 	return TRUE;
 }
 
@@ -568,8 +778,16 @@ x11Drives* x11_drives_start(rdpShadowClient* client)
 	d->channel->OnDriveDelete = drive_deleted;
 	d->channel->OnDriveOpenFileComplete = opened;
 	d->channel->OnDriveReadFileComplete = received;
-	d->channel->OnDriveCloseFileComplete = closed;
+	d->channel->OnDriveCloseFileComplete = completed;
 	d->channel->OnDriveQueryDirectoryComplete = listed;
+	const char* mode = getenv("FREERDP_SHADOW_DRIVES");
+	d->writable = mode && !strcmp(mode, "rw");
+	d->channel->OnDriveCreateDirectoryComplete = completed;
+	d->channel->OnDriveDeleteDirectoryComplete = completed;
+	d->channel->OnDriveDeleteFileComplete = completed;
+	d->channel->OnDriveRenameFileComplete = completed;
+	d->channel->OnDriveSetFileInformationComplete = completed;
+	d->channel->OnDriveWriteFileComplete = written;
 	if (!create_mount(d) || d->channel->Start(d->channel) != CHANNEL_RC_OK)
 		goto fail;
 	return d;

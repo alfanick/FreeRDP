@@ -42,7 +42,7 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 			return ERROR_NOT_READY;
 	}
 
-	if (!shadow_client_audin_init(client))
+	if (client->subsystem->AudinServerReceiveSamples && !shadow_client_audin_init(client))
 		return ERROR_NOT_READY;
 
 	if (shadow_client_rdpgfx_init(client) < 0)

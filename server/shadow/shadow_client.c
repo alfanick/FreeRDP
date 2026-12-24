@@ -617,6 +617,24 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
+	/* Some clients keep sending absolute input in their initial coordinates
+	 * after DesktopResize. Scope this workaround to a matching client size. */
+	const char* grid = getenv("FREERDP_SHADOW_INPUT");
+	if (grid && !server->shareSubRect)
+	{
+		const UINT32 width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+		const UINT32 height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		char size[32] = { 0 };
+		snprintf(size, sizeof(size), "%" PRIu32 "x%" PRIu32, width, height);
+		if (width > 1 && height > 1 && width <= UINT16_MAX && height <= UINT16_MAX &&
+		    (strcmp(grid, size) == 0 || strcmp(grid, "client") == 0))
+		{
+			client->encoder->inputWidth = width;
+			client->encoder->inputHeight = height;
+			WLog_INFO(TAG, "Mapping absolute input from %s to the shared surface", size);
+		}
+	}
+
 	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
 		return FALSE;
 

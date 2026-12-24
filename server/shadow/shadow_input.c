@@ -75,6 +75,29 @@ static BOOL shadow_input_unicode_keyboard_event(rdpInput* input, UINT16 flags, U
 	return IFCALLRESULT(TRUE, subsystem->UnicodeKeyboardEvent, subsystem, client, flags, code);
 }
 
+static UINT16 shadow_input_map_axis(UINT16 pos, UINT32 source, UINT32 target)
+{
+	if (source < 2 || target < 2 || source == target || target > UINT16_MAX)
+		return pos;
+	/* Some high-DPI touch clients end one pixel short of the far edge. */
+	if (pos >= source - 2 && source >= 256)
+		return (UINT16)(target - 1);
+	return (UINT16)(((UINT64)MIN(pos, source - 1) * (target - 1) + (source - 1) / 2) /
+	                (source - 1));
+}
+
+static void shadow_input_map_point(const rdpShadowClient* client, UINT16* x, UINT16* y)
+{
+	const rdpShadowEncoder* encoder = client->encoder;
+	if (!encoder || !encoder->inputWidth || !encoder->inputHeight)
+		return;
+	const rdpSettings* settings = client->context.settings;
+	*x = shadow_input_map_axis(*x, encoder->inputWidth,
+	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth));
+	*y = shadow_input_map_axis(*y, encoder->inputHeight,
+	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
 {
@@ -84,6 +107,9 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 	WINPR_ASSERT(client->server);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
+
+	if (!(flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)))
+		shadow_input_map_point(client, &x, &y);
 
 	if (client->server->shareSubRect)
 	{
@@ -148,6 +174,8 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 	WINPR_ASSERT(client->server);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
+
+	shadow_input_map_point(client, &x, &y);
 
 	if (client->server->shareSubRect)
 	{

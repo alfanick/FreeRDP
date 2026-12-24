@@ -11,11 +11,13 @@
 #include <winpr/thread.h>
 #include <freerdp/channels/location.h>
 #include <freerdp/channels/wtsvc.h>
+#include <freerdp/log.h>
 #include <freerdp/utils/encoded_types.h>
 
 #include "x11_geolocation.h"
 #include "x11_location.h"
 
+#define TAG SERVER_TAG("shadow.x11.location")
 #define LOCATION_POLL_MS 150
 #define LOCATION_TIMEOUT_MS 18000
 #define LOCATION_MAX_PDU (LOCATION_HEADER_SIZE + 25)
@@ -54,18 +56,20 @@ static BOOL send_server_ready(HANDLE channel)
 	       written == sizeof(packet);
 }
 
-static BOOL read_pdu(HANDLE channel, wStream* stream, LOCATION_PDUTYPE expected)
+static const char* read_pdu(HANDLE channel, wStream* stream, UINT16* type)
 {
 	ULONG length = 0;
 	ULONG bytes = 0;
-	if (!WTSVirtualChannelRead(channel, 0, nullptr, 0, &length) || length < LOCATION_HEADER_SIZE ||
-	    length > Stream_Capacity(stream))
-		return FALSE;
+	if (!WTSVirtualChannelRead(channel, 0, nullptr, 0, &length))
+		return "client closed the channel";
+	if (length < LOCATION_HEADER_SIZE || length > Stream_Capacity(stream))
+		return "invalid message size";
 	Stream_ResetPosition(stream);
 	if (!WTSVirtualChannelRead(channel, 0, Stream_BufferAs(stream, char), length, &bytes) ||
 	    bytes != length || !Stream_SetLength(stream, length))
-		return FALSE;
-	return Stream_Get_UINT16(stream) == expected && Stream_Get_UINT32(stream) == length;
+		return "incomplete message";
+	*type = Stream_Get_UINT16(stream);
+	return Stream_Get_UINT32(stream) == length ? nullptr : "incorrect message length";
 }
 
 static BOOL read_client_ready(wStream* s)
@@ -106,7 +110,9 @@ static BOOL wanted(const x11ShadowLocation* location, x11Geolocation* geo)
 	return WaitForSingleObject(location->stop, 0) == WAIT_TIMEOUT && x11_geolocation_wanted(geo);
 }
 
-static BOOL request_position(const x11ShadowLocation* location, x11Geolocation* geo, HANDLE channel)
+/* Report protocol stages only. Keep payloads and coordinates out of diagnostics. */
+static const char* request_position(const x11ShadowLocation* location, x11Geolocation* geo,
+                                    HANDLE channel, INT32* status)
 {
 	/* LocationServerContext hides the DVC handle. Poll this channel directly
 	 * so a refusal is local and the camera's VCM creation callback stays intact. */
@@ -115,33 +121,53 @@ static BOOL request_position(const x11ShadowLocation* location, x11Geolocation* 
 	while (!ready)
 	{
 		if (!query_channel(channel, WTSVirtualChannelReady, &ready, sizeof(ready)))
-			return FALSE;
-		if (!ready && (GetTickCount64() - start >= LOCATION_TIMEOUT_MS ||
-		               WaitForSingleObject(location->stop, LOCATION_POLL_MS) != WAIT_TIMEOUT ||
+		{
+			if (query_channel(channel, WTSVirtualChannelOpenStatus, status, sizeof(*status)) &&
+			    *status < 0)
+				return "client refused the channel";
+			return "channel closed during setup";
+		}
+		if (GetTickCount64() - start >= LOCATION_TIMEOUT_MS)
+			return "channel open timed out";
+		if (!ready && (WaitForSingleObject(location->stop, LOCATION_POLL_MS) != WAIT_TIMEOUT ||
 		               !x11_geolocation_wanted(geo)))
-			return FALSE;
+			return "cancelled";
 	}
 	HANDLE events[2] = { location->stop, nullptr };
+	if (!wanted(location, geo))
+		return "cancelled";
 	if (!query_channel(channel, WTSVirtualEventHandle, &events[1], sizeof(events[1])) ||
-	    !events[1] || !wanted(location, geo) || !send_server_ready(channel))
-		return FALSE;
+	    !events[1] || !send_server_ready(channel))
+		return "could not send ServerReady";
 
 	BYTE packet[LOCATION_MAX_PDU];
 	wStream storage = WINPR_C_ARRAY_INIT;
 	wStream* s = Stream_StaticInit(&storage, packet, sizeof(packet));
 	BOOL clientReady = FALSE;
+	BOOL unexpected = FALSE;
 	while (GetTickCount64() - start < LOCATION_TIMEOUT_MS)
 	{
 		const DWORD rc = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, LOCATION_POLL_MS);
 		if ((rc != WAIT_OBJECT_0 + 1 && rc != WAIT_TIMEOUT) || !wanted(location, geo))
-			return FALSE;
+			return "cancelled";
 		if (rc == WAIT_TIMEOUT)
 			continue;
+		UINT16 type = 0;
+		const char* error = read_pdu(channel, s, &type);
+		if (error)
+			return error;
+		if (type != (clientReady ? PDUTYPE_BASE_LOCATION3D : PDUTYPE_CLIENT_READY))
+		{
+			/* Ignore out-of-order messages. Never apply a delta without a base. */
+			unexpected = TRUE;
+			continue;
+		}
 		if (!clientReady)
 		{
-			if (!read_pdu(channel, s, PDUTYPE_CLIENT_READY) || !read_client_ready(s))
-				return FALSE;
+			if (!read_client_ready(s))
+				return "invalid ClientReady";
 			clientReady = TRUE;
+			unexpected = FALSE;
 			continue;
 		}
 
@@ -150,13 +176,16 @@ static BOOL request_position(const x11ShadowLocation* location, x11Geolocation* 
 		double latitude = 0;
 		double longitude = 0;
 		double accuracy = 0;
-		if (!read_pdu(channel, s, PDUTYPE_BASE_LOCATION3D) ||
-		    !read_base_location(s, &latitude, &longitude, &accuracy) || !wanted(location, geo))
-			return FALSE;
+		if (!read_base_location(s, &latitude, &longitude, &accuracy))
+			return "invalid base location";
+		if (!wanted(location, geo))
+			return "cancelled";
 		x11_geolocation_publish(geo, latitude, longitude, accuracy);
-		return TRUE;
+		return nullptr;
 	}
-	return FALSE;
+	if (unexpected)
+		return clientReady ? "expected a base location" : "expected ClientReady";
+	return clientReady ? "first fix timed out" : "ClientReady timed out";
 }
 
 static DWORD WINAPI location_thread(LPVOID arg)
@@ -165,16 +194,31 @@ static DWORD WINAPI location_thread(LPVOID arg)
 	x11Geolocation* geo = x11_geolocation_new();
 	if (!geo)
 		return 0;
+	const char* last = "";
+	INT32 lastStatus = 0;
 	while (WaitForSingleObject(location->stop, LOCATION_POLL_MS) == WAIT_TIMEOUT)
 	{
 		if (!x11_geolocation_wanted(geo))
 			continue;
 		HANDLE channel = WTSVirtualChannelOpenEx(location->session, LOCATION_DVC_CHANNEL_NAME,
 		                                         WTS_CHANNEL_OPTION_DYNAMIC);
-		if (!channel || !request_position(location, geo, channel))
+		INT32 status = 0;
+		const char* error =
+		    channel ? request_position(location, geo, channel, &status) : "channel creation failed";
+		if (error)
 			x11_geolocation_unavailable(geo);
 		if (channel)
 			(void)WTSVirtualChannelClose(channel);
+		const char* result = error ? error : "fix received";
+		if ((status != lastStatus) || (strcmp(last, result) != 0))
+		{
+			if (status)
+				WLog_INFO(TAG, "Location %s (0x%08" PRIx32 ")", result, (UINT32)status);
+			else
+				WLog_INFO(TAG, "Location %s", result);
+			last = result;
+			lastStatus = status;
+		}
 	}
 	x11_geolocation_free(geo);
 	return 0;

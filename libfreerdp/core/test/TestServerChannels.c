@@ -36,9 +36,50 @@ static BOOL recv_pdu(freerdp_peer* client, const BYTE* data, size_t size)
 	                                  CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, size);
 }
 
-/* A DYNVC PDU that ends before its ChannelId field must be rejected, see
- * [MS-RDPEDYC] 2.2.2. */
-static BOOL test_truncated_dynvc_pdu(void)
+static BOOL expect_message(HANDLE dvc, const char* expected)
+{
+	ULONG length = 0;
+	char buffer[32] = { 0 };
+	const BOOL ok = WTSVirtualChannelRead(dvc, 0, buffer, sizeof(buffer), &length);
+	if (!expected)
+		return !ok && GetLastError() == ERROR_NO_DATA;
+	return ok && length == strlen(expected) && memcmp(buffer, expected, length) == 0;
+}
+
+/* ChannelId 1, one-byte length and channel ID fields. Each complete message
+ * must be readable independently of the following DATA PDU. */
+static BOOL test_dynvc_data(freerdp_peer* client, HANDLE dvc)
+{
+	const BYTE complete[] = { 0x20, 0x01, 0x03, 'a', 'b', 'c' };
+	const BYTE first[] = { 0x20, 0x01, 0x06, 'a', 'b' };
+	const BYTE middle[] = { 0x30, 0x01, 'c', 'd' };
+	const BYTE last[] = { 0x30, 0x01, 'e', 'f' };
+	const BYTE next[] = { 0x30, 0x01, 'x', 'y' };
+
+	if (!recv_pdu(client, first, sizeof(first)) || !expect_message(dvc, nullptr) ||
+	    !recv_pdu(client, middle, sizeof(middle)) || !expect_message(dvc, nullptr) ||
+	    !recv_pdu(client, last, sizeof(last)) || !recv_pdu(client, next, sizeof(next)) ||
+	    !expect_message(dvc, "abcdef") || !expect_message(dvc, "xy") ||
+	    !expect_message(dvc, nullptr))
+	{
+		(void)fprintf(stderr, "fragmented DYNVC message or following DATA delivered incorrectly\n");
+		return FALSE;
+	}
+
+	/* Peek before the next PDU arrives, then read both queued messages. */
+	ULONG length = 0;
+	if (!recv_pdu(client, complete, sizeof(complete)) ||
+	    !WTSVirtualChannelRead(dvc, 0, nullptr, 0, &length) || length != 3 ||
+	    !recv_pdu(client, next, sizeof(next)) || !expect_message(dvc, "abc") ||
+	    !expect_message(dvc, "xy") || !expect_message(dvc, nullptr))
+	{
+		(void)fprintf(stderr, "complete DATA_FIRST or following DATA delivered incorrectly\n");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL test_dynvc_pdus(void)
 {
 	BOOL rc = FALSE;
 	HANDLE vcm = INVALID_HANDLE_VALUE;
@@ -78,8 +119,11 @@ static BOOL test_truncated_dynvc_pdu(void)
 	if (!recv_pdu(client, createRsp, sizeof(createRsp)))
 		goto fail;
 
-	/* Same PDU truncated to its header byte: the ChannelId is no longer part of
-	 * the received data. */
+	if (!test_dynvc_data(client, dvc))
+		goto fail;
+
+	/* A DYNVC PDU truncated to its header byte lacks the required ChannelId
+	 * field and must be rejected, see [MS-RDPEDYC] 2.2.2. */
 	const BYTE truncated[] = { 0x10 };
 	if (recv_pdu(client, truncated, sizeof(truncated)))
 	{
@@ -101,7 +145,7 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
 		return -1;
 
-	if (!test_truncated_dynvc_pdu())
+	if (!test_dynvc_pdus())
 		return -1;
 
 	return 0;

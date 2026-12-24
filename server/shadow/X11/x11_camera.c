@@ -549,6 +549,19 @@ static UINT camera_update(ShadowCameraDevice* camera)
 		}
 		camera->retryAt = 0;
 		WLog_INFO(TAG, "Camera stream stopping");
+		if (wanted)
+		{
+			/* A stalled client may have sent only part of a sample. A stop
+			 * acknowledgement on that DVC could be mistaken for its tail.
+			 * Retire this channel and let the next request get a fresh ID.
+			 * Keep the PipeWire node, consumer links and decoder intact. */
+			(void)InterlockedExchange(camera->channel, 0);
+			camera->event = nullptr;
+			camera->state = ENUMERATING;
+			const UINT rc = ctx->Close(ctx);
+			(void)SetEvent(camera->changed);
+			return rc;
+		}
 		camera->state = STOPPING;
 		return ctx->StopStreamsRequest(ctx, nullptr);
 	}
@@ -839,8 +852,13 @@ static BOOL camera_step(ShadowCameraDevice* camera)
 		}
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 		if (camera->pipewire && !x11_pipewire_camera_streaming(camera->pipewire))
+		{
+			camera->restarts = 0;
 			return TRUE;
+		}
 #endif
+		if (camera->restarts > MAX_CAMERA_RESTARTS)
+			return TRUE;
 		camera->state = OPENING;
 		if (device->Initialize(device, TRUE) || device->Open(device) || device->Poll(device) ||
 		    !device->ChannelHandle(device, &camera->event) || !camera->event)

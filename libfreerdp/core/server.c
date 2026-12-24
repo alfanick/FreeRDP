@@ -234,6 +234,15 @@ static BOOL wts_read_drdynvc_data_first(rdpPeerChannel* channel, wStream* s, int
 
 	Stream_ResetPosition(channel->receiveData);
 
+	/* A peer can put the entire message in DATA_FIRST. Waiting for another
+	 * DATA here blocks request/response channels and consumes the next
+	 * unrelated message as a continuation of an already complete one. */
+	if (length == channel->dvc_total_length)
+	{
+		channel->dvc_total_length = 0;
+		return wts_queue_receive_data(channel, Stream_ConstPointer(s), length, nullptr, 0);
+	}
+
 	if (!Stream_EnsureRemainingCapacity(channel->receiveData, length))
 		return FALSE;
 
@@ -257,8 +266,11 @@ static BOOL wts_read_drdynvc_data(rdpPeerChannel* channel, wStream* s)
 
 		if (pos + length > channel->dvc_total_length)
 		{
+			WLog_ERR(TAG,
+			         "Channel %" PRIu32 ": invalid fragment length %" PRIuz " after %" PRIuz
+			         " of %" PRIu32 " bytes",
+			         channel->channelId, length, pos, channel->dvc_total_length);
 			channel->dvc_total_length = 0;
-			WLog_ERR(TAG, "incorrect fragment data, discarded.");
 			return FALSE;
 		}
 

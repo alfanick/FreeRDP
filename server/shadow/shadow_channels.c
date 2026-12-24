@@ -21,6 +21,9 @@
 #include "shadow.h"
 
 #include "shadow_channels.h"
+#ifdef WITH_SHADOW_MICROPHONE
+#include "X11/x11_microphone.h"
+#endif
 
 UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 {
@@ -45,6 +48,11 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 	if (client->subsystem->AudinServerReceiveSamples && !shadow_client_audin_init(client))
 		return ERROR_NOT_READY;
 
+#ifdef WITH_SHADOW_MICROPHONE
+	if (!client->audin)
+		x11_microphone_init(client);
+#endif
+
 	if (shadow_client_rdpgfx_init(client) < 0)
 		return ERROR_NOT_READY;
 
@@ -54,6 +62,9 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 void shadow_client_channels_free(rdpShadowClient* client)
 {
 	shadow_client_rdpgfx_uninit(client);
+#ifdef WITH_SHADOW_MICROPHONE
+	x11_microphone_uninit(client);
+#endif
 	shadow_client_audin_uninit(client);
 	shadow_client_rdpsnd_uninit(client);
 	shadow_client_remdesk_uninit(client);

@@ -2,6 +2,7 @@
 """NixOS VM driver. Both the desktop and the test client live in this VM."""
 
 import json
+import re
 import shlex
 import time
 from typing import Any
@@ -39,20 +40,42 @@ def click(x: int, y: int, w: int = 1280, h: int = 800) -> None:
     time.sleep(0.5)
 
 
+def wait_dialog(pattern: str) -> None:
+    # One OCR pass per poll avoids full-size, upscaled and inverted copies
+    # competing with the VM for CPU while its authorization timer is running.
+    deadline = time.monotonic() + 65
+    while True:
+        text = machine.get_screen_text()
+        if re.search(pattern, text, re.IGNORECASE):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Waiting for {pattern!r} on {desktop}. Last screen text: {text!r}")
+        time.sleep(0.5)
+
+
 def authorize() -> None:
     if desktop in ("xfce", "i3"):
         return
     machine.wait_until_succeeds("grep -Fx state=authorizing /run/user/1000/console-rdp-portal.status", timeout=35)
-    time.sleep(3)
-    machine.screenshot("approval-" + desktop)
-    if desktop == "plasma":
-        click(729, 470)  # Allow
-    elif desktop == "gnome":
-        click(892, 325)  # Allow Remote Interaction
-        click(925, 188)  # Share
+    if desktop in ("gnome", "plasma"):
+        # The portal status changes before the compositor maps the dialog.
+        # Wait for the actual prompt on slow builders, then follow its tab
+        # order independently of window placement and screen geometry.
+        wait_dialog(r"remote\s+(control|desktop|interaction)")
+        machine.screenshot("approval-" + desktop)
+        if desktop == "plasma":
+            keys = ("tab", "tab", "spc")  # Focus Allow
+        else:
+            # Enable Allow Remote Interaction, then activate Share.
+            keys = ("tab", "spc", "shift-tab", "shift-tab", "ret")
+        for key in keys:
+            machine.send_key(key)
+            time.sleep(0.25)
     elif desktop == "hyprland":
+        time.sleep(3)
+        machine.screenshot("approval-" + desktop)
         click(706, 469)  # Share Virtual-1
-    machine.wait_until_succeeds("grep -Fx state=ready /run/user/1000/console-rdp-portal.status", timeout=30)
+    machine.wait_until_succeeds("grep -Fx state=ready /run/user/1000/console-rdp-portal.status", timeout=60)
 
 
 def desktop_ready() -> None:
@@ -74,13 +97,16 @@ def desktop_ready() -> None:
         )
     else:
         machine.succeed("test -e /run/current-system/sw/share/applications/io.github.alfanick.ConsoleRDP.desktop")
-    time.sleep(4)
-    machine.screenshot("login-" + desktop)
     if desktop == "gnome":
+        wait_dialog(r"welcome\s+to\s+NixOS|take\s+tour")
         machine.send_key("ret")  # Skip the welcome tour
-        time.sleep(1)
+        time.sleep(0.5)
         machine.send_key("esc")  # Leave the overview
-        time.sleep(1)
+    elif desktop == "plasma":
+        machine.wait_until_succeeds(user("systemctl --user is-active plasma-plasmashell.service"), timeout=60)
+    else:
+        time.sleep(4)
+    machine.screenshot("login-" + desktop)
 
 
 def provision() -> None:

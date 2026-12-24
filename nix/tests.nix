@@ -28,6 +28,7 @@ let
       }.${desktop} or "";
     in pkgs.testers.runNixOSTest {
       name = "console-rdp-${desktop}";
+      enableOCR = builtins.elem desktop [ "gnome" "plasma" ];
       nodes.machine = {
         imports = [ ./module.nix ];
         virtualisation = {

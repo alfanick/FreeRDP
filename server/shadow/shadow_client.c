@@ -328,6 +328,11 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxH264,
 	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264)))
 		return FALSE;
+	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444,
+	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444)) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2,
+	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444v2)))
+		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_DrawAllowSkipAlpha, TRUE))
 		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_DrawAllowColorSubsampling, TRUE))
@@ -1024,12 +1029,18 @@ static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpSha
 #endif
 	}
 
+	const BOOL avc = shadow_avc420_enabled(client) &&
+	                 freerdp_settings_get_bool(clientSettings, FreeRDP_GfxH264);
+	WLog_INFO(TAG, "Selected %s flags 0x%08" PRIx32 ", AVC %s",
+	          rdpgfx_caps_version_str(client->confirmedCaps.version), client->confirmedCaps.flags,
+	          avc ? "enabled" : "disabled");
+
 	return rc;
 }
 
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpShadowClient* client,
-                                            BOOL h264, const RDPGFX_CAPSET* capsSets,
+                                            BOOL h264, BOOL requireAvc, const RDPGFX_CAPSET* capsSets,
                                             UINT32 capsSetCount, UINT32 capsVersion, UINT* rc)
 {
 	WINPR_ASSERT(context);
@@ -1051,11 +1062,13 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 	{
 		const RDPGFX_CAPSET* currentCaps = &capsSets[index];
 
-		WLog_INFO(TAG, "testing  %s vs %s[0x%08" PRIx32 "]",
+		WLog_DBG(TAG, "testing %s vs %s[0x%08" PRIx32 "]",
 		          rdpgfx_caps_version_str(currentCaps->version),
 		          rdpgfx_caps_version_str(capsVersion), capsVersion);
 		if (currentCaps->version == capsVersion)
 		{
+			if (requireAvc && !shadow_client_caps_allow_avc420(currentCaps))
+				continue;
 			RDPGFX_CAPSET caps = *currentCaps;
 			RDPGFX_CAPS_CONFIRM_PDU pdu = WINPR_C_ARRAY_INIT;
 			pdu.capsSet = &caps;
@@ -1213,10 +1226,31 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	}
 #endif
 
+	/* Some clients can decode AVC420 in 8.1 but explicitly disable AVC
+	 * in 10.x. Prefer an AVC-capable set over a higher version without AVC.
+	 * Never clear AVC_DISABLED on a capability set supplied by the client. */
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	const BOOL preferAvc = adaptive && strcmp(adaptive, "1") == 0 && h264 &&
+	                       freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264);
+	BOOL haveAvc81 = FALSE;
+	if (preferAvc)
+	{
+		for (UINT32 i = 0; i < capsAdvertise->capsSetCount; i++)
+		{
+			const RDPGFX_CAPSET* offer = &capsAdvertise->capsSets[i];
+			WLog_INFO(TAG, "Offered %s flags 0x%08" PRIx32,
+			          rdpgfx_caps_version_str(offer->version), offer->flags);
+			if (offer->version == RDPGFX_CAPVERSION_81 &&
+			    !shadow_are_caps_filtered(srvSettings, offer->version) &&
+			    shadow_client_caps_allow_avc420(offer))
+				haveAvc81 = TRUE;
+		}
+	}
 	for (size_t x = 0; x < ARRAYSIZE(capsVersions); x++)
 	{
 		const UINT32 cur = capsVersions[x];
-		if (shadow_client_caps_test_version(context, client, h264, capsAdvertise->capsSets,
+		if (shadow_client_caps_test_version(context, client, h264, haveAvc81,
+		                                    capsAdvertise->capsSets,
 		                                    capsAdvertise->capsSetCount, cur, &rc))
 			return rc;
 	}

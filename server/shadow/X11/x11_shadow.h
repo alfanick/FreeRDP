@@ -58,7 +58,13 @@ struct x11_shadow_subsystem
 	HANDLE thread;
 
 	UINT32 bpp;
-	UINT32 scale;
+	UINT32 scaleNum;
+	UINT32 scaleDen;
+	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
+	BOOL refreshSurface;
+	int deltaRemainderX;
+	int deltaRemainderY;
+	UINT32 buttonsDown;
 	int xfds;
 	UINT32 depth;
 	UINT32 width;
@@ -80,6 +86,8 @@ struct x11_shadow_subsystem
 	Window root_window;
 	XShmSegmentInfo fb_shm_info;
 
+	BOOL overlayCursor;
+	BOOL cursorOnMonitor;
 	UINT32 cursorHotX;
 	UINT32 cursorHotY;
 	UINT32 cursorWidth;

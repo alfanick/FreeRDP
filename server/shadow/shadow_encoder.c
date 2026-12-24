@@ -75,9 +75,11 @@ static void shadow_adjust_rate(rdpShadowEncoder* encoder, UINT32 pending)
 	if ((now - encoder->rateWindow < 750) || (encoder->rateSamples < 4))
 		return;
 	UINT32 rate = encoder->targetBitrate;
-	if (encoder->minPending >= 4)
+	/* The in-flight cap is checked before the next frame is queued. */
+	const UINT32 threshold = (encoder->maxInFlight > 1) ? MIN(4u, encoder->maxInFlight - 1) : 4u;
+	if (encoder->minPending >= threshold)
 		rate = MAX(floor, rate - rate / 4);
-	else if (encoder->minPending <= 2)
+	else if (encoder->minPending <= threshold / 2)
 		rate = MIN(ceiling, rate + ceiling / 16);
 	encoder->rateSamples = 0;
 	if ((rate != encoder->targetBitrate) &&
@@ -97,7 +99,8 @@ UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 	 * in-progress. Note that it only works when subsystem implementation
 	 * calls shadow_encoder_preferred_fps and takes the suggestion.
 	 */
-	if (encoder->targetBitrate && encoder->h264)
+	if (encoder->targetBitrate && encoder->h264 &&
+	    freerdp_settings_get_bool(encoder->client->context.settings, FreeRDP_GfxH264))
 	{
 		shadow_adjust_rate(encoder, (UINT32)inFlightFrames);
 		encoder->fps = encoder->maxFps;

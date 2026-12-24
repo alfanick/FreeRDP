@@ -110,7 +110,7 @@ console-rdp status
 journalctl --user -u console-rdp.service -b -n 60 --no-pager
 ```
 
-- **No listener.** Confirm your graphical session is active and the selected interface has its expected address. The service retries transient errors every ten seconds. Declined or revoked Wayland approvals require local action. It never switches to a different interface. If the address changed, rerun setup or restart the service to resolve a followed address. Check for another listener on the same address and port.
+- **No listener.** Confirm your graphical session is active and the selected interface has its expected address. At login, the service waits up to 20 seconds for the desktop to publish its display socket. It retries transient startup errors after ten seconds. Declined or revoked Wayland approvals require local action. It never switches to a different interface. If the address changed, rerun setup or restart the service to resolve a followed address. Check for another listener on the same address and port.
 - **Wayland permission or monitor error.** Check `console-rdp doctor` in the desktop session. Use `console-rdp setup` after changing output names. If the monitor is correct, run `console-rdp reauthorize` and [allow remote interaction](#wayland-approval).
 - **Login fails.** Use the username shown by setup and the separate RDP password. Clear stale saved credentials in the client. If needed, run `console-rdp password`.
 - **No automatic start.** Check `systemctl --user is-active graphical-session.target` and `systemctl --user is-enabled console-rdp.service`. Some desktop environments omit the graphical session target.

@@ -463,6 +463,41 @@ def portal_runtime():
     return runtime
 
 
+def wait_for_desktop(timeout=20):
+    """The graphical target can start before the compositor imports its environment."""
+    deadline = time.monotonic() + timeout
+    wayland = wayland_session()
+    keys = ("XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY")
+    while True:
+        if wayland:
+            name = os.environ.get("WAYLAND_DISPLAY")
+            if name and os.environ.get("XDG_CURRENT_DESKTOP") and (portal_runtime() / name).is_socket():
+                return
+        elif os.environ.get("XDG_SESSION_TYPE", "").lower() == "x11" or os.environ.get("DISPLAY"):
+            return
+
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise SetupError("Timed out waiting for the graphical session. The service will retry.")
+        time.sleep(min(left, 0.2))
+        # A unit's environment is a snapshot. In particular WAYLAND_DISPLAY
+        # may only become available in the manager after GNOME Shell starts.
+        # Never scan runtime sockets, import unrelated variables, or drop a
+        # known Wayland session back to Xwayland.
+        try:
+            result = run("systemctl", "--user", "show-environment", "--output=json", timeout=1)
+            current = json.loads(result.stdout) if not result.returncode else {}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        if not isinstance(current, dict) or (wayland and current.get("XDG_SESSION_TYPE") == "x11"):
+            continue
+        for key in keys:
+            value = current.get(key)
+            if isinstance(value, str) and value and "\0" not in value:
+                os.environ[key] = value
+        wayland = wayland or wayland_session()
+
+
 def portal_display():
     name = os.environ.get("WAYLAND_DISPLAY")
     if not name or not (portal_runtime() / name).is_socket():
@@ -1571,6 +1606,8 @@ def main():
             return 0 if doctor(repo, info, args.json)[0] else 1
         if os.getuid() == 0:
             raise SetupError("Run as your regular desktop user. Setup requests sudo only when needed.")
+        if args.command in ("serve", "login"):
+            wait_for_desktop()
         if args.command == "serve":
             if not backend_loads():
                 print(

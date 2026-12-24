@@ -72,6 +72,70 @@ class SetupTests(unittest.TestCase):
             sock = self.stack.enter_context(socket.socket(socket.AF_UNIX))
             sock.bind(str(self.config / name))
 
+    def test_login_waits_for_wayland_display_import_before_backend_selection(self):
+        self.wayland("ubuntu:GNOME")
+        del os.environ["WAYLAND_DISPLAY"]
+        del os.environ["XDG_CURRENT_DESKTOP"]
+        before = os.environ.copy()
+        current = {
+            "WAYLAND_DISPLAY": "wayland-1",
+            "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+            "PATH": "/do/not/import",
+            "FREERDP_SHADOW_CLIPBOARD": "rich",
+        }
+        success = Mock(returncode=0, stdout=json.dumps(current))
+        with (
+            patch.object(installer, "run", side_effect=[Mock(returncode=1), success]),
+            patch.object(installer.time, "sleep") as pause,
+        ):
+            installer.wait_for_desktop()
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(installer.portal_display(), "GNOME")
+        self.assertEqual(installer.shadow().parent.name, "portal")
+        for key in ("PATH", "FREERDP_SHADOW_CLIPBOARD"):
+            self.assertEqual(os.environ.get(key), before.get(key))
+
+    def test_login_waits_for_named_socket_only(self):
+        self.wayland()
+        os.environ["WAYLAND_DISPLAY"] = "wayland-late"
+        pending = self.stack.enter_context(socket.socket(socket.AF_UNIX))
+        with (
+            patch.object(installer, "run", return_value=Mock(returncode=0, stdout="{}")),
+            patch.object(
+                installer.time,
+                "sleep",
+                side_effect=lambda _: pending.bind(str(self.config / "wayland-late")),
+            ) as pause,
+        ):
+            installer.wait_for_desktop()
+        pause.assert_called_once()
+        self.assertEqual(installer.portal_display(), "KDE Plasma")
+
+    def test_login_does_not_fall_back_to_xwayland(self):
+        self.wayland()
+        del os.environ["WAYLAND_DISPLAY"]
+        wrong = Mock(returncode=0, stdout='{"XDG_SESSION_TYPE":"x11","DISPLAY":":88"}')
+        with (
+            patch.object(installer, "run", return_value=wrong),
+            patch.object(installer.time, "sleep"),
+            patch.object(installer.time, "monotonic", side_effect=[0, 0.1, 1.1]),
+        ):
+            with self.assertRaisesRegex(installer.SetupError, "service will retry"):
+                installer.wait_for_desktop(timeout=1)
+        self.assertEqual(installer.shadow().parent.name, "portal")
+        self.assertEqual(os.environ["DISPLAY"], ":99")
+
+    def test_login_ready_x11_and_wayland_are_immediate(self):
+        with (
+            patch.object(installer, "run", side_effect=AssertionError("unexpected manager lookup")),
+            patch.object(installer.time, "sleep", side_effect=AssertionError("unexpected sleep")),
+        ):
+            with patch.dict(os.environ, XDG_SESSION_TYPE="x11", WAYLAND_DISPLAY="stale"):
+                installer.wait_for_desktop()
+                self.assertEqual(installer.shadow().parent.name, "x11")
+            self.wayland()
+            installer.wait_for_desktop()
+
     def test_legacy_desktop_defaults_and_explicit_selection(self):
         self.assertEqual(installer.desktop_config(), installer.DISPLAY_DEFAULTS)
         self.assertEqual(installer.shadow().parent.name, "x11")

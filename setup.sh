@@ -8,7 +8,7 @@ console_rdp_setup() (
     PATH=/usr/bin:/usr/sbin:/bin:/sbin
     export PATH
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.3.0
+    readonly version=0.3.1
     readonly base="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
     for tool in curl gpg awk sha256sum mktemp /usr/bin/python3; do
         command -v "$tool" >/dev/null || {

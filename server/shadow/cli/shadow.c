@@ -220,8 +220,12 @@ int main(int argc, char** argv)
 	{
 		/* Reserve a little capture headroom for 30 fps on the client. */
 		server->h264FrameRate = 40;
-		if (!freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444, FALSE) ||
-		    !freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444v2, FALSE))
+		const char* hw = getenv("FREERDP_SHADOW_HWACCEL");
+		const char* color = getenv("FREERDP_SHADOW_AVC444");
+		const BOOL full = color && !strcmp(color, "1");
+		server->h264HwAccel = hw && (!strcmp(hw, "auto") || !strcmp(hw, "1")) && !full;
+		if (!freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444, full) ||
+		    !freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444v2, full))
 			goto fail;
 		const char* limit = getenv("FREERDP_SHADOW_KBPS");
 		if (limit)

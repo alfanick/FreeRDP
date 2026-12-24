@@ -1481,6 +1481,23 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 	if (count < 1)
 		return 1;
+	BOOL visible = FALSE;
+	ArrayList_Lock(server->clients);
+	for (size_t i = 0; i < ArrayList_Count(server->clients); i++)
+	{
+		const rdpShadowClient* client = ArrayList_GetItem(server->clients, i);
+		if (client && client->activated && !client->suppressOutput)
+		{
+			visible = TRUE;
+			break;
+		}
+	}
+	ArrayList_Unlock(server->clients);
+	if (!visible)
+	{
+		subsystem->refreshSurface = TRUE;
+		return 1;
+	}
 
 	{
 		EnterCriticalSection(&surface->lock);

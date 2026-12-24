@@ -160,6 +160,25 @@ static BOOL shadow_rfx_find_shift(const BYTE* data, const BYTE* previous, UINT32
 	return best >= 3 && best * 4 >= probes;
 }
 
+BOOL shadow_rfx_seed(rdpShadowEncoder* e, const BYTE* src, UINT32 step, UINT16 width, UINT16 height)
+{
+	if (!src || step < 4u * width || !shadow_rfx_snapshot_ensure(e, width, height, step))
+		return FALSE;
+	memcpy(e->gfxSnapshot, src, (size_t)step * height);
+	const size_t n = ((width + 63u) / 64) * ((height + 63u) / 64);
+	for (size_t i = 0; i < n; i++)
+		e->gfxTileEncoded[i] = TRUE;
+	return TRUE;
+}
+
+BOOL shadow_rfx_is_scroll(const BYTE* data, const BYTE* previous, UINT32 step,
+                          const RECTANGLE_16* damage)
+{
+	int dx = 0, dy = 0;
+	return damage && damage->right - damage->left >= 128 && damage->bottom - damage->top >= 128 &&
+	       shadow_rfx_find_shift(data, previous, step, damage, &dx, &dy);
+}
+
 /* Estimate the benefit from three spaced scanlines per tile. A mismatch
  * costs one, a likely saved tile earns one and a blank background is neutral.
  * This only chooses the copy rectangle. shadow_rfx_plan_tiles still verifies

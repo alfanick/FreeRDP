@@ -30,6 +30,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
@@ -40,6 +41,7 @@
 #include <freerdp/server/rdpecam-enumerator.h>
 
 #include "x11_camera.h"
+#include "../shadow_encoder.h"
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 #include "x11_pipewire_camera.h"
 #endif
@@ -100,6 +102,9 @@ typedef struct
 #endif
 	CAM_MEDIA_TYPE_DESCRIPTION media;
 	AVCodecContext* decoder;
+	AVFrame* download;
+	ShadowPerformance* perf;
+	BOOL hwActive;
 	struct SwsContext* scaler;
 	AVFrame* frame;
 	BYTE* pixels;
@@ -111,6 +116,7 @@ typedef struct
 struct x11_shadow_camera
 {
 	HANDLE vcm;
+	ShadowPerformance* perf;
 	HANDLE stop;
 	HANDLE changed;
 	HANDLE thread;
@@ -175,6 +181,61 @@ static BOOL camera_setup_output(ShadowCameraDevice* camera)
 	return TRUE;
 }
 
+static enum AVPixelFormat camera_format(AVCodecContext* ctx, const enum AVPixelFormat* formats)
+{
+	for (const enum AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; f++)
+		if (*f == AV_PIX_FMT_VAAPI && ctx->hw_device_ctx)
+			return *f;
+	for (const enum AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; f++)
+		if (sws_isSupportedInput(*f))
+			return *f;
+	return AV_PIX_FMT_NONE;
+}
+
+static void camera_hardware(ShadowCameraDevice* camera, BOOL active)
+{
+	if (camera->hwActive == active)
+		return;
+	camera->hwActive = active;
+	if (active)
+	{
+		(void)InterlockedIncrement(&camera->perf->cameraHw);
+		WLog_INFO(TAG, "Using VAAPI for camera decoding");
+	}
+	else
+		(void)InterlockedDecrement(&camera->perf->cameraHw);
+}
+
+static BOOL camera_decoder(ShadowCameraDevice* camera, BOOL hardware)
+{
+	const AVCodec* codec = avcodec_find_decoder(
+	    camera->media.Format == CAM_MEDIA_FORMAT_H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_MJPEG);
+	AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+	if (!ctx)
+		return FALSE;
+	ctx->max_pixels = 1920 * 1088;
+	ctx->thread_count = 1;
+	if (hardware)
+	{
+		const char* device = getenv("FREERDP_VAAPI_DEVICE");
+		if (!device || !*device)
+			device = "/dev/dri/renderD128";
+		if (av_hwdevice_ctx_create(&ctx->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, device, nullptr,
+		                           0) < 0)
+			goto fail;
+		ctx->get_format = camera_format;
+	}
+	if (avcodec_open2(ctx, codec, nullptr) < 0)
+		goto fail;
+	avcodec_free_context(&camera->decoder);
+	camera->decoder = ctx;
+	return TRUE;
+fail:
+	avcodec_free_context(&ctx);
+	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL camera_prepare(ShadowCameraDevice* camera)
 {
 	const CAM_MEDIA_TYPE_DESCRIPTION* m = &camera->media;
@@ -195,16 +256,14 @@ static BOOL camera_prepare(ShadowCameraDevice* camera)
 	if (m->Format != CAM_MEDIA_FORMAT_H264 && m->Format != CAM_MEDIA_FORMAT_MJPG)
 		return TRUE;
 
-	const AVCodec* codec = avcodec_find_decoder(
-	    m->Format == CAM_MEDIA_FORMAT_H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_MJPEG);
-	if (!codec)
-		return FALSE;
-	camera->decoder = avcodec_alloc_context3(codec);
-	if (!camera->decoder)
-		return FALSE;
-	camera->decoder->max_pixels = 1920 * 1088;
-	camera->decoder->thread_count = 1;
-	return avcodec_open2(camera->decoder, codec, nullptr) >= 0;
+	const char* hw = getenv("FREERDP_SHADOW_HWACCEL");
+	if (hw && (!strcmp(hw, "auto") || !strcmp(hw, "1")))
+	{
+		camera->download = av_frame_alloc();
+		if (camera->download && camera_decoder(camera, TRUE))
+			return TRUE;
+	}
+	return camera_decoder(camera, FALSE);
 }
 
 static BOOL camera_dimensions(int width, int height)
@@ -283,6 +342,8 @@ static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE*
 		return ERROR_RETRY;
 	if (!sample->Sample || sample->SampleSize > MAX_SAMPLE_SIZE)
 		return ERROR_INVALID_DATA;
+	(void)__atomic_fetch_add(&camera->perf->cameraBytes, (LONG64)sample->SampleSize,
+	                         __ATOMIC_RELAXED);
 	/* FFmpeg needs padded storage independent of the DVC receive buffer. */
 	AVPacket* packet = av_packet_alloc();
 	if (!packet)
@@ -293,11 +354,28 @@ static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE*
 	memcpy(packet->data, sample->Sample, sample->SampleSize);
 	if (camera->decoder)
 	{
-		int rc = avcodec_send_packet(camera->decoder, packet);
+		int rc;
+	retry:
+		rc = avcodec_send_packet(camera->decoder, packet);
 		if (rc >= 0)
 		{
 			while ((rc = avcodec_receive_frame(camera->decoder, camera->frame)) == 0)
 			{
+				const BOOL vaapi = camera->frame->format == AV_PIX_FMT_VAAPI;
+				if (vaapi)
+				{
+					av_frame_unref(camera->download);
+					rc = av_hwframe_transfer_data(camera->download, camera->frame, 0);
+					if (rc < 0 || !sws_isSupportedInput(camera->download->format))
+					{
+						rc = AVERROR(EIO);
+						av_frame_unref(camera->frame);
+						break;
+					}
+					av_frame_unref(camera->frame);
+					av_frame_move_ref(camera->frame, camera->download);
+				}
+				camera_hardware(camera, vaapi);
 				const BOOL written = camera_output(camera);
 				av_frame_unref(camera->frame);
 				if (!written)
@@ -311,6 +389,19 @@ static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE*
 				status = CHANNEL_RC_OK;
 				goto out;
 			}
+		}
+		if (camera->decoder->hw_device_ctx && camera_decoder(camera, FALSE))
+		{
+			WLog_WARN(TAG, "Camera hardware decoder unavailable, retrying in software");
+			camera_hardware(camera, FALSE);
+			if (camera->media.Format == CAM_MEDIA_FORMAT_H264)
+			{
+				/* A new decoder needs the client's parameter sets and IDR. */
+				camera->state = STOPPING;
+				status = camera->device->StopStreamsRequest(camera->device, nullptr);
+				goto out;
+			}
+			goto retry;
 		}
 		if (!camera->drops)
 			WLog_WARN(TAG, "Camera decoder failed (%d)", rc);
@@ -375,6 +466,8 @@ static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPO
 		return ERROR_INVALID_DATA;
 	}
 	const UINT rc = camera_decode(camera, response);
+	if (camera->state == STOPPING)
+		return rc;
 	if (rc == ERROR_RETRY)
 	{
 		/* Skip empty startup samples or damaged frames until the next keyframe.
@@ -548,6 +641,7 @@ static UINT camera_update(ShadowCameraDevice* camera)
 			                                                 : "restarting capture");
 		}
 		camera->retryAt = 0;
+		camera_hardware(camera, FALSE);
 		WLog_INFO(TAG, "Camera stream stopping");
 		if (wanted)
 		{
@@ -689,6 +783,8 @@ static void camera_release(ShadowCameraDevice* camera)
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	x11_pipewire_camera_free(camera->pipewire);
 #endif
+	camera_hardware(camera, FALSE);
+	av_frame_free(&camera->download);
 	av_frame_free(&camera->frame);
 	avcodec_free_context(&camera->decoder);
 	sws_freeContext(camera->scaler);
@@ -768,6 +864,7 @@ static UINT camera_added(CamDevEnumServerContext* ctx, const CAM_DEVICE_ADDED_NO
 		return CHANNEL_RC_OK;
 	camera->device = device;
 	camera->channel = &session->channels[slot];
+	camera->perf = session->perf;
 	camera->changed = session->changed;
 	camera->fd = session->fd;
 	camera->fullHD = session->fullHD;
@@ -1006,6 +1103,7 @@ x11ShadowCamera* x11_camera_start(rdpShadowClient* client)
 	const char* target = getenv("FREERDP_SHADOW_CAMERA_DEVICE");
 	camera->all = fd < 0 && target && !strcmp(target, "all");
 	camera->vcm = client->vcm;
+	camera->perf = &client->encoder->perf;
 	camera->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->changed = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->enumerator = cam_dev_enum_server_context_new(camera->vcm);

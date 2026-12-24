@@ -54,6 +54,11 @@ extern "C"
 {
 #endif
 
+	WINPR_ATTR_NODISCARD BOOL shadow_rfx_seed(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
+	                                          UINT16 width, UINT16 height);
+	WINPR_ATTR_NODISCARD BOOL shadow_rfx_is_scroll(const BYTE* data, const BYTE* previous,
+	                                               UINT32 step, const RECTANGLE_16* damage);
+
 	/* Optional same-surface copy for RFX/Progressive. On TRUE the snapshot
 	 * already reflects the copy. Supply both surface IDs, plan tiles over the
 	 * original damage, and send the copy before the corrections in one frame.

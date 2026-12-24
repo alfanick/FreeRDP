@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Measure visible updates and outgoing TCP traffic while drawing at 60 Hz.
+"""Measure visible updates and network traffic while drawing at 60 Hz.
 
 Example for an already connected Linux Xvfb pair in a test network namespace:
 
@@ -19,7 +19,9 @@ Replaces the test root with generated scrolling text and a horizontally
 panning texture. Reads only the frame-marker strip from the viewer. Counts
 visible binary marker changes per second, an estimate of displayed FPS.
 Mbps uses server-side TCP bytes_sent, including retransmissions but excluding
-IP and VPN overhead. Results characterize these scenes and the chosen codec.
+IP and VPN overhead. With --interface, count all transmitted packets on the
+private interface including UDP and IP headers. A loopback test includes both
+directions. Results characterize these scenes and the chosen codec.
 """
 
 import argparse
@@ -111,7 +113,15 @@ def upload(root, gc, image):
     return pixmap
 
 
-def bytes_sent(port):
+def bytes_sent(port, interface):
+    if interface:
+        # Only meaningful with an isolated network namespace. Counts both
+        # directions on a loopback device, including transport headers.
+        with open("/proc/net/dev", encoding="ascii") as devices:
+            for line in devices:
+                if line.partition(":")[0].strip() == interface:
+                    return int(line.partition(":")[2].split()[8])
+        raise RuntimeError(f"missing test network interface {interface}")
     output = subprocess.check_output(
         ["ss", "-tinH", "state", "established", f"sport = :{port}"], text=True, timeout=3
     )
@@ -149,7 +159,7 @@ def run(source, viewer, gc, args, scene, horizontal):
         observed = worker.submit(observe, viewer, 2 if args.half else 1, args.top, stop)
         try:
             time.sleep(0.1)
-            last_bytes = bytes_sent(args.port)
+            last_bytes = bytes_sent(args.port, args.interface)
             start = last_time = time.monotonic()
             for index in range(args.seconds * RATE):
                 offset = index * 6 % TRAVEL
@@ -161,7 +171,7 @@ def run(source, viewer, gc, args, scene, horizontal):
                 source.sync()
                 time.sleep(max(0, start + (index + 1) / RATE - time.monotonic()))
                 if (index + 1) % RATE == 0:
-                    current_bytes = bytes_sent(args.port)
+                    current_bytes = bytes_sent(args.port, args.interface)
                     now = time.monotonic()
                     rates.append(round((current_bytes - last_bytes) * 8e-6 / (now - last_time), 3))
                     last_bytes, last_time = current_bytes, now
@@ -187,6 +197,7 @@ def main():
     parser.add_argument(
         "--half", action="store_true", default=os.getenv("FREERDP_SHADOW_HALF") == "1"
     )
+    parser.add_argument("--interface", help="count all traffic on an isolated test interface, including UDP")
     parser.add_argument("--top", type=int, default=0, help="height of the top black bar")
     args = parser.parse_args()
     if not 0 <= args.top < HEIGHT:
@@ -198,7 +209,7 @@ def main():
             closing(open_xvfb(args.source, 30)) as source,
             closing(open_xvfb(args.viewer, 24, HEIGHT + 2 * args.top)) as viewer,
         ):
-            bytes_sent(args.port)
+            bytes_sent(args.port, args.interface)
             gc = source.screen().root.create_gc()
             run(source, viewer, gc, args, text_scene, False)
             run(source, viewer, gc, args, pan_scene, True)

@@ -26,6 +26,7 @@
 #include <freerdp/codecs.h>
 
 #include <freerdp/server/shadow.h>
+#include "shadow_performance.h"
 
 /* GFX frames a client may have unacknowledged before it gets no new one, like xrdp's
  * XRDP_GFX_FRAMES_IN_FLIGHT=8; FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT overrides it */
@@ -65,12 +66,8 @@ struct rdp_shadow_encoder
 	BOOL adaptive;
 	BOOL tileLogged;
 	UINT32 tileLevel;
-	UINT64 tileLast;
-	UINT64 tileAdjusted;
+	ShadowPerformance perf;
 	UINT32 targetBitrate;
-	UINT64 rateWindow;
-	UINT32 minPending;
-	UINT32 rateSamples;
 	BOOL frameAck;
 	UINT32 frameId;
 	UINT32 lastAckframeId;

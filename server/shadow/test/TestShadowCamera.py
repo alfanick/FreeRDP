@@ -62,7 +62,7 @@ def check_motion(frames, frame_size):
         raise RuntimeError("Expected four complete YUYV frames with motion")
 
 
-def check_camera(build, work, stack, front_hd):
+def check_camera(build, work, stack, front_hd, vaapi=False):
     width, height, fps = (1920, 1080, 30) if front_hd else (320, 240, 15)
     size = f"{width}x{height}"
     frame_event = f"Camera frame {size}, output {size}".encode()
@@ -116,6 +116,8 @@ def check_camera(build, work, stack, front_hd):
     log = work / "shadow.log"
     output = stack.enter_context(log.open("wb"))
     env = dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_CAMERA="pipewire")
+    if vaapi:
+        env["FREERDP_SHADOW_HWACCEL"] = "auto"
     if front_hd:
         env.update(FREERDP_SHADOW_CAMERA_DEVICE="all", FREERDP_SHADOW_CAMERA_SIZE=size)
     shadow = start("stdbuf", "-oL", build / "server/shadow/cli/freerdp-shadow-cli",
@@ -177,6 +179,8 @@ def check_camera(build, work, stack, front_hd):
     expected = [START, frame_event, STOP, START, frame_event, STALL, STOP, START, frame_event, STOP]
     if events() != expected:
         raise RuntimeError(f"Unexpected camera recovery sequence: {events()}")
+    if vaapi and b"Using VAAPI for camera decoding" not in log.read_bytes():
+        raise RuntimeError("Expected actual hardware camera decoding")
     stop(client)
     await_ready(shadow, lambda: node.encode() not in run("pw-cli", "ls", "Node"))
     print("PASS RDPECAM on-demand start, stop, reopen, stall recovery and removal")
@@ -185,6 +189,7 @@ def check_camera(build, work, stack, front_hd):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--vaapi", action="store_true", help="require hardware decoding")
     parser.add_argument("--front-hd", action="store_true")
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -195,4 +200,4 @@ if __name__ == "__main__":
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("The camera smoke test requires its own network namespace")
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-        check_camera(args.build.resolve(), Path(tmp), stack, args.front_hd)
+        check_camera(args.build.resolve(), Path(tmp), stack, args.front_hd, args.vaapi)

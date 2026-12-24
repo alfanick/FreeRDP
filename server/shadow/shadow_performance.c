@@ -1,0 +1,502 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <freerdp/config.h>
+#include <freerdp/log.h>
+#include <winpr/sysinfo.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+#include "shadow.h"
+#include "shadow_encoder.h"
+
+#define TAG CLIENT_TAG("shadow.performance")
+static const char* const modes[] = { "auto", "responsive", "sharp" };
+
+static UINT32 number(const char* str, UINT32 min, UINT32 max, UINT32 fallback)
+{
+	if (!str || *str < '0' || *str > '9')
+		return fallback;
+	char* end = nullptr;
+	unsigned long n = strtoul(str, &end, 10);
+	return !*end && n >= min && n <= max ? (UINT32)n : fallback;
+}
+
+static BOOL enabled(const char* name)
+{
+	const char* s = getenv(name);
+	return s && !strcmp(s, "1");
+}
+
+BOOL shadow_performance_transport(rdpShadowClient* client)
+{
+	rdpContext* ctx = &client->context;
+	if (client->encoder->adaptive &&
+	    !freerdp_settings_set_bool(ctx->settings, FreeRDP_NetworkAutoDetect, TRUE))
+		return FALSE;
+#if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
+	if (client->server->authentication && enabled("FREERDP_SHADOW_UDP"))
+	{
+		struct sockaddr_in addr = { 0 };
+		socklen_t size = sizeof(addr);
+		char ip[INET_ADDRSTRLEN];
+		if (!getsockname(client->encoder->perf.tcpFd, (struct sockaddr*)&addr, &size) &&
+		    addr.sin_family == AF_INET &&
+		    (ntohl(addr.sin_addr.s_addr) & 0xffc00000u) == 0x64400000u &&
+		    inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip)) &&
+		    freerdp_multitransport_server_enable(ctx, ip, "tailscale0", TRUE))
+		{
+			client->encoder->perf.udpEnabled = TRUE;
+			return TRUE;
+		}
+		WLog_WARN(TAG, "Reliable UDP unavailable, continuing over TCP");
+	}
+#endif
+	return freerdp_settings_set_bool(ctx->settings, FreeRDP_SupportMultitransport, FALSE) &&
+	       freerdp_settings_set_uint32(ctx->settings, FreeRDP_MultitransportFlags, 0);
+}
+
+static void defaults(rdpShadowEncoder* e)
+{
+	ShadowPerformance* p = &e->perf;
+	p->ceiling = e->server->h264BitRate;
+	p->targetFps = number(getenv("FREERDP_SHADOW_FPS"), 1, 60, 30);
+	p->maxFps = number(getenv("FREERDP_SHADOW_MAX_FPS"), p->targetFps, 60, 60);
+	p->fps = p->targetFps;
+
+	const char* q = getenv("FREERDP_SHADOW_QUALITY");
+	p->quality = q && !strcmp(q, modes[1]) ? 1 : q && !strcmp(q, modes[2]) ? 2 : 0;
+	e->targetBitrate = p->ceiling;
+	e->tileLevel = 0;
+}
+
+void shadow_performance_init(rdpShadowEncoder* e)
+{
+	e->perf.fd = -1;
+	defaults(e);
+}
+
+void shadow_performance_clear(rdpShadowEncoder* e)
+{
+	ShadowPerformance* p = &e->perf;
+	free(p->dirty);
+	p->dirty = nullptr;
+	p->dirtyCount = p->pending = 0;
+	free(p->cache);
+	p->cache = nullptr;
+	p->deadline = p->nextFrame = p->scrollUntil = 0;
+	p->byteDebt = p->frameBytes = 0;
+	p->codec = nullptr;
+	p->refining = FALSE;
+	memset(p->ackTimes, 0, sizeof(p->ackTimes));
+}
+
+void shadow_performance_close(rdpShadowEncoder* e)
+{
+	shadow_performance_clear(e);
+	free(e->perf.video);
+#ifdef __linux__
+	if (e->perf.fd >= 0)
+	{
+		unlink(e->perf.path);
+		close(e->perf.fd);
+		e->perf.fd = -1;
+	}
+#endif
+}
+
+static void set_rate(rdpShadowEncoder* e, UINT32 rate)
+{
+	e->targetBitrate = rate;
+	e->perf.byteDebt = MIN(e->perf.byteDebt, (UINT64)rate * 120 / 8000);
+	if (e->h264 && !h264_context_set_option(e->h264, H264_CONTEXT_OPTION_BITRATE, rate))
+		WLog_DBG(TAG, "Encoder cannot update bitrate live");
+}
+
+#ifdef __linux__
+/* Per-connection, nonblocking, bounded work. Require a private runtime directory.
+ * Never replace an endpoint owned by another active shadow process. */
+static int control_open(ShadowPerformance* p)
+{
+	const char* dir = getenv("XDG_RUNTIME_DIR");
+	struct stat st = { 0 };
+	if (!enabled("FREERDP_SHADOW_CONTROL") || !dir || *dir != '/' || lstat(dir, &st) ||
+	    !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))
+		return -1;
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	const int n = snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/freerdp-shadow-control.sock", dir);
+	if (n <= 0 || (size_t)n >= sizeof(sa.sun_path))
+		return -1;
+	const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0)
+	{
+		if (errno != EADDRINUSE || lstat(sa.sun_path, &st) || !S_ISSOCK(st.st_mode) ||
+		    st.st_uid != geteuid() || !connect(fd, (struct sockaddr*)&sa, sizeof(sa)) ||
+		    errno != ECONNREFUSED || unlink(sa.sun_path) ||
+		    bind(fd, (struct sockaddr*)&sa, sizeof(sa)))
+			goto fail;
+	}
+	if (chmod(sa.sun_path, 0600))
+	{
+		unlink(sa.sun_path);
+		goto fail;
+	}
+	memcpy(p->path, sa.sun_path, (size_t)n + 1);
+	return fd;
+fail:
+	close(fd);
+	return -1;
+}
+
+static BOOL command(rdpShadowEncoder* e, const char* cmd)
+{
+	ShadowPerformance* p = &e->perf;
+	if (!strcmp(cmd, "status"))
+		return TRUE;
+	if (!strcmp(cmd, "reset"))
+		defaults(e);
+	else if (!strncmp(cmd, "quality ", 8))
+	{
+		size_t i = 0;
+		for (; i < ARRAYSIZE(modes); i++)
+			if (!strcmp(cmd + 8, modes[i]))
+				break;
+		if (i == ARRAYSIZE(modes))
+			return FALSE;
+		p->quality = (UINT32)i;
+		if (i == 2 && e->gfxSnapshotValid && p->dirty)
+		{
+			for (size_t j = 0; j < p->dirtyCount; j++)
+				if (!p->dirty[j])
+				{
+					p->dirty[j] = 3;
+					p->pending++;
+				}
+		}
+	}
+	else if (!strncmp(cmd, "bandwidth ", 10))
+	{
+		const UINT32 kbps = number(cmd + 10, 500, 100000, 0);
+		if (!kbps)
+			return FALSE;
+		p->ceiling = kbps * 1000;
+		e->targetBitrate = p->ceiling;
+	}
+	else if (!strcmp(cmd, "fps auto"))
+	{
+		p->targetFps = number(getenv("FREERDP_SHADOW_FPS"), 1, 60, 30);
+		p->maxFps = number(getenv("FREERDP_SHADOW_MAX_FPS"), p->targetFps, 60, 60);
+		p->fps = p->targetFps;
+	}
+	else if (!strncmp(cmd, "fps ", 4))
+	{
+		const UINT32 fps = number(cmd + 4, 1, 60, 0);
+		if (!fps)
+			return FALSE;
+		p->fps = p->maxFps = p->targetFps = fps;
+	}
+	else
+		return FALSE;
+	set_rate(e, e->targetBitrate);
+	p->nextFrame = 0;
+	return TRUE;
+}
+
+static void control(rdpShadowEncoder* e)
+{
+	ShadowPerformance* p = &e->perf;
+	for (unsigned x = 0; p->fd >= 0 && x < 4; x++)
+	{
+		char cmd[64], out[2048];
+		struct sockaddr_un sa = { 0 };
+		socklen_t len = sizeof(sa);
+		const ssize_t n = recvfrom(p->fd, cmd, sizeof(cmd), MSG_TRUNC, (struct sockaddr*)&sa, &len);
+		if (n < 0)
+			break;
+		if (!n || n >= (ssize_t)sizeof(cmd) || len <= sizeof(sa.sun_family) || len > sizeof(sa) ||
+		    memchr(cmd, 0, (size_t)n))
+			continue;
+		cmd[n] = 0;
+		const FreeRDP_MultitransportStats* u = &p->udp;
+		const BOOL hw = e->h264 && p->codec && !strncmp(p->codec, "AVC", 3) &&
+		                h264_context_get_option(e->h264, H264_CONTEXT_OPTION_HW_ACCEL);
+		const int count =
+		    !command(e, cmd)
+		        ? snprintf(out, sizeof(out), "{\"error\":\"invalid command\"}")
+		        : snprintf(
+		              out, sizeof(out),
+		              "{\"quality\":\"%s\",\"fps\":%u,\"target_fps\":%u,\"limit_kbps\":%u,"
+		              "\"base_fps\":%u,\"max_fps\":%u,\"target_kbps\":%u,\"sent_kbps\":%u,"
+		              "\"measured_kbps\":%u,\"rtt_ms\":%u,"
+		              "\"ack_ms\":%u,\"pending_frames\":%u,\"client_queue\":%u,\"queued_bytes\":%u,"
+		              "\"codec\":\"%s\",\"hardware\":%s,\"tile_level\":%u,\"pending_tiles\":%u,"
+		              "\"transport\":\"%s\",\"udp_ready\":%s,\"udp_version\":%u,\"udp_media\":%s,"
+		              "\"udp_sent\":%" PRIu64 ",\"udp_received\":%" PRIu64
+		              ",\"retransmits\":%" PRIu64 ","
+		              "\"udp_cwnd\":%u,\"udp_inflight\":%u,\"tcp_sent\":%" PRIu64 ","
+		              "\"frames\":%" PRIu64 ",\"fills\":%" PRIu64 ",\"moves\":%" PRIu64
+		              ",\"cache_hits\":%" PRIu64 ","
+		              "\"refined\":%" PRIu64 ",\"upgrades\":%" PRIu64 ",\"planar\":%" PRIu64
+		              ",\"encode_ms\":%u,"
+		              "\"camera_hw\":%d,\"speaker_format\":%d,\"mic_format\":%d,"
+		              "\"speaker_bytes\":%" PRId64 ",\"mic_bytes\":%" PRId64
+		              ",\"camera_bytes\":%" PRId64 ","
+		              "\"udp_gfx\":%" PRIu64 ",\"udp_camera\":%" PRIu64 ",\"udp_speaker\":%" PRIu64
+		              ",\"udp_mic\":%" PRIu64 "}",
+		              modes[p->quality], p->actualFps, p->fps, p->ceiling / 1000, p->targetFps,
+		              p->maxFps, e->targetBitrate / 1000, p->throughput, p->estimated, p->rtt,
+		              p->ackMs, shadow_encoder_inflight_frames(e), e->queueDepth, p->queued,
+		              p->codec ? p->codec : "pending", hw ? "true" : "false", e->tileLevel,
+		              p->pending, u->gfx ? "UDP" : "TCP", u->ready ? "true" : "false", u->version,
+		              u->media ? "true" : "false", u->sentBytes, u->receivedBytes, u->retransmits,
+		              u->cwnd, u->inFlight, p->tcpBytes, p->frames, p->fills, p->copies, p->hits,
+		              p->refinements, p->upgrades, p->planar, p->encodeMs,
+		              (int)InterlockedCompareExchange(&p->cameraHw, 0, 0),
+		              (int)InterlockedCompareExchange(&p->speaker, 0, 0),
+		              (int)InterlockedCompareExchange(&p->microphone, 0, 0),
+		              (INT64)InterlockedCompareExchange64(&p->audioBytes, 0, 0),
+		              (INT64)InterlockedCompareExchange64(&p->microphoneBytes, 0, 0),
+		              (INT64)InterlockedCompareExchange64(&p->cameraBytes, 0, 0), u->gfxBytes,
+		              u->cameraBytes, u->audioBytes, u->microphoneBytes);
+		if (count > 0 && (size_t)count < sizeof(out))
+			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
+	}
+}
+#endif
+
+static BOOL measured(rdpAutoDetect* a, RDP_TRANSPORT_TYPE transport, UINT16 sequence, UINT16 type,
+                     UINT32 elapsed, UINT32 bytes)
+{
+	rdpShadowClient* c = (rdpShadowClient*)a->context;
+	ShadowPerformance* p = &c->encoder->perf;
+	if (transport == RDP_TRANSPORT_TCP && type == RDP_BW_RESULTS_RESPONSE_TYPE_CONTINUOUS &&
+	    sequence == p->sequence && elapsed >= 10 && bytes >= 4096)
+	{
+		p->estimated = (UINT32)MIN((UINT64)bytes * 8 / elapsed, 1000000ULL);
+		p->lastMeasurement = GetTickCount64();
+	}
+	return TRUE;
+}
+
+static void probe(rdpContext* ctx, ShadowPerformance* p, UINT64 now)
+{
+	rdpAutoDetect* a = ctx->autodetect;
+	if (!a || !freerdp_settings_get_bool(ctx->settings, FreeRDP_NetworkAutoDetect))
+		return;
+	if (p->measuring)
+	{
+		if (!a->BandwidthMeasureStop(a, RDP_TRANSPORT_TCP, p->sequence, 0))
+			WLog_DBG(TAG, "Bandwidth measurement unavailable");
+		p->measuring = FALSE;
+		return;
+	}
+	if (now - p->lastProbe < 3000 || now - p->lastFrame > 500)
+		return;
+	p->lastProbe = now;
+	p->sequence++;
+	if (a->RTTMeasureRequest && !a->RTTMeasureRequest(a, RDP_TRANSPORT_TCP, p->sequence))
+		return;
+	/* Delimit actual desktop traffic. Never generate a test payload on a metered link. */
+	if (!p->udp.gfx && a->BandwidthMeasureStart && a->BandwidthMeasureStop &&
+	    (!a->BandwidthMeasureResults || a->BandwidthMeasureResults == measured))
+	{
+		a->BandwidthMeasureResults = measured;
+		p->measuring = a->BandwidthMeasureStart(a, RDP_TRANSPORT_TCP, ++p->sequence);
+	}
+}
+
+void shadow_performance_tick(rdpShadowEncoder* e)
+{
+	if (!e->adaptive || !e->client->activated)
+		return;
+	ShadowPerformance* p = &e->perf;
+	rdpContext* ctx = &e->client->context;
+	const UINT64 now = GetTickCount64();
+	if (!p->initialized)
+	{
+		p->initialized = TRUE;
+		p->lastFps = p->lastSample = p->lastProbe = now;
+#ifdef __linux__
+		if (e->server->authentication && e->client->mayView && !e->client->inLobby)
+			p->fd = control_open(p);
+#endif
+	}
+#ifdef __linux__
+	control(e);
+#endif
+	const UINT64 elapsed = now - p->lastSample;
+	if (elapsed < 250)
+		return;
+	p->lastSample = now;
+	if (!freerdp_get_stats(ctx->rdp, nullptr, &p->tcpBytes, nullptr, nullptr))
+		return;
+	p->queued = 0;
+#ifdef __linux__
+	struct tcp_info info = { 0 };
+	socklen_t len = sizeof(info);
+	int queue = 0;
+	if (!getsockopt(p->tcpFd, IPPROTO_TCP, TCP_INFO, &info, &len))
+		p->rtt = (info.tcpi_rtt + 999) / 1000;
+	if (!ioctl(p->tcpFd, SIOCOUTQNSD, &queue) && queue > 0)
+		p->queued = (UINT32)queue;
+#endif
+#if defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
+	if (p->udpEnabled && freerdp_multitransport_server_get_stats(ctx, &p->udp) && p->udp.gfx)
+	{
+		p->queued = p->udp.queuedBytes;
+		if (p->udp.rttMs)
+			p->rtt = p->udp.rttMs;
+	}
+#endif
+	probe(ctx, p, now);
+	p->totalBytes = p->tcpBytes + p->udp.sentBytes;
+	const UINT64 bytes = p->totalBytes - MIN(p->totalBytes, p->lastBytes);
+	p->lastBytes = p->totalBytes;
+	p->throughput = (UINT32)MIN(bytes * 8 / elapsed, UINT32_MAX);
+	if (now - p->lastFps >= 1000)
+	{
+		const UINT32 oldFps = p->fps;
+		p->actualFps = (UINT32)((1000 * (p->motionFrames - p->counted) + 500) / (now - p->lastFps));
+		p->lastFps = now;
+		p->counted = p->motionFrames;
+		/* Raise the pacing ceiling only under sustained motion with spare capacity.
+		 * Reduce excess frames before sacrificing detail at the target rate. */
+		const BOOL busy = p->throughput * 1000ULL > e->targetBitrate * 9ULL / 10 || p->late ||
+		                  p->byteDebt > e->targetBitrate / 100 ||
+		                  p->queued > e->targetBitrate / 160 || p->encodeMs * p->fps > 850;
+		if (busy || p->actualFps < p->targetFps / 2 || now - p->lastMotion > 500)
+		{
+
+			p->fps = MAX(p->targetFps, p->fps - MIN(10u, p->fps));
+		}
+		else if (p->actualFps * 5 >= p->fps * 4 && p->ackMs < MAX(p->rtt + 70u, 100u) &&
+		         p->throughput * 1000ULL < e->targetBitrate * 3ULL / 4)
+		{
+			p->fps = MIN(p->maxFps, p->fps + 5);
+		}
+		if (p->fps != oldFps)
+			p->nextFrame = 0;
+	}
+	const UINT32 inFlight = shadow_encoder_inflight_frames(e);
+	const UINT32 depth =
+	    (e->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT || !inFlight) ? 0 : e->queueDepth;
+	const UINT32 backlog = MAX(p->queued, depth);
+	const UINT32 rate = e->targetBitrate;
+	const BOOL late = inFlight && now - e->lastAckTick > MAX(250u, 3u * p->rtt);
+	const BOOL congested = late || (p->udp.retransmits > p->previousLoss + 3) ||
+	                       backlog > rate / 64 ||
+	                       (inFlight > 2 && p->ackMs > MAX(180u, p->rtt + 120u));
+	p->previousLoss = p->udp.retransmits;
+	p->late = congested ? MIN(p->late + 1, 10u) : 0;
+	if (p->late >= 2 && now - p->lastReduction >= 1000 && rate > MIN(p->ceiling, 1000000u))
+	{
+		/* An application-limited bandwidth sample is a lower bound, never
+		 * shrink merely because an idle desktop had little to transmit. */
+		const UINT32 floor = MIN(p->ceiling, 1000000u);
+		UINT32 next = rate - rate / 5;
+		if (!p->udp.gfx && p->estimated && now - p->lastMeasurement < 5000)
+			next = MAX(next, MIN(rate - rate / 16, p->estimated * 1000));
+		set_rate(e, MAX(floor, next));
+		p->lastReduction = now;
+	}
+	else if (!congested && rate < p->ceiling && p->throughput > rate / 2500)
+		set_rate(e, MIN(p->ceiling, rate + MAX(rate / 16, 125000u)));
+	if (congested || p->throughput * 1000ULL > rate + rate / 12)
+		e->tileLevel = MIN(e->tileLevel + 1, 4u);
+	else if (e->tileLevel && p->throughput * 1000ULL < rate * 3ULL / 4)
+		e->tileLevel--;
+}
+
+void shadow_performance_ack(rdpShadowEncoder* e, UINT32 id, UINT32 depth)
+{
+	const UINT64 now = GetTickCount64();
+	ShadowPerformance* p = &e->perf;
+	const UINT32 pending = e->frameId - e->lastAckframeId;
+	const UINT32 delta = id - e->lastAckframeId;
+	if (depth != SUSPEND_FRAME_ACKNOWLEDGEMENT && e->queueDepth != SUSPEND_FRAME_ACKNOWLEDGEMENT &&
+	    (!delta || delta > pending))
+		return;
+	if (depth != SUSPEND_FRAME_ACKNOWLEDGEMENT && e->frameId - id >= 0x80000000u)
+		return;
+	if (depth != SUSPEND_FRAME_ACKNOWLEDGEMENT && e->frameId - id < ARRAYSIZE(p->ackTimes))
+	{
+		const UINT64 sent = p->ackTimes[id % ARRAYSIZE(p->ackTimes)];
+		if (sent)
+			p->ackMs = (UINT32)((p->ackMs * 3ULL + MIN(now - sent, 10000ULL) + 2) / 4);
+	}
+	e->lastAckframeId = depth == SUSPEND_FRAME_ACKNOWLEDGEMENT ? e->frameId : id;
+	e->lastAckTick = now;
+	e->queueDepth = depth;
+	e->everAcked = TRUE;
+	e->warnedNoAck = FALSE;
+}
+
+void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
+{
+	ShadowPerformance* p = &e->perf;
+	const UINT64 now = GetTickCount64();
+	p->ackTimes[e->frameId % ARRAYSIZE(p->ackTimes)] = now;
+	if (e->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT)
+		e->lastAckframeId = e->frameId;
+	if (e->frameId - e->lastAckframeId == 1)
+		e->lastAckTick = now;
+	p->encodeMs = (UINT32)((p->encodeMs * 3ULL + now - start) / 4);
+	p->frames++;
+	if (!p->refining)
+	{
+		p->motionFrames++;
+		p->lastMotion = now;
+	}
+	/* Pace bursts against elapsed wall time. Cap debt at 120 ms so an
+	 * isolated full repaint never incurs a multi-second input delay. */
+	const UINT64 drained = (now - p->debtTime) * e->targetBitrate / 8000;
+	p->debtTime = now;
+	p->byteDebt -= MIN(drained, p->byteDebt);
+	p->byteDebt = MIN(p->byteDebt + p->frameBytes, (UINT64)e->targetBitrate * 120 / 8000);
+	p->frameBytes = 0;
+	p->lastFrame = now;
+	/* Accumulate deadlines in fps*ms to avoid rounding 30fps to 25fps. */
+	const UINT64 base = start * p->fps;
+	if (p->nextFrame + 1000 < base || p->nextFrame > base + 1000)
+		p->nextFrame = base;
+	p->nextFrame += 1000;
+	if (!p->refining)
+		p->deadline = now + (p->quality == 2 ? 180 : p->quality == 1 ? 650 : 350);
+}
+
+BOOL shadow_performance_wait(rdpShadowEncoder* e)
+{
+	const ShadowPerformance* p = &e->perf;
+	if (!e->adaptive)
+		return FALSE;
+	const UINT64 now = GetTickCount64();
+	const UINT32 grace = p->quality == 2 ? 180 : 100;
+	const UINT64 credit = (now - p->debtTime + 50) * e->targetBitrate / 8000;
+	return p->byteDebt > credit || (now + 1) * p->fps < p->nextFrame ||
+	       (p->queued > e->targetBitrate / 40 && now - p->lastFrame < grace);
+}
+
+UINT32 shadow_performance_level(rdpShadowEncoder* e, UINT32 count)
+{
+	if (count <= 16)
+		return 0;
+	if (e->perf.quality == 2)
+		return MIN(e->tileLevel, 2u);
+	if (e->perf.quality == 1)
+		return MIN(4u, e->tileLevel + 1);
+	/* A large first pass at cellular RTT can fill the entire feedback window
+	 * before we see the first queue sample. Send detail once motion stops. */
+	const UINT32 base = e->perf.rtt > 70 || e->targetBitrate < 12000000u ? 1u : 0u;
+	return MAX(e->tileLevel, base);
+}

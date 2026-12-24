@@ -30,6 +30,10 @@ set(SRCS
     shadow_screen.h
     shadow_surface.c
     shadow_surface.h
+    shadow_detail.c
+    shadow_detail.h
+    shadow_performance.c
+    shadow_performance.h
     shadow_encoder.c
     shadow_encoder.h
     shadow_rfx_dirty.c
@@ -88,9 +92,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_SHADOW_SUBSYSTEM)
     pkg_check_modules(SHADOW_FFMPEG QUIET IMPORTED_TARGET libavcodec libavutil libswscale)
     pkg_check_modules(SHADOW_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3>=0.3.34)
   endif()
+  if(WITH_X11 AND CHANNEL_RDPEI_SERVER)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_touch.c)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_TOUCH)
+  endif()
   if(SHADOW_XCB_FOUND AND CHANNEL_CLIPRDR_SERVER)
     target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_X11_CLIPBOARD)
-    target_sources(${MODULE_NAME} PRIVATE X11/x11_clipboard.c)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_clipboard.c X11/x11_clipboard_formats.c)
     list(APPEND LIBS PkgConfig::SHADOW_XCB)
   endif()
   if(SHADOW_FUSE_FOUND AND CHANNEL_RDPDR_SERVER)

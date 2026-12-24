@@ -19,7 +19,7 @@ This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP 
 | Microphone | No X11 virtual input device | Publishes **FreeRDP Microphone** through PipeWire. Opens AUDIN capture on demand and closes the channel after the last reader leaves. |
 | Camera | No X11 virtual video source | Publishes **FreeRDP Camera** through PipeWire with on-demand RDPECAM capture and stalled-stream recovery. Also supports an existing writable v4l2loopback output. |
 | Multiple cameras | No X11 camera selection | Can list client cameras separately, including front and rear lenses, with a 1920×1080 output option. |
-| Location | No X11 location provider | Opens the MS-RDPEL channel for one fix when a local app requests it. Includes a command-line reader. |
+| Location | No X11 location provider | Requests one MS-RDPEL fix on demand. Includes a command-line reader and an optional GeoClue adapter. Requires a client that accepts the location channel. |
 
 This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
 
@@ -91,19 +91,40 @@ The server negotiates capabilities when the RDP session starts. The PipeWire sou
 
 In multi-camera mode, the server opens a device channel only after the application selects that camera. The client controls which cameras appear and whether they can operate simultaneously. If a tablet limits capture to one camera, close the first preview before switching. Front and rear labels come from client-provided names. Camera and site permissions still apply.
 
-If the PipeWire camera stops receiving decoded frames for three seconds while in use, its worker stops and reactivates the client camera. After three unsuccessful restarts, close all camera consumers and reopen the preview to try again. Camera and microphone control run on separate workers. For native depth-30 capture at 2560×1440 and above, the server splits pixel conversion across four horizontal bands.
+If the PipeWire camera stops receiving decoded frames for three seconds while in use, its worker closes the stalled camera channel and opens a fresh one within the existing RDP session. After three unsuccessful restarts, close all camera consumers and reopen the preview to try again. Camera and microphone control run on separate workers. For native depth-30 capture at 2560×1440 and above, the server splits pixel conversion across four horizontal bands.
 
 Mounting requires a private runtime directory, `/dev/fuse` and a working `fusermount3` helper. A user service with `NoNewPrivileges=yes` may prevent the helper from mounting. Aggregate drive space reporting is limited. A client may restrict which directories and devices it shares.
 
 ### Request location on Linux
 
-Enable location redirection in the RDP client and allow it to use the device's location. With `FREERDP_SHADOW_LOCATION=1` set on the server, run [rdp-location](server/shadow/tools/rdp-location) to print a single JSON response. The command needs Python 3. The response contains `location.lat` and `location.lng` in degrees and `accuracy` in metres, or `null` when the client omits accuracy.
+Enable location redirection in the RDP client and allow it to use the device's location. With `FREERDP_SHADOW_LOCATION=1` set on the server, run [rdp-location](server/shadow/tools/rdp-location) with `--check` to request a real fix without printing coordinates. Omit `--check` for JSON containing `location.lat` and `location.lng` in degrees and `accuracy` in metres, or `null` when the client omits accuracy. The command needs Python 3.
+
+In Windows App on iPadOS, the [Location switch](https://learn.microsoft.com/en-us/windows-app/device-audio-folder-redirection-teams) is under **Settings → App Permissions** for all connections. Microsoft also documents [`redirectlocation:i:1`](https://learn.microsoft.com/en-us/azure/virtual-desktop/rdp-properties#redirectlocation) for connection profiles. **Client compatibility is limited.** During a direct Remote PC test, Windows App on iPadOS refused the channel with `0xc0000001` even with both permissions enabled. That failure precedes location acquisition. The status alone does not explain the refusal. Support for the profile setting on iPadOS is unverified.
 
 Local applications can open the same stream socket at `$XDG_RUNTIME_DIR/freerdp-location.sock`, read one JSON line, then close it. Empty EOF means no fix was available. The socket accepts only peers with the desktop user's UID. **Any program running as that user can request a fix** while the session is connected. The server closes the RDP channel after a fix, reader cancellation or timeout. It neither logs nor caches coordinates. The reader can retain its own output.
 
-This interface leaves the system GeoClue service and Firefox's regular location provider unchanged. Applications that rely only on those providers continue to use their existing location source.
+The server reports changes in the negotiation outcome under `shadow.x11.location`. For example, a refusal to open the channel, a timeout waiting for the first fix and an invalid message are separate outcomes. No Firefox or GeoClue changes are needed to use the command.
+
+### Optional GeoClue source for Firefox and other applications
+
+On Linux systems where Firefox already uses GeoClue, [rdp-geoclue](server/shadow/tools/rdp-geoclue) can supply a client fix through GeoClue's NMEA Unix socket. Firefox keeps its usual provider and site permissions. GeoClue may also query its other sources, choose a different fix or return cached data. When RDP is unavailable the adapter stays silent. The adapter neither caches nor logs coordinates. Applications and GeoClue can retain them.
+
+**This changes a system service.** Any application authorized by GeoClue, potentially including another local user's application, can benefit from this source. The adapter runs as the selected desktop user and accepts connections from the GeoClue service UID via a mode-0600 Unix socket. It opens no network port. It requests one fix when GeoClue connects, waits ten seconds between completed requests while the connection remains open and cancels pending work on disconnect. Accuracy is approximate because GeoClue 2.7 converts NMEA HDOP into discrete bands. Even unknown or very coarse values can appear as 300 metres.
+
+The [installer](server/shadow/tools/install-rdp-geoclue) targets systemd, Python 3 and GeoClue with `network-nmea` Unix socket support, tested on Linux Mint with GeoClue 2.7.2. It expects a `geoclue` user, `/run/user/<uid>` for the desktop runtime directory and no existing custom NMEA socket. Review the script and run the preflight before installing from the repository root.
+
+```sh
+server/shadow/tools/install-rdp-geoclue --check "$(id -u)"
+sudo /usr/bin/python3 -I "$PWD/server/shadow/tools/install-rdp-geoclue" "$(id -u)"
+```
+
+The installer enables `rdp-geoclue.socket`, adds a GeoClue configuration drop-in, updates the local AppArmor rule when applicable and restarts GeoClue if running. It refuses to overwrite an existing installation.
+
+To remove the adapter, disable and stop `rdp-geoclue.socket`, then remove `/etc/systemd/system/rdp-geoclue.socket`, `/etc/systemd/system/rdp-geoclue@.service`, `/etc/geoclue/conf.d/90-rdp-location.conf` and `/usr/local/libexec/rdp-geoclue`. If the installer added `/run/rdp-geoclue.sock rw,` to `/etc/apparmor.d/local/usr.libexec.geoclue`, remove just that rule and reload the profile. Run `systemctl daemon-reload` and `systemctl try-restart geoclue.service` as administrator.
 
 ## Test the fork
+
+Run `python3 server/shadow/test/TestShadowGeoClue.py` to check synthetic fixes, cancellation, access restrictions and the coordinate-free CLI output using isolated Unix sockets. This test never requests the device's location.
 
 The [Shadow tests](server/shadow/test/) include a disposable X11 clipboard test, a read/write drive fixture and a [motion benchmark](server/shadow/test/TestShadowMotion.py). The [camera test](server/shadow/test/TestShadowCamera.py) uses a synthetic movie to check idle behavior, reopening and recovery after pausing the client. The [microphone test](server/shadow/test/TestShadowMicrophone.py) uses a private test tone and checks capture from the first reader to the last. Each script describes its prerequisites. Use isolated test displays and disposable files.
 

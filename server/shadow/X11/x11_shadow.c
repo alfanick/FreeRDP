@@ -2222,7 +2222,11 @@ static rdpShadowSubsystem* x11_shadow_subsystem_new(void)
 #ifdef WITH_PAM
 	subsystem->common.Authenticate = x11_shadow_pam_authenticate;
 #endif
+	subsystem->common.captureBackend = "X11";
+	subsystem->common.inputBackend = "XTest";
 	subsystem->common.SynchronizeEvent = x11_shadow_input_synchronize_event;
+	static const ShadowTouchBackend touch = { .geometry = x11_touch_geometry };
+	subsystem->common.touchBackend = &touch;
 	subsystem->common.KeyboardEvent = x11_shadow_input_keyboard_event;
 	subsystem->common.UnicodeKeyboardEvent = x11_shadow_input_unicode_keyboard_event;
 	subsystem->common.MouseEvent = x11_shadow_input_mouse_event;

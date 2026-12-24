@@ -1,0 +1,1028 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* XDG RemoteDesktop, ScreenCast and Clipboard for the logged-in Wayland session.
+ * All D-Bus and display dispatch belongs to the subsystem thread. */
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <systemd/sd-id128.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+#include <winpr/sysinfo.h>
+#include <freerdp/log.h>
+#include "xdg-output-unstable-v1-client-protocol.h"
+#include "portal_session.h"
+
+#define TAG SERVER_TAG("shadow.portal.session")
+#define PORTAL "org.freedesktop.portal."
+#define SERVICE PORTAL "Desktop"
+#define DESKTOP "/org/freedesktop/portal/desktop"
+#define REMOTE PORTAL "RemoteDesktop"
+#define CAST PORTAL "ScreenCast"
+#define CLIP PORTAL "Clipboard"
+#define REGISTRY "org.freedesktop.host.portal.Registry"
+#define APP_ID "io.github.alfanick.ConsoleRDP"
+#define MAX_OUTPUTS 32
+#define CONSENT_TIMEOUT_MS 180000u
+#define DEV_KEYBOARD 1u
+#define DEV_POINTER 2u
+#define DEV_TOUCH 4u
+#define SOURCE_MONITOR 1u
+#define CURSOR_METADATA 4u
+#define CURSOR_EMBEDDED 2u
+
+typedef struct
+{
+	PortalSession* session;
+	uint32_t global;
+	struct wl_output* output;
+	struct zxdg_output_v1* logical;
+	int x, y, width, height;
+	BOOL positioned;
+	char name[256];
+} PortalOutput;
+
+struct portal_session
+{
+	struct wl_display* display;
+	struct wl_registry* registry;
+	struct zxdg_output_manager_v1* manager;
+	PortalOutput outputs[MAX_OUTPUTS];
+	size_t count;
+	BOOL ready, changed, locked, closed, lost, clipboardRequested, registered;
+	BOOL persisted, suspended;
+	sd_bus* bus;
+	const char *locker, *lockPath;
+	char path[256];
+	int stateDir, cancelFd, pipewireFd, eisFd;
+	const char* tokenName;
+	PortalStream stream;
+};
+
+static _Thread_local BOOL lastDenied = FALSE;
+
+static BOOL copy_string(char* out, size_t size, const char* src)
+{
+	if (!src || strlen(src) >= size)
+		return FALSE;
+	memcpy(out, src, strlen(src) + 1);
+	return TRUE;
+}
+
+/* Use xdg-output's logical geometry. Neither the mode size nor wl_output's
+ * integer scale describes a fractional-scale desktop. Any layout change
+ * invalidates the input mapping until a new portal session is authorized. */
+static void output_position(void* data, struct zxdg_output_v1* object, int32_t x, int32_t y)
+{
+	PortalOutput* o = data;
+	(void)object;
+	if (o->session->ready && ((x != o->x) || (y != o->y)))
+		o->session->changed = TRUE;
+	o->x = x;
+	o->y = y;
+	o->positioned = TRUE;
+}
+
+static void output_size(void* data, struct zxdg_output_v1* object, int32_t width, int32_t height)
+{
+	PortalOutput* o = data;
+	(void)object;
+	if (o->session->ready && ((width != o->width) || (height != o->height)))
+		o->session->changed = TRUE;
+	o->width = width;
+	o->height = height;
+}
+
+static void output_name(void* data, struct zxdg_output_v1* object, const char* name)
+{
+	PortalOutput* o = data;
+	(void)object;
+	if (!*name || strpbrk(name, "\t\n\r") || (o->session->ready && strcmp(o->name, name)) ||
+	    !copy_string(o->name, sizeof(o->name), name))
+		o->session->changed = TRUE;
+}
+
+static void output_done(void* data, struct zxdg_output_v1* object)
+{
+	(void)data;
+	(void)object;
+}
+
+static void output_description(void* data, struct zxdg_output_v1* object, const char* desc)
+{
+	(void)data;
+	(void)object;
+	(void)desc;
+}
+
+static const struct zxdg_output_v1_listener output_listener = { .logical_position = output_position,
+	                                                            .logical_size = output_size,
+	                                                            .name = output_name,
+	                                                            .done = output_done,
+	                                                            .description = output_description };
+
+static void registry_global(void* data, struct wl_registry* registry, uint32_t name,
+                            const char* interface, uint32_t version)
+{
+	PortalSession* s = data;
+	if (!strcmp(interface, wl_output_interface.name))
+	{
+		if (s->ready || s->count >= MAX_OUTPUTS)
+		{
+			s->changed = TRUE;
+			return;
+		}
+		PortalOutput* output = &s->outputs[s->count++];
+		output->session = s;
+		output->global = name;
+		/* wl_output version 1 is adequate: xdg-output v2 has its own done event. */
+		output->output = wl_registry_bind(registry, name, &wl_output_interface, 1);
+	}
+	else if (!s->manager && version >= 2 &&
+	         !strcmp(interface, zxdg_output_manager_v1_interface.name))
+		s->manager = wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, 2);
+}
+
+static void registry_remove(void* data, struct wl_registry* registry, uint32_t name)
+{
+	PortalSession* s = data;
+	(void)registry;
+	for (size_t i = 0; i < s->count; i++)
+	{
+		if (s->outputs[i].global == name)
+			s->changed = TRUE;
+	}
+}
+
+static const struct wl_registry_listener registry_listener = { .global = registry_global,
+	                                                           .global_remove = registry_remove };
+
+static BOOL output_init(PortalSession* s)
+{
+	s->display = wl_display_connect(nullptr);
+	if (!s->display)
+		return FALSE;
+	s->registry = wl_display_get_registry(s->display);
+	if (!s->registry || wl_registry_add_listener(s->registry, &registry_listener, s) < 0 ||
+	    wl_display_roundtrip(s->display) < 0 || !s->manager || !s->count || s->changed)
+		return FALSE;
+
+	for (size_t i = 0; i < s->count; i++)
+	{
+		PortalOutput* o = &s->outputs[i];
+		if (!o->output)
+			return FALSE;
+		o->logical = zxdg_output_manager_v1_get_xdg_output(s->manager, o->output);
+		if (!o->logical || zxdg_output_v1_add_listener(o->logical, &output_listener, o) < 0)
+			return FALSE;
+	}
+	if (wl_display_roundtrip(s->display) < 0 || s->changed)
+		return FALSE;
+	for (size_t i = 0; i < s->count; i++)
+	{
+		const PortalOutput* o = &s->outputs[i];
+		if (!o->name[0] || !o->positioned || o->width <= 0 || o->height <= 0)
+			return FALSE;
+		for (size_t j = 0; j < i; j++)
+		{
+			if (!strcmp(o->name, s->outputs[j].name))
+				return FALSE;
+		}
+	}
+	s->ready = TRUE;
+	s->stream.singleOutput = s->count == 1;
+	return TRUE;
+}
+
+static void output_clear(PortalSession* s)
+{
+	for (size_t i = 0; i < s->count; i++)
+	{
+		PortalOutput* o = &s->outputs[i];
+		if (o->logical)
+			zxdg_output_v1_destroy(o->logical);
+		if (o->output)
+			wl_output_destroy(o->output);
+	}
+	if (s->manager)
+		zxdg_output_manager_v1_destroy(s->manager);
+	if (s->registry)
+		wl_registry_destroy(s->registry);
+	if (s->display)
+		wl_display_disconnect(s->display);
+}
+
+static int order_outputs(const void* a, const void* b)
+{
+	const PortalOutput* left = *(const PortalOutput* const*)a;
+	const PortalOutput* right = *(const PortalOutput* const*)b;
+	if (left->x != right->x)
+		return left->x < right->x ? -1 : 1;
+	if (left->y != right->y)
+		return left->y < right->y ? -1 : 1;
+	return strcmp(left->name, right->name);
+}
+
+int portal_session_list_monitors(void)
+{
+	PortalSession s = { 0 };
+	const BOOL ok = output_init(&s);
+	if (ok)
+	{
+		const PortalOutput* sorted[MAX_OUTPUTS] = { 0 };
+		for (size_t i = 0; i < s.count; i++)
+			sorted[i] = &s.outputs[i];
+		qsort(sorted, s.count, sizeof(*sorted), order_outputs);
+		for (size_t i = 0; i < s.count; i++)
+			printf("%s\t%dx%d\n", sorted[i]->name, sorted[i]->width, sorted[i]->height);
+	}
+	output_clear(&s);
+	return ok ? 0 : 1;
+}
+
+static const PortalOutput* selected_output(const PortalSession* s, const char* name)
+{
+	if (!name || !strcmp(name, "auto"))
+		return s->count == 1 ? &s->outputs[0] : nullptr;
+	for (size_t i = 0; i < s->count; i++)
+	{
+		const PortalOutput* o = &s->outputs[i];
+		if (strcmp(name, o->name))
+			continue;
+		/* A stream contains geometry, not the display connector. A mirrored
+		 * pair would be indistinguishable even for a single GNOME stream. */
+		for (size_t j = 0; j < s->count; j++)
+		{
+			const PortalOutput* other = &s->outputs[j];
+			if (other != o && other->x == o->x && other->y == o->y && other->width == o->width &&
+			    other->height == o->height)
+				return nullptr;
+		}
+		return o;
+	}
+	return nullptr;
+}
+
+/* A restore token belongs to this application and the requested set of devices.
+ * xdg-desktop-portal consumes it during SelectDevices. Never log portal replies. */
+static BOOL valid_token(const char* token)
+{
+	sd_id128_t parsed;
+	return token && strlen(token) == 36 && sd_id128_from_string(token, &parsed) == 0;
+}
+
+static BOOL open_state(PortalSession* s, const char* stateDir, char token[38])
+{
+	struct stat st = { 0 };
+	if (!stateDir || *stateDir != '/')
+		return FALSE;
+	s->stateDir = open(stateDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (s->stateDir < 0 || fstat(s->stateDir, &st) || st.st_uid != geteuid() ||
+	    (st.st_mode & 0777) != 0700 || flock(s->stateDir, LOCK_EX | LOCK_NB))
+		return FALSE;
+	const int fd =
+	    openat(s->stateDir, s->tokenName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return errno == ENOENT;
+	const BOOL ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+	                !(st.st_mode & 0077) && st.st_nlink == 1 && st.st_size == 36 &&
+	                read(fd, token, 37) == 36 && valid_token(token);
+	close(fd);
+	return ok;
+}
+
+static BOOL save_token(PortalSession* s, const char* token)
+{
+	if (!token || !*token)
+		return unlinkat(s->stateDir, s->tokenName, 0) == 0 || errno == ENOENT;
+	sd_id128_t id;
+	char temporary[SD_ID128_STRING_MAX];
+	if (!valid_token(token) || sd_id128_randomize(&id) < 0)
+		return FALSE;
+	sd_id128_to_string(id, temporary);
+	const int fd = openat(s->stateDir, temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return FALSE;
+	const BOOL written = write(fd, token, 36) == 36 && fsync(fd) == 0;
+	if (close(fd) || !written || renameat(s->stateDir, temporary, s->stateDir, s->tokenName))
+	{
+		unlinkat(s->stateDir, temporary, 0);
+		return FALSE;
+	}
+	return fsync(s->stateDir) == 0;
+}
+
+static int session_closed(sd_bus_message* message, void* data, sd_bus_error* error)
+{
+	PortalSession* s = data;
+	(void)message;
+	(void)error;
+	s->closed = TRUE;
+	return 0;
+}
+
+static int active_changed(sd_bus_message* message, void* data, sd_bus_error* error)
+{
+	PortalSession* s = data;
+	int active = 0;
+	(void)error;
+	if (sd_bus_message_read(message, "b", &active) <= 0)
+		s->lost = TRUE;
+	else
+		s->locked = active;
+	return 0;
+}
+
+static int owner_changed(sd_bus_message* message, void* data, sd_bus_error* error)
+{
+	PortalSession* s = data;
+	(void)error;
+	const char *name = nullptr, *oldOwner = nullptr, *newOwner = nullptr;
+	if (sd_bus_message_read(message, "sss", &name, &oldOwner, &newOwner) > 0 && *oldOwner &&
+	    (!strcmp(name, SERVICE) || !strcmp(name, s->locker)))
+		s->lost = TRUE;
+	return 0;
+}
+
+static BOOL query_lock(PortalSession* s, const char* path)
+{
+	sd_bus_message* reply = nullptr;
+	int active = 0;
+	const BOOL success = sd_bus_call_method(s->bus, s->locker, path, s->locker, "GetActive",
+	                                        nullptr, &reply, "") >= 0 &&
+	                     sd_bus_message_read(reply, "b", &active) > 0;
+	sd_bus_message_unref(reply);
+	if (success)
+	{
+		s->locked = active;
+		s->lockPath = path;
+	}
+	return success;
+}
+
+static BOOL setup_bus(PortalSession* s)
+{
+	s->locker = s->stream.kde ? "org.freedesktop.ScreenSaver" : "org.gnome.ScreenSaver";
+	if (sd_bus_open_user(&s->bus) < 0 ||
+	    sd_bus_set_method_call_timeout(s->bus, UINT64_C(10000000)) < 0)
+		return FALSE;
+
+	/* A plain systemd user unit has no desktop application ID. The dedicated
+	 * portal connection must register its identity before any other portal RPC. */
+	sd_bus_error error = SD_BUS_ERROR_NULL;
+	if (sd_bus_call_method(s->bus, SERVICE, DESKTOP, REGISTRY, "Register", &error, nullptr,
+	                       "sa{sv}", APP_ID, 0) < 0)
+	{
+		/* Portals before 1.19.4 have no host registry. Ask interactively on
+		 * every start and never submit or persist a token under a generic ID. */
+		const BOOL legacy = sd_bus_error_has_name(&error, SD_BUS_ERROR_UNKNOWN_METHOD) ||
+		                    sd_bus_error_has_name(&error, SD_BUS_ERROR_UNKNOWN_INTERFACE);
+		sd_bus_error_free(&error);
+		if (!legacy)
+		{
+			WLog_ERR(TAG, "Could not register Console RDP's portal identity");
+			return FALSE;
+		}
+		WLog_WARN(TAG, "Legacy portal without host registry, requesting temporary access");
+	}
+	else
+		s->registered = TRUE;
+	if (sd_bus_match_signal(s->bus, nullptr, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+	                        "org.freedesktop.DBus", "NameOwnerChanged", owner_changed, s) < 0)
+		return FALSE;
+	/* KDE exports two equivalent paths, but ActiveChanged can be emitted
+	 * on either. Match the screen saver service and interface on both. */
+	if (sd_bus_match_signal(s->bus, nullptr, s->locker, nullptr, s->locker, "ActiveChanged",
+	                        active_changed, s) < 0)
+		return FALSE;
+	const BOOL watching = s->stream.kde ? (query_lock(s, "/ScreenSaver") ||
+	                                       query_lock(s, "/org/freedesktop/ScreenSaver"))
+	                                    : query_lock(s, "/org/gnome/ScreenSaver");
+	if (!watching)
+		WLog_ERR(TAG, "Screen lock monitoring unavailable");
+	return watching;
+}
+
+BOOL portal_session_dispatch(PortalSession* s, BOOL waylandReadable)
+{
+	if (!s || !s->display || !s->bus || s->closed)
+		return FALSE;
+	const int n =
+	    waylandReadable ? wl_display_dispatch(s->display) : wl_display_dispatch_pending(s->display);
+	if (n < 0 || (wl_display_flush(s->display) < 0 && errno != EAGAIN))
+		return FALSE;
+	int rc = 0;
+	do
+	{
+		rc = sd_bus_process(s->bus, nullptr);
+	} while (rc > 0 && !s->lost);
+	if (s->changed)
+		WLog_WARN(TAG, "Display layout changed, closing the current portal session");
+	if (rc < 0 || s->changed || s->lost)
+		return FALSE;
+	/* GNOME closes active sessions when locking, sometimes before reporting
+	 * ActiveChanged. Confirm the lock outside the signal callback. A closure
+	 * without a fresh positive response is a revocation, never a restart. */
+	if (s->closed && !s->stream.kde && s->persisted && query_lock(s, s->lockPath) && s->locked)
+		s->suspended = TRUE;
+	return !s->closed;
+}
+
+static int response_received(sd_bus_message* message, void* data, sd_bus_error* error)
+{
+	sd_bus_message** response = data;
+	(void)error;
+	if (!*response)
+		*response = sd_bus_message_ref(message);
+	return 1;
+}
+
+static void close_object(PortalSession* s, const char* path, const char* interface)
+{
+	sd_bus_message* call = nullptr;
+	if (s->bus && !s->lost && path && *path &&
+	    sd_bus_message_new_method_call(s->bus, &call, SERVICE, path, interface, "Close") >= 0 &&
+	    sd_bus_message_set_expect_reply(call, 0) >= 0)
+		sd_bus_send(s->bus, call, nullptr);
+	sd_bus_message_unref(call);
+}
+
+static BOOL wait_events(PortalSession* s, int timeout)
+{
+	struct pollfd fds[] = {
+		{ .fd = s->cancelFd, .events = POLLIN },
+		{ .fd = sd_bus_get_fd(s->bus), .events = (short)sd_bus_get_events(s->bus) },
+		{ .fd = wl_display_get_fd(s->display), .events = POLLIN },
+	};
+	const int rc = poll(fds, 3, timeout);
+	if (rc < 0 && errno == EINTR)
+		return TRUE;
+	if (rc < 0 || fds[0].revents ||
+	    ((fds[1].revents | fds[2].revents) & (POLLHUP | POLLERR | POLLNVAL)))
+		return FALSE;
+	return portal_session_dispatch(s, (fds[2].revents & POLLIN) != 0);
+}
+
+static BOOL wait_for_unlock(PortalSession* s)
+{
+	if (!wait_events(s, 0) || !query_lock(s, s->lockPath))
+		return FALSE;
+	if (s->locked)
+		WLog_INFO(TAG, "Waiting for local screen unlock before portal authorization");
+	while (s->locked)
+	{
+		/* No authorization timeout while locked. The stop fd remains active.
+		 * Recheck the actual screen saver state before accepting an unlock. */
+		if (!wait_events(s, 5000) || !query_lock(s, s->lockPath))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL wait_response(PortalSession* s, sd_bus_message** signal)
+{
+	const UINT64 start = GetTickCount64();
+	while (!*signal)
+	{
+		if (!portal_session_dispatch(s, FALSE))
+			return FALSE;
+		if (*signal)
+			break;
+		const UINT64 elapsed = GetTickCount64() - start;
+		if (elapsed >= CONSENT_TIMEOUT_MS)
+		{
+			lastDenied = TRUE;
+			WLog_WARN(TAG, "Portal authorization timed out");
+			return FALSE;
+		}
+		if (!wait_events(s, (int)(CONSENT_TIMEOUT_MS - elapsed)))
+			return FALSE;
+	}
+	return !s->lost && !s->closed;
+}
+
+typedef enum
+{
+	REQUEST_CREATE,
+	REQUEST_DEVICES,
+	REQUEST_SOURCES,
+	REQUEST_START
+} RequestStage;
+
+static BOOL request_options(PortalSession* s, sd_bus_message* call, RequestStage stage,
+                            const char* token, const char* restore)
+{
+	if (stage != REQUEST_CREATE && sd_bus_message_append(call, "o", s->path) < 0)
+		return FALSE;
+	if (stage == REQUEST_START && sd_bus_message_append(call, "s", "") < 0)
+		return FALSE;
+	if (sd_bus_message_open_container(call, 'a', "{sv}") < 0 ||
+	    sd_bus_message_append(call, "{sv}", "handle_token", "s", token) < 0)
+		return FALSE;
+	switch (stage)
+	{
+		case REQUEST_CREATE:
+			if (sd_bus_message_append(call, "{sv}", "session_handle_token", "s", token) < 0)
+				return FALSE;
+			break;
+		case REQUEST_DEVICES:
+			/* Persistence belongs to RemoteDesktop only in a combined session. */
+			if (sd_bus_message_append(call, "{sv}", "types", "u", s->stream.devices) < 0 ||
+			    (s->registered &&
+			     sd_bus_message_append(call, "{sv}", "persist_mode", "u", 2u) < 0) ||
+			    (s->registered && restore && *restore &&
+			     sd_bus_message_append(call, "{sv}", "restore_token", "s", restore) < 0))
+				return FALSE;
+			break;
+		case REQUEST_SOURCES:
+			/* KDE returns a composite of every monitor when multiple=false. */
+			if (sd_bus_message_append(call, "{sv}", "types", "u", SOURCE_MONITOR) < 0 ||
+			    sd_bus_message_append(call, "{sv}", "multiple", "b", (int)s->stream.kde) < 0 ||
+			    sd_bus_message_append(call, "{sv}", "cursor_mode", "u", s->stream.cursorMode) < 0)
+				return FALSE;
+			break;
+		case REQUEST_START:
+			break;
+	}
+	return sd_bus_message_close_container(call) >= 0;
+}
+
+static sd_bus_message* request(PortalSession* s, RequestStage stage, const char* restore)
+{
+	static const char* const methods[] = { "CreateSession", "SelectDevices", "SelectSources",
+		                                   "Start" };
+	const char* method = methods[stage];
+	const char* interface = stage == REQUEST_SOURCES ? CAST : REMOTE;
+	sd_bus_message *call = nullptr, *reply = nullptr, *signal = nullptr;
+	sd_bus_slot* slot = nullptr;
+	sd_bus_error err = SD_BUS_ERROR_NULL;
+	const char *unique = nullptr, *path = nullptr;
+	char expected[256], sender[96], token[SD_ID128_STRING_MAX];
+	sd_id128_t id;
+	uint32_t code = 0;
+	BOOL ok = FALSE;
+
+	if (sd_bus_get_unique_name(s->bus, &unique) < 0 || unique[0] != ':' ||
+	    !copy_string(sender, sizeof(sender), unique + 1) || sd_id128_randomize(&id) < 0)
+		return nullptr;
+	for (char* p = sender; *p; p++)
+	{
+		if (*p == '.')
+			*p = '_';
+	}
+	sd_id128_to_string(id, token);
+	snprintf(expected, sizeof(expected), DESKTOP "/request/%s/%s", sender, token);
+	/* Subscribe before issuing the method, including the immediate restored
+	 * response case. A private, unpredictable handle limits the match. */
+	if (sd_bus_match_signal(s->bus, &slot, SERVICE, expected, PORTAL "Request", "Response",
+	                        response_received, &signal) < 0 ||
+	    sd_bus_message_new_method_call(s->bus, &call, SERVICE, DESKTOP, interface, method) < 0 ||
+	    !request_options(s, call, stage, token, restore))
+		goto out;
+	if (sd_bus_call(s->bus, call, 0, &err, &reply) < 0)
+	{
+		if (sd_bus_error_has_name(&err, SD_BUS_ERROR_ACCESS_DENIED) ||
+		    sd_bus_error_has_name(&err, PORTAL "Error.NotAllowed") ||
+		    sd_bus_error_has_name(&err, PORTAL "Error.Cancelled"))
+			lastDenied = TRUE;
+		WLog_ERR(TAG, "Portal %s failed (%s)", method, err.name ? err.name : "D-Bus error");
+		goto out;
+	}
+	if (sd_bus_message_read(reply, "o", &path) <= 0 || strcmp(path, expected))
+		goto out;
+	if (!wait_response(s, &signal))
+	{
+		close_object(s, path, PORTAL "Request");
+		goto out;
+	}
+	if (sd_bus_message_rewind(signal, TRUE) < 0 || sd_bus_message_read(signal, "u", &code) <= 0)
+		goto out;
+	if (code)
+	{
+		lastDenied = TRUE;
+		WLog_WARN(TAG, "Portal %s was declined or cancelled (response %u)", method, code);
+		goto out;
+	}
+	ok = TRUE;
+out:
+	sd_bus_error_free(&err);
+	sd_bus_message_unref(call);
+	sd_bus_message_unref(reply);
+	sd_bus_slot_unref(slot);
+	if (!ok)
+		return sd_bus_message_unref(signal);
+	return signal;
+}
+
+static BOOL create_session(PortalSession* s)
+{
+	sd_bus_message* result = request(s, REQUEST_CREATE, nullptr);
+	if (!result)
+		return FALSE;
+	/* session_handle is a string for historical reasons. */
+	const char* path = nullptr;
+	BOOL success = FALSE;
+	const char* key = nullptr;
+	const char* type = nullptr;
+	if (sd_bus_message_enter_container(result, 'a', "{sv}") <= 0)
+		goto out;
+	while (sd_bus_message_enter_container(result, 'e', "sv") > 0)
+	{
+		if (sd_bus_message_read(result, "s", &key) <= 0)
+			break;
+		if (!strcmp(key, "session_handle"))
+		{
+			if (sd_bus_message_peek_type(result, nullptr, &type) > 0 && type &&
+			    (!strcmp(type, "s") || !strcmp(type, "o")) &&
+			    sd_bus_message_read(result, "v", type, &path) > 0 &&
+			    !strncmp(path, DESKTOP "/session/", strlen(DESKTOP "/session/")) &&
+			    sd_bus_object_path_is_valid(path) && copy_string(s->path, sizeof(s->path), path) &&
+			    sd_bus_match_signal(s->bus, nullptr, SERVICE, s->path, PORTAL "Session", "Closed",
+			                        session_closed, s) >= 0)
+				success = TRUE;
+			break;
+		}
+		if (sd_bus_message_skip(result, "v") < 0 || sd_bus_message_exit_container(result) < 0)
+			break;
+	}
+out:
+	sd_bus_message_unref(result);
+	return success;
+}
+
+static BOOL select_resources(PortalSession* s, const char* token, BOOL clipboard)
+{
+	sd_bus_message* result = request(s, REQUEST_DEVICES, token);
+	if (!result)
+		return FALSE;
+	sd_bus_message_unref(result);
+	result = request(s, REQUEST_SOURCES, nullptr);
+	if (!result)
+		return FALSE;
+	sd_bus_message_unref(result);
+	if (clipboard)
+	{
+		s->clipboardRequested =
+		    sd_bus_call_method(s->bus, SERVICE, DESKTOP, CLIP, "RequestClipboard", nullptr, nullptr,
+		                       "oa{sv}", s->path, 0) >= 0;
+		if (!s->clipboardRequested)
+			WLog_WARN(TAG, "Clipboard portal unavailable");
+	}
+	return TRUE;
+}
+
+/* The compositor supplies logical geometry. PipeWire supplies the physical
+ * pixel size independently, especially important with fractional scaling. */
+static BOOL parse_stream(sd_bus_message* m, PortalStream* stream, BOOL* hasPosition, BOOL* hasSize)
+{
+	UINT32 source = SOURCE_MONITOR;
+	if (sd_bus_message_read(m, "u", &stream->node) <= 0 || !stream->node ||
+	    stream->node == UINT32_MAX || sd_bus_message_enter_container(m, 'a', "{sv}") <= 0)
+		return FALSE;
+	int rc = 0;
+	while ((rc = sd_bus_message_enter_container(m, 'e', "sv")) > 0)
+	{
+		const char* key = nullptr;
+		if (sd_bus_message_read(m, "s", &key) <= 0)
+			return FALSE;
+		if (!strcmp(key, "position"))
+		{
+			if (sd_bus_message_read(m, "v", "(ii)", &stream->x, &stream->y) <= 0)
+				return FALSE;
+			*hasPosition = TRUE;
+		}
+		else if (!strcmp(key, "size"))
+		{
+			if (sd_bus_message_read(m, "v", "(ii)", &stream->width, &stream->height) <= 0 ||
+			    stream->width <= 0 || stream->height <= 0)
+				return FALSE;
+			*hasSize = TRUE;
+		}
+		else if (!strcmp(key, "source_type"))
+		{
+			if (sd_bus_message_read(m, "v", "u", &source) <= 0)
+				return FALSE;
+		}
+		else if (!strcmp(key, "mapping_id"))
+		{
+			const char* mapping = nullptr;
+			if (sd_bus_message_read(m, "v", "s", &mapping) <= 0 ||
+			    !copy_string(stream->mapping, sizeof(stream->mapping), mapping))
+				return FALSE;
+		}
+		else if (!strcmp(key, "pipewire-serial"))
+		{
+			if (sd_bus_message_read(m, "v", "t", &stream->serial) <= 0)
+				return FALSE;
+		}
+		else if (sd_bus_message_skip(m, "v") < 0)
+			return FALSE;
+		if (sd_bus_message_exit_container(m) < 0)
+			return FALSE;
+	}
+	return rc >= 0 && sd_bus_message_exit_container(m) >= 0 && source == SOURCE_MONITOR;
+}
+
+static BOOL select_stream(PortalSession* s, sd_bus_message* m, const PortalOutput* output)
+{
+	if (sd_bus_message_enter_container(m, 'v', "a(ua{sv})") <= 0 ||
+	    sd_bus_message_enter_container(m, 'a', "(ua{sv})") <= 0)
+		return FALSE;
+	size_t count = 0;
+	int rc = 0;
+	while ((rc = sd_bus_message_enter_container(m, 'r', "ua{sv}")) > 0)
+	{
+		PortalStream candidate = { 0 };
+		BOOL hasPosition = FALSE, hasSize = FALSE;
+		if (++count > MAX_OUTPUTS || !parse_stream(m, &candidate, &hasPosition, &hasSize) ||
+		    sd_bus_message_exit_container(m) < 0)
+			return FALSE;
+		if ((!hasPosition || !hasSize) && !s->stream.singleOutput)
+			return FALSE;
+		if (hasPosition && (candidate.x != output->x || candidate.y != output->y))
+			continue;
+		if (hasSize && (candidate.width != output->width || candidate.height != output->height))
+			continue;
+		/* No index fallback: it might expose a different monitor after hotplug. */
+		if (s->stream.node)
+			return FALSE;
+		s->stream.node = candidate.node;
+		s->stream.serial = candidate.serial;
+		s->stream.x = output->x;
+		s->stream.y = output->y;
+		s->stream.width = output->width;
+		s->stream.height = output->height;
+		if (!copy_string(s->stream.connector, sizeof(s->stream.connector), output->name) ||
+		    !copy_string(s->stream.mapping, sizeof(s->stream.mapping), candidate.mapping))
+			return FALSE;
+	}
+	return rc >= 0 && sd_bus_message_exit_container(m) >= 0 &&
+	       sd_bus_message_exit_container(m) >= 0 && s->stream.node &&
+	       (s->stream.kde ? count == s->count : count == 1);
+}
+
+static BOOL start_session(PortalSession* s, const PortalOutput* output)
+{
+	sd_bus_message* result = request(s, REQUEST_START, nullptr);
+	if (!result)
+		return FALSE;
+	const char* restore = nullptr;
+	UINT32 granted = 0;
+	int rc = 0;
+	BOOL success = FALSE;
+	if (sd_bus_message_enter_container(result, 'a', "{sv}") <= 0)
+		goto out;
+	while ((rc = sd_bus_message_enter_container(result, 'e', "sv")) > 0)
+	{
+		const char* key = nullptr;
+		if (sd_bus_message_read(result, "s", &key) <= 0)
+			goto out;
+		if (!strcmp(key, "devices"))
+		{
+			if (sd_bus_message_read(result, "v", "u", &granted) <= 0)
+				goto out;
+		}
+		else if (!strcmp(key, "clipboard_enabled"))
+		{
+			int enabled = 0;
+			if (sd_bus_message_read(result, "v", "b", &enabled) <= 0)
+				goto out;
+			s->stream.clipboard = enabled && s->clipboardRequested;
+		}
+		else if (!strcmp(key, "restore_token"))
+		{
+			if (sd_bus_message_read(result, "v", "s", &restore) <= 0)
+				goto out;
+		}
+		else if (!strcmp(key, "streams"))
+		{
+			if (!select_stream(s, result, output))
+			{
+				lastDenied = TRUE;
+				WLog_ERR(TAG,
+				         "Portal did not grant one unambiguous stream for the configured monitor");
+				goto out;
+			}
+		}
+		else if (sd_bus_message_skip(result, "v") < 0)
+			goto out;
+		if (sd_bus_message_exit_container(result) < 0)
+			goto out;
+	}
+	if (rc < 0 || sd_bus_message_exit_container(result) < 0)
+		goto out;
+	s->stream.devices &= granted;
+	if (!s->stream.node ||
+	    (s->stream.devices & (DEV_KEYBOARD | DEV_POINTER)) != (DEV_KEYBOARD | DEV_POINTER))
+	{
+		lastDenied = TRUE;
+		WLog_ERR(TAG, "Screen, keyboard and pointer permission are required");
+		goto out;
+	}
+	if (!s->registered)
+		restore = nullptr;
+	if (!save_token(s, restore))
+	{
+		lastDenied = TRUE;
+		WLog_ERR(TAG, "Could not persist the portal permission");
+		goto out;
+	}
+	s->persisted = restore && *restore;
+	if (!s->persisted)
+		WLog_WARN(TAG, "Portal granted a temporary session. Another sign-in may need approval");
+	success = TRUE;
+out:
+	sd_bus_message_unref(result);
+	return success;
+}
+
+static int portal_fd(PortalSession* s, const char* interface, const char* method)
+{
+	sd_bus_message* reply = nullptr;
+	int fd = -1, result = -1;
+	if (sd_bus_call_method(s->bus, SERVICE, DESKTOP, interface, method, nullptr, &reply, "oa{sv}",
+	                       s->path, 0) >= 0 &&
+	    sd_bus_message_read(reply, "h", &fd) > 0)
+		result = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	sd_bus_message_unref(reply);
+	return result;
+}
+
+static BOOL get_capabilities(PortalSession* s, const PortalSessionOptions* options)
+{
+	UINT32 devices = 0, modes = 0;
+	if (sd_bus_get_property_trivial(s->bus, SERVICE, DESKTOP, CAST, "AvailableCursorModes", nullptr,
+	                                'u', &modes) < 0 ||
+	    sd_bus_get_property_trivial(s->bus, SERVICE, DESKTOP, REMOTE, "AvailableDeviceTypes",
+	                                nullptr, 'u', &devices) < 0)
+		return FALSE;
+	s->stream.devices = DEV_POINTER | DEV_KEYBOARD;
+	if (options->touch && (devices & DEV_TOUCH))
+		s->stream.devices |= DEV_TOUCH;
+	if ((s->stream.devices & devices) != s->stream.devices)
+		return FALSE;
+	/* iPad touch mode can suppress native RDP pointer shapes. Ask the
+	 * compositor to render its real cursor, including scale and hotspots. */
+	if (options->embedCursor && (modes & CURSOR_EMBEDDED))
+		s->stream.cursorMode = CURSOR_EMBEDDED;
+	else if (modes & CURSOR_METADATA)
+		s->stream.cursorMode = CURSOR_METADATA;
+	else if (modes & CURSOR_EMBEDDED)
+		s->stream.cursorMode = CURSOR_EMBEDDED;
+	else
+		return FALSE;
+	return TRUE;
+}
+
+PortalSession* portal_session_open(const PortalSessionOptions* options)
+{
+	lastDenied = FALSE;
+	if (!options)
+		return nullptr;
+	PortalSession* s = calloc(1, sizeof(*s));
+	if (!s)
+		return nullptr;
+	s->stateDir = s->pipewireFd = s->eisFd = -1;
+	s->cancelFd = options->cancelFd;
+	s->stream.kde = options->kde;
+	s->tokenName = options->kde ? "kde.token" : "gnome.token";
+
+	char token[38] = { 0 };
+	const PortalOutput* output = nullptr;
+	if (!open_state(s, options->stateDir, token))
+	{
+		WLog_ERR(TAG, "Portal state must be a private, unlocked directory");
+		goto fail;
+	}
+	if (!output_init(s) || !(output = selected_output(s, options->monitor)))
+	{
+		WLog_ERR(TAG, "Configured Wayland output is missing or ambiguous");
+		goto fail;
+	}
+	if (!setup_bus(s) || !get_capabilities(s, options))
+	{
+		WLog_ERR(TAG, "Required Wayland portal capabilities unavailable");
+		goto fail;
+	}
+	if (!wait_for_unlock(s) || !create_session(s) ||
+	    !select_resources(s, token, options->clipboard) || !wait_for_unlock(s) ||
+	    !start_session(s, output))
+		goto fail;
+	s->pipewireFd = portal_fd(s, CAST, "OpenPipeWireRemote");
+	if (s->pipewireFd < 0)
+	{
+		WLog_ERR(TAG, "Portal failed to open the PipeWire remote");
+		goto fail;
+	}
+	/* After a successful ConnectToEIS the portal forbids Notify* input.
+	 * Require a stream mapping ID or known KWin output geometry first.
+	 * libei through 1.2.1 rejects contacts outside ANY region on a device,
+	 * making multi-monitor touch unusable. The fix shipped in 1.3, but
+	 * libei has no version getter. Use the 1.4 ei_disconnect symbol as a
+	 * conservative check on the loaded library, including distro upgrades. */
+	const BOOL multiTouch = !s->stream.singleOutput && (s->stream.devices & DEV_TOUCH);
+	if (options->useEis && (options->kde || s->stream.mapping[0]) &&
+	    (!multiTouch || dlsym(RTLD_DEFAULT, "ei_disconnect")))
+		s->eisFd = portal_fd(s, REMOTE, "ConnectToEIS");
+	if (!portal_session_dispatch(s, FALSE))
+		goto fail;
+	WLog_INFO(TAG, "Wayland monitor %s, logical %dx%d, %s input, clipboard %s", s->stream.connector,
+	          s->stream.width, s->stream.height, s->eisFd >= 0 ? "EIS" : "portal",
+	          s->stream.clipboard ? "enabled" : "off");
+	return s;
+fail:
+	if (portal_session_revoked(s))
+		lastDenied = TRUE;
+	else if (lastDenied)
+		save_token(s, nullptr);
+	portal_session_close(s);
+	return nullptr;
+}
+
+void portal_session_close(PortalSession* s)
+{
+	if (!s)
+		return;
+	if (s->bus)
+	{
+		if (!s->closed)
+			close_object(s, s->path, PORTAL "Session");
+		sd_bus_flush_close_unref(s->bus);
+	}
+	if (s->pipewireFd >= 0)
+		close(s->pipewireFd);
+	if (s->eisFd >= 0)
+		close(s->eisFd);
+	if (s->stateDir >= 0)
+	{
+		if (portal_session_revoked(s))
+			save_token(s, nullptr);
+		close(s->stateDir);
+	}
+	output_clear(s);
+	free(s);
+}
+
+BOOL portal_session_denied(void)
+{
+	return lastDenied;
+}
+
+BOOL portal_session_revoked(PortalSession* s)
+{
+	return s && s->closed && !s->suspended;
+}
+
+BOOL portal_session_suspended(PortalSession* s)
+{
+	return s && s->suspended;
+}
+
+BOOL portal_session_locked(PortalSession* s)
+{
+	return !s || s->lost || s->closed || s->locked;
+}
+
+sd_bus* portal_session_bus(PortalSession* s)
+{
+	return s ? s->bus : nullptr;
+}
+
+const char* portal_session_path(PortalSession* s)
+{
+	return s ? s->path : nullptr;
+}
+
+const PortalStream* portal_session_stream(PortalSession* s)
+{
+	return s ? &s->stream : nullptr;
+}
+
+int portal_session_take_pipewire_fd(PortalSession* s)
+{
+	if (!s)
+		return -1;
+	const int fd = s->pipewireFd;
+	s->pipewireFd = -1;
+	return fd;
+}
+
+int portal_session_take_eis_fd(PortalSession* s)
+{
+	if (!s)
+		return -1;
+	const int fd = s->eisFd;
+	s->eisFd = -1;
+	return fd;
+}
+
+int portal_session_wayland_fd(PortalSession* s)
+{
+	return s && s->display ? wl_display_get_fd(s->display) : -1;
+}

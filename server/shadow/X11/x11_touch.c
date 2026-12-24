@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* MS-RDPEI to Linux type-B multitouch and a single pressure-sensitive pen. */
+/* MS-RDPEI to the compositor or Linux type-B multitouch and an optional uinput pen. */
 #include <freerdp/config.h>
 
 #include <errno.h>
@@ -9,14 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <X11/Xlib.h>
-#include <X11/extensions/XShm.h>
 
 #include <freerdp/log.h>
 #include <freerdp/server/rdpei.h>
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
-#include "x11_shadow.h"
 #include "x11_touch.h"
 #include "../shadow_input.h"
 
@@ -35,6 +32,7 @@ typedef struct
 struct x11_shadow_touch
 {
 	rdpShadowClient* client;
+	const ShadowTouchBackend* backend;
 	HANDLE stop;
 	HANDLE worker;
 	int screen;
@@ -118,26 +116,29 @@ static int map_axis(UINT32 pixel, UINT32 num, UINT32 den, UINT32 origin, UINT32 
 	return (int)((absolute * AXIS_MAX + (root - 1U) / 2U) / (root - 1U));
 }
 
+static BOOL query_geometry(x11ShadowTouch* touch, ShadowTouchGeometry* g)
+{
+	rdpShadowSurface* surface = touch->client->server->surface;
+	EnterCriticalSection(&surface->lock);
+	const BOOL ok = touch->backend->geometry(touch->client->server->subsystem, g);
+	LeaveCriticalSection(&surface->lock);
+	return ok && g->width && g->height && g->num && g->den;
+}
+
 static BOOL point(x11ShadowTouch* touch, INT32 x, INT32 y, int* px, int* py)
 {
 	rdpShadowClient* client = touch->client;
 	if (!allowed(client) || x < 0 || y < 0 || x > UINT16_MAX || y > UINT16_MAX)
 		return FALSE;
-	rdpShadowSurface* surface = client->server->surface;
-	const x11ShadowSubsystem* sub = (const x11ShadowSubsystem*)client->server->subsystem;
 	UINT16 u = (UINT16)x;
 	UINT16 v = (UINT16)y;
 	shadow_input_map_point(client, &u, &v);
-	EnterCriticalSection(&surface->lock);
-	const RECTANGLE_16 rect = sub->content;
-	const UINT32 num = sub->scaleNum, den = sub->scaleDen;
-	const UINT32 ox = surface->x, oy = surface->y;
-	const UINT32 width = sub->width, height = sub->height;
-	LeaveCriticalSection(&surface->lock);
-	if (!num || !den || u < rect.left || v < rect.top || u >= rect.right || v >= rect.bottom)
+	ShadowTouchGeometry g = { 0 };
+	if (!query_geometry(touch, &g) || u < g.content.left || v < g.content.top ||
+	    u >= g.content.right || v >= g.content.bottom)
 		return FALSE;
-	*px = map_axis(u - rect.left, num, den, ox, width);
-	*py = map_axis(v - rect.top, num, den, oy, height);
+	*px = map_axis(u - g.content.left, g.num, g.den, g.x, g.width);
+	*py = map_axis(v - g.content.top, g.num, g.den, g.y, g.height);
 	return *px >= 0 && *py >= 0;
 }
 
@@ -159,6 +160,9 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 		if (active < 0)
 			return TRUE;
 		touch->slots[active].active = FALSE;
+		if (touch->backend->contact)
+			return touch->backend->contact(touch->client->server->subsystem, SHADOW_TOUCH_UP,
+			                               (UINT32)active, 0, 0);
 		return emit_event(touch->screen, EV_ABS, ABS_MT_SLOT, active) &&
 		       emit_event(touch->screen, EV_ABS, ABS_MT_TRACKING_ID, -1);
 	}
@@ -167,6 +171,10 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 		return TRUE;
 	const int index = active < 0 ? empty : active;
 	touch->slots[index] = (TouchSlot){ TRUE, c->contactId, x, y };
+	if (touch->backend->contact)
+		return touch->backend->contact(touch->client->server->subsystem,
+		                               active < 0 ? SHADOW_TOUCH_DOWN : SHADOW_TOUCH_MOVE,
+		                               (UINT32)index, x, y);
 	const int pressure =
 	    (c->fieldsPresent & CONTACT_DATA_PRESSURE_PRESENT) ? (int)MIN(c->pressure, 1024u) : 512;
 	return emit_event(touch->screen, EV_ABS, ABS_MT_SLOT, index) &&
@@ -179,6 +187,9 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 
 static BOOL sync_screen(x11ShadowTouch* touch)
 {
+	if (touch->backend->contact)
+		return touch->backend->contact(touch->client->server->subsystem, SHADOW_TOUCH_FRAME, 0, 0,
+		                               0);
 	for (size_t i = 0; i < TOUCH_SLOTS; i++)
 	{
 		const TouchSlot* slot = &touch->slots[i];
@@ -235,7 +246,7 @@ static BOOL pen_out(x11ShadowTouch* touch)
 
 static BOOL pen_contact(x11ShadowTouch* touch, const RDPINPUT_PEN_CONTACT* c)
 {
-	if (touch->penTool && touch->penId != c->deviceId)
+	if (touch->pen < 0 || (touch->penTool && touch->penId != c->deviceId))
 		return TRUE;
 	int x = 0, y = 0;
 	const UINT32 flags = c->contactFlags;
@@ -303,8 +314,9 @@ static UINT client_ready(RdpeiServerContext* context)
 			touch->ready = TRUE;
 			WLog_INFO(TAG, "RDPEI ready (up to %u touches, %s)",
 			          MIN(context->maxTouchPoints, TOUCH_SLOTS),
-			          context->clientVersion >= RDPINPUT_PROTOCOL_V200 ? "pen enabled"
-			                                                           : "touch only");
+			          touch->pen >= 0 && context->clientVersion >= RDPINPUT_PROTOCOL_V200
+			              ? "pen enabled"
+			              : "touch only");
 			return CHANNEL_RC_OK;
 		default:
 			return ERROR_INVALID_DATA;
@@ -313,6 +325,15 @@ static UINT client_ready(RdpeiServerContext* context)
 
 static void close_devices(x11ShadowTouch* touch)
 {
+	if (touch->backend->contact)
+	{
+		for (UINT32 i = 0; i < TOUCH_SLOTS; i++)
+		{
+			if (touch->slots[i].active)
+				touch->backend->contact(touch->client->server->subsystem, SHADOW_TOUCH_UP, i, 0, 0);
+		}
+		(void)sync_screen(touch);
+	}
 	if (touch->screen >= 0)
 	{
 		for (int i = 0; i < TOUCH_SLOTS; i++)
@@ -363,13 +384,23 @@ static DWORD WINAPI touch_worker(LPVOID arg)
 		              GetTickCount64() - start > 10000))
 			goto out;
 	}
-	const x11ShadowSubsystem* sub = (const x11ShadowSubsystem*)touch->client->server->subsystem;
-	touch->screen = create_device(FALSE, sub->width, sub->height);
-	touch->pen = create_device(TRUE, sub->width, sub->height);
-	if (touch->screen < 0 || touch->pen < 0)
-	{
-		WLog_WARN(TAG, "Cannot create uinput devices, closing extended input");
+	ShadowTouchGeometry g = { 0 };
+	if (!query_geometry(touch, &g))
 		goto out;
+	if (!touch->backend->contact)
+	{
+		touch->screen = create_device(FALSE, g.width, g.height);
+		if (touch->screen < 0)
+		{
+			WLog_WARN(TAG, "Cannot create touchscreen, closing extended input");
+			goto out;
+		}
+	}
+	if (g.pen)
+	{
+		touch->pen = create_device(TRUE, g.width, g.height);
+		if (touch->pen < 0)
+			WLog_WARN(TAG, "Cannot create pen, continuing with touch only");
 	}
 	HANDLE events[] = { touch->stop, rdpei_server_get_event_handle(ctx) };
 	if (rdpei_server_send_sc_ready(ctx, RDPINPUT_PROTOCOL_V300, 0))
@@ -380,6 +411,9 @@ static DWORD WINAPI touch_worker(LPVOID arg)
 		if ((rc != WAIT_TIMEOUT && rc != WAIT_OBJECT_0 + 1) ||
 		    !rdpei_server_channel_ready(ctx, &open) || !open || !allowed(touch->client) ||
 		    (!touch->ready && GetTickCount64() - start > 15000))
+			break;
+		/* A portal lock may interrupt a stroke even when the peer is idle. */
+		if (touch->penTool && (!query_geometry(touch, &g) || !g.pen) && !pen_out(touch))
 			break;
 		if (rc == WAIT_OBJECT_0 + 1 && rdpei_server_handle_messages(ctx))
 			break;
@@ -396,7 +430,10 @@ x11ShadowTouch* x11_touch_start(rdpShadowClient* client)
 	if (!enabled || strcmp(enabled, "1") != 0 || !allowed(client) || !client->vcm ||
 	    !client->server->subsystem || !client->server->surface || client->server->shareSubRect)
 		return nullptr;
-	if (access("/dev/uinput", W_OK))
+	const ShadowTouchBackend* backend = client->server->subsystem->touchBackend;
+	if (!backend || !backend->geometry)
+		return nullptr;
+	if (!backend->contact && access("/dev/uinput", W_OK))
 	{
 		WLog_WARN(TAG, "No writable /dev/uinput, keeping standard RDP input");
 		return nullptr;
@@ -405,6 +442,7 @@ x11ShadowTouch* x11_touch_start(rdpShadowClient* client)
 	if (!touch)
 		return nullptr;
 	touch->client = client;
+	touch->backend = backend;
 	touch->screen = touch->pen = -1;
 	touch->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	if (touch->stop)

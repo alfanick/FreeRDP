@@ -332,6 +332,7 @@ static void control(rdpShadowEncoder* e)
 			hw =
 			    freerdp_hevc_context_get_option(e->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL) != 0;
 #endif
+		const rdpShadowSubsystem* desktop = e->client->subsystem;
 		const char* backend = hw ? "hardware" : "software";
 		if (p->codec && !strcmp(p->codec, "HEVC420"))
 			backend = hw ? "hevc_vaapi" : "FFmpeg HEVC";
@@ -362,7 +363,9 @@ static void control(rdpShadowEncoder* e)
 		              "\"speaker_bytes\":%" PRId64 ",\"mic_bytes\":%" PRId64
 		              ",\"camera_bytes\":%" PRId64 ","
 		              "\"udp_gfx\":%" PRIu64 ",\"udp_camera\":%" PRIu64 ",\"udp_speaker\":%" PRIu64
-		              ",\"udp_mic\":%" PRIu64 "}",
+		              ",\"udp_mic\":%" PRIu64 ",\"desktop\":\"%s\",\"input\":\"%s\","
+		              "\"capture_width\":%u,\"capture_height\":%u,"
+		              "\"logical_width\":%u,\"logical_height\":%u}",
 		              p->requested ? p->requested : "off",
 		              p->negotiated ? p->negotiated : "pending", backend,
 		              p->fallback ? p->fallback : "", p->offers, p->sentCodecId,
@@ -381,7 +384,11 @@ static void control(rdpShadowEncoder* e)
 		              (INT64)InterlockedCompareExchange64(&p->audioBytes, 0, 0),
 		              (INT64)InterlockedCompareExchange64(&p->microphoneBytes, 0, 0),
 		              (INT64)InterlockedCompareExchange64(&p->cameraBytes, 0, 0), u->gfxBytes,
-		              u->cameraBytes, u->audioBytes, u->microphoneBytes);
+		              u->cameraBytes, u->audioBytes, u->microphoneBytes,
+		              desktop && desktop->captureBackend ? desktop->captureBackend : "unknown",
+		              desktop && desktop->inputBackend ? desktop->inputBackend : "unknown",
+		              desktop ? desktop->captureWidth : 0, desktop ? desktop->captureHeight : 0,
+		              desktop ? desktop->logicalWidth : 0, desktop ? desktop->logicalHeight : 0);
 		if (count > 0 && (size_t)count < sizeof(out))
 			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
 	}

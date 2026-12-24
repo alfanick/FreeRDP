@@ -6,6 +6,29 @@
 
 typedef struct x11_shadow_touch x11ShadowTouch;
 
+typedef struct
+{
+	RECTANGLE_16 content;
+	UINT32 width, height, x, y, num, den;
+	BOOL pen;
+} ShadowTouchGeometry;
+
+typedef enum
+{
+	SHADOW_TOUCH_DOWN,
+	SHADOW_TOUCH_MOVE,
+	SHADOW_TOUCH_UP,
+	SHADOW_TOUCH_FRAME
+} ShadowTouchAction;
+
+typedef struct shadow_touch_backend
+{
+	/* Geometry is read with the surface locked. All callbacks run on the
+	 * RDPEI worker. A missing contact callback selects Linux uinput. */
+	BOOL (*geometry)(rdpShadowSubsystem* sub, ShadowTouchGeometry* geometry);
+	BOOL (*contact)(rdpShadowSubsystem* sub, ShadowTouchAction action, UINT32 slot, int x, int y);
+} ShadowTouchBackend;
+
 WINPR_ATTR_NODISCARD
 x11ShadowTouch* x11_touch_start(rdpShadowClient* client);
 void x11_touch_stop(x11ShadowTouch* touch);

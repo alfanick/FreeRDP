@@ -50,6 +50,12 @@ def request(command):
 
 
 def show(d):
+    if d.get("desktop") and d["desktop"] != "unknown":
+        geometry = ""
+        if d.get("capture_width") and d.get("capture_height"):
+            geometry = (f'   {d["capture_width"]}×{d["capture_height"]} pixels'
+                        f'   {d["logical_width"]}×{d["logical_height"]} logical')
+        print(f'{d["desktop"]}   {d["input"]} input{geometry}')
     acc = "hardware" if d["hardware"] else "software"
     print(f'{d["transport"]}   {d["codec"]} ({acc})   {d["fps"]}/{d["target_fps"]} fps   '
           f'{d["quality"]}   {d["sent_kbps"]:,} kbps sent   {d["target_kbps"]:,}/{d["limit_kbps"]:,} kbps target/limit')

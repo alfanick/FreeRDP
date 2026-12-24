@@ -277,6 +277,12 @@ int main(int argc, char** argv)
 		{ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr }
 	};
 
+#if defined(WITH_SHADOW_PORTAL)
+	extern int shadow_portal_monitors(void);
+	extern int shadow_portal_exit_status(int status);
+	if (argc == 2 && strcmp(argv[1], "/portal-monitors") == 0)
+		return shadow_portal_monitors();
+#endif
 	shadow_subsystem_set_entry_builtin(nullptr);
 
 	rdpShadowServer* server = shadow_server_new();
@@ -401,5 +407,8 @@ int main(int argc, char** argv)
 fail:
 	shadow_server_uninit(server);
 	shadow_server_free(server);
+#if defined(WITH_SHADOW_PORTAL)
+	status = shadow_portal_exit_status(status);
+#endif
 	return status;
 }

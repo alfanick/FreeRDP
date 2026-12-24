@@ -51,6 +51,15 @@
 
 #include "shadow.h"
 #include "shadow_cliprdr.h"
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+#include "X11/x11_clipboard_formats.h"
+#define CLIPBOARD_RTF_NAME "Rich Text Format"
+#define CLIPBOARD_PNG_NAME "PNG"
+#define CLIPBOARD_PNG_MIME "image/png"
+#define CLIPBOARD_RTF_MIME "text/rtf"
+#define CLIPBOARD_RTF_ALT "application/rtf"
+#define CLIPBOARD_REMMINA_PNG 0xD011
+#endif
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 #include "X11/x11_clipboard.h"
 #endif
@@ -104,6 +113,9 @@ struct rdp_shadow_clipboard
 	CRITICAL_SECTION lock;
 	wClipboard* convert;
 	UINT32 htmlId;
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	UINT32 rtfId, pngId;
+#endif
 
 	wArrayList* peers;
 
@@ -208,6 +220,18 @@ static const char* shadow_clipboard_session_mime(const rdpShadowClipboard* clipb
 				return shadow_clipboard_text_mimes[x];
 		}
 	}
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	else if (formatId == clipboard->rtfId)
+	{
+		if (shadow_clipboard_session_has(clipboard, CLIPBOARD_RTF_MIME))
+			return CLIPBOARD_RTF_MIME;
+		if (shadow_clipboard_session_has(clipboard, CLIPBOARD_RTF_ALT))
+			return CLIPBOARD_RTF_ALT;
+	}
+	else if (formatId == clipboard->pngId &&
+	         shadow_clipboard_session_has(clipboard, CLIPBOARD_PNG_MIME))
+		return CLIPBOARD_PNG_MIME;
+#endif
 	else if ((formatId == CF_DIB) || (formatId == CF_DIBV5))
 	{
 		for (size_t x = 0; x < ARRAYSIZE(shadow_clipboard_image_formats); x++)
@@ -234,7 +258,7 @@ static UINT shadow_clipboard_send_list(const rdpShadowClipboard* clipboard, rdpS
 	WINPR_ASSERT(client->cliprdr);
 
 	char htmlName[] = SHADOW_CLIPBOARD_FORMAT_HTML;
-	CLIPRDR_FORMAT formats[3] = WINPR_C_ARRAY_INIT;
+	CLIPRDR_FORMAT formats[5] = WINPR_C_ARRAY_INIT;
 	UINT32 count = 0;
 
 	if (shadow_clipboard_session_mime(clipboard, CF_UNICODETEXT))
@@ -244,6 +268,20 @@ static UINT shadow_clipboard_send_list(const rdpShadowClipboard* clipboard, rdpS
 		formats[count].formatId = clipboard->htmlId;
 		formats[count++].formatName = htmlName;
 	}
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	char rtfName[] = CLIPBOARD_RTF_NAME;
+	char pngName[] = CLIPBOARD_PNG_NAME;
+	if (shadow_clipboard_session_mime(clipboard, clipboard->rtfId))
+	{
+		formats[count].formatId = clipboard->rtfId;
+		formats[count++].formatName = rtfName;
+	}
+	if (shadow_clipboard_session_mime(clipboard, clipboard->pngId))
+	{
+		formats[count].formatId = clipboard->pngId;
+		formats[count++].formatName = pngName;
+	}
+#endif
 	if (shadow_clipboard_session_mime(clipboard, CF_DIB))
 		formats[count++].formatId = CF_DIB;
 
@@ -285,6 +323,16 @@ static BYTE* shadow_clipboard_convert(rdpShadowClipboard* clipboard, UINT32 sour
 	if (!data || (size == 0) || (size > SHADOW_CLIPBOARD_MAX_SIZE))
 		return nullptr;
 
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	/* Registered wire IDs are local to the peer. sourceId and targetId
+	 * have already been translated to this clipboard's format registry. */
+	if (sourceId == clipboard->rtfId || targetId == clipboard->rtfId)
+		return x11_clipboard_convert(sourceId == clipboard->rtfId ? CLIP_MS_RTF : CLIP_RTF,
+		                             targetId == clipboard->rtfId ? CLIP_MS_RTF : CLIP_RTF,
+		                             data, (UINT32)size, pConverted);
+	if (sourceId == clipboard->pngId || targetId == clipboard->pngId)
+		return x11_clipboard_convert(CLIP_PNG, CLIP_PNG, data, (UINT32)size, pConverted);
+#endif
 	if (!ClipboardEmpty(clipboard->convert))
 		return nullptr;
 	const BOOL stored = ClipboardSetData(clipboard->convert, sourceId, data,
@@ -473,6 +521,17 @@ static const CLIPRDR_FORMAT* shadow_clipboard_owner_image(const CLIPRDR_FORMAT* 
 	return shadow_clipboard_find_format(formats, count, CF_DIBV5, nullptr);
 }
 
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+static const CLIPRDR_FORMAT* owner_png(const CLIPRDR_FORMAT* formats, UINT32 count)
+{
+	const CLIPRDR_FORMAT* png = shadow_clipboard_find_format(formats, count, 0, CLIPBOARD_PNG_NAME);
+	if (png)
+		return png;
+	png = shadow_clipboard_find_format(formats, count, CLIPBOARD_REMMINA_PNG, nullptr);
+	return png && !png->formatName ? png : nullptr;
+}
+#endif
+
 /* What a client's list means in the session. @return the number of mime types */
 WINPR_ATTR_NODISCARD
 static size_t shadow_clipboard_list_mimes(const CLIPRDR_FORMAT* formats, UINT32 count,
@@ -489,12 +548,26 @@ static size_t shadow_clipboard_list_mimes(const CLIPRDR_FORMAT* formats, UINT32 
 	if (shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_HTML))
 		mimes[offered++] = SHADOW_CLIPBOARD_MIME_HTML;
 
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	if (shadow_clipboard_find_format(formats, count, 0, CLIPBOARD_RTF_NAME))
+	{
+		mimes[offered++] = CLIPBOARD_RTF_MIME;
+		mimes[offered++] = CLIPBOARD_RTF_ALT;
+	}
+	const BOOL png = owner_png(formats, count) != nullptr;
+	if (png)
+		mimes[offered++] = CLIPBOARD_PNG_MIME;
+#endif
 	if (shadow_clipboard_owner_image(formats, count))
 	{
 		for (size_t x = 0; x < ARRAYSIZE(shadow_clipboard_image_formats); x++)
 		{
 			const UINT32 image = shadow_clipboard_image_formats[x];
 			const char* mime = winpr_image_format_mime(image);
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+			if (png && image == WINPR_IMAGE_PNG)
+				continue;
+#endif
 			if (mime && winpr_image_format_is_supported(image))
 				mimes[offered++] = mime;
 		}
@@ -841,6 +914,12 @@ BOOL shadow_clipboard_session_request(rdpShadowServer* server, UINT32 request, c
 		const UINT32 count = clipboard->nOwnerFormats;
 		if (strcmp(mimeType, SHADOW_CLIPBOARD_MIME_HTML) == 0)
 			source = shadow_clipboard_find_format(formats, count, 0, SHADOW_CLIPBOARD_FORMAT_HTML);
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+		else if (!strcmp(mimeType, CLIPBOARD_RTF_MIME) || !strcmp(mimeType, CLIPBOARD_RTF_ALT))
+			source = shadow_clipboard_find_format(formats, count, 0, CLIPBOARD_RTF_NAME);
+		else if (!strcmp(mimeType, CLIPBOARD_PNG_MIME) && owner_png(formats, count))
+			source = owner_png(formats, count);
+#endif
 		else if (strncmp(mimeType, "image/", 6) == 0)
 			source = shadow_clipboard_owner_image(formats, count);
 		else
@@ -859,6 +938,10 @@ BOOL shadow_clipboard_session_request(rdpShadowServer* server, UINT32 request, c
 			fetch->sourceId = source->formatName
 			                      ? ClipboardRegisterFormat(clipboard->convert, source->formatName)
 			                      : source->formatId;
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+			if (!source->formatName && source->formatId == CLIPBOARD_REMMINA_PNG)
+				fetch->sourceId = clipboard->pngId;
+#endif
 			fetch->mimeId = ClipboardRegisterFormat(clipboard->convert, mimeType);
 			fetch->text = strncmp(mimeType, "image/", 6) != 0;
 			queued = ArrayList_Append(clipboard->fetches, fetch);
@@ -915,6 +998,12 @@ rdpShadowClipboard* shadow_clipboard_new(rdpShadowServer* server)
 	fetches->fnObjectFree = free;
 
 	clipboard->htmlId = ClipboardRegisterFormat(clipboard->convert, SHADOW_CLIPBOARD_FORMAT_HTML);
+#ifdef WITH_SHADOW_PORTAL_CLIPBOARD
+	clipboard->rtfId = ClipboardRegisterFormat(clipboard->convert, CLIPBOARD_RTF_NAME);
+	clipboard->pngId = ClipboardRegisterFormat(clipboard->convert, CLIPBOARD_PNG_NAME);
+	if (!clipboard->rtfId || !clipboard->pngId)
+		goto fail;
+#endif
 	if (clipboard->htmlId == 0)
 		goto fail;
 	return clipboard;
@@ -957,6 +1046,10 @@ int shadow_client_cliprdr_init(rdpShadowClient* client)
 
 	const BOOL native =
 	    subsystem->ClipboardOffer && subsystem->ClipboardRead && subsystem->ClipboardProvide;
+	if (subsystem->deferClipboard &&
+	    (!native || !client->activated || client->inLobby || !client->server->authentication ||
+	     !client->mayView || !client->mayInteract))
+		return 0;
 	if (native && !clipboard)
 		return 0;
 #ifdef WITH_SHADOW_X11_CLIPBOARD

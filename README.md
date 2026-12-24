@@ -1,8 +1,46 @@
-# FreeRDP Shadow for an existing Linux X11 desktop
+# Console RDP
 
-The **x11-console** branch shares the monitor you are already using over native RDP. It is based on [FreeRDP 3.33.1](https://github.com/FreeRDP/FreeRDP/tree/3.33.1). It targets Linux X11 desktops with 10-bit color and tablet clients such as Windows App on iPad. Local and remote users see and control the same session.
+**Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor in a running X11 session over native RDP. You and anyone at the computer see and control the same windows.
 
-**Linux listener change** — The Shadow CLI on this branch requires an explicit Tailscale IPv4 address in `100.64.0.0/10` and binds TCP and optional per-connection UDP sockets to `tailscale0`. A failed TCP bind prevents startup. A failed UDP bind leaves the session on TCP. Tailnet policy and RDP authentication both apply. The launch example below requires NLA and limits access to one client at a time.
+[Website](https://alfanick.github.io/FreeRDP/) · [Setup](docs/console-rdp/install.md) · [Windows App on iPad](docs/console-rdp/ipad.md) · [Compare with FreeRDP and VNC](docs/console-rdp/compare.md) · [Signed packages](docs/console-rdp/repositories.md)
+
+<p align="center"><img src="web/desktop.svg" width="490" alt="A monitor and tablet showing the same Linux desktop"></p>
+
+## Install
+
+Run this in a terminal as the logged-in Linux desktop user.
+
+```bash
+curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash
+```
+
+[Inspect the installer](setup.sh) or [verify and install the packages manually](docs/console-rdp/repositories.md). Signed repositories target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Native x86-64 and ARM64 builds use the corresponding Ubuntu, Debian or Fedora base. **An X11 desktop with systemd user services is required.** Wayland sessions are unsupported.
+
+1. Pick a trusted interface, IP address and monitor. Choose **Desktop**, **Full iPad** or **Custom**. Set a separate RDP password when prompted.
+2. In [Windows App on iPad](docs/console-rdp/ipad.md), tap **+ → PC**, enter the address from setup and choose which devices to share. Other native RDP clients can connect too.
+3. Verify the server certificate fingerprint and sign in using the RDP username and password. Run `rdpctl watch` on Linux to see the active codec, frame rate and transport.
+
+Setup enables `console-rdp.service` for your graphical login. It uses NLA, TLS and a single client connection. The user service binds only to the chosen interface and address. **Use a private network or VPN.** Setup leaves the firewall and your existing RDP clients alone.
+
+Full iPad enables read/write access to redirected drives, rich clipboard, speakers, on-demand microphone and cameras, touch and pen. Linux apps can modify or delete client files. Location sharing is a separate opt-in. Each device depends on client support and permissions.
+
+## Everyday commands
+
+```sh
+console-rdp setup       # Reconfigure your user service
+console-rdp doctor      # Check local requirements and listener
+console-rdp status      # Inspect the service
+console-rdp password    # Change the separate RDP password
+rdpctl status           # Inspect the active RDP session
+```
+
+Preferences and credentials live under `~/.config/console-rdp/`. APT or DNF handles updates. See [troubleshooting and removal](docs/console-rdp/install.md#troubleshooting) for service, log and uninstall instructions.
+
+## Why RDP on Linux?
+
+A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
+
+This independent fork of [FreeRDP 3.33.1](https://github.com/FreeRDP/FreeRDP/tree/3.33.1) adds depth-30 capture, adaptive graphics, live controls and X11 device bridges. The [comparison with upstream 3.35.0](docs/console-rdp/compare.md#what-the-fork-adds) distinguishes later upstream features from the changes below. The package isolates its own FreeRDP and WinPR libraries under `/usr/lib/console-rdp/` so distribution tools such as Remmina can keep using their own libraries.
 
 ## What changed from upstream
 
@@ -27,7 +65,7 @@ This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP 
 
 This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
 
-## Build on Linux
+## Build from source on Linux
 
 Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavutil, libswscale, libswresample, libopus, libpng and OpenSSL. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
 
@@ -38,7 +76,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DWITH_RDPEUDP=ON -DWITH_OPENSSL=ON -DWITH_FFMPEG_HWACCEL=ON \
   -DWITH_DSP_FFMPEG=ON -DWITH_OPUS=ON -DWINPR_UTILS_IMAGE_PNG=ON \
   -DCHANNEL_RDPEI_SERVER=ON -DCHANNEL_RDPEI_CLIENT=ON \
-  -DWITH_OPENH264=OFF -DWITH_PULSE=ON -DWITH_PAM=OFF \
+  -DWITH_OPENH264=OFF -DWITH_PULSE=ON -DCMAKE_DISABLE_FIND_PACKAGE_PAM=ON \
   -DCHANNEL_CLIPRDR_SERVER=ON -DCHANNEL_RDPDR_SERVER=ON \
   -DCHANNEL_RDPSND_SERVER=ON -DCHANNEL_AUDIN_SERVER=ON \
   -DCHANNEL_RDPECAM_SERVER=ON -DCHANNEL_LOCATION_SERVER=ON -DWITH_CLIENT_SDL=OFF
@@ -47,13 +85,17 @@ cmake --build build --parallel --target freerdp-shadow-cli
 
 For a build that will run on the same CPU, set `CFLAGS="-march=native -mtune=native"` and `CXXFLAGS="-march=native -mtune=native"` before configuring a fresh build directory. These flags can make the binaries incompatible with other processors.
 
-## Run in the logged-in X11 session
+## Run the source build in the logged-in X11 session
+
+For a manual test, replace the example interface and IP with your own local address. The Linux server requires a specific unicast address. Set `FREERDP_SHADOW_INTERFACE` to pin the device explicitly. If omitted, the address must identify one active interface. A failed TCP bind prevents startup. The packaged service handles this for you.
 
 Use a dedicated, private WinPR SAM file with a separate RDP credential. Keep it and the TLS private key readable only by the desktop user. Verify the server certificate on the client. This example enables graphics and input first. Redirection is opt-in on both ends.
 
 ```sh
 umask 077
-ip4="$(tailscale ip -4)" || exit 1
+export FREERDP_SHADOW_INTERFACE=enp3s0
+ip4=192.168.1.20
+export XDG_CONFIG_HOME="$HOME/.config/console-rdp"
 sam="$HOME/.config/console-rdp/SAM"
 test -s "$sam" || exit 1
 export FREERDP_SHADOW_ADAPTIVE=1 FREERDP_SHADOW_KBPS=26000
@@ -64,7 +106,7 @@ exec ./build/server/shadow/cli/freerdp-shadow-cli \
   "/sam-file:$sam" +may-view +may-interact /max-connections:1
 ```
 
-In Windows App, add the Tailscale address as a PC. Enable the desired devices and folders in its connection settings. Select the forwarded camera or microphone in the Linux application after connecting. PipeWire camera discovery depends on application and portal support.
+In Windows App, add the selected address as a PC. Enable the desired devices and folders in its connection settings. Select the forwarded camera or microphone in the Linux application after connecting. PipeWire camera discovery depends on application and portal support.
 
 ### Automatic graphics and local controls
 
@@ -72,10 +114,9 @@ Adaptive mode keeps the monitor geometry fixed. The server respects the selected
 
 The controller samples local send queues, frame acknowledgements and client queue depth, UDP delivery statistics and negotiated RDP network measurements. It uses existing session traffic for bandwidth sampling. It coalesces pending changes when the peer falls behind. Normal mode starts restoring detail after 350 ms of stillness. Fresh damage takes priority. A 30 fps target allows faster delivery up to 60 fps when motion, encoding time and available bandwidth permit. Large repaints can briefly exceed the configured budget.
 
-Use the [sample configuration](server/shadow/tools/console-rdp-performance.conf) as an optional systemd user service `EnvironmentFile=%h/.config/console-rdp/performance.conf` under `[Service]`. Set environment options before launch. With adaptive mode and control enabled, an authenticated session provides a mode-0600 local socket in the user's private `XDG_RUNTIME_DIR`. It accepts no network connections. Live overrides last until reset or disconnect.
+The [sample configuration](server/shadow/tools/console-rdp-performance.conf) illustrates environment settings for manual builds. The packaged launcher reads its own validated configuration. Set environment options before launching the source build. With adaptive mode and control enabled, an authenticated session provides a mode-0600 local socket in the user's private `XDG_RUNTIME_DIR`. It accepts no network connections. Live overrides last until reset or disconnect.
 
 ```sh
-install -Dm755 server/shadow/tools/rdpctl "$HOME/.local/bin/rdpctl"
 rdpctl status
 rdpctl watch
 rdpctl status --json
@@ -90,7 +131,7 @@ rdpctl reset
 
 ### Reliable UDP
 
-With `FREERDP_SHADOW_UDP=1`, Shadow attempts a TLS-protected reliable tunnel when both endpoints support [RDP multitransport](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/) and channel synchronization. TCP remains responsible for the main RDP connection. The UDP socket uses the same numeric Tailscale IPv4 address, device and port as the accepted TCP socket. A client must also enable UDP. The server validates the peer, request ID and connection cookie before moving channels. GFX and eligible dynamic audio, microphone and camera data can migrate after Soft-Sync. The lossy transport is disabled.
+With `FREERDP_SHADOW_UDP=1`, Shadow attempts a TLS-protected reliable tunnel when both endpoints support [RDP multitransport](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/) and channel synchronization. TCP remains responsible for the main RDP connection. The UDP socket uses the same local address, interface and port as the accepted TCP socket. A client must also enable UDP. The server validates the peer, request ID and connection cookie before moving channels. GFX and eligible dynamic audio, microphone and camera data can migrate after Soft-Sync. The lossy transport is disabled.
 
 One peer can own the UDP port at a time. Unsupported clients, unavailable UDP, failed setup and an explicit migration refusal leave the session on TCP. An established tunnel failure can require reconnecting to the same desktop. The server suppresses a new UDP attempt from that peer for 30 seconds after a failed migration or tunnel loss. A ready UDP tunnel can have zero graphics bytes until the next repaint. Check `udp_gfx` while moving a window to verify delivery.
 
@@ -102,7 +143,8 @@ One peer can own the UDP port at a time. Unsupported clients, unavailable UDP, f
 | `FREERDP_SHADOW_FPS=30` and `FREERDP_SHADOW_MAX_FPS=60` | Set the normal and maximum motion targets from 1 to 60. |
 | `FREERDP_SHADOW_QUALITY=auto` | Set the initial quality preference. |
 | `FREERDP_SHADOW_CONTROL=1` | Enable the local `rdpctl` interface for a single authenticated viewer. |
-| `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420 and compatible camera streams. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |
+| `FREERDP_SHADOW_UDP=1` | Prefer reliable RDP-UDP if offered. Set to `0` for TCP only. |
+| `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420 and compatible camera streams, including on supported AMD GPUs. Set to `0` for software processing. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |
 | `FREERDP_SHADOW_AVC444=1` | Allow optional software AVC444 or AVC444v2 on compatible clients. The default adaptive profile prefers AVC420 and lossless detail for text. |
 | `FREERDP_SHADOW_KBPS` | Target budget in kbit/s, from 500 to 100000. The default is 10000. Frame complexity, protocol overhead and redirected data can push traffic above the target. |
 | `FREERDP_SHADOW_ASPECT=2752x1976` | Center the depth-30 picture with black bars matching the requested aspect. For a 3840×2160 desktop this example sends 3840×2756 with 298 pixels above and below. |
@@ -154,7 +196,9 @@ On Linux systems where Firefox already uses GeoClue, [rdp-geoclue](server/shadow
 
 **This changes a system service.** Any application authorized by GeoClue, potentially including another local user's application, can benefit from this source. The adapter runs as the selected desktop user and accepts connections from the GeoClue service UID via a mode-0600 Unix socket. It opens no network port. It requests one fix when GeoClue connects, waits ten seconds between completed requests while the connection remains open and cancels pending work on disconnect. Accuracy is approximate because GeoClue 2.7 converts NMEA HDOP into discrete bands. Even unknown or very coarse values can appear as 300 metres.
 
-The [installer](server/shadow/tools/install-rdp-geoclue) targets systemd, Python 3 and GeoClue with `network-nmea` Unix socket support, tested on Linux Mint with GeoClue 2.7.2. It expects a `geoclue` user, `/run/user/<uid>` for the desktop runtime directory and no existing custom NMEA socket. Review the script and run the preflight before installing from the repository root.
+For **packaged installations**, use `console-rdp setup` to manage this integration. The remaining commands in this section apply only to a manual source installation.
+
+The [source installer](server/shadow/tools/install-rdp-geoclue) targets systemd, Python 3 and GeoClue with `network-nmea` Unix socket support, tested on Linux Mint with GeoClue 2.7.2. It expects a `geoclue` user, `/run/user/<uid>` for the desktop runtime directory and no existing custom NMEA socket. Review the script and run the preflight before installing from the repository root.
 
 ```sh
 server/shadow/tools/install-rdp-geoclue --check "$(id -u)"
@@ -191,60 +235,8 @@ In one six-second run per scene on a Ryzen 7 9700X with a 26 Mbps budget, the pr
 
 The benchmark draws at 60 Hz and counts distinct frame markers on the viewer. With `--interface` it counts both directions and IP headers on the test loopback, including UDP. The results depend on content, decoder, CPU and link conditions. VPN overhead and other applications sharing the connection can further reduce real-world throughput.
 
----
+## Source and licensing
 
-## Upstream README and build badges
+This README and the X11 Shadow implementation were modified for Console RDP. FreeRDP and WinPR retain their [Apache 2.0 license](LICENSE) and contributors' notices. The [package notices](packaging/console-rdp/NOTICE) cover third-party components and applicable GPL terms for binaries linked against GPL-enabled system FFmpeg. See [website credits](web/assets/CREDITS.txt) for the GPT Printer design, Manrope font and icons.
 
-# FreeRDP: A Remote Desktop Protocol Implementation
-
-FreeRDP is a free implementation of the Remote Desktop Protocol (RDP), released under the Apache license.
-Enjoy the freedom of using your software wherever you want, the way you want it, in a world where
-interoperability can finally liberate your computing experience.
-
-## Code Quality Status
-
-[![abi-checker](https://github.com/FreeRDP/FreeRDP/actions/workflows/abi-checker.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/abi-checker.yml)
-[![clang-tidy-review](https://github.com/FreeRDP/FreeRDP/actions/workflows/clang-tidy.yml/badge.svg?event=pull_request_target)](https://github.com/FreeRDP/FreeRDP/actions/workflows/clang-tidy.yml)
-[![CodeQL](https://github.com/FreeRDP/FreeRDP/actions/workflows/codeql-analysis.yml/badge.svg?branch=master)](https://github.com/FreeRDP/FreeRDP/actions/workflows/codeql-analysis.yml)
-[![mingw-builder](https://github.com/FreeRDP/FreeRDP/actions/workflows/mingw.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/mingw.yml)
-[![macos-builder](https://github.com/FreeRDP/FreeRDP/actions/workflows/macos.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/macos.yml)
-[![[arm,ppc,ricsv] architecture builds](https://github.com/FreeRDP/FreeRDP/actions/workflows/alt-architectures.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/alt-architectures.yml)
-[![[freebsd] architecture builds](https://github.com/FreeRDP/FreeRDP/actions/workflows/freebsd.yml/badge.svg)](https://github.com/FreeRDP/FreeRDP/actions/workflows/freebsd.yml)
-[![coverity](https://scan.coverity.com/projects/616/badge.svg)](https://scan.coverity.com/projects/freerdp)
-
-## Resources
-
-Project website: https://www.freerdp.com/
-
-Issue tracker: https://github.com/FreeRDP/FreeRDP/issues
-
-Sources: https://github.com/FreeRDP/FreeRDP/
-
-Downloads: https://pub.freerdp.com/releases/
-
-Wiki: https://github.com/FreeRDP/FreeRDP/wiki
-
-API documentation: https://pub.freerdp.com/api/
-
-Security policy: https://github.com/FreeRDP/FreeRDP/security/policy
-
-FAQ: https://github.com/FreeRDP/FreeRDP/wiki/FAQ
-
-### Contact
-
-* Matrix room : `#FreeRDP:matrix.org` (main)
-  * IRC channel : `#freerdp @ irc.oftc.net` (bridged)
-* Mailing list: https://lists.sourceforge.net/lists/listinfo/freerdp-devel
-
-## Microsoft Open Specifications
-
-Information regarding the Microsoft Open Specifications can be found at:
-https://www.microsoft.com/openspecifications/
-
-A list of reference documentation is maintained here:
-https://github.com/FreeRDP/FreeRDP/wiki/Reference-Documentation
-
-## Compilation
-
-Instructions on how to get started compiling FreeRDP can be found on the wiki:
-https://github.com/FreeRDP/FreeRDP/wiki/Compilation
+[Product releases](https://github.com/alfanick/FreeRDP/releases) carry the corresponding source and build information. The product version is separate from the underlying FreeRDP library version. See the [upstream project](https://github.com/FreeRDP/FreeRDP) for the original client, library and cross-platform build documentation.

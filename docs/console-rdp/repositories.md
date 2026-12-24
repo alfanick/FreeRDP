@@ -1,0 +1,99 @@
+# Verify and install Console RDP packages
+
+The [interactive installer](install.md) sets up these repositories automatically. Use the manual method below if you want to check the release first or manage package sources yourself. Package installation alone leaves desktop sharing disabled for a new user.
+
+## Check the signing key
+
+Use a private temporary directory for the following commands. Compare the primary fingerprint with a trusted copy before installing the key. This repository also pins it in [setup.sh](../../setup.sh).
+
+`F74988044310FCCBF47A968253D3BEA044B61822`
+
+```bash
+work=$(mktemp -d)
+cd "$work"
+base=https://alfanick.github.io/FreeRDP
+curl -qfsSL --proto '=https' -o signing-key.asc "$base/signing-key.asc"
+gpg --homedir "$work" --show-keys --fingerprint signing-key.asc
+```
+
+Expect exactly one primary key with the fingerprint above. Signing subkeys have their own fingerprints. Stop if the primary differs, extra keys appear or verification fails.
+
+## Verify the bootstrap or release assets
+
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses the first release. Run this from the same temporary directory.
+
+```bash
+version=0.1.0
+release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
+(
+  set -euo pipefail
+  for file in SHA256SUMS SHA256SUMS.asc setup.sh; do
+    curl -qfsSL --proto '=https' -o "$file" "$release/$file"
+  done
+  gpg --homedir "$work" --dearmor -o release.gpg signing-key.asc
+  gpg --homedir "$work" --batch --no-auto-key-retrieve --no-default-keyring \
+    --keyring "$work/release.gpg" --status-fd=1 --verify SHA256SUMS.asc SHA256SUMS |
+    awk '$2 == "VALIDSIG" && $NF == "F74988044310FCCBF47A968253D3BEA044B61822" {ok=1} END {exit !ok}'
+  awk '$2 == "setup.sh" {print $1 "  setup.sh"; n++} END {exit n != 1}' SHA256SUMS |
+    sha256sum --check --strict
+)
+```
+
+Continue only if the commands succeeded and the checksum reports `setup.sh: OK`. Inspect the downloaded script and run `bash setup.sh` as your desktop user, or use the repository steps below. To verify another release asset, download it to the same directory, match its exact filename against the signed manifest and check the SHA-256 digest.
+
+## Manual APT installation
+
+Choose the entry matching the host's distribution. Mint tracks its Ubuntu base.
+
+| Distribution | Suite |
+| --- | --- |
+| Ubuntu 24.04 or Mint 22.x | `noble` |
+| Ubuntu 26.04 or Mint 27.x | `resolute` |
+| Debian 13 | `trixie` |
+
+Run from the temporary directory with the verified key. Set `suite` to the value from the table. Inspect existing files with these names before replacing them.
+
+```bash
+suite=resolute
+sudo install -Dm0644 signing-key.asc /etc/apt/keyrings/console-rdp.asc
+cat > console-rdp.sources <<SOURCES
+Types: deb
+URIs: https://alfanick.github.io/FreeRDP/apt/$suite/
+Suites: ./
+Architectures: amd64 arm64
+Signed-By: /etc/apt/keyrings/console-rdp.asc
+SOURCES
+sudo install -Dm0644 console-rdp.sources /etc/apt/sources.list.d/console-rdp.sources
+sudo apt-get update && sudo apt-get --no-remove install console-rdp
+```
+
+APT checks the signed archive metadata using the specified key and verifies package digests against that metadata. See [Debian's guidance for third-party repositories](https://wiki.debian.org/DebianRepository/UseThirdParty).
+
+## Manual DNF installation
+
+Use `release=44` for Fedora 44 or `release=45` for Fedora 45. Leave the backslash before `$basearch` so DNF chooses the installed architecture. Inspect existing files with these names first.
+
+```bash
+release=45
+sudo install -Dm0644 signing-key.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-console-rdp
+cat > console-rdp.repo <<REPO
+[console-rdp]
+name=Console RDP
+baseurl=https://alfanick.github.io/FreeRDP/rpm/$release/\$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-console-rdp
+includepkgs=console-rdp
+REPO
+sudo install -Dm0644 console-rdp.repo /etc/yum.repos.d/console-rdp.repo
+sudo dnf --refresh --setopt=obsoletes=False install console-rdp
+```
+
+Confirm the expected key when prompted. DNF verifies repository metadata and package signatures. Stop if the transaction proposes removing another RDP client, server or media library.
+
+## Enable, update or remove
+
+Run `console-rdp setup` in your graphical session to configure and start sharing. Your package manager will handle future updates. Follow the [removal instructions](install.md#removal) to disable the user service and remove the repository.
+
+Each product release includes the matching source and dependency inventories. See the [source license](../../LICENSE) and [distribution notices](../../packaging/console-rdp/NOTICE) for terms covering the binaries, FFmpeg linkage and individual components.

@@ -92,6 +92,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT rdpei_server_init(RdpeiServerContext* context);
 
+	/** Query channel creation without replacing a shared VCM status callback.
+	 * Returns FALSE on refusal or closure. On success, *ready is FALSE while opening. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rdpei_server_channel_ready(RdpeiServerContext* context, BOOL* ready);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT rdpei_server_handle_messages(RdpeiServerContext* context);
 

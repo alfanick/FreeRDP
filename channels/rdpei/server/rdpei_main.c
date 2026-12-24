@@ -370,6 +370,23 @@ HANDLE rdpei_server_get_event_handle(RdpeiServerContext* context)
 	return context->priv->eventHandle;
 }
 
+BOOL rdpei_server_channel_ready(RdpeiServerContext* context, BOOL* ready)
+{
+	if (!context || !context->priv || !ready || !context->priv->channelHandle ||
+	    context->priv->channelHandle == INVALID_HANDLE_VALUE)
+		return FALSE;
+	void* data = nullptr;
+	DWORD length = 0;
+	if (!WTSVirtualChannelQuery(context->priv->channelHandle, WTSVirtualChannelReady, &data,
+	                           &length))
+		return FALSE;
+	const BOOL valid = data && length == sizeof(*ready);
+	if (valid)
+		memcpy(ready, data, length);
+	WTSFreeMemory(data);
+	return valid;
+}
+
 /**
  * Function description
  *

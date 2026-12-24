@@ -27,6 +27,7 @@ extern "C"
 #endif
 
 	void shadow_input_register_callbacks(rdpInput* input);
+	void shadow_input_map_point(const rdpShadowClient* client, UINT16* x, UINT16* y);
 
 #ifdef __cplusplus
 }

@@ -86,7 +86,7 @@ static UINT16 shadow_input_map_axis(UINT16 pos, UINT32 source, UINT32 target)
 	                (source - 1));
 }
 
-static void shadow_input_map_point(const rdpShadowClient* client, UINT16* x, UINT16* y)
+void shadow_input_map_point(const rdpShadowClient* client, UINT16* x, UINT16* y)
 {
 	const rdpShadowEncoder* encoder = client->encoder;
 	if (!encoder || !encoder->inputWidth || !encoder->inputHeight)

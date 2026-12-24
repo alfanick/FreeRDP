@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -29,6 +30,24 @@ typedef struct
 	pfnShadowSubsystemEntry entry;
 } RDP_SHADOW_SUBSYSTEM;
 
+#if defined(WITH_SHADOW_PORTAL)
+extern int PortalShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
+extern const char* PortalShadowSubsystemName(void);
+extern int portal_session_list_monitors(void);
+extern BOOL portal_needs_approval(void);
+extern BOOL portal_needs_retry(void);
+FREERDP_API int shadow_portal_monitors(void);
+FREERDP_API int shadow_portal_exit_status(int status);
+int shadow_portal_monitors(void)
+{
+	return portal_session_list_monitors();
+}
+int shadow_portal_exit_status(int status)
+{
+	return portal_needs_approval() ? 77 : portal_needs_retry() ? 75 : status;
+}
+#endif
+
 #if defined(WITH_SHADOW_MUTTER)
 extern int MutterShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* MutterShadowSubsystemName(void);
@@ -40,9 +59,11 @@ extern int ShadowSubsystemEntry(RDP_SHADOW_ENTRY_POINTS* pEntryPoints);
 extern const char* ShadowSubsystemName(void);
 #endif
 
-/* In the order they are tried. Mutter comes first: inside a GNOME session on
- * Wayland, X11 would only see Xwayland, and outside GNOME Mutter finds nothing. */
+/* Prefer compositor-authorized capture to Xwayland inside a Wayland session. */
 static const RDP_SHADOW_SUBSYSTEM g_Subsystems[] = {
+#if defined(WITH_SHADOW_PORTAL)
+	{ PortalShadowSubsystemName, PortalShadowSubsystemEntry },
+#endif
 #if defined(WITH_SHADOW_MUTTER)
 	{ MutterShadowSubsystemName, MutterShadowSubsystemEntry },
 #endif

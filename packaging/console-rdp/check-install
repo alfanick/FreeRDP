@@ -1,37 +1,98 @@
 #!/usr/bin/env bash
 # Disposable native distro container only. Never start a service here.
 set -euo pipefail
-dir=${1:-/artifacts}
+dir=$(realpath "${1:-/artifacts}")
+first=${2:-x11}
+case $first in
+  x11) second=wayland ;;
+  wayland) second=x11 ;;
+  *) exit 2 ;;
+esac
+app=/usr/lib/console-rdp
+source_dir=$(dirname "$0")
+desktop=/usr/share/applications/io.github.alfanick.ConsoleRDP.desktop
+
+# Exercise the same explicit dependency choices that the installer gives the
+# native solver. A clean install must not require a running desktop or portal.
+packages() {
+  XDG_SESSION_TYPE=$1 /usr/bin/python3 -I -B -c '
+import runpy,sys
+setup = runpy.run_path(sys.argv[1])
+print(*setup["backend_packages"](sys.argv[2]))
+' "$source_dir/runtime/console-rdp-setup.py" "$manager"
+}
+
+check_backend() {
+  local variant=$1
+  if [[ $variant == wayland ]]; then variant=portal; fi
+  local base=$app/$variant
+  XDG_SESSION_TYPE=$1 /usr/bin/python3 -I -B -c '
+from pathlib import Path
+import runpy,sys
+setup = runpy.run_path(sys.argv[1])
+assert setup["shadow"]() == Path(sys.argv[2])
+assert setup["backend_loads"]()
+' "$app/console-rdp-setup.py" "$base/shadow"
+  /usr/bin/python3 -I -c 'import ctypes,sys; assert ctypes.CDLL(sys.argv[1]).NTOWFv1A' \
+    "$base/lib/libconsole-rdp-winpr3.so.3"
+  ldd "$base/shadow" > /tmp/console-check
+  [[ $(grep -c "=> $base/lib/" /tmp/console-check) == 6 ]]
+  grep -Fq 'libaom.so.' /tmp/console-check
+  if grep -E 'not found|lib(freerdp|winpr)' /tmp/console-check; then exit 1; fi
+  "$base/shadow" /subsystem > /tmp/console-list 2>&1 || :
+  if [[ $variant == portal ]]; then
+    grep -Fq 'portal:' /tmp/console-list
+  else
+    grep -Fq 'X11:' /tmp/console-list
+  fi
+}
+
 if command -v apt-get >/dev/null; then
+  manager=apt
   control=$(mktemp -d)
   trap 'rm -rf "$control"' EXIT
   dpkg-deb -e "$dir"/*.deb "$control"
   test -x "$control/postinst"
-  "$(dirname "$0")/test_upgrade" "$control/postinst" "$(dpkg-deb -f "$dir"/*.deb Version)"
+  "$source_dir/test_upgrade" "$control/postinst" "$(dpkg-deb -f "$dir"/*.deb Version)"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y --no-install-recommends --no-remove remmina-plugin-rdp
-  apt-get install -y --no-install-recommends --no-remove "$dir"/*.deb
-  apt-get install -y --no-install-recommends --reinstall --no-remove "$dir"/*.deb
+  install=(apt-get install -y --no-install-recommends --no-remove)
+  "${install[@]}" python3
+  selected=$(packages "$first")
+  read -ra deps <<< "$selected"
+  "${install[@]}" "$dir"/*.deb "${deps[@]}"
+  check_backend "$first"
+  selected=$(packages "$second")
+  read -ra deps <<< "$selected"
+  "${install[@]}" remmina-plugin-rdp "${deps[@]}"
+  "${install[@]}" --reinstall "$dir"/*.deb
 else
+  manager=dnf
   rpm -qp --scripts "$dir"/*.rpm > /tmp/console-scriptlets
   grep -Fq 'mark-restart-user-units console-rdp.service' /tmp/console-scriptlets
-  dnf -y install --setopt=install_weak_deps=False freerdp-libs
-  dnf -y install --setopt=install_weak_deps=False "$dir"/*.rpm
+  install=(dnf -y install --setopt=install_weak_deps=False)
+  "${install[@]}" python3
+  selected=$(packages "$first")
+  read -ra deps <<< "$selected"
+  "${install[@]}" "$dir"/*.rpm "${deps[@]}"
+  check_backend "$first"
+  selected=$(packages "$second")
+  read -ra deps <<< "$selected"
+  "${install[@]}" freerdp-libs "${deps[@]}"
   dnf -y reinstall "$dir"/*.rpm
 fi
 console-rdp --help
 rdpctl --help
-/usr/bin/python3 -I -c 'import ctypes; assert ctypes.CDLL("/usr/lib/console-rdp/lib/libconsole-rdp-winpr3.so.3").NTOWFv1A'
-ldd /usr/lib/console-rdp/shadow > /tmp/console-check
-[[ $(grep -c '=> /usr/lib/console-rdp/lib/' /tmp/console-check) == 6 ]]
-grep -Fq 'libaom.so.' /tmp/console-check
-if grep -E 'not found|lib(freerdp|winpr)' /tmp/console-check; then exit 1; fi
-if command -v apt-get >/dev/null; then
+test -f "$desktop"
+grep -Fxq 'RestartPreventExitStatus=77' /usr/lib/systemd/user/console-rdp.service
+check_backend x11
+check_backend wayland
+if [[ $manager == apt ]]; then
   apt-get purge -y console-rdp
   dpkg-query -W remmina-plugin-rdp
 else
   dnf -y remove --no-autoremove console-rdp
   rpm -q freerdp-libs
 fi
-test ! -e /usr/lib/console-rdp/shadow
+test ! -e "$desktop"
+test ! -e "$app"

@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Session Shadowing
@@ -347,6 +348,19 @@ extern "C"
 		    ClipboardProvide; /** @since version 3.34.0 */
 
 		WINPR_ATTR_NODISCARD pfnShadowClientResize ClientResize; /** @since version 3.34.0 */
+
+		/* Console RDP: optional RDPEI provider, owned by the subsystem. */
+		const struct shadow_touch_backend* touchBackend;
+
+		/* Only paired on authenticated, view-authorized subscriptions. */
+		pfnShadowClientConnect ClientActivated;
+		pfnShadowClientDisconnect ClientDeactivated;
+		BOOL deferClipboard; /* Never substitute X selections for a denied portal. */
+		/* Stable for the lifetime of an active desktop. */
+		const char* captureBackend;
+		const char* inputBackend;
+		UINT32 captureWidth, captureHeight;
+		UINT32 logicalWidth, logicalHeight;
 	};
 
 /* Definition of message between subsystem and clients */

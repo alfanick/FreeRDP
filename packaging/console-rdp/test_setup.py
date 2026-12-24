@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,7 +54,200 @@ class SetupTests(unittest.TestCase):
                 GEO_UNIT=self.config / "service",
             )
         )
+        self.stack.enter_context(patch.dict(os.environ, XDG_SESSION_TYPE="x11"))
         self.ip = A("eth0", "192.0.2.1")
+
+    def wayland(self, desktop="KDE"):
+        self.stack.enter_context(
+            patch.dict(
+                os.environ,
+                XDG_SESSION_TYPE="wayland",
+                XDG_CURRENT_DESKTOP=desktop,
+                WAYLAND_DISPLAY="wayland-1",
+                DISPLAY=":99",
+                XDG_RUNTIME_DIR=str(self.config),
+            )
+        )
+        for name in ("wayland-1", "pipewire-0"):
+            sock = self.stack.enter_context(socket.socket(socket.AF_UNIX))
+            sock.bind(str(self.config / name))
+
+    def test_legacy_desktop_defaults_and_explicit_selection(self):
+        self.assertEqual(installer.desktop_config(), installer.DISPLAY_DEFAULTS)
+        self.assertEqual(installer.shadow().parent.name, "x11")
+        self.assertNotIn("libei1", installer.backend_packages("apt"))
+        self.wayland("ubuntu:GNOME")
+        self.assertEqual(installer.select_backend(installer.desktop_config()), "portal")
+        self.assertEqual(installer.shadow().parent.name, "portal")
+        self.assertNotIn("libX11", installer.backend_packages("dnf"))
+        self.assertEqual(installer.portal_display(), "GNOME")
+        self.assertIsNone(installer.x11_depth())  # Xwayland DISPLAY must never be probed.
+        with self.assertRaises(installer.SetupError):
+            installer.select_backend({"BACKEND": "x11"})
+        os.environ["XDG_CURRENT_DESKTOP"] = "Other"
+        with self.assertRaises(installer.SetupError):
+            installer.portal_display()
+        for key, bad in (("PEN", "yes"), ("BACKEND", "mutter"), ("CONNECTOR", "DP-1\nPEN=1")):
+            installer.save_config("desktop.conf", installer.DISPLAY_DEFAULTS | {key: bad})
+            with self.assertRaises(installer.SetupError):
+                installer.desktop_config()
+
+    def test_wayland_setup_chooses_connector_without_opening_a_session(self):
+        self.wayland()
+        result = Mock(returncode=0, stdout="DP-2\t1920x1080\nHDMI-A-1\t3200x1800\n")
+        with (
+            patch.object(installer, "run", return_value=result) as probe,
+            patch("builtins.input", return_value="2"),
+        ):
+            conf = installer.configure_portal(installer.DISPLAY_DEFAULTS, installer.IPAD)
+        probe.assert_called_once_with(installer.shadow(), "/portal-monitors")
+        self.assertEqual(conf["CONNECTOR"], "HDMI-A-1")
+        self.assertEqual(conf["PEN"], "0")
+        result.stdout = "DP-2\t1920x1080\nDP-2\t1920x1080\n"
+        with (
+            patch.object(installer, "run", return_value=result),
+            self.assertRaises(installer.SetupError),
+        ):
+            installer.portal_monitors()
+
+    def test_pen_only_on_separate_opt_in_with_uinput(self):
+        self.wayland()
+        with (
+            patch.object(installer, "portal_monitors", return_value={"DP-1": "DP-1"}),
+            patch("os.access", return_value=True),
+            patch.object(installer, "confirm", return_value=True) as confirm,
+        ):
+            conf = installer.configure_portal(installer.DISPLAY_DEFAULTS, installer.IPAD)
+            confirm.assert_called_once_with("Allow pen input via uinput?", False)
+            self.assertEqual(
+                installer.portal_environment(conf, installer.IPAD)[installer.FEATURE + "PEN"], "1"
+            )
+            self.assertNotIn(
+                installer.FEATURE + "PEN", installer.portal_environment(conf, installer.DESKTOP)
+            )
+        with patch("os.access", return_value=False):
+            self.assertNotIn(
+                installer.FEATURE + "PEN", installer.portal_environment(conf, installer.IPAD)
+            )
+
+    def test_wayland_portal_launch_and_declined_exit(self):
+        self.wayland()
+        installer.save_config("desktop.conf", dict(installer.DISPLAY_DEFAULTS, CONNECTOR="DP-1"))
+        installer.save_config("network.conf", network)
+        installer.save_config(
+            "sharing.conf", dict(installer.IPAD, INPUT="", ASPECT="", LOCATION="0"), installer.FEATURE
+        )
+        installer.save_config("performance.conf", installer.PERFORMANCE, installer.FEATURE)
+        installer.write_private(installer.SAM, b"testuser:::" + b"1" * 32 + b":::\n")
+        installer.write_private(self.config / "console-rdp-portal.status", b"state=ready\n")
+        with (
+            patch.object(installer, "fingerprint"),
+            patch.object(installer, "addresses", return_value=[self.ip]),
+            patch.object(installer, "recover_drive_mount"),
+            patch.object(subprocess, "Popen") as launch,
+            patch.dict(os.environ, FREERDP_SHADOW_PEN="1", FREERDP_SHADOW_PORTAL_TOKEN="stale"),
+        ):
+            launch.return_value.wait.return_value = 77
+            self.assertEqual(installer.serve(), 77)
+        args = launch.call_args.args[0]
+        env = launch.call_args.kwargs["env"]
+        self.assertIn("/subsystem:portal", args)
+        self.assertFalse(any(a.startswith("/monitors") for a in args))
+        self.assertEqual(env["FREERDP_SHADOW_PORTAL_MONITOR"], "DP-1")
+        self.assertEqual(env["FREERDP_SHADOW_PORTAL_STATE"], str(self.config / "wayland"))
+        installer.private(self.config / "wayland", True)
+        self.assertNotIn("FREERDP_SHADOW_PORTAL_TOKEN", env)
+        self.assertNotIn("FREERDP_SHADOW_PEN", env)
+        self.assertFalse((self.config / "console-rdp-portal.status").exists())
+
+    def test_portal_status_and_doctor_never_print_tokens(self):
+        self.wayland()
+        path = self.config / "console-rdp-portal.status"
+        installer.write_private(path, b"state=locked\nmonitor=DP-1\nclipboard=0\nrestore_token=secret\n")
+        self.assertEqual(installer.portal_status(), dict(state="locked", monitor="DP-1", clipboard="0"))
+        records = {}
+        with patch.object(installer, "portal_property", side_effect=[1, 4, 3, 1, 0]):
+            installer.portal_diagnostics(
+                lambda name, state, detail: records.update({name: (state, detail)})
+            )
+        self.assertEqual(records["RemoteDesktop"][0], "ok")
+        self.assertIn("approval", records)
+        self.assertEqual(records["touch"][0], "optional")
+        self.assertNotIn("secret", repr(records))
+        path.chmod(0o644)
+        self.assertEqual(installer.portal_status(), {})
+
+    def test_setup_waits_for_approval_not_just_the_port(self):
+        self.wayland()
+        with (
+            patch.object(
+                installer, "portal_status", side_effect=[{"state": "authorizing"}, {"state": "ready"}]
+            ),
+            patch.object(installer, "listener", return_value=True) as ready,
+            patch("time.sleep") as pause,
+        ):
+            installer.wait_for_listener(self.ip, "3389")
+            ready.assert_called_once()
+            pause.assert_called_once()
+        with (
+            patch.object(installer, "portal_status", return_value={"state": "denied"}),
+            patch.object(installer, "property_value", return_value="77"),
+            self.assertRaisesRegex(installer.SetupError, "declined"),
+        ):
+            installer.wait_for_listener(self.ip, "3389")
+
+    def test_wayland_pending_approval_or_lock_is_not_ready(self):
+        self.wayland("ubuntu:GNOME")
+        for state in ("locked", "authorizing"):
+            with (
+                patch.object(installer, "portal_status", return_value={"state": state}),
+                patch.object(installer, "property_value", return_value="active"),
+                patch.object(installer, "listener", return_value=True) as listener,
+                patch("time.monotonic", side_effect=[5, 125]),
+            ):
+                self.assertFalse(installer.wait_for_listener(self.ip, "3389"))
+                listener.assert_not_called()
+
+    def test_reauthorize_only_changes_selected_desktop_after_stop(self):
+        self.wayland("ubuntu:GNOME")
+        folder = self.config / "wayland"
+        folder.mkdir(mode=0o700)
+        for desktop in ("kde", "gnome"):
+            installer.write_private(folder / (desktop + ".token"), b"test-token")
+        installer.save_config("desktop.conf", installer.DISPLAY_DEFAULTS)
+        token = folder / "gnome.token"
+        steps = []
+
+        def execute(*args):
+            self.assertEqual(args[:2], ("systemctl", "--user"))
+            steps.append((args[2], token.is_file()))
+
+        with patch.multiple(
+            installer,
+            active_peer=Mock(return_value=False),
+            confirm=Mock(return_value=True),
+            import_display=Mock(),
+            execute=execute,
+        ):
+            installer.reauthorize()
+        self.assertEqual(steps, [("stop", True), ("start", False)])
+        self.assertTrue((folder / "kde.token").is_file())
+
+    def test_dependency_alternatives_require_one_complete_backend(self):
+        combine = runpy.run_path(str(Path(__file__).with_name("backend-deps.py")))["combine"]
+        x11 = {"libc6", "libx11-6", "libxtst6"}
+        portal = {"libc6", "libei1 (>= 1.1)", "libwayland-client0"}
+        deps = combine(x11, portal, "deb").split(", ")
+        self.assertIn("libc6", deps)
+        self.assertNotIn("libc6", combine(x11, portal | {"libc6 (>= 2.40)"}, "deb").split(", "))
+        self.assertEqual(len(deps), 5)
+        for xi in x11 - portal:
+            for pi in portal - x11:
+                self.assertIn(f"{xi} | {pi}", deps)
+        rpm = combine(x11, portal, "rpm")
+        self.assertIn("((libx11-6 and libxtst6) or (libei1 (>= 1.1) and libwayland-client0))", rpm)
+        with self.assertRaises(ValueError):
+            combine(x11 | {"libei1 (>= 1.1)"}, portal, "deb")
 
     def test_repositories(self):
         for system, release, code in [
@@ -95,7 +290,14 @@ class SetupTests(unittest.TestCase):
         ):
             with self.assertRaises(subprocess.CalledProcessError):
                 installer.update_packages(repo)
-        calls.assert_any_call("sudo", "apt-get", "--no-remove", "install", "console-rdp")
+        calls.assert_any_call(
+            "sudo",
+            "apt-get",
+            "--no-remove",
+            "install",
+            "console-rdp",
+            *installer.backend_packages("apt"),
+        )
         calls.assert_called_with("sudo", "rm", "-f", "--", repo.file)
 
     def test_refuses_another_signing_key(self):
@@ -164,7 +366,7 @@ class SetupTests(unittest.TestCase):
         with (
             patch.object(installer, "execute") as calls,
             patch.object(installer, "repo_files", return_value=(False, False)),
-            patch.object(installer, "SHADOW", self.config / "not-installed"),
+            patch.object(installer, "shadow", return_value=self.config / "not-installed"),
         ):
             installer.remove_package(repo)
         calls.assert_called_once_with("sudo", "dnf", "remove", "--no-autoremove", "console-rdp")
@@ -235,7 +437,9 @@ class SetupTests(unittest.TestCase):
 
     def test_repeated_setup_preserves_configuration(self):
         existing = dict(installer.IPAD, LOCATION="1", ASPECT="2048x1536", INPUT="2048x1536")
-        tuning = dict(installer.PERFORMANCE, HWACCEL="0", UDP="0", KBPS="6000", EXPERIMENTAL_CODEC="hevc")
+        tuning = dict(
+            installer.PERFORMANCE, HWACCEL="0", UDP="0", KBPS="6000", EXPERIMENTAL_CODEC="hevc"
+        )
         with patch("builtins.input", return_value=""):
             share, perf, geo = installer.choose_features(existing, tuning)
         self.assertEqual(existing, share)
@@ -250,30 +454,71 @@ class SetupTests(unittest.TestCase):
         installer.write_private(installer.SAM, b"testuser:::" + b"1" * 32 + b":::\n")
         execute = Mock()
         options = Mock(return_value=(share, installer.PERFORMANCE, False))
-        with patch.multiple(
-            installer,
-            x11_depth=Mock(return_value=30),
-            property_value=lambda key: "fresh" if key == "InvocationID" else "",
-            choose_network=lambda old, _: old,
-            addresses=lambda: [self.ip],
-            monitors=lambda: {"0": "primary"},
-            menu=Mock(return_value=0),
-            choose_features=options,
-            confirm=Mock(return_value=True),
-            certificate=Mock(return_value="verified"),
-            desktop_fallback=Mock(),
-            execute=execute,
-            run=Mock(return_value=Mock(returncode=0)),
-            listener=Mock(return_value=True),
-            active_peer=Mock(return_value=False),
-            import_display=Mock(),
-        ), patch.dict(os.environ, CONSOLE_RDP_PACKAGE_RESTART="fresh"):
+        with (
+            patch.multiple(
+                installer,
+                x11_depth=Mock(return_value=30),
+                property_value=lambda key: "fresh" if key == "InvocationID" else "",
+                choose_network=lambda old, _: old,
+                addresses=lambda: [self.ip],
+                monitors=lambda: {"0": "primary"},
+                menu=Mock(return_value=0),
+                choose_features=options,
+                confirm=Mock(return_value=True),
+                certificate=Mock(return_value="verified"),
+                desktop_fallback=Mock(),
+                execute=execute,
+                run=Mock(return_value=Mock(returncode=0)),
+                listener=Mock(return_value=True),
+                active_peer=Mock(return_value=False),
+                import_display=Mock(),
+            ),
+            patch.dict(os.environ, CONSOLE_RDP_PACKAGE_RESTART="fresh"),
+        ):
             installer.configure()
             self.assertFalse(any("restart" in call.args for call in execute.call_args_list))
             os.environ["CONSOLE_RDP_PACKAGE_RESTART"] = "fresh"
             options.return_value = (share, dict(installer.PERFORMANCE, UDP="0"), False)
             installer.configure()
             execute.assert_called_with("systemctl", "--user", "restart", installer.UNIT)
+
+    def test_wayland_setup_preserves_x11_index_and_existing_upgrade_prompt(self):
+        self.wayland("ubuntu:GNOME")
+        sharing = dict(installer.DESKTOP, LOCATION="0", INPUT="", ASPECT="")
+        installer.save_config("network.conf", dict(network, MONITOR="2"))
+        installer.save_config("sharing.conf", sharing, installer.FEATURE)
+        installer.save_config("performance.conf", installer.PERFORMANCE, installer.FEATURE)
+        installer.write_private(installer.SAM, b"testuser:::" + b"1" * 32 + b":::\n")
+        execute = Mock()
+        wait = Mock(return_value=True)
+        with patch.multiple(
+            installer,
+            property_value=lambda key: {"InvocationID": "post-upgrade", "ActiveState": "active"}.get(
+                key, ""
+            ),
+            choose_network=lambda existing, _: existing,
+            addresses=lambda: [self.ip],
+            monitors=Mock(side_effect=AssertionError("must not capture Xwayland")),
+            portal_monitors=lambda: {"DP-2": "DP-2"},
+            choose_features=lambda old, perf: (old, perf, False),
+            confirm=Mock(return_value=True),
+            certificate=Mock(return_value="verified"),
+            desktop_fallback=Mock(),
+            execute=execute,
+            run=Mock(return_value=Mock(returncode=0)),
+            wait_for_listener=wait,
+            active_peer=Mock(return_value=False),
+        ):
+            installer.configure()
+            self.assertEqual(installer.desktop_config()["CONNECTOR"], "DP-2")
+            self.assertEqual(installer.configuration()[0]["MONITOR"], "2")
+            self.assertEqual(installer.username(), "testuser")
+            execute.assert_called_with("systemctl", "--user", "restart", installer.UNIT)
+            execute.reset_mock()
+            os.environ["CONSOLE_RDP_PACKAGE_RESTART"] = "post-upgrade"
+            installer.configure()
+            self.assertFalse(any("restart" in call.args for call in execute.call_args_list))
+            self.assertEqual(wait.call_count, 2)
 
     def test_tls_reuse_and_partial_pair_refusal(self):
         old = os.umask(0o077)

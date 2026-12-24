@@ -5,11 +5,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Console RDP — Your Linux desktop. Anywhere.</title>
-  <meta name="description" content="Control your existing Linux X11 desktop over RDP. Connect from your iPad with Windows App and bring along your files, cameras and audio. Built on FreeRDP.">
+  <meta name="description" content="Control your Linux X11 or Wayland desktop from Windows App on iPad. Share drives, clipboard, audio, cameras and microphone. Built on FreeRDP.">
   <meta name="theme-color" content="#faf9f3">
   <link rel="canonical" href="https://alfanick.github.io/FreeRDP/">
   <meta property="og:title" content="Console RDP — Your Linux desktop. Anywhere.">
-  <meta property="og:description" content="Pick up where you left off on Linux, from your iPad or another RDP client.">
+  <meta property="og:description" content="Use your iPad camera, microphone, audio, files and clipboard on your X11 or Wayland desktop.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://alfanick.github.io/FreeRDP/">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -45,10 +45,14 @@
           Built on FreeRDP
         </div>
         <h1 id="headline">Your Linux<br>desktop.<br><em>Anywhere.</em></h1>
-        <p>Open <strong>Windows App</strong> on your iPad and pick up where you left off on Linux. Control the same desktop you see on your monitor.</p>
+        <p>Control your <strong>X11 or Wayland</strong> desktop from <strong>Windows App</strong> on iPad. Bring your camera, microphone, audio, drives and clipboard into the same session.</p>
         <div class="actions">
           <a class="button primary" href="#install"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Install on Linux</a>
           <a class="button" href="#how">Connect an iPad <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <div class="identity">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v5c0 5 3 8 9 11 6-3 9-6 9-11V6Z M8 12l3 3 5-6"/></svg>
+          <span><strong>Runs as your user</strong> with <code>systemd --user</code></span>
         </div>
       </div>
       <div class="art"><img src="desktop.svg" alt="A monitor and iPad showing the same terminal against an alpine lake wallpaper" fetchpriority="high" width="640" height="520"></div>
@@ -66,12 +70,31 @@
       </div>
     </div>
 
+    <ul class="wrap sharing" aria-label="What you can share with a compatible RDP client">
+      <li>
+        <h3><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="13" height="14" rx="3"/><path d="m15 10 7-4v12l-7-4"/></svg>Camera &amp; mic</h3>
+        <p>Join a call in a Linux browser. Your iPad streams video and sound when an app opens the device.</p>
+      </li>
+      <li>
+        <h3><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-5v16l-5-5H3ZM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/></svg>Desktop audio</h3>
+        <p>Play a video on the desktop and listen through the speakers or headphones on your tablet.</p>
+      </li>
+      <li>
+        <h3><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="13" width="20" height="7" rx="2"/><path d="M2 15 5 5q.3-1 2-1h10q1.7 0 2 1l3 10M6 16.5h.1m3.9 0h.1"/></svg>Shared drives</h3>
+        <p>Open tablet files in Linux apps. Mount drives read-only or save changes directly to the originals.</p>
+      </li>
+      <li>
+        <h3><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="5" rx="2"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M8 12h8M8 16h5"/></svg>Clipboard</h3>
+        <p>Copy and paste between devices. On Wayland, your desktop portal must allow clipboard sharing.</p>
+      </li>
+    </ul>
+
     <section class="wrap section how" id="how" aria-labelledby="how-title">
       <div>
         <p class="eyebrow">How it works</p>
         <h2 id="how-title">From desk to iPad.</h2>
         <ol>
-          <li><h3>Share your screen</h3><p><a href="#install">Install Console RDP</a> on your Linux X11 desktop. Pick a trusted network and a monitor, then set an RDP password.</p></li>
+          <li><h3>Share your screen</h3><p><a href="#install">Install Console RDP</a> on Linux. Pick a trusted network and a monitor, then set an RDP password. On Wayland, approve remote control on the desktop.</p></li>
           <li><h3>Add your PC</h3><p>In <a href="https://apps.apple.com/us/app/windows-app-mobile/id714464092">Windows App for iPad</a>, tap <strong>+ → PC</strong>. Enter the address from setup and choose which devices to share.</p></li>
           <li><h3>Carry on working</h3><p>Check the certificate, then connect with your RDP login. With the Full iPad preset, you can edit a tablet file on Linux or use your iPad camera in a meeting.</p></li>
         </ol>
@@ -94,7 +117,7 @@
       </div>
       <div class="comparison">
         <h3>What does the fork add to FreeRDP?</h3>
-        <p>FreeRDP’s X11 Shadow server shares your desktop and supports reliable UDP. Console RDP adds 10-bit capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
+        <p>FreeRDP’s X11 Shadow server shares your desktop and supports reliable UDP. Console RDP adds Wayland sharing for KDE Plasma and GNOME, 10-bit X11 capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
         <h3>Why choose RDP over VNC?</h3>
         <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
         <h3>What happens on a mobile connection?</h3>
@@ -107,18 +130,18 @@
         <div>
           <p class="eyebrow">Get started</p>
           <h2 id="install-title">Install on Linux.</h2>
-          <p>You need a running X11 desktop and a systemd user session. Choose a private network or VPN that both devices can reach.</p>
+          <p>Use X11 or a Wayland session on KDE Plasma or GNOME. You need systemd user services. Choose a private network or VPN that both devices can reach.</p>
           <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md">Read the setup guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
         </div>
         <div class="commands">
           <h3>Ubuntu, Mint, Debian and Fedora</h3>
-          <p>Run this in a desktop terminal as your regular user. The installer checks compatibility and sets up signed packages. <strong>Finish file transfers before upgrading.</strong> APT and DNF restart running Console RDP services. Reconnect to your desktop afterward.</p>
+          <p>Run this in a desktop terminal as your regular user. The installer requests administrator access for signed packages. The RDP server runs under your own login. <strong>Finish file transfers before upgrading.</strong> APT and DNF restart running Console RDP services. Reconnect to your desktop afterward.</p>
           <div class="terminal">
             <code>curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash</code>
           </div>
           <p class="resources"><a href="setup.sh">Inspect installer</a> · <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/repositories.md">Manual install</a> · <a href="#packages">Verify packages</a></p>
           <h3>Choose what to share</h3>
-          <p>Start with <strong>Desktop</strong> for screen and input. <strong>Full iPad</strong> adds read/write drives, rich clipboard, speakers, microphone, cameras and touch. Pick <strong>Custom</strong> for individual controls. Run <code>console-rdp setup</code> to change your choices later.</p>
+          <p>Start with <strong>Desktop</strong> for screen and input. <strong>Full iPad</strong> adds read/write drives, rich clipboard, speakers, microphone, cameras and touch. Each feature needs support and permission from the client and desktop. Pick <strong>Custom</strong> for individual controls. Run <code>console-rdp setup</code> to change your choices later.</p>
         </div>
       </div>
     </section>
@@ -132,7 +155,17 @@
       <div class="questions">
         <details>
           <summary>Which Linux desktops are supported?</summary>
-          <p>Packages target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Builds cover x86-64 and ARM64 on the respective Ubuntu, Debian and Fedora bases. Use a real X11 session. Wayland and Xwayland sessions are unsupported.</p>
+          <p>Packages target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Builds cover x86-64 and ARM64 on the respective Ubuntu, Debian and Fedora bases. Use X11 or Wayland on KDE Plasma or GNOME. The package includes both backends and setup selects the libraries for your session.</p>
+        </details>
+        <details>
+          <summary>How do I approve Wayland sharing?</summary>
+          <p>At the Linux desktop, approve screen and input access for the selected monitor. On GNOME, turn on <strong>Allow Remote Interaction</strong>. Choose whether to allow clipboard access and remember the selection. Older portals can ask again at login or after an upgrade. A Wayland screen lock disconnects the client. Unlock locally before reconnecting.</p>
+          <p>Check access with <code>console-rdp status</code>. Run <code>console-rdp reauthorize</code> to request permission again. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#wayland-approval">Wayland guide</a> for details.</p>
+        </details>
+        <details>
+          <summary>Does the server need root access?</summary>
+          <p>No. Console RDP starts as a systemd user service when you sign in. Your account controls it with <code>systemctl --user</code>. Package installation and updates use administrator privileges.</p>
+          <p>The standard camera and microphone use PipeWire. Optional system changes, such as enabling the GeoClue location bridge or configuring a virtual camera kernel module, need separate administrator access.</p>
         </details>
         <details>
           <summary>Can someone at the computer see what I do?</summary>
@@ -149,7 +182,7 @@
         </details>
         <details>
           <summary>Where are my iPad files after reconnecting?</summary>
-          <p>With storage sharing and the drive shortcut enabled, reopen <code>~/RDP-Drives</code> from your Linux home folder. Console RDP 0.2.1 recovers the shortcut if a restart left a disconnected mount behind. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md#sharing-devices">iPad storage guide</a>.</p>
+          <p>With storage sharing and the drive shortcut enabled, reopen <code>~/RDP-Drives</code> from your Linux home folder. Console RDP recovers the shortcut if a restart left a disconnected mount behind. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md#sharing-devices">iPad storage guide</a>.</p>
         </details>
         <details>
           <summary>Does my iPad continuously send camera and microphone data?</summary>

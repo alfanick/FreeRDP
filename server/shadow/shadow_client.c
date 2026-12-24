@@ -54,9 +54,7 @@
 #include "X11/x11_location.h"
 #endif
 
-#ifdef WITH_SHADOW_X11_CLIPBOARD
 #include "shadow_cliprdr.h"
-#endif
 #ifdef WITH_SHADOW_X11_DRIVES
 #include "X11/x11_drives.h"
 #endif
@@ -3870,6 +3868,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	wMessage audioVolumeMsg = WINPR_C_ARRAY_INIT;
 	HANDLE ChannelEvent = nullptr;
 	void* UpdateSubscriber = nullptr;
+	BOOL activeSubscription = FALSE;
 #ifdef WITH_SHADOW_CAMERA
 	x11ShadowCamera* camera = nullptr;
 	BOOL cameraStarted = FALSE;
@@ -3980,10 +3979,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			/* Never publish desktop resources before authenticated activation. */
 			if (server->authentication && client->mayView && !client->inLobby)
 			{
-#ifdef WITH_SHADOW_X11_CLIPBOARD
+				if (subsystem->ClientActivated && !subsystem->ClientActivated(subsystem, client))
+					goto fail;
+				activeSubscription = TRUE;
 				if (client->mayInteract && shadow_client_cliprdr_init(client) < 0)
 					WLog_WARN(TAG, "Clipboard redirection unavailable");
-#endif
 #ifdef WITH_SHADOW_X11_DRIVES
 				const char* mount = getenv("FREERDP_SHADOW_DRIVES");
 				if (mount && client->mayInteract &&
@@ -4400,6 +4400,8 @@ fail:
 	 * its subscriber before channel shutdown: shutdown writes may block on a
 	 * stalled peer, and keeping the subscription would make every frame round
 	 * wait for a client that can no longer consume it. */
+	if (activeSubscription && subsystem->ClientDeactivated)
+		subsystem->ClientDeactivated(subsystem, client);
 	if (UpdateSubscriber)
 	{
 		shadow_multiclient_release_subscriber(UpdateSubscriber);

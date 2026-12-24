@@ -5,7 +5,7 @@
 ## Add your PC
 
 1. [Run setup](install.md) on Linux. Choose a trusted address reachable from the iPad. If you use a private VPN, connect both devices before starting.
-2. Pick **Desktop** for screen and input only or **Full iPad** for device sharing. Save the address, username and certificate fingerprint shown at the end.
+2. Pick **Desktop** for screen and input only or **Full iPad** for device sharing. For [Wayland](install.md#wayland-approval), allow remote interaction on the Linux desktop. Save the address, username and certificate fingerprint shown at the end.
 3. On the iPad, open Windows App, tap **+ → PC** and enter the address under **PC Name**. Include the port shown by setup, for example `192.168.1.20:3389`. Allow access to the local network when using a LAN.
 4. Add the RDP username and password or let the app ask at connection time. Review **Device & audio redirection** before saving.
 5. In **Devices**, tap the PC. Verify the server certificate against the desktop fingerprint before trusting it. If the client cannot show a fingerprint, verify the certificate independently before saving trust. You should see the same applications as on the Linux monitor.
@@ -19,7 +19,7 @@ Enable each feature on both ends. In Windows App, press and hold the saved PC, c
 | Windows App option | On the Linux desktop |
 | --- | --- |
 | Storage | Open `~/RDP-Drives` with the shortcut enabled. Windows App shares **Files → On My iPad → Windows**. Copy a test file there before connecting. |
-| Clipboard | Copy and paste normally. Rich text and image support depends on the apps at both ends. |
+| Clipboard | On Wayland, check for `clipboard=1` in `console-rdp status`. Rich text and image support depends on the apps at both ends. |
 | Sound | Choose **Play on This Device** to hear the desktop on your iPad. |
 | Microphone | Select **FreeRDP Microphone** in a PipeWire-aware app and grant the app permission to use it. |
 | Camera | Choose **FreeRDP Camera** or one of the front and rear devices when offered. The app and browser must support camera discovery through PipeWire. |
@@ -38,7 +38,7 @@ Console RDP leaves your monitor's resolution fixed. Enable client-side scaling t
 
 For the tested iPad profile, choose **2752 × 1976 with pointer correction**. On a 3840 × 2160 depth-30 desktop, the server keeps the full picture, adds 298 pixels of padding above and below, and translates absolute input to the desktop. The 2752 × 1976 setting describes the client's coordinate grid. Other iPad sizes can use a custom grid. Native fit is appropriate when scaling and input already match.
 
-Touch and pen support depends on the client offering RDPEI and the Linux user having access to `/dev/uinput`. Pointer and keyboard input remain available independently.
+Touch and pen require RDPEI in the client. On Wayland, look for `touch=1` in `console-rdp status`. Pen is a separate opt-in for a single monitor and requires `/dev/uinput` access. On X11, both touch and pen use `/dev/uinput`. Pointer and keyboard input remain available independently.
 
 ## Check a connection
 

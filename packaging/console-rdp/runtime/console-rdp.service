@@ -1,5 +1,5 @@
 [Unit]
-Description=Console RDP shared X11 desktop
+Description=Console RDP shared desktop
 Documentation=https://alfanick.github.io/FreeRDP/
 PartOf=graphical-session.target
 StartLimitIntervalSec=0
@@ -11,6 +11,8 @@ LimitCORE=0
 # Keep the normal fusermount3 privileges for redirected drives.
 ExecStart=/usr/bin/console-rdp serve
 Restart=on-failure
+# Portal access denied or revoked. Ask again only at login or on explicit restart.
+RestartPreventExitStatus=77
 RestartSec=10
 TimeoutStopSec=5
 

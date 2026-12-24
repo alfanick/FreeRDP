@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-"""Install, configure and run Console RDP from your Linux X11 desktop."""
+"""Install, configure and run Console RDP from your Linux desktop."""
 
 import argparse
 import ctypes
@@ -27,7 +27,6 @@ BASE = "https://alfanick.github.io/FreeRDP"
 FINGERPRINT = "F74988044310FCCBF47A968253D3BEA044B61822"
 LIB = Path("/usr/lib/console-rdp")
 SCRIPT = LIB / "console-rdp-setup.py"
-SHADOW = LIB / "shadow"
 UNIT = "console-rdp.service"
 HOME = Path.home()
 CONFIG = HOME / ".config/console-rdp"
@@ -181,9 +180,66 @@ def repo_files(repo, tmp):
     return exists, installed
 
 
+def backend_packages(manager):
+    # The package accepts either complete library set. Tell the solver which
+    # one to use for this desktop, including when both sessions are installed.
+    if manager == "apt":
+        if wayland_session():
+            return ["libei1", "libwayland-client0", "libxkbcommon0"]
+        return [
+            "libx11-6",
+            "libxext6",
+            "libxinerama1",
+            "libxdamage1",
+            "libxfixes3",
+            "libxtst6",
+            "libxcb-xfixes0",
+            "libxcb1",
+            "libxkbfile1",
+        ]
+    if wayland_session():
+        return ["libei", "libwayland-client", "libxkbcommon"]
+    return [
+        "libX11",
+        "libXext",
+        "libXinerama",
+        "libXdamage",
+        "libXfixes",
+        "libXtst",
+        "libxcb",
+        "libxkbfile",
+    ]
+
+
+def backend_loads():
+    try:
+        version = run(shadow(), "/version")
+        return "FreeRDP version " in version.stdout + version.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_backend(repo):
+    if backend_loads():
+        return
+    if not repo or not shadow().is_file():
+        raise SetupError("Install the current Console RDP package with setup.sh.")
+    packages = backend_packages(repo.manager)
+    print(f"The selected backend needs these libraries: {' '.join(packages)}")
+    if not confirm("Install the missing libraries with the package manager?", True):
+        raise SetupError("Required libraries missing.")
+    if repo.manager == "apt":
+        execute("sudo", "apt-get", "--no-remove", "install", *packages)
+    else:
+        execute("sudo", "dnf", "--setopt=obsoletes=False", "install", *packages)
+    if not backend_loads():
+        raise SetupError(f"{shadow()} failed to load. Reinstall the Console RDP package.")
+
+
 def update_packages(repo):
     print(f"\nSigned {repo.manager.upper()} repository  {BASE}\nSigning key  {FINGERPRINT}")
     print("This installs or upgrades console-rdp and its dependencies for the system.")
+    print("The RDP server runs as your desktop user through systemd --user.")
     print("An upgrade restarts running Console RDP services for all users.")
     print("Clients will disconnect. Finish any transfers and reconnect after the upgrade.")
     if not confirm("Continue with the package manager?", True):
@@ -218,7 +274,7 @@ def update_packages(repo):
             rollback.callback(execute, "sudo", "rm", "-f", "--", repo.file)
         if repo.manager == "apt":
             execute("sudo", "apt-get", "-o", "APT::Update::Error-Mode=any", "update")
-            execute("sudo", "apt-get", "--no-remove", "install", "console-rdp")
+            execute("sudo", "apt-get", "--no-remove", "install", "console-rdp", *backend_packages("apt"))
         else:
             action = "install" if run("rpm", "-q", "console-rdp").returncode else "upgrade"
             execute(
@@ -228,8 +284,9 @@ def update_packages(repo):
                 "--setopt=obsoletes=False",
                 action,
                 "console-rdp",
+                *(backend_packages("dnf") if action == "install" else []),
             )
-        if not SHADOW.is_file() or not SCRIPT.is_file():
+        if not shadow().is_file() or not SCRIPT.is_file():
             raise SetupError("Package installation did not complete.")
         rollback.pop_all()
 
@@ -241,7 +298,7 @@ def remove_package(repo):
         execute("sudo", "apt-get", "remove", "console-rdp")
     else:
         execute("sudo", "dnf", "remove", "--no-autoremove", "console-rdp")
-    if SHADOW.exists():
+    if shadow().exists():
         raise SetupError("Package still present. Keeping repository files.")
     if exists:
         execute("sudo", "rm", "--", repo.file)
@@ -360,9 +417,178 @@ def choose_network(old, choices):
     )
 
 
+BACKENDS = {"auto", "portal", "x11"}
+DISPLAY_DEFAULTS = dict(BACKEND="auto", CONNECTOR="auto", PEN="0")
+CONNECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}", re.ASCII)
+
+
+def desktop_config():
+    """Absent on an upgraded X11 install. Keep its monitor index in network.conf."""
+    path = CONFIG / "desktop.conf"
+    if not path.exists() and not path.is_symlink():
+        return DISPLAY_DEFAULTS.copy()
+    private(CONFIG, True)
+    settings = read_config("desktop.conf", set(DISPLAY_DEFAULTS), defaults=DISPLAY_DEFAULTS)
+    if (
+        settings["BACKEND"] not in BACKENDS
+        or settings["PEN"] not in ("0", "1")
+        or not CONNECTOR.fullmatch(settings["CONNECTOR"])
+    ):
+        raise SetupError(f"Invalid desktop settings in {path}.")
+    return settings
+
+
+def wayland_session():
+    session = os.environ.get("XDG_SESSION_TYPE", "").lower()
+    return session == "wayland" or (session != "x11" and bool(os.environ.get("WAYLAND_DISPLAY")))
+
+
+def shadow():
+    return LIB / ("portal" if wayland_session() else "x11") / "shadow"
+
+
+def select_backend(desktop):
+    actual = "portal" if wayland_session() else "x11"
+    if desktop["BACKEND"] not in ("auto", actual):
+        raise SetupError("The configured backend does not match the session. Run console-rdp setup.")
+    return actual
+
+
+def portal_runtime():
+    value = os.environ.get("XDG_RUNTIME_DIR")
+    if not value or not os.path.isabs(value):
+        raise SetupError("A Wayland desktop with a private XDG_RUNTIME_DIR is required.")
+    runtime = Path(value)
+    private(runtime, True)
+    return runtime
+
+
+def portal_display():
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name or not (portal_runtime() / name).is_socket():
+        raise SetupError("Open a terminal inside the Wayland desktop and try again.")
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    desktops = set(desktop.upper().split(":"))
+    if not desktops.intersection({"GNOME", "KDE"}):
+        raise SetupError("Wayland support requires a KDE Plasma or GNOME session.")
+    return "KDE Plasma" if "KDE" in desktops else "GNOME"
+
+
+def portal_property(interface, key):
+    """Read only portal properties. Neither doctor nor setup probes request a session."""
+    try:
+        result = run(
+            "busctl",
+            "--user",
+            "--timeout=4s",
+            "get-property",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            f"org.freedesktop.portal.{interface}",
+            key,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    match = re.fullmatch(r"u ([0-9]+)", result.stdout.strip())
+    return int(match[1]) if result.returncode == 0 and match else 0
+
+
+def portal_monitors():
+    result = run(shadow(), "/portal-monitors")
+    choices = {}
+    for line in result.stdout.splitlines():
+        name, _, dimensions = line.partition("\t")
+        if CONNECTOR.fullmatch(name) and re.fullmatch(r"[0-9]+x[0-9]+", dimensions):
+            if name in choices:
+                raise SetupError("Duplicate output names. Check your display configuration.")
+            choices[name] = f"{name}   {dimensions} logical pixels"
+    if result.returncode or not choices:
+        raise SetupError("Cannot list Wayland outputs. Check the desktop session and WAYLAND_DISPLAY.")
+    return choices
+
+
+def portal_status():
+    """Return only known diagnostic fields. Restore tokens never belong in status output."""
+    result = {}
+    try:
+        path = portal_runtime() / "console-rdp-portal.status"
+        private(path)
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key in (
+                "state",
+                "monitor",
+                "width",
+                "height",
+                "logical_width",
+                "logical_height",
+                "input",
+                "clipboard",
+                "touch",
+            ) and CONNECTOR.fullmatch(value):
+                result[key] = value
+    except (OSError, ValueError, SetupError):
+        pass
+    return result
+
+
+def portal_environment(desktop, sharing):
+    portal_display()
+    directory = CONFIG / "wayland"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private(directory, True)
+    status = portal_runtime() / "console-rdp-portal.status"
+    if status.is_symlink() or status.exists():
+        private(status)
+        status.unlink()
+    env = {
+        FEATURE + "PORTAL_STATE": str(directory),
+        FEATURE + "PORTAL_MONITOR": desktop["CONNECTOR"],
+        FEATURE + "PORTAL_STATUS": str(status),
+    }
+    if desktop["PEN"] == "1" and sharing["TOUCH"] == "1" and os.access("/dev/uinput", os.W_OK):
+        env[FEATURE + "PEN"] = "1"
+    return env
+
+
+def configure_portal(desktop, sharing):
+    effective = desktop.copy()
+    if not wayland_session():
+        return effective
+    platform_name = portal_display()
+    choices = portal_monitors()
+    current = effective["CONNECTOR"]
+    if len(choices) == 1:
+        target = next(iter(choices))
+        print(f"Wayland output   {choices[target]}")
+    else:
+        index = list(choices).index(current) if current in choices else 0
+        target = list(choices)[menu("Choose the Wayland output to share", list(choices.values()), index)]
+    effective["CONNECTOR"] = target
+    print(f"Approve screen and input access in {platform_name}. Select only {target} if asked.")
+    if platform_name == "GNOME":
+        print("Turn on Allow Remote Interaction. Use Remember This Selection to reuse the approval.")
+        if sharing["CLIPBOARD"] != "0":
+            print("For copy and paste, also turn on Allow Clipboard Access if offered.")
+    print("The session stays authorized between connections. Older portals may ask again at login.")
+    effective["PEN"] = "0"
+    if sharing["TOUCH"] == "1":
+        if len(choices) == 1 and os.access("/dev/uinput", os.W_OK):
+            print("The optional pen uses a virtual Linux input device outside the desktop portal.")
+            effective["PEN"] = (
+                "1" if confirm("Allow pen input via uinput?", desktop["PEN"] == "1") else "0"
+            )
+        else:
+            print(
+                "Touch uses the desktop portal. Pen needs one monitor and write access to /dev/uinput."
+            )
+    return effective
+
+
 def x11_depth():
     display = os.environ.get("DISPLAY")
-    if not display or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+    if not display or wayland_session():
         return None
     try:
         x = ctypes.CDLL("libX11.so.6")
@@ -379,7 +605,7 @@ def x11_depth():
 
 
 def monitors():
-    listed = run(SHADOW, "/monitors")
+    listed = run(shadow(), "/subsystem:X11", "/monitors")
     screens = {}
     for row in (listed.stdout + "\n" + listed.stderr).splitlines():
         match = re.search(r"(\*?)\s*\[(\d+)\]\s+(\d+x\d+)\s+(\+-?\d+\+-?\d+)", row)
@@ -452,7 +678,13 @@ def custom_sharing(old):
         ("AUDIO", "Send desktop audio to the client?", "1"),
         ("MICROPHONE", "Offer the client microphone on demand?", "1"),
         ("CAMERA", "Offer client cameras on demand via PipeWire?", "pipewire"),
-        ("TOUCH", "Enable touch and pen input via uinput?", "1"),
+        (
+            "TOUCH",
+            "Request touch through the desktop portal?"
+            if wayland_session()
+            else "Enable touch and pen input via uinput?",
+            "1",
+        ),
         ("CURSOR", "Draw the desktop cursor in the stream?", "1"),
     ]:
         settings[key] = on if confirm(prompt, settings[key] == on) else "0"
@@ -465,6 +697,10 @@ def choose_features(old, perf):
         "Full iPad — rich clipboard, read/write drives, audio, microphone, cameras, touch and pen",
         "Custom — choose each feature",
     ]
+    if wayland_session():
+        labels[1] = (
+            "Full iPad — supported clipboard, read/write drives, audio, microphone, cameras and touch"
+        )
     if old:
         labels.insert(0, "Keep current sharing options")
     mode = menu("Sharing preset", labels) - bool(old)
@@ -476,7 +712,7 @@ def choose_features(old, perf):
         settings = (IPAD if mode == 1 else DESKTOP).copy()
     if settings["DRIVES"] == "rw":
         print("Read/write access allows Linux apps to modify or delete files on redirected drives.")
-    if settings["TOUCH"] == "1" and not os.access("/dev/uinput", os.W_OK):
+    if not wayland_session() and settings["TOUCH"] == "1" and not os.access("/dev/uinput", os.W_OK):
         print("Touch and pen need access to /dev/uinput. Keyboard and pointer remain available.")
     grid = old.get("ASPECT", "2752x1976" if mode == 1 else "")
     if mode >= 0 or confirm("Change the display fit?"):
@@ -649,7 +885,7 @@ def username():
 def sam_record(user, password):
     if len(password) < 8 or len(password) >= 1024 or any(ch in password for ch in (b"\n", b"\r", b"\0")):
         raise SetupError("Use a separate password of 8 to 1023 bytes.")
-    winpr = ctypes.CDLL(str(LIB / "lib/libconsole-rdp-winpr3.so.3"))
+    winpr = ctypes.CDLL(str(shadow().parent / "lib/libconsole-rdp-winpr3.so.3"))
     digest = ctypes.create_string_buffer(16)
     if not winpr.winpr_InitializeSSL(0) or not winpr.NTOWFv1A(password, len(password), digest):
         raise SetupError("WinPR could not create the RDP credential.")
@@ -778,8 +1014,8 @@ def recover_drive_mount(runtime):
 
 
 def serve():
-    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
-        raise SetupError("Console RDP requires a real X11 session.")
+    desktop = desktop_config()
+    backend = select_backend(desktop)
     network, sharing, perf = configuration()
     private(SAM)
     username()
@@ -791,13 +1027,19 @@ def serve():
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
     env["XDG_CONFIG_HOME"] = str(CONFIG)
+    if backend == "portal":
+        env.update(portal_environment(desktop, sharing))
     command = [
         "stdbuf",
         "-oL",
-        str(SHADOW),
+        str(shadow()),
         f"/bind-address:{address.host}",
         f"/port:{network['PORT']}",
-        f"/monitors:{network['MONITOR']}",
+        *(
+            ["/subsystem:portal"]
+            if backend == "portal"
+            else ["/subsystem:X11", f"/monitors:{network['MONITOR']}"]
+        ),
         "/sec:nla",
         "+auth",
         f"/sam-file:{SAM}",
@@ -814,6 +1056,8 @@ def serve():
         while True:
             try:
                 code = process.wait(timeout=10)
+                if code == 77:
+                    return 77
                 if code:
                     raise SetupError(f"Shadow exited with status {code}.")
                 return
@@ -898,6 +1142,110 @@ def listener(address, port):
     return False
 
 
+def portal_diagnostics(record):
+    try:
+        name = portal_display()
+        record("Wayland", "ok", name)
+    except (OSError, SetupError) as error:
+        record("Wayland", "blocked", str(error))
+        return
+    sources = portal_property("ScreenCast", "AvailableSourceTypes")
+    modes = portal_property("ScreenCast", "AvailableCursorModes")
+    devices = portal_property("RemoteDesktop", "AvailableDeviceTypes")
+    version = portal_property("RemoteDesktop", "version")
+    record(
+        "ScreenCast",
+        "ok" if sources & 1 and modes & 6 else "blocked",
+        "monitor capture and cursor available"
+        if sources & 1 and modes & 6
+        else "Enable your desktop's ScreenCast portal with monitor and cursor support.",
+    )
+    record(
+        "RemoteDesktop",
+        "ok" if devices & 3 == 3 else "blocked",
+        f"v{version}, keyboard and pointer"
+        if devices & 3 == 3
+        else "Your desktop's RemoteDesktop portal must offer both keyboard and pointer.",
+    )
+    if version == 1:
+        record("approval", "optional", "This portal may ask again at every login or service restart.")
+    record(
+        "touch",
+        "ok" if devices & 4 else "optional",
+        "available on approval" if devices & 4 else "not offered by this portal",
+    )
+    clipboard = portal_property("Clipboard", "version")
+    record(
+        "clipboard",
+        "ok" if clipboard else "optional",
+        f"portal v{clipboard}" if clipboard else "not offered by this portal",
+    )
+    pipewire = (portal_runtime() / "pipewire-0").is_socket()
+    record(
+        "PipeWire",
+        "ok" if pipewire else "blocked",
+        "socket available" if pipewire else "Start the PipeWire user service.",
+    )
+    if status := portal_status():
+        state = status.get("state")
+        record(
+            "portal",
+            "ok" if state == "ready" else "warning",
+            " ".join(f"{key}={value}" for key, value in status.items()),
+        )
+
+
+def reauthorize():
+    name = portal_display()
+    directory = CONFIG / "wayland"
+    private(CONFIG, True)
+    private(directory, True)
+    if select_backend(desktop_config()) != "portal":
+        raise SetupError("Run console-rdp setup in the Wayland desktop first.")
+    if active_peer():
+        raise SetupError("Disconnect RDP before resetting the Wayland approval.")
+    token = directory / ("kde.token" if name == "KDE Plasma" else "gnome.token")
+    if not confirm(f"Stop Console RDP, forget the {name} approval and request access again?"):
+        return
+    import_display()
+    execute("systemctl", "--user", "stop", UNIT)
+    if token.exists() or token.is_symlink():
+        private(token)
+        token.unlink()
+    execute("systemctl", "--user", "start", UNIT)
+    print(f"Approve the request on the {name} desktop, then run console-rdp status.")
+
+
+def wait_for_listener(address, port):
+    wayland = wayland_session()
+    if wayland:
+        print(
+            "Approve screen and input access on the local desktop if prompted. Waiting up to 120 seconds."
+        )
+    deadline = time.monotonic() + (120 if wayland else 6)
+    while True:
+        state = portal_status().get("state") if wayland else None
+        if (not wayland or state == "ready") and listener(address, port):
+            return True
+        if state == "denied" and property_value("ExecMainStatus") == "77":
+            raise SetupError(
+                "Wayland access was declined or revoked. Run console-rdp reauthorize to retry."
+            )
+        if state == "failed" and property_value("SubState") in ("failed", "auto-restart"):
+            break
+        if time.monotonic() >= deadline:
+            if state in ("locked", "authorizing") and property_value("ActiveState") == "active":
+                print("Settings saved. Waiting for local unlock or desktop approval.")
+                print("Run console-rdp status and wait for state=ready before connecting.")
+                return False
+            break
+        time.sleep(0.2)
+    raise SetupError(
+        f"Could not verify the listener. Check journalctl --user -u {UNIT} -n 40. "
+        "Check if another service uses this port, then run console-rdp setup."
+    )
+
+
 def doctor(repo, info, as_json=False):
     checks = {}
 
@@ -910,11 +1258,14 @@ def doctor(repo, info, as_json=False):
         "ok" if repo else "blocked",
         f"{info.get('PRETTY_NAME', 'Linux')} {platform.machine()}",
     )
-    record(
-        "X11",
-        "ok" if depth in (24, 30, 32) else "blocked",
-        f"depth {depth}" if depth else "Open a terminal in an X11 session. Wayland is unsupported.",
-    )
+    if wayland_session():
+        portal_diagnostics(record)
+    else:
+        record(
+            "X11",
+            "ok" if depth in (24, 30, 32) else "blocked",
+            f"depth {depth}" if depth else "Open a terminal in your X11 or Wayland desktop.",
+        )
     user_session = (
         shutil.which("systemctl") and not run("systemctl", "--user", "show", "-p", "Version").returncode
     )
@@ -933,10 +1284,12 @@ def doctor(repo, info, as_json=False):
                 "warning",
                 "Desktop does not currently activate graphical-session.target.",
             )
+    if shadow().is_file() and not backend_loads():
+        record("libraries", "install", "Run console-rdp setup to install the session libraries.")
     record(
         "server",
-        "ok" if SHADOW.is_file() else "install",
-        str(SHADOW) if SHADOW.is_file() else "console-rdp package required",
+        "ok" if shadow().is_file() else "install",
+        str(shadow()) if shadow().is_file() else "console-rdp package required",
     )
     if shutil.which("ip"):
         options = addresses()
@@ -958,7 +1311,11 @@ def doctor(repo, info, as_json=False):
             shutil.which("fusermount3") and os.access("/dev/fuse", os.R_OK | os.W_OK),
             "FUSE 3",
         ),
-        ("touch / pen", os.access("/dev/uinput", os.W_OK), "uinput access"),
+        (
+            "pen" if wayland_session() else "touch / pen",
+            os.access("/dev/uinput", os.W_OK),
+            "uinput access",
+        ),
         (
             "hardware",
             any(os.access(node, os.R_OK | os.W_OK) for node in Path("/dev/dri").glob("renderD*")),
@@ -973,6 +1330,7 @@ def doctor(repo, info, as_json=False):
     if (CONFIG / "network.conf").exists() and shutil.which("ip") and shutil.which("ss"):
         try:
             network, _, _ = configuration()
+            select_backend(desktop_config())
             address = resolve(network, addresses())
             record(
                 "listener",
@@ -994,11 +1352,12 @@ def doctor(repo, info, as_json=False):
     return ready, any(c["status"] == "blocked" for c in checks.values())
 
 
-def summary(address, network, sharing, perf, user, geo):
+def summary(address, network, sharing, perf, user, geo, desktop):
+    monitor = "Wayland " + desktop["CONNECTOR"] if wayland_session() else "X11 " + network["MONITOR"]
     print(
         f"\nConsole RDP    {address.host}:{network['PORT']} on {address.interface}"
         f"\nLogin          {user} (NLA, one client at a time)"
-        f"\nMonitor        {network['MONITOR']}    Display fit {sharing['ASPECT'] or 'native'}"
+        f"\nMonitor        {monitor}    Display fit {sharing['ASPECT'] or 'native'}"
         f"\nGraphics       {perf['QUALITY']}    {perf['FPS']}–{perf['MAX_FPS']} FPS    {perf['KBPS']} kbps"
         f"\nExperimental   {perf['EXPERIMENTAL_CODEC']}"
         f"\nTransport      {'TCP + optional UDP' if perf['UDP'] == '1' else 'TCP only'}"
@@ -1007,6 +1366,8 @@ def summary(address, network, sharing, perf, user, geo):
     extras = [
         k.lower() for k in ("AUDIO", "MICROPHONE", "CAMERA", "TOUCH", "LOCATION") if sharing[k] != "0"
     ]
+    if wayland_session() and desktop["PEN"] == "1":
+        extras.append("pen via uinput")
     if geo:
         extras.append("GeoClue")
     print("Sharing        " + (", ".join(extras) or "screen, keyboard and pointer"))
@@ -1029,8 +1390,8 @@ NoDisplay=true
 
 
 def desktop_fallback(enabled):
-    # Some X11 desktops never activate graphical-session.target. Still use the
-    # same service, importing the X11 environment once at graphical login.
+    # Some desktops never activate graphical-session.target. Still use the
+    # same service, importing the desktop environment once at graphical login.
     if AUTOSTART.exists() or AUTOSTART.is_symlink():
         if AUTOSTART.is_symlink() or not AUTOSTART.is_file() or AUTOSTART.read_text() != DESKTOP_ENTRY:
             if enabled:
@@ -1045,15 +1406,23 @@ def desktop_fallback(enabled):
 
 
 def import_display():
-    if not os.environ.get("DISPLAY"):
-        raise SetupError("Run this command from an X11 terminal.")
-    keys = [k for k in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE") if os.environ.get(k)]
+    if wayland_session():
+        portal_display()
+    elif not os.environ.get("DISPLAY"):
+        raise SetupError("Run this command from your desktop terminal.")
+    keys = [
+        k
+        for k in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP")
+        if os.environ.get(k)
+    ]
     execute("systemctl", "--user", "import-environment", *keys)
 
 
 def configure():
-    if x11_depth() not in (24, 30, 32):
-        raise SetupError("Requires an X11 desktop at depth 24, 30 or 32.")
+    if wayland_session():
+        portal_display()
+    elif x11_depth() not in (24, 30, 32):
+        raise SetupError("Requires an X11 desktop at depth 24, 30 or 32, or KDE/GNOME on Wayland.")
     fragment = property_value("FragmentPath")
     if fragment and Path(fragment).resolve() != Path("/usr/lib/systemd/user") / UNIT:
         raise SetupError(
@@ -1065,18 +1434,25 @@ def configure():
     current, sharing, perf = {}, {}, {}
     if (CONFIG / "network.conf").exists():
         current, sharing, perf = configuration()
-    previous = (current.copy(), sharing.copy(), perf.copy())
+    desktop = desktop_config()
+    previous = (current.copy(), sharing.copy(), perf.copy(), desktop.copy())
     network = choose_network(current, addresses())
-    available = monitors()
-    default = current.get("MONITOR", next((n for n, s in available.items() if "primary" in s), "0"))
-    index = list(available).index(default) if default in available else 0
-    network["MONITOR"] = list(available)[
-        menu("Which monitor should be shared?", list(available.values()), index)
-    ]
+    if wayland_session():
+        network["MONITOR"] = current.get("MONITOR", "0")
+    else:
+        available = monitors()
+        default = current.get("MONITOR", next((n for n, s in available.items() if "primary" in s), "0"))
+        index = list(available).index(default) if default in available else 0
+        network["MONITOR"] = list(available)[
+            menu("Which monitor should be shared?", list(available.values()), index)
+        ]
     sharing, perf, geo = choose_features(sharing, perf)
+    desktop = configure_portal(desktop, sharing)
+    if desktop["BACKEND"] != "auto":
+        desktop["BACKEND"] = "portal" if wayland_session() else "x11"
     address = resolve(network, addresses())
     user = username()
-    summary(address, network, sharing, perf, user, geo)
+    summary(address, network, sharing, perf, user, geo, desktop)
     print("Anyone with this RDP login who can reach the listener can control your existing desktop.")
     if not confirm("Save settings and enable automatic startup at graphical login?", True):
         raise SetupError("User configuration unchanged.")
@@ -1094,6 +1470,8 @@ def configure():
                 raise
             print("GeoClue integration unavailable. Continuing with the local location command only.")
     save_config("network.conf", network)
+    if wayland_session() or (CONFIG / "desktop.conf").exists():
+        save_config("desktop.conf", desktop)
     save_config("sharing.conf", sharing, FEATURE)
     # Leave the default implicit so older launchers can still read this file.
     saved_perf = perf.copy()
@@ -1109,26 +1487,25 @@ def configure():
     if (
         upgraded
         and upgraded == property_value("InvocationID")
-        and previous == (network, sharing, perf)
-        and listener(address, network["PORT"])
+        and previous == (network, sharing, perf, desktop)
+        and (
+            (wayland_session() and property_value("ActiveState") == "active")
+            or (not wayland_session() and listener(address, network["PORT"]))
+        )
     ):
         print("The package manager already restarted your service with these settings.")
+        # A legacy portal may already be asking for permission after the upgrade.
+        # Leave this process in place so approval is requested only once.
+        if wayland_session():
+            wait_for_listener(address, network["PORT"])
     elif active_peer():
         print("Keeping your connected session. Settings take effect at next login or after")
         print(f"  systemctl --user restart {UNIT}")
     else:
         import_display()
         execute("systemctl", "--user", "restart", UNIT)
-        for _ in range(30):
-            if listener(address, network["PORT"]):
-                break
-            time.sleep(0.2)
-        else:
-            raise SetupError(
-                f"Could not verify the listener. Check journalctl --user -u {UNIT} -n 40. "
-                "Check if another service uses this port, then run console-rdp setup."
-            )
-        print(f"\nListening on {address.interface} only.")
+        if wait_for_listener(address, network["PORT"]):
+            print(f"\nListening on {address.interface} only.")
     print(
         f"\nWindows App on iPad → Add PC → {address.host}:{network['PORT']}"
         f"\nUsername  {user}\nVerify TLS SHA-256  {fp}"
@@ -1137,6 +1514,9 @@ def configure():
         f"\nService  /usr/lib/systemd/user/{UNIT}"
         "\n\nconsole-rdp setup    console-rdp doctor    console-rdp password    rdpctl status"
     )
+    if wayland_session():
+        print(f"Wayland settings  {CONFIG}/desktop.conf")
+        print(f"Private portal approvals  {CONFIG}/wayland/    Reset with console-rdp reauthorize")
     if sharing["DRIVES"] != "0":
         print(
             f"Drives  {DRIVES if sharing['DRIVE_LINK'] == '1' and DRIVES.is_symlink() else '$XDG_RUNTIME_DIR/rdp-drives'}"
@@ -1175,6 +1555,7 @@ def main():
             "uninstall",
             "configure",
             "login",
+            "reauthorize",
         ),
     )
     parser.add_argument("--json", action="store_true", help="Machine-readable doctor output")
@@ -1191,18 +1572,26 @@ def main():
         if os.getuid() == 0:
             raise SetupError("Run as your regular desktop user. Setup requests sudo only when needed.")
         if args.command == "serve":
-            serve()
+            if not backend_loads():
+                print(
+                    "Session libraries missing. Run console-rdp setup on your desktop.", file=sys.stderr
+                )
+                return 77
+            return serve() or 0
         elif args.command == "login":
-            if (
-                x11_depth() in (24, 30, 32)
-                and not run("systemctl", "--user", "is-enabled", "--quiet", UNIT).returncode
-            ):
+            if (wayland_session() or x11_depth() in (24, 30, 32)) and not run(
+                "systemctl", "--user", "is-enabled", "--quiet", UNIT
+            ).returncode:
                 import_display()
                 execute("systemctl", "--user", "start", UNIT)
         elif args.command == "status":
+            if wayland_session() and (status := portal_status()):
+                print("Wayland  " + " ".join(f"{k}={v}" for k, v in status.items()), flush=True)
             return subprocess.call(["systemctl", "--user", "--no-pager", "--lines=0", "status", UNIT])
         elif not sys.stdin.isatty():
             raise SetupError("Run this command in a desktop terminal.")
+        elif args.command == "reauthorize":
+            reauthorize()
         elif args.command == "password":
             private(CONFIG, True)
             new_password(username())
@@ -1221,6 +1610,7 @@ def main():
         else:
             if args.command == "setup" and doctor(repo, info)[1]:
                 raise SetupError("Resolve the blocked checks before continuing.")
+            ensure_backend(repo)
             configure()
         return 0
     except (

@@ -21,6 +21,7 @@
 #define FREERDP_SERVER_SHADOW_X11_H
 
 #include <freerdp/server/shadow.h>
+#include "x11_touch.h"
 
 typedef struct x11_shadow_subsystem x11ShadowSubsystem;
 
@@ -114,6 +115,21 @@ struct x11_shadow_subsystem
 	UINT32 format;
 	WCHAR surrogate;
 };
+
+static inline BOOL x11_touch_geometry(rdpShadowSubsystem* common, ShadowTouchGeometry* g)
+{
+	const x11ShadowSubsystem* sub = (const x11ShadowSubsystem*)common;
+	const rdpShadowSurface* surface = common->server->surface;
+	g->content = sub->content;
+	g->width = sub->width;
+	g->height = sub->height;
+	g->x = surface->x;
+	g->y = surface->y;
+	g->num = sub->scaleNum;
+	g->den = sub->scaleDen;
+	g->pen = TRUE;
+	return TRUE;
+}
 
 #ifdef __cplusplus
 extern "C"

@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <X11/Xlib.h>
+#include <X11/extensions/XShm.h>
+#include "../X11/x11_shadow.h"
 #include "../shadow_input.c"
 #undef TAG
 
@@ -57,7 +60,12 @@ static ssize_t sink_write(int fd, const void* data, size_t size)
 #define write sink_write
 #define close sink_close
 #define ioctl sink_ioctl
-#define access(path, mode) (-1)
+static int sink_access(const char* path, int mode)
+{
+	assert(strcmp(path, "/dev/uinput") == 0 && mode == W_OK);
+	return -1;
+}
+#define access sink_access
 #include "../X11/x11_touch.c"
 #undef open
 #undef write
@@ -72,6 +80,28 @@ static int last(int fd, UINT16 type, UINT16 code)
 			return recorded[i].value;
 	assert(!"expected event not received");
 	return -1;
+}
+
+static ShadowTouchAction actions[16];
+static size_t nActions;
+
+static BOOL native_geometry(rdpShadowSubsystem* sub, ShadowTouchGeometry* geometry)
+{
+	assert(sub);
+	*geometry = (ShadowTouchGeometry){
+		.content = { 0, 90, 960, 630 }, .width = 960, .height = 540, .num = 1, .den = 1
+	};
+	return TRUE;
+}
+
+static BOOL native_contact(rdpShadowSubsystem* sub, ShadowTouchAction action, UINT32 slot, int x,
+                           int y)
+{
+	assert(sub && slot < 2 && nActions < ARRAYSIZE(actions));
+	if (action == SHADOW_TOUCH_DOWN)
+		assert(slot == 0 ? (x == 0 && y == 0) : (x == 65535 && y == 65535));
+	actions[nActions++] = action;
+	return TRUE;
 }
 
 int main(void)
@@ -98,7 +128,10 @@ int main(void)
 	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, 960));
 	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, 720));
 	client.context.settings = settings;
-	x11ShadowTouch t = { .client = &client };
+	const ShadowTouchBackend backend = { .geometry = x11_touch_geometry };
+	sub.common.server = &server;
+	sub.common.touchBackend = &backend;
+	x11ShadowTouch t = { .client = &client, .backend = &backend };
 	RdpeiServerContext ctx = { .user_data = &t,
 		                       .clientVersion = RDPINPUT_PROTOCOL_V300,
 		                       .maxTouchPoints = 10 };
@@ -178,6 +211,26 @@ int main(void)
 	close_devices(&t);
 	assert(destroyed == 2 && !t.penTool && t.pen < 0 && t.screen < 0);
 	assert(last(PEN_FD, EV_KEY, BTN_TOOL_RUBBER) == 0 && last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 0);
+	/* A compositor backend uses a plain subsystem with no X11 fields. */
+	const ShadowTouchBackend native = { .geometry = native_geometry, .contact = native_contact };
+	rdpShadowSubsystem common = { .server = &server, .touchBackend = &native };
+	server.subsystem = &common;
+	t = (x11ShadowTouch){ .client = &client, .backend = &native, .screen = -1, .pen = -1 };
+	assert(client_ready(&ctx) == CHANNEL_RC_OK);
+	contacts[1].contactFlags = down;
+	contacts[1].y = 314;
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(nActions == 3 && actions[0] == SHADOW_TOUCH_DOWN && actions[1] == SHADOW_TOUCH_DOWN &&
+	       actions[2] == SHADOW_TOUCH_FRAME);
+	contacts[0].contactFlags = update | RDPINPUT_CONTACT_FLAG_INCONTACT;
+	contacts[0].x = 11;
+	contacts[1].contactFlags = RDPINPUT_CONTACT_FLAG_UP;
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(nActions == 6 && actions[3] == SHADOW_TOUCH_MOVE && actions[4] == SHADOW_TOUCH_UP &&
+	       actions[5] == SHADOW_TOUCH_FRAME);
+	close_devices(&t);
+	assert(nActions == 8 && actions[6] == SHADOW_TOUCH_UP && actions[7] == SHADOW_TOUCH_FRAME);
+	assert(created == 2 && destroyed == 2);
 	freerdp_settings_free(settings);
 	DeleteCriticalSection(&surface.lock);
 	puts("RDPEI fake sink: multitouch, pen, offsets, scaling, padding and release passed");

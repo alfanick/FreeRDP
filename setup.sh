@@ -8,7 +8,7 @@ console_rdp_setup() (
     PATH=/usr/bin:/usr/sbin:/bin:/sbin
     export PATH
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.2.1
+    readonly version=0.3.0
     readonly base="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
     for tool in curl gpg awk sha256sum mktemp /usr/bin/python3; do
         command -v "$tool" >/dev/null || {
@@ -38,14 +38,14 @@ console_rdp_setup() (
     ) </dev/null
     case ${1:-setup} in
         doctor|-h|--help) /usr/bin/python3 -I "$work/console-rdp-setup.py" "$@" </dev/null ;;
-        setup|uninstall|password|status)
+        setup|uninstall|password|status|reauthorize)
             if ! { exec 3</dev/tty; } 2>/dev/null; then
                 echo "Run setup from a desktop terminal to review the changes." >&2
                 exit 1
             fi
             /usr/bin/python3 -I "$work/console-rdp-setup.py" "$@" <&3 3<&-
             ;;
-        *) echo 'Usage: setup.sh [setup|doctor [--json]|password|status|uninstall]' >&2; exit 2 ;;
+        *) echo 'Usage: setup.sh [setup|doctor [--json]|password|status|reauthorize|uninstall]' >&2; exit 2 ;;
     esac
 )
 console_rdp_setup "$@"

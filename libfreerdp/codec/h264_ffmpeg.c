@@ -358,6 +358,7 @@ typedef struct
 	char* device;
 	BOOL useHwDecoder;
 	BOOL useHwEncoder;
+	UINT32 vaapiQp; /* Nonzero only for the adaptive H.264 CQP fallback. */
 #endif
 	UINT32 configuredRate;
 	UINT64 lastRateChange;
@@ -551,6 +552,28 @@ static void update_live_rate(const H264_CONTEXT* h264, AVCodecContext* codec)
 	codec->rc_buffer_size = (int)(h264->BitRate / 2u);
 }
 
+#if defined(WITH_FFMPEG_HWACCEL)
+/* Some VAAPI drivers expose only CQP. Quantize Shadow's budget in bits per
+ * pixel per frame so minor feedback changes do not trigger new keyframes.
+ * A 4K/30 stream at 26 Mbit/s starts at QP 25. This is a quality heuristic,
+ * not a rate guarantee: Shadow still paces using the actual encoded bytes. */
+static UINT32 vaapi_fallback_qp(const H264_CONTEXT* h264)
+{
+	if (!h264->hwAccel || h264->hevc || !h264->width || !h264->height || !h264->FrameRate ||
+	    !h264->BitRate)
+		return 0;
+	const char* mode = getenv("FREERDP_SHADOW_HWACCEL");
+	if (!mode || strcmp(mode, "auto") != 0)
+		return 0;
+	const UINT64 pixels = (UINT64)h264->width * h264->height;
+	const UINT64 budget = (UINT64)h264->BitRate * 1000 / h264->FrameRate / pixels;
+	UINT32 qp = 40;
+	for (UINT32 threshold = 6; threshold <= 384 && budget >= threshold; threshold *= 2)
+		qp -= 3;
+	return qp;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 {
@@ -583,7 +606,16 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 #ifdef WITH_FFMPEG_HWACCEL
 	const BOOL vaapi = sys->hwctx && sys->type == AV_HWDEVICE_TYPE_VAAPI;
 	const BOOL vaapiVbr = vaapi && h264->RateControlMode == H264_RATECONTROL_VBR;
+	const UINT32 fallbackQp = vaapiVbr && adaptive && sys->useHwEncoder &&
+	                                  sys->codecEncoder->id == AV_CODEC_ID_H264
+	                              ? vaapi_fallback_qp(h264)
+	                              : 0;
+	UINT32 fixedQp = sys->vaapiQp ? fallbackQp : 0;
+	if (sys->vaapiQp && !fixedQp)
+		recreate = TRUE;
 	reopenForRate |= vaapiVbr;
+	if (!recreate && fixedQp && sys->vaapiQp == fixedQp)
+		return TRUE;
 #endif
 	if (!recreate && reopenForRate && sys->configuredRate != h264->BitRate)
 	{
@@ -603,6 +635,9 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 		return TRUE;
 	}
 
+#ifdef WITH_FFMPEG_HWACCEL
+open_encoder:
+#endif
 	libavcodec_destroy_encoder_context(h264);
 
 	sys->codecEncoderContext = avcodec_alloc_context3(sys->codecEncoder);
@@ -654,7 +689,16 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 			codec->gop_size = (int)(MIN(h264->FrameRate, 120u) * 4);
 			if (av_opt_set_int(codec, "async_depth", 1, AV_OPT_SEARCH_CHILDREN) < 0)
 				goto EXCEPTION;
-			if (vaapiVbr)
+			if (fixedQp)
+			{
+				codec->bit_rate = 0;
+				codec->rc_max_rate = 0;
+				codec->rc_buffer_size = 0;
+				if (av_opt_set(codec, "rc_mode", "CQP", AV_OPT_SEARCH_CHILDREN) < 0 ||
+				    av_opt_set_int(codec, "qp", fixedQp, AV_OPT_SEARCH_CHILDREN) < 0)
+					goto EXCEPTION;
+			}
+			else if (vaapiVbr)
 			{
 				/* Keep the requested link budget as the peak, with a little
 				 * headroom above the average for large desktop changes. */
@@ -662,7 +706,12 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 				codec->bit_rate = (int64_t)h264->BitRate * 9 / 10;
 				codec->rc_buffer_size = (int)(h264->BitRate / 2u);
 				if (av_opt_set(codec, "rc_mode", "VBR", AV_OPT_SEARCH_CHILDREN) < 0)
-					goto EXCEPTION;
+				{
+					if (!fallbackQp)
+						goto EXCEPTION;
+					fixedQp = fallbackQp;
+					goto open_encoder;
+				}
 			}
 		}
 		sys->codecEncoderContext->pix_fmt = get_hwctx_image_format(sys, h264->log);
@@ -683,10 +732,28 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	const int rc = avcodec_open2(sys->codecEncoderContext, sys->codecEncoder, nullptr);
 	if (rc < 0)
 	{
+#ifdef WITH_FFMPEG_HWACCEL
+		/* FFmpeg reports an unsupported VAAPI RC mode as EINVAL. Rebuild
+		 * from scratch once, keeping h264->RateControlMode and BitRate
+		 * unchanged for the software VBR retry in libavcodec_compress. */
+		if (rc == AVERROR(EINVAL) && fallbackQp && !fixedQp)
+		{
+			fixedQp = fallbackQp;
+			goto open_encoder;
+		}
+#endif
 		WLog_Print(h264->log, WLOG_ERROR, "Failed to open %s encoder: %s",
 		           sys->codecEncoder->name, av_err2str(rc));
 		goto EXCEPTION;
 	}
+#ifdef WITH_FFMPEG_HWACCEL
+	if (fixedQp)
+		WLog_Print(h264->log, sys->vaapiQp ? WLOG_INFO : WLOG_WARN,
+		           "VAAPI H.264 CQP (fixed QP=%" PRIu32 "), adaptive pacing budget %" PRIu32
+		           " bit/s%s",
+		           fixedQp, h264->BitRate, sys->vaapiQp ? "" : " (hardware VBR open failed)");
+	sys->vaapiQp = fixedQp;
+#endif
 	if (reopenForRate)
 	{
 		if (sys->configuredRate)
@@ -1284,6 +1351,7 @@ static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
 		av_frame_unref(sys->hwVideoFrame);
 		av_frame_unref(sys->cpuVideoFrame);
 		av_buffer_unref(&sys->hwctx);
+		sys->vaapiQp = 0;
 		sys->useHwEncoder = FALSE;
 		h264->hwAccel = FALSE;
 		sys->codecEncoder = software_encoder(h264);

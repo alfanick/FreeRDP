@@ -1,22 +1,24 @@
 # Console RDP, FreeRDP Shadow and VNC
 
-**Choose Console RDP** when you want to control a running Linux X11 desktop from a tablet and use its files, speakers, cameras or microphone in Linux applications. A client must offer each device and the server must allow it. The [iPad walkthrough](ipad.md) uses Windows App.
+**Choose Console RDP** when you want to control a running Linux X11 or Wayland desktop from a tablet and use its files, speakers, cameras or microphone in Linux applications. A client must offer each device and the server must allow it. The [iPad walkthrough](ipad.md) uses Windows App.
 
 ## What the fork adds
 
-Console RDP 0.2.1 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
+Console RDP 0.3.0 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
 
 | Task | Upstream X11 Shadow | Console RDP |
 | --- | --- | --- |
-| Share a running desktop | Shares an X display | Also provides a per-user graphical-login service, a guided network configuration and signed packages |
+| Share a running desktop | Shares an X display | Adds an approved Wayland monitor on KDE Plasma or GNOME, a per-user graphical-login service, guided setup and signed packages |
 | Keep a 10-bit monitor | The [X11 capture path](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/X11/x11_shadow.c) accepts depths 24 and 32 | Adds little-endian XRGB2101010 capture at depth 30. Converts a copy for the client and leaves the monitor unchanged. |
 | Use a tablet | Keyboard input including Unicode, mouse and pointer updates | Adds optional aspect padding, pointer correction, a composited cursor, multitouch and pen input |
 | Keep scrolling responsive | [Shadow](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/shadow_client.c) handles graphics negotiation and frame acknowledgements. FreeRDP provides AVC, Progressive, ZGFX and optional HEVC and AV1 support. | Adjusts frame pacing, bitrate and tile quality from delivery feedback. Copies scrolling regions and restores detail after motion. Use `rdpctl` to tune the current session or select a [codec preference](install.md#try-a-different-codec) for the next one. |
 | Connect over UDP | Experimental [reliable server tunnels](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/libfreerdp/core/multitransport_server.c), [Soft-Sync](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/libfreerdp/core/server_tunnel.c) and network measurements | Pins the interface and remote host, moves graphics and eligible dynamic media channels, measures delivery by channel and keeps a quick reconnect on TCP after tunnel loss |
-| Copy data and edit files | [Common clipboard channel code](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/shadow_cliprdr.c) without an X11 clipboard or drive mount | Shares the X11 clipboard and mounts client drives with read-only or read/write access |
+| Copy data and edit files | [Common clipboard channel code](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/shadow_cliprdr.c) without an X11 clipboard or drive mount | Shares the X11 clipboard or authorized Wayland clipboard. Mounts client drives with read-only or read/write access. |
 | Join a call from a Linux browser | The X11 backend lacks these virtual media devices | Sends desktop sound and exposes the client microphone and cameras through PipeWire on demand |
 
-The fork now uses upstream’s UDP implementation. Console RDP keeps its own rules for when to offer UDP and which channels to move. Keyboard input, clipboard and redirected drives remain on TCP. [More implementation details](../../README.md#what-changed-from-upstream) cover the X11 and media bridges.
+Upstream also offers an experimental [Mutter backend](../../server/shadow/Mutter/) for GNOME. Console RDP’s [Wayland implementation](../../server/shadow/Portal/) uses the desktop portals for screen sharing and input on both KDE Plasma and GNOME. The user approves access locally. Clipboard, touch and remembered approvals vary by desktop. See [Wayland approval](install.md#wayland-approval).
+
+The fork now uses upstream’s UDP implementation. Console RDP keeps its own rules for when to offer UDP and which channels to move. Keyboard input, clipboard and redirected drives remain on TCP. [More implementation details](../../README.md#what-changed-from-upstream) cover X11, Wayland and the media bridges.
 
 ## Why use RDP instead of VNC on Linux?
 

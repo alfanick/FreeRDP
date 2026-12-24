@@ -19,5 +19,7 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" -w /src "$image" \
     fi
     "$p/package" /build /out
   '
-docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/artifacts:ro" "$image" \
-  bash /src/packaging/console-rdp/check-install
+for first in x11 wayland; do
+  docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/artifacts:ro" "$image" \
+    bash /src/packaging/console-rdp/check-install /artifacts "$first"
+done

@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026.
 # FreeRDP: A Remote Desktop Protocol Implementation
 # FreeRDP Shadow Server cmake build script
 #
@@ -21,6 +22,10 @@ set(MODULE_NAME "freerdp-shadow-cli")
 set(SRCS shadow.c)
 
 addtargetwithresourcefile(${MODULE_NAME} TRUE "${FREERDP_VERSION}" SRCS)
+
+if(WITH_SHADOW_PORTAL AND WITH_SHADOW_SUBSYSTEM)
+  target_compile_definitions(freerdp-shadow-cli PRIVATE WITH_SHADOW_PORTAL)
+endif()
 
 list(APPEND LIBS freerdp-shadow-subsystem freerdp-shadow freerdp winpr)
 

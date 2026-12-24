@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Console RDP
+Comment=Share your existing Linux desktop over RDP
+Icon=preferences-desktop-remote-desktop
+Exec=/usr/bin/console-rdp setup
+Terminal=true
+NoDisplay=true
+Categories=Network;RemoteAccess;

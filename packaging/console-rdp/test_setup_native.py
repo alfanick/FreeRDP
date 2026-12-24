@@ -48,7 +48,6 @@ def check(lib, root, stack):
     stack.enter_context(
         patch.multiple(
             setup,
-            SHADOW=lib / "shadow",
             LIB=lib,
             CONFIG=config,
             TLS=tls,

@@ -17,7 +17,7 @@ session = pexpect.spawn(
     str(Path(__file__).with_name("guest").resolve()),
     ["ssh", "-tt", command],
     encoding="utf-8",
-    timeout=140,
+    timeout=390,
 )
 messages = [
     "Choose [",

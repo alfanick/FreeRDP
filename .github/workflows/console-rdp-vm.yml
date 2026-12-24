@@ -5,6 +5,10 @@ on:
       system:
         required: true
         type: string
+      pkgrel:
+        required: false
+        type: string
+        default: "1"
       revision:
         required: false
         type: string
@@ -13,6 +17,25 @@ permissions:
   contents: read
   actions: read
 jobs:
+  # These two consumers test the exact same artifact in parallel. A failed
+  # VM can be rerun without compiling or repeating the media checks.
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: packages-${{ inputs.system }}-ubuntu-24.04
+          path: dist/
+      - name: Exercise both install orders, upgrades and media
+        env:
+          PACMAN_REVISION: ${{ inputs.pkgrel }}
+        run: packaging/console-rdp/ci-native ${{ inputs.system }} checks
+
   desktop:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -30,8 +53,21 @@ jobs:
           path: dist/
       - name: Install isolated VM test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y acl qemu-system-x86 qemu-utils ovmf genisoimage tesseract-ocr tesseract-ocr-eng python3-xlib python3-pexpect python3-pil freerdp3-x11 xauth xvfb xclip openssh-client
+          # Use job-local Ubuntu sources. The runner's regional mirror
+          # occasionally takes several minutes to serve the QEMU packages.
+          sources="$RUNNER_TEMP/console-vm.sources"
+          cat >"$sources" <<'SOURCES'
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          apt=(sudo apt-get -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=-
+               -o Acquire::Languages=none -o Acquire::Retries=3 -o Acquire::https::Timeout=30)
+          "${apt[@]}" update -o APT::Update::Error-Mode=any
+          "${apt[@]}" install --no-install-recommends -y acl qemu-system-x86 qemu-utils qemu-system-gui ovmf genisoimage tesseract-ocr tesseract-ocr-eng python3-xlib python3-pexpect freerdp3-x11 xauth xvfb xclip openssh-client
           VM_DIR="$RUNNER_TEMP/console-vm"
           echo "VM_DIR=$VM_DIR" >>"$GITHUB_ENV"
           sudo setfacl -m u:"$USER":rw /dev/kvm
@@ -41,6 +77,8 @@ jobs:
           PATH_PREFIX: /usr/bin
         run: |
           export PATH="$PATH_PREFIX:$PATH"
+          # Timeouts report the stage and a sanitized tail of client logs.
+          trap 'if test -s "$VM_DIR/client.log"; then tail -n 20 "$VM_DIR/client.log"; fi' ERR
           v=packaging/console-rdp/vm
           case "$VM_DISTRO" in
             arch) "$v/arch-install" "$PWD/dist" ;;

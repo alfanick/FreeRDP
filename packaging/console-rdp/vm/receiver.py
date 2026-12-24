@@ -46,5 +46,5 @@ Gtk.StyleContext.add_provider_for_screen(
 w.fullscreen()
 w.show_all()
 w.present()
-GLib.timeout_add_seconds(150, Gtk.main_quit)
+GLib.timeout_add_seconds(600, Gtk.main_quit)
 Gtk.main()

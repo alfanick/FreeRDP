@@ -9,7 +9,8 @@ cd "$VM_DIR"
 port=${VM_PORT:-38222}
 distro=${VM_DISTRO:-arch}
 ssh_opts=(-i vmkey -o IdentitiesOnly=yes -o UserKnownHostsFile="$PWD/known_hosts"
-          -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o BatchMode=yes)
+          -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o BatchMode=yes
+          -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 case ${1:-} in
 init)
   [[ ! -e system.qcow2 && ! -e vmkey ]]
@@ -72,6 +73,21 @@ boot)
     -drive file=seed.iso,format=raw,media=cdrom,readonly=on \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22,hostfwd=tcp:127.0.0.1:$((port+1))-:3399" \
     -vnc unix:display.sock -serial file:console.log -monitor unix:monitor.sock,server=on,wait=off -daemonize -pidfile vm.pid
+  ;;
+wait)
+  # QEMU can leave a forwarded SSH connection half-open across reboot.
+  # Bound each read separately so one stale connection cannot consume the
+  # entire workflow timeout. Never retry a mutating operation.
+  [[ $# == 2 && -n $2 ]]
+  deadline=$((SECONDS + 300))
+  while (( SECONDS < deadline )); do
+    if timeout -k 2 20 ssh "${ssh_opts[@]}" -p "$port" tester@127.0.0.1 "$2" </dev/null >/dev/null 2>&1; then
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "Timed out waiting for $distro guest: $2" >&2
+  exit 1
   ;;
 ssh) shift; exec ssh "${ssh_opts[@]}" -p "$port" tester@127.0.0.1 "$@" ;;
 copy) shift; exec scp -q "${ssh_opts[@]}" -P "$port" "$@" tester@127.0.0.1: ;;

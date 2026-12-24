@@ -22,17 +22,17 @@ port = int(os.environ.get("VM_PORT", "38222")) + 1
 
 
 def remote(command, **kwargs):
-    return sp.check_output([guest, "ssh", command], timeout=12, **kwargs).decode().strip()
+    return sp.check_output([guest, "ssh", command], timeout=30, **kwargs).decode().strip()
 
 
-def wait(check, what="guest file", timeout=15):
+def wait(check, what="guest file", timeout=90):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         try:
             value = check()
             if value:
                 return value
-        except (sp.CalledProcessError, FileNotFoundError, json.JSONDecodeError):
+        except (sp.CalledProcessError, sp.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
             pass
         time.sleep(0.35)
     raise RuntimeError("Timeout waiting for " + what)
@@ -72,7 +72,9 @@ def main():
     fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
     sp.run([guest, "copy", here / "receiver.py"], check=True)
     remote("systemctl --user stop console-vm-receiver.service 2>/dev/null || true")
-    remote("systemd-run --user --collect --quiet --unit=console-vm-receiver python3 $HOME/receiver.py")
+    remote(
+        "rm -f ~/console-vm-events && systemd-run --user --collect --quiet --unit=console-vm-receiver python3 $HOME/receiver.py"
+    )
     with contextlib.ExitStack() as stack:
         stack.callback(remote, "systemctl --user stop console-vm-receiver.service || true")
         target = os.environ["DISPLAY"]
@@ -106,7 +108,13 @@ def main():
         stack.callback(stop, p)
         p.stdin.write((vm / "rdp-password").read_bytes().strip() + b"\n")
         p.stdin.close()
-        state = wait(lambda: json.loads(remote("rdpctl status --json 2>/dev/null")), "TLS/NLA")
+
+        def connection():
+            if p.poll() is not None:
+                raise RuntimeError(f"RDP client exited during login ({p.returncode})")
+            return json.loads(remote("rdpctl status --json 2>/dev/null"))
+
+        state = wait(connection, "TLS/NLA")
         print("Connected", state["desktop"], state["input"], flush=True)
 
         def received():
@@ -118,8 +126,12 @@ def main():
         wait(received, "native client receiving guest window")
         time.sleep(0.8)  # Let the compositor finish the window animation.
         request(d, width, height)
-        result = remote("sleep .5; cat ~/console-vm-events")
-        assert "clicked" in result and "typed" in result, result
+
+        def input_received():
+            result = remote("cat ~/console-vm-events")
+            return "clicked" in result and "typed" in result
+
+        wait(input_received, "pointer and keyboard delivery")
         print("Screen, pointer and keyboard OK", flush=True)
         mount = '"$XDG_RUNTIME_DIR"/rdp-drives/check-*'
         assert wait(lambda: remote("cat " + mount + "/request 2>/dev/null")) == marker

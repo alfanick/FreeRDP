@@ -88,15 +88,7 @@ echo 'Waiting for the stock Omarchy installer to finish'
 timeout 900 bash -c 'until grep -aq "starting Boot.*Omarchy Boot" console.log; do sleep 3; done'
 "$vm/hypr-approve" --wait-luks
 python3 "$vm/keys.py" password
-until_ready() {
-    local cmd=$1
-    for _ in {1..75}; do
-        if "$vm/guest" ssh "$cmd" </dev/null >/dev/null 2>&1; then return; fi
-        sleep 2
-    done
-    echo "Timed out waiting for guest step: $cmd" >&2
-    return 1
-}
+until_ready() { "$vm/guest" wait "$1"; }
 until_ready 'systemctl --user is-active xdg-desktop-portal-hyprland.service && systemctl --user show-environment | grep -q "^XDG_CURRENT_DESKTOP=Hyprland"'
 "$vm/guest" ssh '[[ $(uname -n) = omarchy-console-vm && $(systemd-detect-virt) = kvm ]] && pacman -Q omarchy hyprland xdg-desktop-portal-hyprland'
 "$vm/guest" copy "${packages[@]}"

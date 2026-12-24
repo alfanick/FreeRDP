@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - env:
           PACMAN_REVISION: ${{ needs.probe.outputs.pkgrel }}
-        run: packaging/console-rdp/ci-native ${{ matrix.system }}
+        run: packaging/console-rdp/ci-native ${{ matrix.system }} packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: packages-${{ matrix.system }}-ubuntu-24.04
@@ -66,6 +66,7 @@ jobs:
     with:
       system: ${{ matrix.system }}
       revision: ${{ needs.probe.outputs.revision }}
+      pkgrel: ${{ needs.probe.outputs.pkgrel }}
 
   verify:
     needs: [probe, build]

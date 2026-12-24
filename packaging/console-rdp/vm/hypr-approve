@@ -23,7 +23,7 @@ address = Path("monitor.sock")
 if not address.is_socket() or address.stat().st_uid != os.getuid() or not Path("vm.pid").is_file():
     raise SystemExit("No local test guest")
 monitor = socket.socket(socket.AF_UNIX)
-monitor.settimeout(4)
+monitor.settimeout(20)
 monitor.connect(str(address))
 
 
@@ -68,7 +68,7 @@ if b"console-032-" not in command("info name"):
 if sys.argv[1:] == ["--wait-luks"]:
     # The graphical boot prompt has no text for OCR. Match the pinned ISO's
     # dark background, green logo and empty input box after the disk boot.
-    for _ in range(90):
+    for _ in range(240):
         screenshot()
         head, size, maximum, pixels = Path("screen.ppm").read_bytes().split(b"\n", 3)
         if (
@@ -125,7 +125,7 @@ tablet = re.search(rb"Mouse #(\d+): QEMU HID Tablet", command("info mice"))
 if tablet:
     command("mouse_set " + tablet.group(1).decode())
 steps = ["keyboard", "clipboard", "monitor", "share"]
-deadline = time.monotonic() + 110
+deadline = time.monotonic() + 360
 while steps and time.monotonic() < deadline:
     time.sleep(0.6)
     rows = words("6" if os.getenv("VM_DISTRO", "arch") == "arch" else "11")

@@ -5,7 +5,12 @@ import json
 import re
 import shlex
 import time
-from typing import Any
+from datetime import timedelta
+
+# Keep slow hosted runners within the portal's consent deadline. Each wait
+# returns as soon as its own condition is satisfied.
+WAIT = timedelta(seconds=120)
+KEY_INTERVAL = timedelta(milliseconds=250)
 
 
 def user(command: str) -> str:
@@ -23,27 +28,10 @@ def launch(name: str, command: str) -> None:
     machine.succeed(user(f"systemd-run --user --collect -q --unit={name} bash -c " + shlex.quote(command)))
 
 
-# The VM has a 1280 × 800 display with an absolute QEMU tablet. These
-# choices use the actual local dialogs on the pinned NixOS release.
-def click(x: int, y: int, w: int = 1280, h: int = 800) -> None:
-    qmp: Any = machine.qmp_client
-    assert qmp is not None
-    events = [
-        {"type": "abs", "data": {"axis": axis, "value": value}}
-        for axis, value in (("x", x * 32767 // w), ("y", y * 32767 // h))
-    ]
-    qmp.send("input-send-event", {"events": events})
-    time.sleep(0.3)
-    for down in (True, False):
-        qmp.send("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": down}}]})
-        time.sleep(0.1)
-    time.sleep(0.5)
-
-
 def wait_dialog(pattern: str) -> None:
     # One OCR pass per poll avoids full-size, upscaled and inverted copies
     # competing with the VM for CPU while its authorization timer is running.
-    deadline = time.monotonic() + 65
+    deadline = time.monotonic() + WAIT.total_seconds()
     while True:
         text = machine.get_screen_text()
         if re.search(pattern, text, re.IGNORECASE):
@@ -53,10 +41,21 @@ def wait_dialog(pattern: str) -> None:
         time.sleep(0.5)
 
 
+def approve_zenity(pattern: str, screenshot: str) -> None:
+    # Both test dialogs use --default-cancel. Move from Deny/No to the
+    # affirmative button only after recognizing the expected request.
+    wait_dialog(pattern)
+    machine.screenshot(screenshot)
+    machine.send_key("tab", delay=KEY_INTERVAL)
+    machine.send_key("ret")
+
+
 def authorize() -> None:
     if desktop in ("xfce", "i3"):
         return
-    machine.wait_until_succeeds("grep -Fx state=authorizing /run/user/1000/console-rdp-portal.status", timeout=35)
+    machine.wait_until_succeeds(
+        "grep -Fx state=authorizing /run/user/1000/console-rdp-portal.status", timeout=WAIT
+    )
     if desktop in ("gnome", "plasma"):
         # The portal status changes before the compositor maps the dialog.
         # Wait for the actual prompt on slow builders, then follow its tab
@@ -69,28 +68,26 @@ def authorize() -> None:
             # Enable Allow Remote Interaction, then activate Share.
             keys = ("tab", "spc", "shift-tab", "shift-tab", "ret")
         for key in keys:
-            machine.send_key(key)
-            time.sleep(0.25)
+            machine.send_key(key, delay=KEY_INTERVAL)
     elif desktop == "hyprland":
-        time.sleep(3)
-        machine.screenshot("approval-" + desktop)
-        click(706, 469)  # Share Virtual-1
-    machine.wait_until_succeeds("grep -Fx state=ready /run/user/1000/console-rdp-portal.status", timeout=60)
+        approve_zenity(r"share\s+screen|share\s*virtual[- ]1", "approval-" + desktop)
+    machine.wait_until_succeeds("grep -Fx state=ready /run/user/1000/console-rdp-portal.status", timeout=WAIT)
 
 
 def desktop_ready() -> None:
     machine.start()
     machine.wait_for_unit("multi-user.target")
-    machine.wait_until_succeeds("test -S /run/user/1000/bus", timeout=90)
+    machine.wait_until_succeeds("test -S /run/user/1000/bus", timeout=WAIT)
     variable = "DISPLAY" if desktop in ("xfce", "i3") else "WAYLAND_DISPLAY"
-    machine.wait_until_succeeds(user(f"systemctl --user show-environment | grep '^{variable}='"), timeout=90)
+    machine.wait_until_succeeds(user(f"systemctl --user show-environment | grep '^{variable}='"), timeout=WAIT)
     machine.fail(user("systemctl --user is-active --quiet console-rdp.service"))
     machine.succeed("test -u /run/wrappers/bin/fusermount3")
     if desktop == "i3":
         # Dismiss the first-login i3 config wizard before testing remote keys.
-        machine.wait_until_succeeds(session("xdotool getdisplaygeometry"), timeout=30)
-        time.sleep(2)
+        machine.wait_until_succeeds(session("xdotool getdisplaygeometry"), timeout=WAIT)
+        wait_dialog(r"generate\s+a\s+config|will\s+use\s+the\s+defaults")
         machine.send_key("esc")
+        machine.wait_until_fails("pgrep -u alice i3-config", timeout=WAIT)
         machine.succeed("test ! -e /etc/console-rdp/module")
         machine.succeed(
             user(f"mkdir -p ~/.local/state/console-rdp; ln -s {package} ~/.local/state/console-rdp/profile")
@@ -99,13 +96,14 @@ def desktop_ready() -> None:
         machine.succeed("test -e /run/current-system/sw/share/applications/io.github.alfanick.ConsoleRDP.desktop")
     if desktop == "gnome":
         wait_dialog(r"welcome\s+to\s+NixOS|take\s+tour")
-        machine.send_key("ret")  # Skip the welcome tour
-        time.sleep(0.5)
+        machine.send_key("ret", delay=timedelta(milliseconds=500))  # Skip the welcome tour
         machine.send_key("esc")  # Leave the overview
     elif desktop == "plasma":
-        machine.wait_until_succeeds(user("systemctl --user is-active plasma-plasmashell.service"), timeout=60)
-    else:
-        time.sleep(4)
+        machine.wait_until_succeeds(user("systemctl --user is-active plasma-plasmashell.service"), timeout=WAIT)
+    elif desktop == "xfce":
+        machine.wait_until_succeeds("pgrep -u alice xfwm4", timeout=WAIT)
+    elif desktop == "hyprland" or probe:
+        machine.wait_until_succeeds(session("wayland-info >/dev/null"), timeout=WAIT)
     machine.screenshot("login-" + desktop)
 
 
@@ -150,6 +148,7 @@ sharing = dict(s.DESKTOP, DRIVES="rw", DRIVE_LINK="1", ASPECT="", INPUT="", LOCA
 if s.wayland_session() and s.portal_display() == "Hyprland":
     directory = s.CONFIG / "wayland"
     directory.mkdir(0o700)
+    os.environ["GSK_RENDERER"] = "cairo"  # software-only test GPU
     grant = s.hyprland_grant(desktop, sharing)
     s.write_private(directory / "hyprland.approval", grant)
 s.save_config("sharing.conf", sharing, s.FEATURE)
@@ -166,12 +165,9 @@ if not s.module_managed():
     command = "python3 - <<'PY'\n" + script + "\nPY"
     if desktop == "hyprland":
         launch("rdp-setup", command)
-        machine.wait_until_succeeds("pgrep -u alice zenity", timeout=25)
-        time.sleep(2)
-        machine.screenshot("consent-" + desktop)
-        click(723, 528)  # Allow virtual keyboard and pointer
-        machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/wayland/hyprland.approval"), timeout=15)
-        machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/performance.conf"), timeout=15)
+        approve_zenity(r"clients\s+to\s+control|whole\s+desktop", "consent-" + desktop)
+        machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/wayland/hyprland.approval"), timeout=WAIT)
+        machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/performance.conf"), timeout=WAIT)
     else:
         machine.succeed(session(command))
     if desktop == "i3":
@@ -186,12 +182,13 @@ if not s.module_managed():
 
 
 def connected() -> None:
-    machine.wait_until_succeeds("ss -Hnlt 'sport = :39382' | grep -F '127.0.0.1'", timeout=45)
+    machine.wait_until_succeeds("ss -Hnlt 'sport = :39382' | grep -F '127.0.0.1'", timeout=WAIT)
     launch(
         "rdp-target",
         """exec xterm -geometry 150x60+0+0 -title ConsoleRDPTest -e \
-bash -c 'read -r value; echo "$value" > "$HOME/rdp-received"; sleep 100'""",
+bash -c 'read -r value; echo "$value" > "$HOME/rdp-received"; exec sleep infinity'""",
     )
+    machine.wait_until_succeeds(session("xdotool search --onlyvisible --name '^ConsoleRDPTest$'"), timeout=WAIT)
     launch(
         "rdp-client",
         """
@@ -200,7 +197,7 @@ mkdir -p "$HOME/guest-drive"
 echo client-data > "$HOME/guest-drive/input"
 export DISPLAY=:91
 Xvfb "$DISPLAY" -ac -nolisten tcp -screen 0 1280x960x24 &
-for i in $(seq 1 50); do xdotool getdisplaygeometry && break; sleep .1; done
+timeout 120 bash -c 'until xdotool getdisplaygeometry; do sleep .1; done'
 exec xfreerdp /v:127.0.0.1:39382 /u:tester /d: /from-stdin /cert:ignore /sec:nla \
 /drive:vm,"$HOME/guest-drive" /size:1024x768 -clipboard < "$HOME/vm-password"
 """,
@@ -208,9 +205,8 @@ exec xfreerdp /v:127.0.0.1:39382 /u:tester /d: /from-stdin /cert:ignore /sec:nla
     # Check graphics delivery as well as authentication and input.
     status = "PATH=$HOME/.local/bin:$PATH rdpctl status --json"
     frames = 'import json,sys; assert json.load(sys.stdin)["frames"] > 0'
-    machine.wait_until_succeeds(user(status + " | python3 -c " + shlex.quote(frames)), timeout=45)
-    machine.wait_until_succeeds(user("DISPLAY=:91 xdotool search --onlyvisible --class xfreerdp"), timeout=30)
-    time.sleep(1)
+    machine.wait_until_succeeds(user(status + " | python3 -c " + shlex.quote(frames)), timeout=WAIT)
+    machine.wait_until_succeeds(user("DISPLAY=:91 xdotool search --onlyvisible --class xfreerdp"), timeout=WAIT)
     machine.screenshot("connected-" + desktop)
 
 
@@ -224,13 +220,13 @@ xdotool windowfocus --sync "$wid"
 xdotool key --delay 100 r d p v m Return
 """)
     )
-    machine.wait_until_succeeds(user("grep -Fx rdpvm /home/alice/rdp-received"), timeout=15)
+    machine.wait_until_succeeds(user("grep -Fx rdpvm /home/alice/rdp-received"), timeout=WAIT)
     mount = "/run/user/1000/rdp-drives/vm-1"
-    machine.wait_until_succeeds(user(f"grep -Fx client-data {mount}/input"), timeout=15)
+    machine.wait_until_succeeds(user(f"grep -Fx client-data {mount}/input"), timeout=WAIT)
     machine.succeed(user(f"echo server-data > {mount}/output"))
-    machine.succeed(user("grep -Fx server-data /home/alice/guest-drive/output"))
+    machine.wait_until_succeeds(user("grep -Fx server-data /home/alice/guest-drive/output"), timeout=WAIT)
     machine.succeed(user("systemctl --user stop console-rdp.service"))
-    machine.wait_until_fails("ss -Hnlt 'sport = :39382' | grep .", timeout=15)
+    machine.wait_until_fails("ss -Hnlt 'sport = :39382' | grep .", timeout=WAIT)
 
 
 # Run the stages separately to make portal negotiation failures diagnosable.

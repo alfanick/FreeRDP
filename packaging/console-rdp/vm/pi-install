@@ -113,15 +113,7 @@ qemu-system-aarch64 -name console-032-pi -machine virt,gic-version=3 \
     -netdev "user,id=network,hostfwd=tcp:127.0.0.1:$VM_PORT-:22,hostfwd=tcp:127.0.0.1:$((VM_PORT+1))-:3399" \
     -vnc unix:display.sock -serial file:console.log -monitor unix:monitor.sock,server=on,wait=off -daemonize -pidfile vm.pid
 
-until_ready() {
-    local cmd=$1
-    for _ in {1..100}; do
-        if "$vm/guest" ssh "$cmd" </dev/null >/dev/null 2>&1; then return; fi
-        sleep 2
-    done
-    echo "Timed out waiting for guest step: $cmd" >&2
-    return 1
-}
+until_ready() { "$vm/guest" wait "$1"; }
 until_ready 'pgrep -x labwc && systemctl --user show-environment |grep -q "^WAYLAND_DISPLAY="'
 "$vm/guest" ssh 'set -e
     [[ $(uname -n) = pi-console-vm && -e /etc/console-rdp-vm && $(uname -m) = aarch64 ]]

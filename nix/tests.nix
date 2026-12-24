@@ -11,7 +11,7 @@ let
       # the VM's software GPU. Use XDPH's documented custom picker hook
       # with a real local opt-in dialog and the VM's single display.
       picker = pkgs.writeShellScript "vm-share-picker" ''
-        ${pkgs.zenity}/bin/zenity --question --title="Share screen" \
+        GSK_RENDERER=cairo ${pkgs.zenity}/bin/zenity --question --title="Share screen" \
           --default-cancel --ok-label=Share --text="Share Virtual-1?" &&
           echo '[SELECTION]r/screen:Virtual-1'
       '';
@@ -28,7 +28,7 @@ let
       }.${desktop} or "";
     in pkgs.testers.runNixOSTest {
       name = "console-rdp-${desktop}";
-      enableOCR = builtins.elem desktop [ "gnome" "plasma" ];
+      enableOCR = builtins.elem desktop [ "gnome" "plasma" "hyprland" "i3" ];
       nodes.machine = {
         imports = [ ./module.nix ];
         virtualisation = {

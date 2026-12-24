@@ -20,14 +20,7 @@ if [[ ! -e $image ]]; then
 fi
 "$vm/guest" init
 "$vm/guest" boot
-ready() {
-    for _ in {1..115}; do
-        if "$vm/guest" ssh "$1" </dev/null >/dev/null 2>&1; then return; fi
-        sleep 2
-    done
-    echo "Guest did not reach required state: $1" >&2
-    return 1
-}
+ready() { "$vm/guest" wait "$1"; }
 ready '[[ $(uname -n) = arch-console-vm && $(systemd-detect-virt) = kvm ]]'
 "$vm/guest" copy "$vm/arch-session" "${packages[@]}"
 "$vm/guest" ssh bash -es <<'GUEST'
@@ -57,14 +50,25 @@ start_desktop() {
     before=$("$vm/guest" ssh 'cat /proc/sys/kernel/random/boot_id')
     [[ $before =~ ^[0-9a-f-]{36}$ ]]
     echo "Starting Arch $desktop"
-    "$vm/guest" ssh "bash ./arch-session $desktop" || [[ $? = 255 ]]
+    local rc=0
+    timeout -k 2 30 "$vm/guest" ssh "bash ./arch-session $desktop" || rc=$?
+    # Loss of the booting guest is expected. Require a new boot ID below.
+    [[ $rc == 0 || $rc == 255 || $rc == 124 ]]
+
     ready "test \"\$(cat /proc/sys/kernel/random/boot_id)\" != '$before' && systemctl --user show-environment | grep -qE '^(WAYLAND_DISPLAY|DISPLAY)='"
     ready "systemd-run --user --collect --wait --pipe --quiet console-rdp doctor --json | jq -e '.checks | length > 0 and all(.[]; .status != \"blocked\")'"
-    sleep 4
+    # Wait for the actual desktop, not a fixed delay following autologin.
+    case $desktop in
+        xfce) ready 'pgrep -x xfwm4 && pgrep -x xfdesktop' ;;
+        i3) ready 'pgrep -x i3 && pgrep -x i3bar' ;;
+        plasma) ready 'pgrep -x plasmashell && systemctl --user is-active graphical-session.target' ;;
+        gnome) ready 'pgrep -x gnome-shell && systemctl --user is-active graphical-session.target' ;;
+        hyprland) ready 'systemctl --user is-active xdg-desktop-portal-hyprland.service' ;;
+    esac
 }
 dialog() {
     local text
-    for _ in {1..65}; do
+    for _ in {1..120}; do
         text=$("$vm/hypr-approve" --text)
         if grep -Eiq "$1" <<<"$text"; then return; fi
         sleep 1

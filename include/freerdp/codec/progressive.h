@@ -91,6 +91,32 @@ extern "C"
 	FREERDP_API BOOL progressive_context_set_compression(
 	    PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, UINT32 level);
 
+	/** Opt into tile refinement on an encoder for one logical surface.
+	 * Levels 1..4 produce FIRST with refinable detail, level 0 sends full quality.
+	 * Differential coding uses previously transmitted coefficients when beneficial.
+	 * Changing either setting drops the references. Disabled by default. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL progressive_context_set_refinement(PROGRESSIVE_CONTEXT* progressive,
+	                                                     BOOL enabled, BOOL differential);
+
+	/** Discard all references touching region (NULL for the entire surface).
+	 * Call after other drawing commands, or if an encoded output was discarded. */
+	FREERDP_API void progressive_invalidate(PROGRESSIVE_CONTEXT* progressive,
+	                                        const REGION16* region);
+
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL progressive_has_pending(const PROGRESSIVE_CONTEXT* progressive);
+
+	/** Refine pending whole tiles intersecting region (NULL for all) only when
+	 * their source pixels are still identical. Same return values, data lifetime,
+	 * and source arguments as progressive_compress. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API int progressive_compress_upgrade(PROGRESSIVE_CONTEXT* progressive,
+	                                            const BYTE* src, UINT32 srcSize, UINT32 format,
+	                                            UINT32 width, UINT32 height, UINT32 stride,
+	                                            const REGION16* region, BYTE** out,
+	                                            UINT32* outSize);
+
 	FREERDP_API void progressive_context_free(PROGRESSIVE_CONTEXT* progressive);
 
 	WINPR_ATTR_MALLOC(progressive_context_free, 1)

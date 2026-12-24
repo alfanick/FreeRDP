@@ -2551,6 +2551,24 @@ BOOL progressive_rfx_write_message_progressive_simple(
 	return rfx_write_message_progressive_simple(context, s, msg);
 }
 
+/* Upgrades redraw a complete tile. Keep the SIMPLE path for clipped damage
+ * to avoid overwriting pixels outside the application's requested region. */
+static BOOL progressive_whole_tiles(const REGION16* region, UINT32 width, UINT32 height)
+{
+	if (!region)
+		return TRUE;
+	UINT32 count = 0;
+	const RECTANGLE_16* rects = region16_rects(region, &count);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const RECTANGLE_16* r = &rects[i];
+		if ((r->left % 64) || (r->top % 64) || (r->right != width && (r->right % 64)) ||
+		    (r->bottom != height && (r->bottom % 64)))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 int progressive_compress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                          const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize, UINT32 SrcFormat,
                          UINT32 Width, UINT32 Height, UINT32 ScanLine,
@@ -2588,8 +2606,22 @@ int progressive_compress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 		}
 	}
 
-	if (SrcSize < Height * ScanLine)
+	if (!Height || !Width || Height > UINT16_MAX || Width > UINT16_MAX || !ScanLine ||
+	    Height > SrcSize / ScanLine)
 		return -4;
+
+	if (progressive->refinement)
+	{
+		if (FreeRDPGetBytesPerPixel(SrcFormat) == 4 &&
+		    progressive_whole_tiles(invalidRegion, Width, Height))
+		{
+			if (ScanLine < Width * 4)
+				return -4;
+			return progressive_encode(progressive, pSrcData, SrcFormat, Width, Height, ScanLine,
+			                          invalidRegion, ppDstData, pDstSize);
+		}
+		progressive_invalidate(progressive, invalidRegion);
+	}
 
 	if (!invalidRegion)
 	{
@@ -2686,13 +2718,17 @@ fail:
 
 BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
 {
+	progressive_invalidate(progressive, nullptr);
 	return (progressive != nullptr);
 }
 
 BOOL progressive_context_set_compression(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                          UINT32 level)
 {
-	return progressive && rfx_context_set_compression(progressive->rfx_context, level);
+	if (!progressive || !rfx_context_set_compression(progressive->rfx_context, level))
+		return FALSE;
+	progressive->compressionLevel = level;
+	return TRUE;
 }
 
 PROGRESSIVE_CONTEXT* progressive_context_new(BOOL Compressor)
@@ -2722,7 +2758,7 @@ PROGRESSIVE_CONTEXT* progressive_context_new_ex(BOOL Compressor, UINT32 Threadin
 	progressive->rects = Stream_New(nullptr, 1024);
 	if (!progressive->rects)
 		goto fail;
-	progressive->bufferPool = BufferPool_New(TRUE, (8192LL + 32LL) * 3LL, 16);
+	progressive->bufferPool = BufferPool_New(TRUE, Compressor ? PROGRESSIVE_ENCODE_BUFFER_SIZE : (8192LL + 32LL) * 3LL, 16);
 	if (!progressive->bufferPool)
 		goto fail;
 	progressive->SurfaceContexts = HashTable_New(TRUE);
@@ -2748,6 +2784,7 @@ void progressive_context_free(PROGRESSIVE_CONTEXT* progressive)
 	if (!progressive)
 		return;
 
+	progressive_invalidate(progressive, nullptr);
 	Stream_Free(progressive->buffer, TRUE);
 	Stream_Free(progressive->rects, TRUE);
 	rfx_context_free(progressive->rfx_context);

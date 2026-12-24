@@ -20,6 +20,7 @@ set(CODEC_SRCS
     bitmap.c
     interleaved.c
     progressive.c
+    progressive_encode.c
     rfx_bitstream.h
     rfx_constants.h
     rfx_decode.c

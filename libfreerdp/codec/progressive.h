@@ -27,6 +27,7 @@
 
 #include <freerdp/codec/rfx.h>
 
+#define PROGRESSIVE_ENCODE_BUFFER_SIZE (3 * (12288 + 2048))
 #define RFX_SUBBAND_DIFFING 0x01
 
 #define RFX_TILE_DIFFERENCE 0x01
@@ -210,9 +211,15 @@ typedef enum
 	FLAG_WBT_REGION = 0x10
 } WBT_STATE_FLAG;
 
+typedef struct S_PROGRESSIVE_ENCODER PROGRESSIVE_ENCODER;
+
 struct S_PROGRESSIVE_CONTEXT
 {
 	BOOL Compressor;
+	BOOL refinement;
+	BOOL differential;
+	UINT32 compressionLevel;
+	PROGRESSIVE_ENCODER* encoder;
 
 	wBufferPool* bufferPool;
 
@@ -231,5 +238,9 @@ struct S_PROGRESSIVE_CONTEXT
 	PROGRESSIVE_TILE_PROCESS_WORK_PARAM params[0x10000];
 	PTP_WORK work_objects[0x10000];
 };
+
+FREERDP_LOCAL int progressive_encode(PROGRESSIVE_CONTEXT* ctx, const BYTE* src, UINT32 format,
+                                    UINT32 width, UINT32 height, UINT32 stride,
+                                    const REGION16* region, BYTE** out, UINT32* outSize);
 
 #endif /* INTERNAL_CODEC_PROGRESSIVE_H */

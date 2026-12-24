@@ -6,7 +6,7 @@
 
 - The server now builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658) (`3.35.1-dev0`). Console RDP uses upstream’s reliable UDP tunnels and Soft-Sync. It keeps the selected interface, checks the TCP peer’s address, and moves graphics and eligible media channels. A failed setup stays on TCP. A lost tunnel after migration can require a reconnect, with TCP preferred for that peer for 30 seconds.
 - Adaptive graphics still target 30 fps in motion, allow faster delivery up to 60 fps and restore detail when motion stops. Resolution stays fixed. Depth-30 X11 capture leaves your monitor settings unchanged.
-- Experimental HEVC420 and AV1 are available on compatible clients. They are off by default, including on upgrades. VAAPI HEVC encoding was tested with a Linux FreeRDP client. AV1 uses libaom in software. Support in Windows App on iPad is unverified.
+- Experimental HEVC420 and AV1 are available on compatible clients. They are off by default, including on upgrades. VAAPI HEVC encoding was tested with a Linux FreeRDP client. AV1 uses libaom in software. In a direct PC test with both experiments enabled, Windows App on iPad offered neither codec and used Progressive over TCP.
 - `rdpctl status --json` reports the requested and negotiated codecs, active encoder, graphics capabilities and fallback reason. The system FreeRDP and Remmina installations remain separate.
 
 ## Try a codec

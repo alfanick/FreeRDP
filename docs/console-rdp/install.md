@@ -78,7 +78,7 @@ Run `rdpctl codec auto` from the Linux desktop and reconnect. You can also use `
 
 The codec override applies to new connections until logout or `rdpctl codec default`. Use `rdpctl codec off` to temporarily disable both experimental codecs. Other live settings such as quality and frame rate expire when you disconnect. No service restart is needed to try a codec.
 
-For a persistent preference, use `console-rdp setup`. It writes `FREERDP_SHADOW_EXPERIMENTAL_CODEC` in `~/.config/console-rdp/performance.conf`. Accepted values are `off` (the default, also used for 0.1.0 configurations), `auto`, `hevc` and `av1`. A local override takes precedence until cleared.
+For a persistent preference, use `console-rdp setup`. For a non-default choice it writes `FREERDP_SHADOW_EXPERIMENTAL_CODEC` in `~/.config/console-rdp/performance.conf`. Accepted values are `off` (the default, also used for 0.1.0 configurations), `auto`, `hevc` and `av1`. A local override takes precedence until cleared.
 
 Check `rdpctl status --json` during motion. Compare `requested_codec` with `negotiated_codec`, check `encoder` for the active implementation and read `fallback_reason` if another codec was selected. See the [graphics reference](../../README.md#automatic-graphics-and-local-controls) for other settings.
 

@@ -98,7 +98,7 @@
         <h3>Why choose RDP over VNC?</h3>
         <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
         <h3>What happens on a mobile connection?</h3>
-        <p>In a Console RDP 0.1.0 test, an iPad controlling a 4K desktop switched from Wi-Fi to 5G. The server briefly stopped receiving frame acknowledgements, then streaming resumed without a reconnect. After the switch the server sent 12–16 motion frames per second using Progressive graphics over TCP. Your connection and client determine the result.</p>
+        <p>In a 0.2.0 test, Windows App on iPad stayed connected through a switch from Wi-Fi to 5G. After a brief pause, streaming resumed on the same desktop. The server sent about 31 frames per second in the final 28 seconds of the test, using Progressive over TCP. Results vary by network and workload.</p>
       </div>
     </section>
 
@@ -144,7 +144,7 @@
         </details>
         <details>
           <summary>Can I try HEVC or AV1?</summary>
-          <p>These experimental desktop codecs are off by default. Run <code>rdpctl codec auto</code> on Linux and reconnect to try HEVC420, then AV1, then standard graphics. We tested VAAPI HEVC and software AV1 with a Linux FreeRDP client. iPad support is unverified.</p>
+          <p>These experimental desktop codecs are off by default. Run <code>rdpctl codec auto</code> on Linux and reconnect to try HEVC420, then AV1, then standard graphics. We tested VAAPI HEVC and software AV1 with a Linux FreeRDP client. Our iPad client offered neither codec and used Progressive.</p>
           <p>Use <code>rdpctl codec default</code> to restore your saved preference for new connections. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">codec guide</a> for other choices.</p>
         </details>
         <details>

@@ -144,7 +144,7 @@ HEVC and AV1 are **off by default**. To try them without changing your saved set
 
 This override belongs to the local Linux user session. It applies to **new connections** until logout or `rdpctl codec default`. That command restores the saved preference for the next connection. For a lasting change, use `console-rdp setup` to set `FREERDP_SHADOW_EXPERIMENTAL_CODEC` in `~/.config/console-rdp/performance.conf`.
 
-Run `rdpctl status --json` during motion to compare `requested_codec`, `negotiated_codec`, `encoder` and `fallback_reason`. A compatible Linux FreeRDP client was used to test VAAPI HEVC encoding and software AV1 with libaom. Support in Windows App on iPad is unverified. Camera compression is negotiated separately.
+Run `rdpctl status --json` during motion to compare `requested_codec`, `negotiated_codec`, `encoder` and `fallback_reason`. A compatible Linux FreeRDP client was used to test VAAPI HEVC encoding and software AV1 with libaom. In a direct PC test with both experiments enabled, Windows App on iPad offered neither codec and used Progressive over TCP. Camera compression is negotiated separately.
 
 ### Reliable UDP
 

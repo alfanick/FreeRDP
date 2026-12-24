@@ -48,4 +48,10 @@ In the **0.1.0 field test**, an iPad running Windows App controlled a 3840 × 21
 
 The client declined UDP and AVC desktop graphics in this connection. These short measurements exclude some traffic, including redirected media and VPN overhead. The frame counter measures server motion updates. The iPad's actual display rate and the duration of any visible interruption were not measured.
 
-These results describe one earlier connection. HEVC420 hardware encoding and software AV1 in 0.2.0 have been tested with a Linux FreeRDP client. Their availability in Windows App on iPad is unverified. See the [benchmark notes](../../README.md#test-the-fork) for repeatable local and simulated network tests.
+## Mobile test on 0.2.0
+
+With experimental codecs set to `auto`, Windows App on iPad offered RDPGFX 11.3 with AVC disabled, no HEVC flag and no FreeRDP AV1 capability. Console RDP used Progressive over TCP. The same connection survived a switch from Wi-Fi to 5G. Frame delivery paused for roughly three seconds. The server reduced its target to 6.8 Mbps, drained the queue and returned to a 26 Mbps budget.
+
+The last 28 seconds of the sample included 874 server frames (about 31 per second), with an average sampled send rate of 7.3 Mbps and median round trip of 103 ms. These are server readings from one session. Workloads and network conditions differed from the 0.1.0 test.
+
+A separate Linux FreeRDP client received HEVC420 encoded with VAAPI and AV1 encoded with libaom. See the [benchmark notes](../../README.md#test-the-fork) for repeatable local and simulated network tests.

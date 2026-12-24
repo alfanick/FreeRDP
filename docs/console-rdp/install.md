@@ -60,7 +60,7 @@ Run the following commands from the Linux desktop. The package installs a user u
 
 **Finish transfers and save any work on redirected drives first.** Starting with 0.2.0, an APT or DNF upgrade immediately restarts running Console RDP user services, including those of other logged-in users. Clients disconnect and shared drives unmount. Reconnect to the same X11 desktop after the upgrade. Stopped units stay stopped. A first installation still requires setup.
 
-You can upgrade through your usual package manager. Your 0.1.0 settings, RDP password and certificate carry over. There is no need to rerun setup. If a system policy prevented a restart, check `console-rdp status` and run `systemctl --user restart console-rdp.service` from that desktop after transfers have finished.
+You can upgrade through your usual package manager. Your settings, RDP password and certificate carry over from 0.1.0 and 0.2.0. There is no need to rerun setup. If a system policy prevented a restart, check `console-rdp status` and run `systemctl --user restart console-rdp.service` from that desktop after transfers have finished.
 
 User settings are private under `~/.config/console-rdp/`.
 
@@ -95,6 +95,7 @@ journalctl --user -u console-rdp.service -b -n 60 --no-pager
 - **No automatic start.** Check `systemctl --user is-active graphical-session.target` and `systemctl --user is-enabled console-rdp.service`. Some desktop environments omit the graphical session target.
 - **No connected-session statistics.** `rdpctl` needs an authenticated client with live controls enabled. Check service readiness with `console-rdp doctor` before connecting.
 - **No UDP or hardware encoding.** Check `rdpctl status --json` during motion. A client can decline UDP or AVC desktop graphics. Hardware camera decoding can still operate separately. Missing codecs or a restricted render device can limit acceleration.
+- **“Transport endpoint is not connected” in `~/RDP-Drives`.** A service restart can leave a disconnected FUSE mount behind. Upgrade to [0.2.1](releases/console-rdp-v0.2.1.md) or later, reconnect with storage sharing enabled, then reopen the shortcut. An old file manager tab may still point at the previous session.
 - **Missing drive, sound, camera or touch.** Check [device permissions and client settings](ipad.md#sharing-devices). FUSE mounts require a working `fusermount3` helper and access to `/dev/fuse`. Direct touch and pen input need permission to write to `/dev/uinput`. Keep that permission restricted to trusted users.
 
 Review logs before sharing them. Remove private addresses, account names and client details. Never send the SAM file, password or private key.

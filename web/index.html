@@ -148,6 +148,10 @@
           <p>Use <code>rdpctl codec default</code> to restore your saved preference for new connections. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">codec guide</a> for other choices.</p>
         </details>
         <details>
+          <summary>Where are my iPad files after reconnecting?</summary>
+          <p>With storage sharing and the drive shortcut enabled, reopen <code>~/RDP-Drives</code> from your Linux home folder. Console RDP 0.2.1 recovers the shortcut if a restart left a disconnected mount behind. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md#sharing-devices">iPad storage guide</a>.</p>
+        </details>
+        <details>
           <summary>Does my iPad continuously send camera and microphone data?</summary>
           <p>PipeWire requests a stream only when a Linux app opens the device. Close the last app using it to stop the stream. A preview or level meter can keep it active. Location requires separate setup and client support.</p>
         </details>

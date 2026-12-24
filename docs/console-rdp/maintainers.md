@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.2.0 targets X11 Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.2.1 targets X11 Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -110,6 +110,16 @@ can also restart active units after a same-version reinstall.
 `packaging/console-rdp/test_upgrade` checks the Debian hook against
 simulated user managers. The native packages also need an upgrade test
 with a running desktop to validate the distribution’s systemd behavior.
+
+Run `python3 -B packaging/console-rdp/test_drive_restart.py` as a regular
+user with FUSE 3 and unprivileged user namespaces enabled. This reproduces
+a disconnected mount with an open directory handle in a private namespace.
+
+Also test a 0.2.0 upgrade with an idle redirected drive. After the
+service restarts, reconnect with storage enabled and open `~/RDP-Drives`
+again. Verify that it reaches the new session even if the old FUSE mount
+returned `ENOTCONN`. Check that a live mount and unrelated user paths
+remain untouched.
 
 ## Review upstream and licensing
 

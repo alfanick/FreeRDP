@@ -4,7 +4,7 @@
 
 ## What the fork adds
 
-Console RDP 0.2.0 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
+Console RDP 0.2.1 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
 
 | Task | Upstream X11 Shadow | Console RDP |
 | --- | --- | --- |

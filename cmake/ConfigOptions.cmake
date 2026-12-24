@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1.
 include(CMakeDependentOption)
 
 if((CMAKE_SYSTEM_PROCESSOR MATCHES "i386|i686|x86|AMD64") AND (CMAKE_SIZEOF_VOID_P EQUAL 4))

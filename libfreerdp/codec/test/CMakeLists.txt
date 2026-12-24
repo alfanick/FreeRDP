@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1.
 set(MODULE_NAME "TestFreeRDPCodec")
 set(MODULE_PREFIX "TEST_FREERDP_CODEC")
 

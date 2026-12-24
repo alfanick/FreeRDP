@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1.
 # codec
 
 option(WITH_CURSOR_DUMP "Dump mouse cursor data to binary directory" OFF)

@@ -1,3 +1,4 @@
+<!-- Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. -->
 # Console RDP
 
 **Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor in a running X11 session over native RDP. You and anyone at the computer see and control the same windows.

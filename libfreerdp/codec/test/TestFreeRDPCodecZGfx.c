@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. Based on FreeRDP 3.33.1. */
 #include <winpr/crt.h>
 #include <winpr/print.h>
 #include <winpr/bitstream.h>

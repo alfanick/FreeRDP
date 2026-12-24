@@ -2689,6 +2689,12 @@ BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
 	return (progressive != nullptr);
 }
 
+BOOL progressive_context_set_compression(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
+                                         UINT32 level)
+{
+	return progressive && rfx_context_set_compression(progressive->rfx_context, level);
+}
+
 PROGRESSIVE_CONTEXT* progressive_context_new(BOOL Compressor)
 {
 	return progressive_context_new_ex(Compressor, 0);

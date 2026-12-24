@@ -85,6 +85,12 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive);
 
+	/** Select quantization for subsequent progressive_compress calls.
+	 *  Levels 0 through 4 follow rfx_context_set_compression. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL progressive_context_set_compression(
+	    PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, UINT32 level);
+
 	FREERDP_API void progressive_context_free(PROGRESSIVE_CONTEXT* progressive);
 
 	WINPR_ATTR_MALLOC(progressive_context_free, 1)

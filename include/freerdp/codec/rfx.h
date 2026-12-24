@@ -152,6 +152,12 @@ extern "C"
 	FREERDP_API BOOL rfx_context_reset(RFX_CONTEXT* WINPR_RESTRICT context, UINT32 width,
 	                                   UINT32 height);
 
+	/** Select encoder quantization from 0 (default) to 4 (most compressed).
+	 *  Set between frames, after writing all messages from the previous frame.
+	 *  Returns FALSE for a decoder, an invalid level, or allocation failure. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rfx_context_set_compression(RFX_CONTEXT* WINPR_RESTRICT context, UINT32 level);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL rfx_context_set_mode(RFX_CONTEXT* WINPR_RESTRICT context, RLGR_MODE mode);
 

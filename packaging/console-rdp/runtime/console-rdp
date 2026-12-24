@@ -1,0 +1,3 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+exec /usr/bin/python3 -I /usr/lib/console-rdp/console-rdp-setup.py "$@"

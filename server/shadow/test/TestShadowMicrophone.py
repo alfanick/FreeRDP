@@ -45,7 +45,7 @@ def await_ready(process, probe, description="become ready"):
     raise TimeoutError(f"{process.args[0]} did not {description}")
 
 
-def check_microphone(build, work, stack):
+def check_microphone(build, work, stack, codec):
     # All network and device services below belong to the test session.
     os.environ.update(
         HOME=str(work), XDG_RUNTIME_DIR=str(work), PIPEWIRE_RUNTIME_DIR=str(work),
@@ -102,14 +102,21 @@ def check_microphone(build, work, stack):
     await_ready(audio, pulse.is_socket)
     if b"rdptest.monitor" not in run("pactl", "list", "short", "sources"):
         raise RuntimeError("Missing private test source")
+    mode = "pcm" if codec == "server-pcm" else "1"
+    # Restrict xfreerdp's reply to the named WAVE_FORMAT so an unexpected PCM
+    # fallback can't accidentally pass a compressed-codec test.
+    fmt = {"opus": "0x704F", "aac": "0xA106", "pcm": "1"}.get(codec)
+    microphone = "/microphone:sys:pulse,dev:rdptest.monitor"
+    if fmt:
+        microphone += f",format:{fmt}"
     shadow = start(build / "server/shadow/cli/freerdp-shadow-cli",
                    f"/bind-address:{ip}", "/port:39382", "/monitors:0", "/sec:nla",
                    f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
-                   env=dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_MICROPHONE="1"))
+                   env=dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_MICROPHONE=mode))
     await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
                    "/from-stdin", "/cert:ignore", "/sec:nla", "/size:1280x720", "-clipboard",
-                   "/microphone:sys:pulse,dev:rdptest.monitor", stdin=subprocess.PIPE,
+                   microphone, stdin=subprocess.PIPE,
                    env=dict(os.environ, DISPLAY=displays[1]))
     with client.stdin:
         client.stdin.write((password + "\n").encode())
@@ -177,19 +184,21 @@ def check_microphone(build, work, stack):
     await_ready(third, lambda: captures() == 1)
     stop(client)
     await_ready(shadow, lambda: not nodes() and not captures(), "remove the microphone")
-    print("PASS AUDIN idle, start, concurrent readers, stop, reopen and disconnect")
+    print(f"PASS AUDIN {codec} idle, start, concurrent readers, stop, reopen and disconnect")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--codec", choices=("auto", "opus", "aac", "pcm", "server-pcm"),
+                        default="auto", help="require a client codec or force server PCM mode")
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ns = os.readlink("/proc/self/ns/net")
     if not args.parent_net:
         os.execvp("unshare", ["unshare", "-Urn", sys.executable, __file__,
-                             str(args.build), "--parent-net", ns])
+                             str(args.build), "--codec", args.codec, "--parent-net", ns])
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("The microphone smoke test requires its own network namespace")
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
-        check_microphone(args.build.resolve(), Path(tmp), stack)
+        check_microphone(args.build.resolve(), Path(tmp), stack, args.codec)

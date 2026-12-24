@@ -3,6 +3,7 @@
 #include <freerdp/config.h>
 #ifdef WITH_SHADOW_MICROPHONE
 #include "x11_microphone.h"
+#include "../shadow_encoder.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,11 +13,20 @@
 #include <winpr/thread.h>
 #include <freerdp/log.h>
 #include <freerdp/codec/audio.h>
+#include <freerdp/codec/dsp.h>
 
 #define TAG SERVER_TAG("shadow.x11.microphone")
 
-/* Prefer mono speech. No compressed client samples reach the PCM buffer. */
-static const AUDIO_FORMAT offered[] = { { WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0, nullptr },
+/* One compressed packet, with the zero padding required by FFmpeg readers. */
+#define MAX_COMPRESSED_PACKET 16384U
+#define PACKET_PADDING 64U
+
+/* Prefer mono speech. Every compressed mode also has a matching PCM fallback. */
+static const AUDIO_FORMAT offered[] = { { WAVE_FORMAT_OPUS, 1, 48000, 4000, 1, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 1, 48000, 8000, 2, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 2, 48000, 16000, 4, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 2, 44100, 12000, 4, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0, nullptr },
 	                                    { WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0, nullptr },
 	                                    { WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0, nullptr },
 	                                    { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0, nullptr },
@@ -30,7 +40,13 @@ typedef struct
 	HANDLE stop;
 	HANDLE changed;
 	HANDLE negotiated;
-	const AUDIO_FORMAT* format;
+	const AUDIO_FORMAT* format; /* Negotiated AUDIN wire format. */
+	AUDIO_FORMAT pcm;           /* Immutable PipeWire format once the virtual source exists. */
+	BOOL pcmOnly;
+	UINT32 decodeFailures;
+	FREERDP_DSP_CONTEXT* decoder;
+	wStream* decoded;
+	BYTE packet[MAX_COMPRESSED_PACKET + PACKET_PADDING];
 	UINT32 index;
 	struct pw_thread_loop* loop;
 	struct pw_stream* stream;
@@ -55,7 +71,7 @@ static void microphone_process(void* userdata)
 	buffer->size = 0;
 	if (plane && plane->data && plane->chunk)
 	{
-		const uint32_t stride = mic->format->nBlockAlign;
+		const uint32_t stride = mic->pcm.nBlockAlign;
 		uint32_t frames = plane->maxsize / stride;
 #if PW_CHECK_VERSION(0, 3, 49)
 		if (buffer->requested && buffer->requested < frames)
@@ -115,9 +131,9 @@ static BOOL microphone_start(ShadowMicrophone* mic)
 	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(memory, sizeof(memory));
 	const struct spa_audio_info_raw info = {
 		.format = SPA_AUDIO_FORMAT_S16_LE,
-		.rate = mic->format->nSamplesPerSec,
-		.channels = mic->format->nChannels,
-		.position = { mic->format->nChannels == 1 ? SPA_AUDIO_CHANNEL_MONO : SPA_AUDIO_CHANNEL_FL,
+		.rate = mic->pcm.nSamplesPerSec,
+		.channels = mic->pcm.nChannels,
+		.position = { mic->pcm.nChannels == 1 ? SPA_AUDIO_CHANNEL_MONO : SPA_AUDIO_CHANNEL_FL,
 		              SPA_AUDIO_CHANNEL_FR }
 	};
 	const struct spa_pod* param = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
@@ -130,6 +146,33 @@ static BOOL microphone_start(ShadowMicrophone* mic)
 	return TRUE;
 }
 
+/* The worker closes and rejoins the DVC. Never join this AUDIN callback's
+ * thread from itself, or while holding the PipeWire lock. */
+static void microphone_retry_pcm(ShadowMicrophone* mic)
+{
+	if (mic->pcmOnly || mic->format->wFormatTag == WAVE_FORMAT_PCM)
+		return;
+	WLog_WARN(TAG, "Compressed microphone unavailable, switching to PCM");
+	mic->pcmOnly = TRUE;
+	pw_thread_loop_lock(mic->loop);
+	mic->mustClose = TRUE;
+	mic->queued = 0;
+	pw_thread_loop_unlock(mic->loop);
+	(void)SetEvent(mic->changed);
+}
+
+static UINT microphone_open_reply(audin_server_context* context, const SNDIN_OPEN_REPLY* reply)
+{
+	ShadowMicrophone* mic = context->userdata;
+	/* An unspecified refusal can be a privacy decision. Retry only if the
+	 * client specifically reports an unsupported format. */
+	if (mic->capturing && reply->Result == ERROR_NOT_SUPPORTED)
+		microphone_retry_pcm(mic);
+	else if (reply->Result)
+		WLog_WARN(TAG, "Client declined microphone capture (%" PRIu32 ")", reply->Result);
+	return CHANNEL_RC_OK;
+}
+
 static UINT microphone_data(audin_server_context* context, const SNDIN_DATA* pdu)
 {
 	ShadowMicrophone* mic = context->userdata;
@@ -138,19 +181,48 @@ static UINT microphone_data(audin_server_context* context, const SNDIN_DATA* pdu
 		return CHANNEL_RC_OK;
 	if (!mic->capturing)
 		return CHANNEL_RC_OK;
-	const size_t size = Stream_GetRemainingLength(pdu->Data);
+	size_t size = Stream_GetRemainingLength(pdu->Data);
 	if (!size)
 		return CHANNEL_RC_OK;
-	if (size % mic->format->nBlockAlign)
+	const BYTE* data = Stream_Pointer(pdu->Data);
+	if (client->encoder)
+	{
+		ShadowPerformance* perf = &client->encoder->perf;
+		(void)InterlockedExchange(&perf->microphone, mic->format->wFormatTag);
+		(void)__atomic_fetch_add(&perf->microphoneBytes, (LONG64)size, __ATOMIC_RELAXED);
+	}
+	if (mic->format->wFormatTag != WAVE_FORMAT_PCM)
+	{
+		if (size > MAX_COMPRESSED_PACKET || mic->pcmOnly)
+		{
+			microphone_retry_pcm(mic);
+			return CHANNEL_RC_OK;
+		}
+		memcpy(mic->packet, data, size);
+		memset(mic->packet + size, 0, PACKET_PADDING);
+		Stream_ResetPosition(mic->decoded);
+		if (!freerdp_dsp_decode(mic->decoder, mic->format, mic->packet, size, mic->decoded))
+		{
+			if (++mic->decodeFailures >= 3)
+				microphone_retry_pcm(mic);
+			return CHANNEL_RC_OK;
+		}
+		mic->decodeFailures = 0;
+		size = Stream_GetPosition(mic->decoded);
+		if (!size)
+			return CHANNEL_RC_OK;
+		data = Stream_Buffer(mic->decoded);
+	}
+	if (size % mic->pcm.nBlockAlign)
 		return ERROR_INVALID_DATA;
 	pw_thread_loop_lock(mic->loop);
 	if (!mic->mustClose && pw_stream_get_state(mic->stream, nullptr) == PW_STREAM_STATE_STREAMING)
 	{
-		const size_t capacity = mic->format->nAvgBytesPerSec / 5;
+		const size_t capacity = mic->pcm.nAvgBytesPerSec / 5;
 		const size_t count = MIN(size, capacity);
 		const size_t keep = MIN(mic->queued, capacity - count);
 		memmove(mic->samples, mic->samples + mic->queued - keep, keep);
-		memcpy(mic->samples + keep, Stream_Pointer(pdu->Data) + (size - count), count);
+		memcpy(mic->samples + keep, data + (size - count), count);
 		mic->queued = keep + count;
 	}
 	else
@@ -168,6 +240,34 @@ static BOOL microphone_wanted(ShadowMicrophone* mic)
 	return wanted && WaitForSingleObject(mic->stop, 0) == WAIT_TIMEOUT;
 }
 
+static BOOL microphone_supported(const AUDIO_FORMAT* format, BOOL pcmOnly)
+{
+	return format->wFormatTag == WAVE_FORMAT_PCM ||
+	       (!pcmOnly && freerdp_dsp_supports_format(format, FALSE));
+}
+
+static void microphone_decoder_free(ShadowMicrophone* mic)
+{
+	freerdp_dsp_context_free(mic->decoder);
+	mic->decoder = nullptr;
+	Stream_Free(mic->decoded, TRUE);
+	mic->decoded = nullptr;
+	mic->decodeFailures = 0;
+}
+
+static BOOL microphone_decoder_init(ShadowMicrophone* mic, const AUDIO_FORMAT* format,
+                                    UINT32 frames)
+{
+	if (format->wFormatTag == WAVE_FORMAT_PCM)
+		return TRUE;
+	mic->decoded = Stream_New(nullptr, 8192);
+	mic->decoder = freerdp_dsp_context_new(FALSE);
+	if (mic->decoded && mic->decoder && freerdp_dsp_context_reset(mic->decoder, format, frames))
+		return TRUE;
+	microphone_decoder_free(mic);
+	return FALSE;
+}
+
 static UINT microphone_formats(audin_server_context* context, const SNDIN_FORMATS* pdu)
 {
 	ShadowMicrophone* mic = context->userdata;
@@ -177,32 +277,58 @@ static UINT microphone_formats(audin_server_context* context, const SNDIN_FORMAT
 	for (size_t i = 0; i < ARRAYSIZE(offered); i++)
 	{
 		const AUDIO_FORMAT* format = &offered[i];
-		if (mic->format && mic->format != format)
+		if (!microphone_supported(format, mic->pcmOnly))
+			continue;
+		if (mic->running && (mic->pcm.nSamplesPerSec != format->nSamplesPerSec ||
+		                     mic->pcm.nChannels != format->nChannels))
 			continue;
 		for (UINT32 j = 0; j < pdu->NumFormats; j++)
 		{
 			const AUDIO_FORMAT* f = &pdu->SoundFormats[j];
-			if (f->wFormatTag != WAVE_FORMAT_PCM || f->wBitsPerSample != 16 ||
+			if (f->wFormatTag != format->wFormatTag ||
+			    f->wBitsPerSample != format->wBitsPerSample ||
 			    f->nSamplesPerSec != format->nSamplesPerSec || f->nChannels != format->nChannels ||
 			    f->nBlockAlign != format->nBlockAlign || f->cbSize)
 				continue;
 			/* First negotiate only the source capabilities. No Open PDU is sent
 			 * until a desktop application starts consuming the PipeWire source. */
-			if (!mic->format)
+			if (!mic->running)
+			{
+				const UINT16 stride = (UINT16)(format->nChannels * 2U);
+				mic->pcm = (AUDIO_FORMAT){ WAVE_FORMAT_PCM,
+					                       format->nChannels,
+					                       format->nSamplesPerSec,
+					                       format->nSamplesPerSec * stride,
+					                       stride,
+					                       16,
+					                       0,
+					                       nullptr };
 				mic->format = format;
-			(void)SetEvent(mic->negotiated);
-			if (!mic->running || !microphone_wanted(mic))
+				(void)SetEvent(mic->negotiated);
 				return CHANNEL_RC_OK;
+			}
+			const UINT32 frames =
+			    format->wFormatTag == WAVE_FORMAT_AAC_MS ? 1024U : format->nSamplesPerSec / 50U;
+			if (!microphone_decoder_init(mic, format, frames))
+				continue;
+			(void)SetEvent(mic->negotiated);
+			if (!microphone_wanted(mic))
+				return CHANNEL_RC_OK;
+			mic->format = format;
 			mic->capturing = TRUE;
 			mic->index = j;
-			WLog_INFO(TAG, "Microphone capture requested");
+			WLog_INFO(TAG, "Microphone capture requested (%s, %" PRIu32 " Hz, %u channels)",
+			          audio_format_get_tag_string(format->wFormatTag), format->nSamplesPerSec,
+			          format->nChannels);
 			const SNDIN_OPEN request = { .initialFormat = j,
-				                         .captureFormat = *format,
-				                         .FramesPerPacket = format->nSamplesPerSec / 50 };
+				                         .captureFormat = mic->pcm,
+				                         .FramesPerPacket = frames };
 			return context->SendOpen(context, &request);
 		}
 	}
-	return ERROR_NOT_SUPPORTED;
+	WLog_WARN(TAG, "No compatible microphone format");
+	(void)SetEvent(mic->negotiated);
+	return CHANNEL_RC_OK;
 }
 
 static UINT microphone_change(audin_server_context* context, const SNDIN_FORMATCHANGE* pdu)
@@ -233,6 +359,9 @@ static BOOL microphone_disconnect(audin_server_context* context)
 		return FALSE;
 	if (mic->capturing)
 		WLog_INFO(TAG, "Microphone capture stopped");
+	if (mic->client->encoder)
+		(void)InterlockedExchange(&mic->client->encoder->perf.microphone, 0);
+	microphone_decoder_free(mic);
 	mic->capturing = FALSE;
 	return TRUE;
 }
@@ -295,18 +424,25 @@ static BOOL microphone_is_open(audin_server_context* context)
 void x11_microphone_init(rdpShadowClient* client)
 {
 	const char* enabled = getenv("FREERDP_SHADOW_MICROPHONE");
-	if (!enabled || strcmp(enabled, "1") || !client->server->authentication || !client->mayView ||
-	    !client->mayInteract || client->audin)
+	const BOOL pcmOnly = enabled && !strcmp(enabled, "pcm");
+	if (!enabled || (!pcmOnly && strcmp(enabled, "1")) || !client->server->authentication ||
+	    !client->mayView || !client->mayInteract || client->audin)
 		return;
 	audin_server_context* context = audin_server_context_new(client->vcm);
 	if (!context)
 		return;
-	if (!audin_server_set_formats(context, ARRAYSIZE(offered), offered))
+	AUDIO_FORMAT formats[ARRAYSIZE(offered)] = { 0 };
+	SSIZE_T count = 0;
+	for (size_t i = 0; i < ARRAYSIZE(offered); i++)
+		if (microphone_supported(&offered[i], pcmOnly))
+			formats[count++] = offered[i];
+	if (!audin_server_set_formats(context, count, formats))
 		goto fail;
 	ShadowMicrophone* mic = calloc(1, sizeof(*mic));
 	if (!mic)
 		goto fail;
 	mic->client = client;
+	mic->pcmOnly = pcmOnly;
 	mic->openChannel = context->Open;
 	mic->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	mic->changed = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -316,6 +452,7 @@ void x11_microphone_init(rdpShadowClient* client)
 	context->IsOpen = microphone_is_open;
 	context->ReceiveFormats = microphone_formats;
 	context->ReceiveFormatChange = microphone_change;
+	context->OpenReply = microphone_open_reply;
 	context->Data = microphone_data;
 	client->audin = context;
 	if (!mic->stop || !mic->changed || !mic->negotiated)
@@ -339,6 +476,7 @@ void x11_microphone_uninit(rdpShadowClient* client)
 	/* Join the AUDIN thread before releasing the source or its sample buffer. */
 	audin_server_context_free(client->audin);
 	client->audin = nullptr;
+	microphone_decoder_free(mic);
 	if (mic->running)
 		pw_thread_loop_stop(mic->loop);
 	if (mic->stream)

@@ -16,8 +16,8 @@ This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP 
 | Clipboard | No X11 text bridge | Bidirectional Unicode plain text via CLIPRDR, up to 64 KiB of UTF-8. File clipboard, X11 PRIMARY and rich formats are outside this bridge. |
 | Client files | No X11 drive mount | RDPDR drives mounted through FUSE 3 for the connection, with separate read-only and read/write modes. |
 | Sound | No X11 desktop playback capture | Redirects the default playback monitor to RDPSND through PulseAudio or pipewire-pulse. |
-| Microphone | No X11 virtual input device | Publishes negotiated AUDIN PCM through the PipeWire source **FreeRDP Microphone**. |
-| Camera | No X11 virtual video source | Receives an RDPECAM stream and publishes **FreeRDP Camera** through PipeWire or an existing writable v4l2loopback output. |
+| Microphone | No X11 virtual input device | Publishes **FreeRDP Microphone** through PipeWire. Opens AUDIN capture on demand and closes the channel after the last reader leaves. |
+| Camera | No X11 virtual video source | Publishes **FreeRDP Camera** through PipeWire with on-demand RDPECAM capture and stalled-stream recovery. Also supports an existing writable v4l2loopback output. |
 
 This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
 
@@ -79,14 +79,18 @@ Only enable features for clients you trust. Desktop sound and clipboard text can
 | `FREERDP_SHADOW_DRIVES=rw` | Enable creating, editing, moving and deleting client files. Changes affect the original client files. Close files before disconnecting. |
 | `FREERDP_SHADOW_DRIVE_LINK=1` | For a single connection, maintain a stable `$XDG_RUNTIME_DIR/rdp-drives` symlink while mounted. A home-directory shortcut can point to this path. |
 | `FREERDP_SHADOW_AUDIO=1` | Forward playback from the default output monitor. |
-| `FREERDP_SHADOW_MICROPHONE=1` | Create `freerdp.microphone` when the client supplies audio. |
-| `FREERDP_SHADOW_CAMERA=pipewire` | Publish the first supported camera as `freerdp.camera`. Alternatively set the variable to an explicit v4l2loopback output path. |
+| `FREERDP_SHADOW_MICROPHONE=1` | Create `freerdp.microphone` when the client offers compatible PCM audio. |
+| `FREERDP_SHADOW_CAMERA=pipewire` | Publish the first supported camera as `freerdp.camera`. Setting an explicit v4l2loopback output path instead enables continuous capture for that device. |
+
+The server negotiates capabilities when the RDP session starts. The two PipeWire sources remain visible while idle. Opening one source requests only that stream from the client. The last reader leaving stops the corresponding capture. A browser preview or a sound settings level meter counts as a reader. Muting inside an app can leave the device open.
+
+If the PipeWire camera stops receiving decoded frames for three seconds while in use, its worker stops and reactivates the client camera. After three unsuccessful restarts, close all camera consumers and reopen the preview to try again. Camera and microphone control run on separate workers. For native depth-30 capture at 2560×1440 and above, the server splits pixel conversion across four horizontal bands.
 
 Mounting requires a private runtime directory, `/dev/fuse` and a working `fusermount3` helper. A user service with `NoNewPrivileges=yes` may prevent the helper from mounting. Aggregate drive space reporting is limited. A client may restrict which directories and devices it shares.
 
 ## Test the fork
 
-The [Shadow tests](server/shadow/test/) include a disposable X11 clipboard test, a read/write drive fixture, a synthetic RDPECAM-to-PipeWire test and a [motion benchmark](server/shadow/test/TestShadowMotion.py). Each script describes its prerequisites. Use isolated test displays and disposable files.
+The [Shadow tests](server/shadow/test/) include a disposable X11 clipboard test, a read/write drive fixture and a [motion benchmark](server/shadow/test/TestShadowMotion.py). The [camera test](server/shadow/test/TestShadowCamera.py) uses a synthetic movie to check idle behavior, reopening and recovery after pausing the client. The [microphone test](server/shadow/test/TestShadowMicrophone.py) uses a private test tone and checks capture from the first reader to the last. Each script describes its prerequisites. Use isolated test displays and disposable files.
 
 The motion benchmark draws at 60 Hz, counts distinct frame markers seen by a second Xvfb display, and samples server TCP bytes. Scroll and pan measurements depend on scene content, CPU, negotiated codec, client decoding and network conditions. One local run used a Ryzen 7 9700X, two isolated Xvfb displays and an xfreerdp client with AVC disabled. The source was 3840×2160 at depth 30, padded to 3840×2756 for a tablet. The server used Progressive, native CPU flags and a 26000 kbit/s budget. Each scene ran for ten seconds.
 

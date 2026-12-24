@@ -10,16 +10,21 @@
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
+#include <freerdp/log.h>
+
+#define TAG SERVER_TAG("shadow.x11.camera")
 
 struct x11_pipewire_camera
 {
 	struct pw_thread_loop* loop;
 	struct pw_stream* stream;
+	HANDLE changed;
 	bool started;
 	bool haveFrame;
 	uint32_t stride;
 	uint32_t size;
 	uint64_t sequence;
+	uint64_t first;
 	uint8_t pixels[];
 };
 
@@ -66,22 +71,45 @@ static void camera_process(void* data)
 		return;
 	}
 	memcpy(plane->data, camera->pixels, camera->size);
+	camera->haveFrame = false;
 	*plane->chunk =
 	    (struct spa_chunk){ .offset = 0, .size = camera->size, .stride = (int32_t)camera->stride };
 	struct spa_meta_header* header =
 	    spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*header));
 	if (header)
-		*header = (struct spa_meta_header){ .pts = SPA_TIME_INVALID, .seq = camera->sequence++ };
+		*header = (struct spa_meta_header){ .pts = SPA_TIME_INVALID, .seq = camera->sequence };
 	buffer->size = 1;
-	pw_stream_queue_buffer(camera->stream, buffer);
+	if (pw_stream_queue_buffer(camera->stream, buffer) >= 0)
+	{
+		camera->sequence++;
+		if (camera->sequence - camera->first == 30)
+			WLog_INFO(TAG, "Queued 30 camera frames for PipeWire");
+	}
+}
+
+/* Let the RDPECAM worker handle all channel I/O, including start and stop.
+ * A new consumer must never receive the previous consumer's last frame. */
+static void camera_state_changed(void* data, enum pw_stream_state old, enum pw_stream_state state,
+                                 const char* error)
+{
+	x11PipewireCamera* camera = data;
+	(void)old;
+	(void)error;
+	if (state != PW_STREAM_STATE_STREAMING)
+	{
+		camera->haveFrame = false;
+		camera->first = camera->sequence;
+	}
+	(void)SetEvent(camera->changed);
 }
 
 static const struct pw_stream_events camera_events = { .version = PW_VERSION_STREAM_EVENTS,
+	                                                   .state_changed = camera_state_changed,
 	                                                   .param_changed = camera_format,
 	                                                   .process = camera_process };
 
 x11PipewireCamera* x11_pipewire_camera_new(uint32_t width, uint32_t height, uint32_t fpsNumerator,
-                                           uint32_t fpsDenominator)
+                                           uint32_t fpsDenominator, HANDLE changed)
 {
 	if (!width || !height || (width & 1) || width > 1920 || height > 1080 || !fpsNumerator ||
 	    !fpsDenominator)
@@ -91,6 +119,7 @@ x11PipewireCamera* x11_pipewire_camera_new(uint32_t width, uint32_t height, uint
 	if (!camera)
 		return NULL;
 	camera->size = size;
+	camera->changed = changed;
 	camera->stride = width * 2;
 	pw_init(NULL, NULL);
 	camera->loop = pw_thread_loop_new("rdp-camera", NULL);
@@ -125,6 +154,14 @@ x11PipewireCamera* x11_pipewire_camera_new(uint32_t width, uint32_t height, uint
 fail:
 	x11_pipewire_camera_free(camera);
 	return NULL;
+}
+
+bool x11_pipewire_camera_streaming(x11PipewireCamera* camera)
+{
+	pw_thread_loop_lock(camera->loop);
+	const bool streaming = pw_stream_get_state(camera->stream, NULL) == PW_STREAM_STATE_STREAMING;
+	pw_thread_loop_unlock(camera->loop);
+	return streaming;
 }
 
 bool x11_pipewire_camera_write(x11PipewireCamera* camera, const uint8_t* pixels, size_t size)

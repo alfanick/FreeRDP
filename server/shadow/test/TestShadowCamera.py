@@ -7,7 +7,12 @@ WITH_RDPECAM_MOVIE and CHANNEL_RDPECAM_SERVER enabled, plus the PipeWire and
 FFmpeg development libraries. Run python3 TestShadowCamera.py /path/to/build.
 Requires Linux unprivileged user/network namespaces, ip, ss, Xvfb, xauth,
 ffmpeg with x264, PipeWire, WirePlumber with the policy profile, GStreamer
-with pipewiresrc, and the corresponding command line tools.
+with pipewiresrc, stdbuf, and the corresponding command line tools.
+
+Check that the camera stays idle until requested, stops when the first
+consumer exits, and reopens after two idle seconds. With the second consumer
+still attached, suspend only the test's private movie client until the camera
+watchdog fires, then check that fresh video resumes within eight seconds.
 """
 
 import argparse
@@ -15,10 +20,18 @@ import contextlib
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+START = b"Camera stream requested"
+FRAME = b"Camera frame 320x240, output 320x240"
+STOP = b"Camera stream stopping"
+STALL = b"Camera stream stalled"
+FRAME_SIZE = 320 * 240 * 2
 
 
 def run(*args):
@@ -34,14 +47,20 @@ def stop(process):
         process.wait()
 
 
-def await_ready(process, probe):
+def await_ready(process, probe, description="become ready"):
     for _ in range(80):
         if process.poll() is not None:
             raise RuntimeError(f"{process.args[0]} exited early")
         if probe():
             return
         time.sleep(0.1)
-    raise TimeoutError(f"{process.args[0]} did not become ready")
+    raise TimeoutError(f"{process.args[0]} did not {description}")
+
+
+def check_motion(frames):
+    unique = {frames[i:i + FRAME_SIZE] for i in range(0, len(frames), FRAME_SIZE)}
+    if len(frames) != 4 * FRAME_SIZE or len(unique) < 2 or len(set(frames)) < 32:
+        raise RuntimeError("Expected four complete YUYV frames with motion")
 
 
 def check_camera(build, work, stack):
@@ -52,6 +71,7 @@ def check_camera(build, work, stack):
         XDG_CONFIG_HOME=str(work / "config"), XDG_CACHE_HOME=str(work / "cache"),
         XDG_STATE_HOME=str(work / "state"), XAUTHORITY=str(work / "authority"),
         DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
+        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
     )
     for key in tuple(os.environ):
         if key.startswith("FREERDP_SHADOW_") or key == "PIPEWIRE_REMOTE":
@@ -85,13 +105,16 @@ def check_camera(build, work, stack):
         display = f":{number}"
         run("xauth", "add", display, ".", secrets.token_hex(16))
         xserver = start("Xvfb", display, "-screen", "0", f"1280x720x{depth}",
-                        "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
+                        "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
         await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
         displays.append(display)
 
-    shadow = start(build / "server/shadow/cli/freerdp-shadow-cli",
+    log = work / "shadow.log"
+    output = stack.enter_context(log.open("wb"))
+    shadow = start("stdbuf", "-oL", build / "server/shadow/cli/freerdp-shadow-cli",
                    f"/bind-address:{ip}", "/port:39382", "/monitors:0", "/sec:nla",
                    f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
+                   "/log-level:INFO", stdout=output, stderr=subprocess.STDOUT,
                    env=dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_CAMERA="pipewire"))
     await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
@@ -100,17 +123,56 @@ def check_camera(build, work, stack):
                    env=dict(os.environ, DISPLAY=displays[1]))
     with client.stdin:
         client.stdin.write((password + "\n").encode())
+
+    def events():
+        return [event for line in log.read_bytes().splitlines()
+                for event in (START, FRAME, STOP, STALL) if event in line]
+
+    def check_idle(expected, seconds):
+        time.sleep(seconds)
+        if b"freerdp.camera" not in run("pw-cli", "ls", "Node") or events() != expected:
+            raise RuntimeError(f"Expected an idle camera after {expected}, got {events()}")
+
+    source = ("gst-launch-1.0", "-q", "pipewiresrc", "target-object=freerdp.camera")
+    sink = ("!", "video/x-raw,format=YUY2,width=320,height=240", "!", "fdsink", "fd=1")
     await_ready(client, lambda: b"freerdp.camera" in run("pw-cli", "ls", "Node"))
-    frames = run("gst-launch-1.0", "-q", "pipewiresrc", "target-object=freerdp.camera",
-                 "num-buffers=4", "!", "video/x-raw,format=YUY2,width=320,height=240",
-                 "!", "fdsink", "fd=1")
-    size = 320 * 240 * 2
-    unique = {frames[i:i+size] for i in range(0, len(frames), size)}
-    if len(frames) != 4 * size or len(unique) < 2 or len(set(frames)) < 32:
-        raise RuntimeError("Expected four complete YUYV frames with motion")
+    check_idle([], 0.5)
+    check_motion(run(*source, "num-buffers=4", *sink))
+    await_ready(shadow, lambda: STOP in events(), "stop after the first consumer exited")
+    check_idle([START, FRAME, STOP], 2)
+
+    # A separate reader must get live frames without reconnecting RDP. Keep
+    # it attached through recovery and cap its raw output even on failure.
+    raw = work / "second.yuy2"
+    with raw.open("wb") as sink_file:
+        reader = start(*source, "num-buffers=240", *sink, stdout=sink_file)
+
+    def read_motion(offset, expected_frames):
+        await_ready(reader, lambda: raw.stat().st_size >= offset + 4 * FRAME_SIZE
+                    and events().count(FRAME) >= expected_frames, "receive fresh camera frames")
+        with raw.open("rb") as frames:
+            frames.seek(offset)
+            check_motion(frames.read(4 * FRAME_SIZE))
+
+    read_motion(0, 2)
+    if events() != [START, FRAME, STOP, START, FRAME]:
+        raise RuntimeError(f"Unexpected camera reopen sequence: {events()}")
+    try:
+        client.send_signal(signal.SIGSTOP)
+        await_ready(shadow, lambda: STALL in events(), "detect the paused movie client")
+        # Ignore any pending pre-stall frame, including a partially written one.
+        offset = ((raw.stat().st_size + FRAME_SIZE - 1) // FRAME_SIZE) * FRAME_SIZE
+    finally:
+        client.send_signal(signal.SIGCONT)
+    read_motion(offset, 3)
+    stop(reader)
+    await_ready(shadow, lambda: events().count(STOP) >= 3, "stop after recovery")
+    expected = [START, FRAME, STOP, START, FRAME, STALL, STOP, START, FRAME, STOP]
+    if events() != expected:
+        raise RuntimeError(f"Unexpected camera recovery sequence: {events()}")
     stop(client)
     await_ready(shadow, lambda: b"freerdp.camera" not in run("pw-cli", "ls", "Node"))
-    print("PASS RDPECAM movie to PipeWire and camera removal on disconnect")
+    print("PASS RDPECAM on-demand start, stop, reopen, stall recovery and removal")
 
 
 if __name__ == "__main__":

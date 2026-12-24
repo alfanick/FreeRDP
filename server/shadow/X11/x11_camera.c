@@ -32,6 +32,7 @@
 #include <libswscale/swscale.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include <freerdp/log.h>
 #include <freerdp/server/rdpecam.h>
@@ -45,16 +46,23 @@
 #define TAG SERVER_TAG("shadow.x11.camera")
 #define MAX_SAMPLE_SIZE (8U * 1024U * 1024U)
 #define MAX_DROPPED_SAMPLES 60U
+#define CAMERA_FRAME_TIMEOUT_MS 3000U
+#define CAMERA_CONTROL_TIMEOUT_MS 15000U
+#define MAX_CAMERA_RESTARTS 3U
 
 enum camera_state
 {
 	ENUMERATING,
 	OPENING,
+	DORMANT,
 	ACTIVATING,
 	GET_STREAMS,
 	GET_FORMATS,
+	AVAILABLE,
 	STARTING,
-	STREAMING
+	STREAMING,
+	STOPPING,
+	DEACTIVATING
 };
 
 struct x11_shadow_camera
@@ -62,6 +70,7 @@ struct x11_shadow_camera
 	HANDLE vcm;
 	HANDLE stop;
 	HANDLE ready;
+	HANDLE changed;
 	HANDLE thread;
 	LONG channel;
 	CamDevEnumServerContext* enumerator;
@@ -70,6 +79,8 @@ struct x11_shadow_camera
 	BYTE version;
 	BYTE stream;
 	unsigned drops;
+	unsigned restarts;
+	UINT64 lastFrame;
 	int sourceWidth;
 	int sourceHeight;
 	int fd;
@@ -112,7 +123,7 @@ static BOOL camera_setup_output(x11ShadowCamera* camera)
 	if (camera->fd < 0)
 	{
 		camera->pipewire = x11_pipewire_camera_new(m->Width, m->Height, m->FrameRateNumerator,
-		                                           m->FrameRateDenominator);
+		                                           m->FrameRateDenominator, camera->changed);
 		return camera->pipewire != nullptr;
 	}
 #endif
@@ -214,7 +225,13 @@ static BOOL camera_output(x11ShadowCamera* camera)
 		return FALSE;
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	if (camera->pipewire)
-		return x11_pipewire_camera_write(camera->pipewire, camera->pixels, camera->size);
+	{
+		if (!x11_pipewire_camera_write(camera->pipewire, camera->pixels, camera->size))
+			return FALSE;
+		camera->lastFrame = GetTickCount64();
+		camera->restarts = 0;
+		return TRUE;
+	}
 #endif
 	const ssize_t n = write(camera->fd, camera->pixels, camera->size);
 	return (n == (ssize_t)camera->size) || (n < 0 && (errno == EAGAIN || errno == EINTR));
@@ -308,6 +325,9 @@ static UINT camera_request(x11ShadowCamera* camera)
 static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPONSE* response)
 {
 	x11ShadowCamera* camera = ctx->userdata;
+	/* An outstanding request can complete while StopStreams is in flight. */
+	if (camera->state == STOPPING)
+		return CHANNEL_RC_OK;
 	if (camera->state != STREAMING || response->StreamIndex != camera->stream)
 	{
 		WLog_WARN(TAG, "Unexpected camera sample in state %u, stream %u (expected %u)",
@@ -348,11 +368,23 @@ static UINT camera_success(CameraDeviceServerContext* ctx,
 	switch (camera->state)
 	{
 		case ACTIVATING:
+			if (camera->pixels)
+			{
+				camera->state = AVAILABLE;
+				return CHANNEL_RC_OK;
+			}
 			camera->state = GET_STREAMS;
 			return ctx->StreamListRequest(ctx, nullptr);
 		case STARTING:
 			camera->state = STREAMING;
+			camera->lastFrame = GetTickCount64();
 			return camera_request(camera);
+		case STOPPING:
+			camera->state = DEACTIVATING;
+			return ctx->DeactivateDeviceRequest(ctx, nullptr);
+		case DEACTIVATING:
+			camera->state = DORMANT;
+			return CHANNEL_RC_OK;
 		default:
 			return ERROR_INVALID_STATE;
 	}
@@ -434,10 +466,58 @@ static UINT camera_formats(CameraDeviceServerContext* ctx,
 		WLog_WARN(TAG, "Failed to initialize camera decoder or output");
 		return ERROR_NOT_SUPPORTED;
 	}
+	camera->state = AVAILABLE;
+	return CHANNEL_RC_OK;
+}
+
+/* Query capabilities once. Keep the source discoverable while releasing the
+ * client device between uses. Only the channel worker changes protocol state. */
+static UINT camera_update(x11ShadowCamera* camera)
+{
+	CameraDeviceServerContext* ctx = camera->device;
+	BOOL wanted = TRUE;
+#ifdef WITH_SHADOW_PIPEWIRE_CAMERA
+	if (camera->pipewire)
+		wanted = x11_pipewire_camera_streaming(camera->pipewire);
+#endif
+	if (!wanted)
+		camera->restarts = 0;
+	if (camera->state == DORMANT && wanted && camera->restarts <= MAX_CAMERA_RESTARTS)
+	{
+		camera->state = ACTIVATING;
+		return ctx->ActivateDeviceRequest(ctx, nullptr);
+	}
+	if (camera->state == STREAMING)
+	{
+		if (wanted)
+		{
+			if (camera->fd >= 0 || GetTickCount64() - camera->lastFrame < CAMERA_FRAME_TIMEOUT_MS)
+				return CHANNEL_RC_OK;
+			camera->restarts++;
+			WLog_WARN(TAG, "Camera stream stalled, %s",
+			          camera->restarts > MAX_CAMERA_RESTARTS ? "waiting for the next consumer"
+			                                                 : "restarting capture");
+		}
+		WLog_INFO(TAG, "Camera stream stopping");
+		camera->state = STOPPING;
+		return ctx->StopStreamsRequest(ctx, nullptr);
+	}
+	if (camera->state != AVAILABLE)
+		return CHANNEL_RC_OK;
+	if (!wanted)
+	{
+		camera->state = DEACTIVATING;
+		return ctx->DeactivateDeviceRequest(ctx, nullptr);
+	}
+	if (camera->decoder)
+		avcodec_flush_buffers(camera->decoder);
+	camera->sourceWidth = 0;
+	camera->drops = 0;
 	CAM_START_STREAMS_REQUEST req = { .N_Infos = 1 };
 	req.StartStreamsInfo[0].StreamIndex = camera->stream;
 	req.StartStreamsInfo[0].MediaTypeDescription = camera->media;
 	camera->state = STARTING;
+	WLog_INFO(TAG, "Camera stream requested");
 	return ctx->StartStreamsRequest(ctx, &req);
 }
 
@@ -508,6 +588,8 @@ static UINT camera_sample_error(CameraDeviceServerContext* ctx,
                                 const CAM_SAMPLE_ERROR_RESPONSE* pdu)
 {
 	x11ShadowCamera* camera = ctx->userdata;
+	if (camera->state == STOPPING)
+		return CHANNEL_RC_OK;
 	WLog_WARN(TAG, "Camera sample failed (%u)", (unsigned)pdu->ErrorCode);
 	(void)SetEvent(camera->stop);
 	return CHANNEL_RC_OK;
@@ -534,15 +616,35 @@ static DWORD WINAPI camera_thread(LPVOID arg)
 	x11ShadowCamera* camera = arg;
 	CamDevEnumServerContext* enumerator = camera->enumerator;
 	CameraDeviceServerContext* device = camera->device;
-	HANDLE events[4] = { camera->stop, nullptr, camera->ready, nullptr };
+	HANDLE events[5] = { camera->stop, nullptr, camera->ready, nullptr, camera->changed };
 	DWORD count = 2;
+	UINT64 since = GetTickCount64();
 	if (enumerator->Initialize(enumerator, TRUE) || enumerator->Open(enumerator) ||
 	    enumerator->Poll(enumerator) || !enumerator->ChannelHandle(enumerator, &events[1]) ||
 	    !events[1])
 		goto end;
 	for (;;)
 	{
-		const DWORD result = WaitForMultipleObjects(count, events, FALSE, INFINITE);
+		const enum camera_state before = camera->state;
+		const UINT64 now = GetTickCount64();
+		DWORD wait = INFINITE;
+		if (before == STREAMING)
+		{
+			if (camera->fd < 0)
+				wait = (DWORD)(CAMERA_FRAME_TIMEOUT_MS -
+				               MIN(now - camera->lastFrame, CAMERA_FRAME_TIMEOUT_MS));
+		}
+		else if (before != DORMANT && before != ENUMERATING)
+		{
+			if (now - since >= CAMERA_CONTROL_TIMEOUT_MS)
+			{
+				WLog_WARN(TAG, "Timed out waiting for camera control reply in state %u",
+				          (unsigned)before);
+				goto end;
+			}
+			wait = (DWORD)(CAMERA_CONTROL_TIMEOUT_MS - (now - since));
+		}
+		const DWORD result = WaitForMultipleObjects(count, events, FALSE, wait);
 		switch (result)
 		{
 			case WAIT_OBJECT_0 + 1:
@@ -554,28 +656,38 @@ static DWORD WINAPI camera_thread(LPVOID arg)
 					    device->Poll(device) || !device->ChannelHandle(device, &events[3]) ||
 					    !events[3])
 						goto end;
-					count = 4;
+					count = ARRAYSIZE(events);
 				}
 				break;
 			case WAIT_OBJECT_0 + 2:
 				if (camera->state != OPENING || !ResetEvent(camera->ready))
 					goto end;
-				camera->state = ACTIVATING;
-				if (device->ActivateDeviceRequest(device, nullptr))
-					goto end;
+				camera->state = DORMANT;
 				break;
 			case WAIT_OBJECT_0 + 3:
 				if (device->Poll(device))
 					goto end;
 				break;
+			case WAIT_OBJECT_0 + 4:
+				if (!ResetEvent(camera->changed))
+					goto end;
+				break;
+			case WAIT_TIMEOUT:
+				break;
 			default:
 				goto end;
 		}
+		if (camera_update(camera))
+			goto end;
+		if (camera->state != before)
+			since = GetTickCount64();
 	}
 end:
-	if (camera->state == STREAMING && device->StopStreamsRequest(device, nullptr))
+	if ((camera->state == STARTING || camera->state == STREAMING) &&
+	    device->StopStreamsRequest(device, nullptr))
 		WLog_WARN(TAG, "Could not stop camera stream");
-	if (camera->state >= GET_STREAMS && device->DeactivateDeviceRequest(device, nullptr))
+	if (camera->state >= GET_STREAMS && camera->state != DEACTIVATING &&
+	    device->DeactivateDeviceRequest(device, nullptr))
 		WLog_WARN(TAG, "Could not deactivate camera");
 	if (device->Close(device))
 		WLog_WARN(TAG, "Could not close camera device");
@@ -624,9 +736,11 @@ x11ShadowCamera* x11_camera_start(rdpShadowClient* client)
 	camera->vcm = client->vcm;
 	camera->stop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->ready = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	camera->changed = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	camera->enumerator = cam_dev_enum_server_context_new(camera->vcm);
 	camera->device = camera_device_server_context_new(camera->vcm);
-	if (!camera->stop || !camera->ready || !camera->enumerator || !camera->device)
+	if (!camera->stop || !camera->ready || !camera->changed || !camera->enumerator ||
+	    !camera->device)
 		goto fail;
 	camera->enumerator->userdata = camera;
 	camera->enumerator->SelectVersionRequest = camera_version;
@@ -665,6 +779,8 @@ void x11_camera_stop(x11ShadowCamera* camera)
 		(void)CloseHandle(camera->stop);
 	if (camera->ready)
 		(void)CloseHandle(camera->ready);
+	if (camera->changed)
+		(void)CloseHandle(camera->changed);
 	if (camera->device)
 		camera_device_server_context_free(camera->device);
 	if (camera->enumerator)

@@ -3,6 +3,7 @@
 """Unit tests for Console RDP setup without a desktop, network or system changes."""
 
 from contextlib import redirect_stdout, ExitStack
+import errno
 import importlib.util
 import io
 import json
@@ -309,6 +310,58 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(installer.DRIVES.is_symlink())
         installer.shortcut(False)
         self.assertFalse(installer.DRIVES.is_symlink())
+
+    def test_drive_recovery_only_detaches_disconnected_console_mount(self):
+        link = self.config / "rdp-drives"
+        target = self.config / "rdp-drives-aBC123"
+        link.symlink_to(target)
+        target.mkdir(mode=0o700)
+        entry = (
+            f"91 25 0:91 / {target} rw - fuse rdp-drives rw,user_id={os.getuid()},group_id=0\n"
+        ).encode()
+        real_stat = Path.lstat
+
+        def disconnected(path):
+            if path == target:
+                raise OSError(errno.ENOTCONN, "dead FUSE mount")
+            return real_stat(path)
+
+        with patch.object(installer, "run") as helper, patch.object(Path, "read_bytes") as mounts:
+            mounts.return_value = entry
+            installer.recover_drive_mount(str(self.config))  # Live target
+            helper.assert_not_called()
+            with patch.object(Path, "lstat", disconnected):
+                for unrelated in [
+                    b"",
+                    entry + entry,
+                    entry.replace(b"fuse ", b"ext4 "),
+                    entry.replace(b"fuse rdp-drives", b"fuse other"),
+                    entry.replace(b" / ", b" /subdir "),
+                    entry.replace(b"user_id=", b"user_id=1"),
+                ]:
+                    mounts.return_value = unrelated
+                    installer.recover_drive_mount(str(self.config))
+                    helper.assert_not_called()
+                mounts.return_value = entry
+                helper.return_value.returncode = 0
+                installer.recover_drive_mount(str(self.config))
+                helper.assert_called_once_with("fusermount3", "-uz", target, timeout=3)
+            self.assertEqual(link.readlink(), target)
+
+    def test_drive_recovery_rejects_unrelated_links(self):
+        link = self.config / "rdp-drives"
+        with patch.object(Path, "read_bytes") as mounts, patch.object(installer, "run") as helper:
+            for target in [
+                self.config.parent / "rdp-drives-aBC123",
+                self.config / "rdp-drives-x",
+                Path("rdp-drives-aBC123"),
+            ]:
+                link.symlink_to(target)
+                installer.recover_drive_mount(str(self.config))
+                self.assertEqual(link.readlink(), target)
+                link.unlink()
+            mounts.assert_not_called()
+            helper.assert_not_called()
 
     def test_listener_verifies_scope_and_process(self):
         for host, pid, ok in [

@@ -4,6 +4,7 @@
 
 import argparse
 import ctypes
+import errno
 import getpass
 import ipaddress
 import json
@@ -728,6 +729,54 @@ def fingerprint():
     return fp.stdout.strip().partition("=")[2]
 
 
+def recover_drive_mount(runtime):
+    """A killed service can take FUSE's auto_unmount helper down with it."""
+    if not runtime or not os.path.isabs(runtime):
+        return
+    base = Path(runtime)
+    link = base / "rdp-drives"
+    try:
+        private(base, True)
+        info = link.lstat()
+        if not stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+            return
+        target = link.readlink()
+        if target.parent != base or not re.fullmatch(r"rdp-drives-[a-zA-Z0-9]{6}", target.name):
+            return
+        # Check the actual filesystem, source and UID before touching the target.
+        # Reject stacked mounts and bind mounts of a subdirectory.
+        entries = []
+        for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            left, sep, right = line.partition(b" - ")
+            fields = left.split()
+            if sep and len(fields) >= 6 and fields[4] == os.fsencode(target):
+                entries.append((fields[3], right.split()))
+        if len(entries) != 1:
+            return
+        root, mount = entries[0]
+        if root != b"/" or len(mount) != 3 or mount[:2] != [b"fuse", b"rdp-drives"]:
+            return
+        if f"user_id={os.getuid()}".encode() not in mount[2].split(b","):
+            return
+        try:
+            target.lstat()
+            return  # A live mount is never ours to detach.
+        except OSError as error:
+            if error.errno != errno.ENOTCONN:
+                return
+        if not os.path.samestat(info, link.lstat()):
+            return
+        # A file manager may still hold the disconnected mount open. Detach
+        # it lazily. Shadow reclaims the empty directory and replaces its own
+        # shortcut on the next connection.
+        if run("fusermount3", "-uz", target, timeout=3).returncode:
+            print("Could not unmount the disconnected Console RDP drive.", file=sys.stderr)
+    except FileNotFoundError:
+        return
+    except (OSError, SetupError, subprocess.TimeoutExpired) as error:
+        print(f"Skipped Console RDP drive cleanup ({error}).", file=sys.stderr)
+
+
 def serve():
     if os.environ.get("XDG_SESSION_TYPE") == "wayland":
         raise SetupError("Console RDP requires a real X11 session.")
@@ -736,6 +785,8 @@ def serve():
     username()
     fingerprint()
     address = resolve(network, addresses())
+    if sharing["DRIVES"] != "0" and sharing["DRIVE_LINK"] == "1":
+        recover_drive_mount(os.environ.get("XDG_RUNTIME_DIR"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(FEATURE)}
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
     env["FREERDP_SHADOW_INTERFACE"] = address.interface

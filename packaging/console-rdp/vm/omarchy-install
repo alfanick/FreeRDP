@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Boot the unmodified Omarchy release ISO with its documented cidata inputs.
+# All block devices below are guest devices on a fresh, disposable QEMU disk.
+set -euo pipefail
+umask 077
+: "${VM_DIR:?Set VM_DIR to a dedicated, private VM directory}"
+export VM_DISTRO=omarchy VM_PORT=${VM_PORT:-38322}
+vm=$(cd "$(dirname "$0")" && pwd)
+candidate=$(realpath "${1:?Usage: omarchy-install /path/to/candidate}")
+cd "$VM_DIR"
+[[ -O . && $(stat -c %a .) == 700 && $PWD != "$HOME" ]]
+export VM_DIR=$PWD
+packages=("$candidate"/console-rdp-{omarchy,wayland-omarchy}-*.pkg.tar.zst)
+[[ ${#packages[@]} == 2 && -r ${packages[0]} && -r ${packages[1]} ]]
+digest=c96912857727a267c074d984a5a6c86a3aa0665dd790a410ac64c2bc88472272
+version=4.6.3
+if [[ ! -e system.qcow2 && ! -e vm.pid ]]; then
+    [[ ! -e omarchy.iso ]]
+    if [[ ! -f iso-verified ]]; then
+        curl -qfLsS --retry 4 -o omarchy.iso.tmp "https://iso.omarchy.org/omarchy-$version-x86.iso"
+        mv omarchy.iso.tmp iso-verified
+    fi
+    echo "$digest  iso-verified" | sha256sum -c -
+    ln -s iso-verified omarchy.iso
+    # Match the stock configurator's full-disk, encrypted 60 GiB SCSI layout.
+    # The Omarchy image uses its own offline payload, kernel and Limine.
+    python3 - <<'PY'
+import json
+from pathlib import Path
+import uuid
+
+mib = 1024**2
+def size(value):
+    return {"unit": "B", "value": value, "sector_size": {"unit": "B", "value": 512}}
+
+def partition(start, length, boot=False):
+    return {
+        "obj_id": str(uuid.uuid4()), "status": "create", "type": "primary",
+        "start": size(start), "size": size(length), "dev_path": None,
+        "flags": ["boot", "esp"] if boot else [], "fs_type": "fat32" if boot else "btrfs",
+        "mountpoint": "/boot" if boot else None,
+        "mount_options": [] if boot else ["noatime", "compress=zstd:1"],
+        "btrfs": [] if boot else [
+            {"name": name, "mountpoint": mount} for name, mount in
+            [("@", "/"), ("@home", "/home"), ("@log", "/var/log"), ("@pkg", "/var/cache/pacman/pkg")]
+        ],
+    }
+
+boot = partition(mib, 2048 * mib, True)
+root = partition(2049 * mib, (60 * 1024 - 2050) * mib)
+config = {
+    "archinstall-language": "English", "auth_config": {}, "audio_config": {"audio": "pipewire"},
+    "bootloader_config": {"bootloader": "Limine", "uki": False, "removable": False},
+    "omarchy_install": {
+        "mode": "full_disk", "defer_provisioning": False, "target_mount": "/mnt",
+        "language": "en", "input_method": "none", "input_xkb_layout": "",
+        "boot": {"esp_mount": "/boot", "esp_path": "/EFI/limine",
+                 "efi_binary": "limine_x64.efi", "enable_fallback": True},
+        "storage": {"kernel": "linux-omarchy"},
+    },
+    "disk_config": {
+        "config_type": "default_layout",
+        "device_modifications": [{"device": "/dev/sda", "partitions": [boot, root], "wipe": True}],
+        "disk_encryption": {"encryption_type": "luks", "lvm_volumes": [],
+                            "iter_time": 2000, "partitions": [root["obj_id"]]},
+    },
+    "hostname": "omarchy-console-vm", "kernels": ["linux-omarchy"],
+    "network_config": {"type": "iso"}, "ntp": True, "swap": True, "timezone": "Etc/UTC",
+    "locale_config": {"kb_layout": "us", "sys_enc": "UTF-8", "sys_lang": "en_US.UTF-8"},
+    "mirror_config": {"custom_repositories": [], "mirror_regions": {}, "optional_repositories": [],
+                      "custom_servers": [{"url": "https://mirror.omarchy.org/$repo/os/$arch"}]},
+    "packages": ["base-devel", "git", "omarchy-keyring", "omarchy-settings", "omarchy"],
+    "profile_config": {"gfx_driver": None, "greeter": None, "profile": {}},
+    "version": "3.0.9",
+}
+Path("seed-config.json").write_text(json.dumps(config))
+PY
+    "$vm/guest" init
+    "$vm/guest" boot
+else
+    echo 'Use a fresh VM directory' >&2
+    exit 1
+fi
+# The cidata installer reboots automatically into the encrypted disk. Authorize
+# only the graphical LUKS prompt in the guest, never send a blind password loop.
+echo 'Waiting for the stock Omarchy installer to finish'
+timeout 900 bash -c 'until grep -aq "starting Boot.*Omarchy Boot" console.log; do sleep 3; done'
+"$vm/hypr-approve" --wait-luks
+python3 "$vm/keys.py" password
+until_ready() {
+    local cmd=$1
+    for _ in {1..75}; do
+        if "$vm/guest" ssh "$cmd" </dev/null >/dev/null 2>&1; then return; fi
+        sleep 2
+    done
+    echo "Timed out waiting for guest step: $cmd" >&2
+    return 1
+}
+until_ready 'systemctl --user is-active xdg-desktop-portal-hyprland.service && systemctl --user show-environment | grep -q "^XDG_CURRENT_DESKTOP=Hyprland"'
+"$vm/guest" ssh '[[ $(uname -n) = omarchy-console-vm && $(systemd-detect-virt) = kvm ]] && pacman -Q omarchy hyprland xdg-desktop-portal-hyprland'
+"$vm/guest" copy "${packages[@]}"
+"$vm/guest" ssh 'sudo -S -p "" ufw allow from 10.0.2.2 to any port 3399 proto tcp' <pass
+"$vm/guest" ssh 'sudo -S -p "" pacman -U --noconfirm "$HOME"/console-rdp-*.pkg.tar.zst' <pass
+"$vm/guest" ssh 'sudo -S -p "" pacman -S --noconfirm --needed python-gobject gtk3 wl-clipboard' <pass
+"$vm/guest" ssh 'systemd-run --user --wait --pipe --collect console-rdp doctor'
+"$vm/hypr-approve" &
+approval=$!
+trap 'kill "$approval" 2>/dev/null || true' EXIT
+VM_CONFIGURE='systemd-run --user --wait --pty --collect console-rdp setup' python3 -B "$vm/configure.py"
+wait "$approval"
+trap - EXIT
+ready='grep -qx state=ready "$XDG_RUNTIME_DIR/console-rdp-portal.status"'
+until_ready "$ready"
+"$vm/guest" ssh 'grep -qx input=virtual "$XDG_RUNTIME_DIR/console-rdp-portal.status" && grep -qx clipboard=1 "$XDG_RUNTIME_DIR/console-rdp-portal.status"'
+VM_LOCK=/usr/share/omarchy/bin/omarchy-system-lock "$vm/client"
+# Check after systemd's RestartSec, not just while the old listener is stopping.
+sleep 12
+"$vm/guest" ssh 'test -z "$(ss -nltH "sport = :3399")" && systemd-run --user --wait --collect --quiet --pipe /usr/share/omarchy/bin/omarchy-hyprland-session-locked'
+python3 "$vm/keys.py" key:shift wait:1 password
+until_ready "$ready"
+echo 'Omarchy lock and local unlock restored the authorized desktop'

@@ -61,6 +61,11 @@ jobs:
       matrix:
         system: [noble, resolute, trixie, fc44, fc45]
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - system: arch
+            runner: ubuntu-24.04
+          - system: omarchy
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -73,6 +78,24 @@ jobs:
           name: packages-${{ matrix.system }}-${{ matrix.runner }}
           path: dist/
           if-no-files-found: error
+
+  nix:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/console-rdp-nix.yml
+
+  desktop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [arch, omarchy]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/console-rdp-vm.yml
+    with:
+      system: ${{ matrix.system }}
 
   verify:
     needs: [check, build]
@@ -90,7 +113,7 @@ jobs:
       - run: packaging/console-rdp/check-signatures
 
   release:
-    needs: [check, verify]
+    needs: [check, verify, desktop, nix]
     if: needs.check.outputs.operation == 'publish'
     runs-on: ubuntu-24.04
     environment: signing
@@ -124,9 +147,10 @@ jobs:
         run: packaging/console-rdp/publish
 
   repositories:
-    needs: [check, verify, release]
+    needs: [check, verify, desktop, nix, release]
     if: >-
       always() && !cancelled() && needs.verify.result == 'success' &&
+      needs.desktop.result == 'success' && needs.nix.result == 'success' &&
       (needs.release.result == 'success' || needs.check.outputs.operation == 'rebuild')
     runs-on: ubuntu-24.04
     concurrency: console-rdp-repositories

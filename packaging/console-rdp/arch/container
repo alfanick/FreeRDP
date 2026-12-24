@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Inside a throw-away Arch container. Omarchy stable has its own delayed Arch
+# mirror. Synchronize the ENTIRE image, including any necessary downgrades.
+set -euo pipefail
+[[ $PWD == /src && $EUID == 0 && $(uname -m) == x86_64 ]]
+export LC_ALL=C PACMAN_LANE=$1 PACMAN_REVISION=$2
+[[ $PACMAN_REVISION =~ ^[1-9][0-9]*$ ]]
+case $PACMAN_LANE in
+  arch) sync=-Syu ;;
+  omarchy)
+    echo 'Server = https://stable-mirror.omarchy.org/$repo/os/$arch' > /etc/pacman.d/mirrorlist
+    sync=-Syuu ;;
+  *) exit 2 ;;
+esac
+base=packaging/console-rdp
+case $3 in
+  build)
+    pacman "$sync" --noconfirm --needed base-devel cmake ninja patchelf python python-gobject \
+      glib2 dbus openssl icu cjson json-c uriparser libx11 libxext libxinerama libxtst libxfixes \
+      libxdamage libxkbfile libxv libxcursor libxrandr systemd libei wayland wayland-protocols \
+      xkeyboard-config libxcb fuse3 libpipewire libpulse ffmpeg opus aom libjpeg-turbo libpng \
+      zlib libxml2 util-linux-libs libxkbcommon
+    useradd -m builder
+    install -d -o builder -g builder /build /build/dist
+    runuser -u builder -- "$base/build.sh" /build
+    runuser -u builder -- "$base/build.sh" /build x86-64-v4
+    runuser -u builder -- "$base/package" /build /build/dist
+    cp /build/dist/* /out/
+    ;;
+  x11|wayland)
+    pacman "$sync" --noconfirm --needed python
+    "$base/arch/check-install" "$3"
+    ;;
+  abi)
+    # No code from an installed desktop or mutable checkout is executed. The
+    # caller has already verified the product and package signatures.
+    pacman "$sync" --noconfirm --needed python
+    "$base/arch/abi"
+    ;;
+  *) exit 2 ;;
+esac

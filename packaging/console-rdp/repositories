@@ -2,6 +2,7 @@
 # Adapted from GPT Printer, MIT. See LICENSE.gpt-printer.
 set -euo pipefail
 source packaging/console-rdp/signing.sh
+source packaging/console-rdp/arch/repository.sh
 prepare_key
 input=$(realpath "${1:-releases}")
 site=$(realpath -m "${2:-site}")
@@ -52,7 +53,12 @@ for dir in "$site"/rpm/*/*; do
   sign --armor --detach-sign "$dir/repodata/repomd.xml"
   verify "$dir/repodata/repomd.xml.asc" "$dir/repodata/repomd.xml"
 done
+version=${latest##*/console-rdp-v}
+if dpkg --compare-versions "$version" ge 0.3.2; then
+  pacman_repositories "$input" "$site" "$version"
+fi
 gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > "$site/signing-key.asc"
+if [[ -d $site/pacman ]]; then pacman_check "$site"; fi
 cp -R web/. "$site/"
 sed -i -e "s/@VERSION@/${latest##*/console-rdp-v}/g" \
   -e "s/@FINGERPRINT@/$GPG_FINGERPRINT/g" "$site/index.html"

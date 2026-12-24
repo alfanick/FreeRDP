@@ -3,6 +3,7 @@
 """Collect the shipped executable's dynamic library closure, including distro source versions."""
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -21,6 +22,12 @@ def output(*args):
 
 
 def package(path):
+    if release["ID"] == "arch":
+        name, version = output("pacman", "-Qo", "--", path).rsplit(" ", 2)[-2:]
+        info = output("pacman", "-Qi", "--", name)
+        license_name = next(line.split(":", 1)[1].strip() for line in info.splitlines()
+                            if line.startswith("Licenses "))
+        return name, version, f"{name}={version}", license_name
     if not debian:
         return output("rpm", "-qf", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}|%{SOURCERPM}|%{LICENSE}", path).split("|")
     for name in (str(path), str(path).removeprefix("/usr")):
@@ -51,9 +58,9 @@ for path, backends in owners.items():
     if license_name:
         item["licenses"] = [{"license": {"name": license_name}}]
     components[name] = item
-if not any(n.startswith("libavcodec") for n in components):
+if not any(n.startswith(("libavcodec", "ffmpeg")) for n in components):
     raise ValueError("Missing FFmpeg library in dependency inventory")
-if not any(n.startswith("libaom") for n in components):
+if not any(n.startswith(("libaom", "aom")) for n in components):
     raise ValueError("Missing libaom library in dependency inventory")
 for path in sorted(app.rglob("*.so.3")):
     name = str(path.relative_to(app))
@@ -63,5 +70,8 @@ for path in sorted(app.rglob("*.so.3")):
 doc = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
        "metadata": {"component": {"type": "application", "name": "console-rdp", "version": product}},
        "components": [components[k] for k in sorted(components)]}
-file = f"console-rdp-{product}-{release['ID']}-{release['VERSION_ID']}-{platform.machine()}.cdx.json"
+if release["ID"] == "arch":
+    file = f"console-rdp-{os.environ['PACMAN_LANE']}-{product}-{os.environ['PACMAN_REVISION']}-x86_64.cdx.json"
+else:
+    file = f"console-rdp-{product}-{release['ID']}-{release['VERSION_ID']}-{platform.machine()}.cdx.json"
 (dest / file).write_text(json.dumps(doc, indent=2) + "\n")

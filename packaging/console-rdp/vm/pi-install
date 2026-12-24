@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Raspberry Pi OS 64-bit Desktop, emulated ARM64 on QEMU virt. This tests the
+# actual Pi userland and desktop. It cannot validate VideoCore or Pi peripherals.
+# Requires rootless Podman, qemu-system-arm, xz-utils, e2fsprogs, cpio, kmod and
+# the host dependencies of vm/client. No host loop devices or mounts are used.
+set -euo pipefail
+umask 077
+: "${VM_DIR:?Use a new, private directory outside the checkout}"
+vm=$(cd "$(dirname "$0")" && pwd)
+package=$(realpath "${1:?Usage: pi-install /path/to/console-rdp_*trixie_arm64.deb}")
+[[ $(dpkg-deb -f "$package" Architecture) = arm64 && $(dpkg-deb -f "$package" Package) = console-rdp ]]
+cd "$VM_DIR"
+[[ -O . && $(stat -c %a .) == 700 && $PWD != "$HOME" && ! -e vm.pid && ! -e root.img ]]
+export VM_DIR=$PWD VM_DISTRO=pi VM_PORT=${VM_PORT:-38522}
+image=2026-12-24-raspios-trixie-arm64.img.xz
+if [[ ! -f $image ]]; then
+    curl -qfsSL --retry 5 "https://downloads.raspberrypi.com/raspios_arm64/images/raspios_arm64-2026-12-24/$image" -o "$image"
+fi
+echo "c41ddb690dc64454da76f1f2bd0995f193009a237b2e778251926c5c9b1ebe29  $image" | sha256sum -c -
+# The pinned image has one ext4 partition after its 520 MiB boot area.
+xz -T4 -dc "$image" | dd of=root.img iflag=fullblock bs=1M skip=520 status=none
+[[ $(stat -c %s root.img) -eq $((5032 * 1024 * 1024)) ]]
+truncate -s 14G root.img
+e2fsck -fy root.img || test $? = 1
+resize2fs -f root.img
+
+# The Pi's board kernel cannot boot QEMU virt. Get a matched Debian Trixie
+# arm64 generic kernel and modules from APT, and load only virtio and ext4
+# before switching to the extracted Raspberry Pi OS root filesystem.
+mkdir debs linux
+podman run --rm -v "$PWD/debs":/debs -w /debs docker.io/library/debian:13 bash -euc '
+    dpkg --add-architecture arm64
+    apt-get update -qq
+    kernel=$(apt-cache depends linux-image-arm64:arm64 |
+             awk "/Depends: linux-image-[0-9]/{print \$2;exit}")
+    apt-get download "$kernel" busybox-static:arm64
+'
+dpkg-deb -x debs/linux-image-*deb linux
+dpkg-deb -x debs/busybox-*deb linux
+ln -s usr/lib linux/lib
+kver=$(basename linux/usr/lib/modules/*)
+depmod -b "$PWD/linux" "$kver"
+mkdir -p rd/{dev,proc,sys,bin,root,mods}
+cp linux/usr/bin/busybox rd/bin/
+for tool in sh mount insmod switch_root cp sleep mkdir; do ln -s busybox "rd/bin/$tool"; done
+for mod in virtio_blk virtio_net virtio_gpu virtio_input virtio_rng ext4; do
+    modprobe -C /dev/null --show-depends -d "$PWD/linux" -S "$kver" "$mod"
+done | awk '$1=="insmod"&&!seen[$2]++{print $2}' | while read -r ko; do
+    out="mods/$(basename "$ko" .xz)"
+    xz -dc "$ko" > "rd/$out"
+    echo "insmod /$out"
+done >rd/insmods
+cp -a linux/usr/lib/modules rd/
+ssh-keygen -q -t ed25519 -N '' -f vmkey
+openssl rand -hex 14 > pass
+cp vmkey.pub rd/authorized_keys
+openssl passwd -6 -stdin <pass > rd/passhash
+
+# Both scripts below are run only by the emulated kernel, in its initramfs.
+cat >rd/init <<'INIT'
+#!/bin/sh
+set -e
+export PATH=/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+. /insmods
+for i in 1 2 3 4 5 6 7; do [ -e /dev/vda ] && break; sleep 1; done
+mount -t ext4 /dev/vda /root
+if [ ! -f /root/etc/console-rdp-vm ]; then
+    cp -a /modules/* /root/usr/lib/modules/
+    cp /authorized_keys /root/root/vmkey
+    cp /passhash /root/root/passhash
+    cp /prepare /root/root/prepare
+    for d in dev sys proc; do mount --bind /$d /root/$d; done
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/busybox chroot /root /bin/bash /root/prepare
+    for d in dev sys proc; do /bin/busybox umount /root/$d; done
+fi
+for d in dev sys proc; do mount --move /$d /root/$d; done
+exec switch_root /root /sbin/init
+INIT
+cat >rd/prepare <<'PREPARE'
+#!/bin/bash
+set -e
+grep -q 'VERSION_CODENAME=trixie' /usr/lib/os-release
+grep -q 'Raspberry Pi reference' /etc/rpi-issue
+echo 'pi-console-vm' >/etc/hostname
+sed -i 's/raspberrypi/pi-console-vm/' /etc/hosts
+echo '/dev/vda / ext4 defaults,noatime 0 0' >/etc/fstab
+mkdir -p /etc/cloud
+touch /etc/cloud/cloud-init.disabled
+/usr/lib/userconf-pi/userconf tester "$(cat /root/passhash)"
+install -d -o tester -g tester -m700 /home/tester/.ssh
+install -o tester -g tester -m600 /root/vmkey /home/tester/.ssh/authorized_keys
+sed -i 's/^#*autologin-user=.*/autologin-user=tester/' /etc/lightdm/lightdm.conf
+rm -f /root/passhash /root/vmkey /etc/xdg/autostart/piwiz.desktop
+systemctl mask userconfig.service sshswitch.service rpi-eeprom-update.service
+systemctl enable ssh.service
+ssh-keygen -q -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''
+echo 'WLR_RENDERER=pixman' >>/etc/environment
+touch /etc/console-rdp-vm
+PREPARE
+chmod +x rd/init
+(cd rd; find . -print0 | cpio --null --create --owner=root:root --format=newc) >ramdisk
+qemu-system-aarch64 -name console-032-pi -machine virt,gic-version=3 \
+    -cpu max,sve=off,pauth=off -smp 4 -accel tcg,thread=multi -m 4096 \
+    -kernel linux/boot/vmlinuz-* -initrd ramdisk \
+    -append "root=/dev/vda rw console=ttyAMA0 loglevel=4 net.ifnames=0" \
+    -drive if=virtio,format=raw,file=root.img -device virtio-gpu-pci,xres=1280,yres=800 \
+    -device virtio-tablet-pci -device virtio-keyboard-pci -device virtio-rng-pci \
+    -device virtio-net-pci,netdev=network,romfile= \
+    -netdev "user,id=network,hostfwd=tcp:127.0.0.1:$VM_PORT-:22,hostfwd=tcp:127.0.0.1:$((VM_PORT+1))-:3399" \
+    -vnc unix:display.sock -serial file:console.log -monitor unix:monitor.sock,server=on,wait=off -daemonize -pidfile vm.pid
+
+until_ready() {
+    local cmd=$1
+    for _ in {1..100}; do
+        if "$vm/guest" ssh "$cmd" </dev/null >/dev/null 2>&1; then return; fi
+        sleep 2
+    done
+    echo "Timed out waiting for guest step: $cmd" >&2
+    return 1
+}
+until_ready 'pgrep -x labwc && systemctl --user show-environment |grep -q "^WAYLAND_DISPLAY="'
+"$vm/guest" ssh 'set -e
+    [[ $(uname -n) = pi-console-vm && -e /etc/console-rdp-vm && $(uname -m) = aarch64 ]]
+    head -n1 /etc/rpi-issue
+    dpkg-query -W labwc xdg-desktop-portal-wlr
+    busctl --user --timeout=15s introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop >portal.txt
+    grep -F org.freedesktop.portal.ScreenCast portal.txt
+    ! grep -F org.freedesktop.portal.RemoteDesktop portal.txt'
+"$vm/guest" copy "$package"
+"$vm/guest" ssh 'sudo -S -p "" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./console-rdp_*trixie_arm64.deb xclip python3-gi gir1.2-gtk-3.0' <pass
+"$vm/guest" ssh 'systemd-run --quiet --user --collect --wait --pipe console-rdp doctor |grep -F "[blocked] Wayland"'
+# Switch only in the test VM. Never change the desktop on a user's device.
+"$vm/guest" ssh 'sudo -S -p "" bash -ec "raspi-config nonint do_wayland W1; systemctl restart lightdm"' <pass
+until_ready 'pgrep -x openbox && systemctl --user show-environment |grep -q "^XDG_SESSION_TYPE=x11$"'
+VM_CONFIGURE='systemd-run --user --wait --pty --collect console-rdp setup' python3 -B "$vm/configure.py"
+"$vm/client"
+boot_id=$("$vm/guest" ssh 'cat /proc/sys/kernel/random/boot_id')
+[[ $boot_id =~ ^[a-f0-9-]{36}$ ]]
+"$vm/guest" ssh 'set -e; systemctl --user stop console-rdp.service
+    sudo -S -p "" systemctl reboot' <pass || [[ $? = 255 ]]
+until_ready "test \"\$(cat /proc/sys/kernel/random/boot_id)\" != $boot_id &&
+             systemctl --user is-active --quiet console-rdp.service &&
+             ss -nltH 'sport = :3399' | grep -F 10.0.2.15"
+echo 'Raspberry Pi OS restored guest X11 service after reboot'
+"$vm/client"

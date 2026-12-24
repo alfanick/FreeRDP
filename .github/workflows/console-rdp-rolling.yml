@@ -1,0 +1,168 @@
+name: Console RDP rolling ABI
+on:
+  schedule:
+    - cron: '32 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GH_REPO: ${{ github.repository }}
+concurrency:
+  group: console-rdp-rolling
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/x11-console' && github.repository == 'alfanick/FreeRDP'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      revision: ${{ steps.check.outputs.revision }}
+      pkgrel: ${{ steps.check.outputs.pkgrel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/arch/rolling probe
+
+  build:
+    needs: probe
+    if: needs.probe.outputs.needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [arch, omarchy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.probe.outputs.revision }}
+          persist-credentials: false
+      - env:
+          PACMAN_REVISION: ${{ needs.probe.outputs.pkgrel }}
+        run: packaging/console-rdp/ci-native ${{ matrix.system }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: packages-${{ matrix.system }}-ubuntu-24.04
+          path: dist/
+          if-no-files-found: error
+
+  vm:
+    needs: [probe, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [arch, omarchy]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/console-rdp-vm.yml
+    with:
+      system: ${{ matrix.system }}
+      revision: ${{ needs.probe.outputs.revision }}
+
+  verify:
+    needs: [probe, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.probe.outputs.revision }}
+          persist-credentials: false
+      - name: Check security review on the exact source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/review
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: packages-*-ubuntu-24.04
+          merge-multiple: true
+          path: dist/
+      - name: Exercise signed rolling repositories with an ephemeral test key
+        env:
+          PACMAN_REVISION: ${{ needs.probe.outputs.pkgrel }}
+          GPG_PASSPHRASE: ci-test-only
+        run: packaging/console-rdp/arch/rolling --test
+
+  release:
+    needs: [probe, build, verify, vm]
+    if: needs.probe.outputs.needed == 'true' && needs.vm.result == 'success' && needs.verify.result == 'success'
+    environment: signing
+    runs-on: ubuntu-24.04
+    concurrency: console-rdp-release
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      PACMAN_REVISION: ${{ needs.probe.outputs.pkgrel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.probe.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: packages-*-ubuntu-24.04
+          merge-multiple: true
+          path: dist/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+        run: packaging/console-rdp/arch/rolling --release
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: dist/SHA256SUMS
+          create-storage-record: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/arch/rolling publish
+
+  repositories:
+    needs: release
+    runs-on: ubuntu-24.04
+    concurrency: console-rdp-repositories
+    environment: signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Run exactly the repository tooling reviewed for this event. A
+          # branch update during the VM checks must not change the signing job.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y apt-utils dpkg-dev createrepo-c gnupg
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/collect
+      - env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+        run: packaging/console-rdp/repositories
+      - run: python3 -B docs/console-rdp/test_site.py site
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: site/
+
+  pages:
+    needs: repositories
+    runs-on: ubuntu-24.04
+    concurrency: console-rdp-pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

@@ -36,6 +36,7 @@
 
 #include <signal.h>
 #include "portal_clipboard.h"
+#include "portal_data_control.h"
 
 #define TAG SERVER_TAG("shadow.portal.clipboard")
 #define SERVICE "org.freedesktop.portal.Desktop"
@@ -53,6 +54,7 @@ struct portal_clipboard
 	HANDLE clipboardThread;
 	HANDLE stopEvent;
 	BOOL rich;
+	PortalDataControl* native;
 };
 
 /* Session signals may have changed the lock state earlier in the same
@@ -258,6 +260,13 @@ static int portal_clipboard_call_for_fd(PortalClipboard* c, const char* method, 
 static void portal_clipboard_write_done(PortalClipboard* c, UINT32 serial, BOOL ok)
 {
 	WINPR_ASSERT(c);
+	if (c->native)
+	{
+		const int fd = portal_data_control_write(c->native, serial);
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
 
 	const int rc = sd_bus_call_method(c->bus, SERVICE, DESKTOP, CLIPBOARD, "SelectionWriteDone",
 	                                  nullptr, nullptr, "oub", c->session, serial, ok ? 1 : 0);
@@ -275,6 +284,11 @@ static void portal_clipboard_set_selection(PortalClipboard* c, const ClipboardJo
 	WINPR_ASSERT(c);
 	WINPR_ASSERT(job);
 	WINPR_ASSERT(job->mimes);
+	if (c->native)
+	{
+		portal_data_control_offer(c->native, job->mimes);
+		return;
+	}
 
 	sd_bus_error err = SD_BUS_ERROR_NULL;
 	sd_bus_message* call = nullptr;
@@ -325,7 +339,8 @@ static void portal_clipboard_start_read(PortalClipboard* c, wMessage* message)
 	WINPR_ASSERT(job);
 
 	if (session_active(c) && allowed_mime(c, job->mime))
-		job->fd = portal_clipboard_call_for_fd(c, "SelectionRead", "s", job->mime);
+		job->fd = c->native ? portal_data_control_read(c->native, job->mime)
+		                    : portal_clipboard_call_for_fd(c, "SelectionRead", "s", job->mime);
 	if ((job->fd >= 0) && c->clipboardJobs)
 	{
 		message->Free = nullptr; /* the data thread has it now */
@@ -347,7 +362,8 @@ static void portal_clipboard_start_write(PortalClipboard* c, wMessage* message)
 
 	if (job->ok && session_active(c))
 	{
-		job->fd = portal_clipboard_call_for_fd(c, "SelectionWrite", "u", job->serial);
+		job->fd = c->native ? portal_data_control_write(c->native, job->serial)
+		                    : portal_clipboard_call_for_fd(c, "SelectionWrite", "u", job->serial);
 		if ((job->fd >= 0) && c->clipboardJobs)
 		{
 			const UINT32 serial = job->serial;
@@ -613,14 +629,17 @@ BOOL portal_clipboard_init(PortalShadow* p)
 	c->bus = portal_session_bus(p->session);
 	c->session = portal_session_path(p->session);
 	const char* mode = getenv("FREERDP_SHADOW_CLIPBOARD");
-	c->rich = mode && !strcmp(mode, "rich");
+	const BOOL native = portal_session_native(p->session) != nullptr;
+	c->rich = !native && mode && !strcmp(mode, "rich");
 	c->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	c->clipboardJobs = MessageQueue_New(nullptr);
 	if (!c->clipboardJobs || !c->stopEvent ||
-	    sd_bus_match_signal(c->bus, &c->selectionOwnerSlot, SERVICE, DESKTOP, CLIPBOARD,
-	                        "SelectionOwnerChanged", portal_on_selection_owner_changed, c) < 0 ||
-	    sd_bus_match_signal(c->bus, &c->selectionTransferSlot, SERVICE, DESKTOP, CLIPBOARD,
-	                        "SelectionTransfer", portal_on_selection_transfer, c) < 0 ||
+	    (native && !(c->native = portal_data_control_new(p))) ||
+	    (!native &&
+	     (sd_bus_match_signal(c->bus, &c->selectionOwnerSlot, SERVICE, DESKTOP, CLIPBOARD,
+	                          "SelectionOwnerChanged", portal_on_selection_owner_changed, c) < 0 ||
+	      sd_bus_match_signal(c->bus, &c->selectionTransferSlot, SERVICE, DESKTOP, CLIPBOARD,
+	                          "SelectionTransfer", portal_on_selection_transfer, c) < 0)) ||
 	    !(c->clipboardThread = CreateThread(nullptr, 0, portal_clipboard_thread, c, 0, nullptr)))
 	{
 		portal_clipboard_uninit(p);
@@ -630,6 +649,11 @@ BOOL portal_clipboard_init(PortalShadow* p)
 	p->common.ClipboardRead = portal_clipboard_read;
 	p->common.ClipboardProvide = portal_clipboard_provide;
 	return TRUE;
+}
+
+BOOL portal_clipboard_dispatch(PortalShadow* p)
+{
+	return !p->clipboard || portal_data_control_dispatch(p->clipboard->native);
 }
 
 void portal_clipboard_message(PortalShadow* p, wMessage* message)
@@ -674,6 +698,7 @@ void portal_clipboard_uninit(PortalShadow* p)
 	if (c->stopEvent)
 		(void)CloseHandle(c->stopEvent);
 	MessageQueue_Free(c->clipboardJobs);
+	portal_data_control_free(c->native);
 	free(c);
 	p->clipboard = nullptr;
 }

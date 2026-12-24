@@ -1,0 +1,60 @@
+name: Console RDP on NixOS
+on:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          enable_kvm: false
+      - name: Check locked inputs and install the signed-source layout
+        run: |
+          set -euo pipefail
+          bash -n packaging/console-rdp/nix-bootstrap
+          rev=$(jq -er .nodes.nixpkgs.locked.rev flake.lock)
+          grep -Fq "pinned=github:NixOS/nixpkgs/$rev" packaging/console-rdp/nix-bootstrap
+          packaging/console-rdp/archive "$RUNNER_TEMP/source.tar.gz"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" -C "$RUNNER_TEMP"
+          src="$RUNNER_TEMP/console-rdp-$(cat packaging/console-rdp/VERSION)"
+          nix flake check --no-build --no-update-lock-file "path:$src"
+          profile="$RUNNER_TEMP/profile"
+          nix build -L --no-link --profile "$profile" --no-update-lock-file "path:$src#console-rdp"
+          "$profile/bin/console-rdp" --help
+          "$profile/bin/rdpctl" --help
+          test -x "$profile/bin/rdp-location"
+          test -f "$profile/lib/systemd/user/console-rdp.service"
+          test -f "$profile/share/applications/io.github.alfanick.ConsoleRDP.desktop"
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [xfce, i3, plasma, gnome, hyprland, sway, niri]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          enable_kvm: true
+          extra_nix_config: |
+            min-free = 1073741824
+            max-free = 2147483648
+      - name: Exercise the NixOS desktop
+        run: |
+          test -w /dev/kvm
+          nix build -L --no-link --no-update-lock-file ".#checks.x86_64-linux.${{ matrix.session }}"

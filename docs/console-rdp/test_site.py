@@ -80,6 +80,14 @@ def check_site(folder, source=False):
         check_link(path, asset)
     for name in ("OFL.txt", "CREDITS.txt", "GPT-Printer-MIT.txt"):
         require((folder / "assets" / name).is_file(), f"Missing credit {name}")
+    credits = (folder / "assets/CREDITS.txt").read_text()
+    for logo, label in (("archlinux", "Arch Linux"), ("omarchy", "Omarchy"), ("nixos", "NixOS")):
+        require(f"assets/{logo}.svg" in parser.urls and label in credits, f"Missing logo or credit for {label}")
+    require({"security", "desktops", "packages"} <= parser.ids, "Missing FAQ section")
+    require("Raspberry Pi is a trademark of Raspberry Pi Ltd" in credits, "Missing Raspberry Pi credit")
+    require("Raspberry Pi OS Trixie" in html and "emulated ARM64" in html and "labwc" in html,
+            "Missing Raspberry Pi OS test and session limitations")
+    require("reliable RDP-UDP" in html and "TLS 1.2" in html and "NLA" in html, "Missing channel security guidance")
     if source:
         require(
             set(re.findall("@[A-Z_]+@", html)) == {"@VERSION@", "@FINGERPRINT@"},

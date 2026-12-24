@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Operate only a disposable QEMU guest's private monitor."""
+
+import csv
+import io
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+vm = Path(os.environ["VM_DIR"]).resolve()
+guest = Path(__file__).resolve().with_name("guest")
+if vm == Path.home() or vm.stat().st_uid != os.getuid() or stat.S_IMODE(vm.stat().st_mode) != 0o700:
+    raise SystemExit("A private VM_DIR is required")
+os.chdir(vm)
+address = Path("monitor.sock")
+if not address.is_socket() or address.stat().st_uid != os.getuid() or not Path("vm.pid").is_file():
+    raise SystemExit("No local test guest")
+monitor = socket.socket(socket.AF_UNIX)
+monitor.settimeout(4)
+monitor.connect(str(address))
+
+
+def response():
+    data = bytearray()
+    while b"(qemu)" not in data:
+        part = monitor.recv(8192)
+        if not part:
+            raise SystemExit("Guest monitor stopped")
+        data.extend(part)
+    return bytes(data)
+
+
+response()
+
+
+def command(text):
+    monitor.sendall(text.encode() + b"\n")
+    return response()
+
+
+def screenshot():
+    Path("screen.ppm").unlink(missing_ok=True)
+    command("screendump " + json.dumps(str(vm / "screen.ppm")))
+    if not Path("screen.ppm").is_file():
+        raise SystemExit("Could not capture the disposable guest")
+
+
+def words(psm="11"):
+    screenshot()
+    data = subprocess.check_output(
+        ["tesseract", "screen.ppm", "stdout", "--psm", psm, "tsv"],
+        stderr=subprocess.DEVNULL,
+        timeout=12,
+        text=True,
+    )
+    return list(csv.DictReader(io.StringIO(data), delimiter="\t", quoting=csv.QUOTE_NONE))
+
+
+if b"console-032-" not in command("info name"):
+    raise SystemExit("Unexpected QEMU guest")
+if sys.argv[1:] == ["--wait-luks"]:
+    # The graphical boot prompt has no text for OCR. Match the pinned ISO's
+    # dark background, green logo and empty input box after the disk boot.
+    for _ in range(90):
+        screenshot()
+        head, size, maximum, pixels = Path("screen.ppm").read_bytes().split(b"\n", 3)
+        if (
+            head == b"P6"
+            and size == b"1280 800"
+            and maximum == b"255"
+            and pixels.count(bytes((26, 27, 38))) > 850000
+            and pixels.count(bytes((168, 205, 118))) > 15000
+            and pixels.count(bytes((192, 202, 245)) * 275) >= 2
+        ):
+            raise SystemExit(0)
+        time.sleep(1)
+    raise SystemExit("Omarchy disk password prompt did not appear")
+if sys.argv[1:] == ["--capture"]:
+    screenshot()
+    raise SystemExit(0)
+if sys.argv[1:] == ["--text"]:
+    print(" ".join(w["text"] for w in words() if w["text"]))
+    raise SystemExit(0)
+
+
+def click(x, y, width, height):
+    if not (0 < x < width and 0 < y < height):
+        raise SystemExit("Expected button is outside the test display")
+    # HMP mouse_move is relative on some QEMU versions even for an absolute
+    # tablet. Position the pointer in the disposable guest, then click via HMP.
+    move = f"hl.dsp.cursor.move({{x={int(x)},y={int(y)}}})"
+    reply = subprocess.check_output(
+        [
+            guest,
+            "ssh",
+            f"""systemd-run --user --quiet --wait --collect --pipe hyprctl dispatch '{move}'""",
+        ],
+        timeout=10,
+        text=True,
+    )
+    if reply.strip() != "ok":
+        raise SystemExit("Could not position the virtual cursor in the guest")
+    time.sleep(0.2)
+    command("mouse_button 1")
+    time.sleep(0.08)
+    command("mouse_button 0")
+    time.sleep(1)
+
+
+def center(row):
+    return (int(row["left"]) + int(row["width"]) / 2, int(row["top"]) + int(row["height"]) / 2)
+
+
+if sys.argv[1:]:
+    raise SystemExit("Unexpected arguments")
+# Every approval must match a known prompt, in order, on this test display.
+tablet = re.search(rb"Mouse #(\d+): QEMU HID Tablet", command("info mice"))
+if tablet:
+    command("mouse_set " + tablet.group(1).decode())
+steps = ["keyboard", "clipboard", "monitor", "share"]
+deadline = time.monotonic() + 110
+while steps and time.monotonic() < deadline:
+    time.sleep(0.6)
+    rows = words("6" if os.getenv("VM_DISTRO", "arch") == "arch" else "11")
+    width, height = int(rows[0]["width"]), int(rows[0]["height"])
+    labels = [row for row in rows if row["text"]]
+    text = " ".join(row["text"].lower() for row in labels)
+    step = steps[0]
+    if step in ("keyboard", "clipboard"):
+        prompt = (
+            ("whole desktop" in text or "clients to control" in text)
+            if step == "keyboard"
+            else "clipboard" in text
+        )
+        if not prompt or "deny" not in text:
+            continue
+        if not any(re.fullmatch("a[il1][il1]ow", row["text"], re.I) for row in labels):
+            continue
+        # --default-cancel focuses Deny. Move to Allow on this exact request.
+        command("sendkey tab 45")
+        time.sleep(0.2)
+        command("sendkey ret 45")
+        time.sleep(0.8)
+    else:
+        if (
+            step == "monitor"
+            and os.getenv("VM_DISTRO", "arch") == "arch"
+            and "share screen" in text
+            and "virtual-1" in text
+            and "no share" in text
+        ):
+            command("sendkey tab 45")
+            time.sleep(0.2)
+            command("sendkey ret 45")
+            steps.clear()
+            print("Approved Virtual-1 in the Arch VM", flush=True)
+            continue
+        if step == "monitor" and re.search(r"windows\s+outputs\s+region", text):
+            # Omarchy's picker defaults to its sole output thumbnail.
+            click(width / 2, height / 2, width, height)
+            steps.pop()
+            print("Approved the Omarchy output in the isolated VM", flush=True)
+            steps.pop()
+            continue
+        if "monitor" not in text or "share" not in text:
+            continue
+        if step == "monitor":
+            choices = [row for row in labels if "virtual" in row["text"].lower()]
+            if not choices:
+                continue
+            click(*center(choices[0]), width, height)
+        else:
+            buttons = [row for row in labels if row["text"].lower() == "share"]
+            if not buttons or "cancel" not in text:
+                continue
+            click(*center(buttons[-1]), width, height)
+    print(f"Approved {steps.pop(0)} in disposable Hyprland guest", flush=True)
+if steps:
+    raise SystemExit(f"Timed out waiting for guest prompt {steps[0]}")

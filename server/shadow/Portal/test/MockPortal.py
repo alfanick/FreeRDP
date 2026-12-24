@@ -73,7 +73,12 @@ def register_interfaces():
     export(
         DESKTOP,
         PORTAL + "ScreenCast",
-        {"SelectSources": (session, "o"), "OpenPipeWireRemote": (session, "h")},
+        {
+            "CreateSession": (["a{sv}"], "o"),
+            "Start": (["o", "s", "a{sv}"], "o"),
+            "SelectSources": (session, "o"),
+            "OpenPipeWireRemote": (session, "h"),
+        },
         ["AvailableCursorModes"],
     )
     export(DESKTOP, PORTAL + "Clipboard", {"RequestClipboard": (session, "")})
@@ -96,6 +101,11 @@ def transition(sender, event, path):
         bus.emit_signal(sender, path, PORTAL + "Session", "Closed", V("(a{sv})", ({},)))
     elif event == "unplug":
         display.send_signal(signal.SIGUSR1)
+    elif event == "hypr_lock":
+        locked = True
+        display.send_signal(signal.SIGUSR2)
+    elif event == "hypr_lost":
+        display.send_signal(signal.SIGRTMIN)
     else:
         locked = event == "lock"
         # Use the alternative signal path to the one used by GetActive.
@@ -111,6 +121,9 @@ def transition(sender, event, path):
 def local_unlock():
     global locked
     locked = False
+    if case == "hypr_resume":
+        display.send_signal(signal.SIGUSR2)
+        return GLib.SOURCE_REMOVE
     bus.emit_signal(
         None, "/org/gnome/ScreenSaver", GNOME, "ActiveChanged", V("(b)", (False,))
     )
@@ -118,8 +131,9 @@ def local_unlock():
 
 
 def start(gnome):
+    native = case.startswith("hypr")
     # Reverse the portal's output order to detect index-based selection.
-    nodes = [(68, 2560)] if gnome else [(68, 2560), (57, 0)]
+    nodes = [(68, 2560)] if gnome or native else [(68, 2560), (57, 0)]
     if case == "single":
         nodes = [(57, 0)]
     streams = []
@@ -133,8 +147,15 @@ def start(gnome):
         }
         if gnome and case != "gnome_legacy":
             properties["mapping_id"] = V("s", "mapped")
+        if native:
+            # XDPH 1.5 sends physical size and (0,0), even on DP-2.
+            properties["position"] = V("(ii)", (0, 0))
+            properties["size"] = V("(ii)", (3840, 2160))
+            if case != "hypr_unnamed":
+                properties["mapping_id"] = V("s", "DP-1" if case == "hypr_wrong" else "DP-2")
         streams.append((node, properties))
-    token = str(uuid.uuid4())
+    # Cover xdg-desktop-portal 1.22 tokens as well as earlier UUIDs.
+    token = "Z_" + uuid.uuid4().hex[:20] if case == "kde" else str(uuid.uuid4())
     if case not in (
         "revoke",
         "gnome_wrong",
@@ -143,8 +164,12 @@ def start(gnome):
         "gnome_temporary",
         "gnome_revoke",
         "gnome_query_error",
+        "hypr_wrong",
+        "hypr_unnamed",
+        "hypr_revoke",
+        "hypr_lost",
     ):
-        tokens[gnome] = token
+        tokens["hypr" if native else gnome] = token
     result = {
         "devices": V("u", 7),
         "streams": V("a(ua{sv})", streams),
@@ -153,6 +178,8 @@ def start(gnome):
     }
     if case == "gnome_temporary":
         del result["restore_token"]
+    if native:
+        del result["devices"], result["clipboard_enabled"]
     return result
 
 
@@ -160,9 +187,13 @@ def handle(conn, sender, _, iface, method, args, invocation):
     try:
         values = args.unpack()
         gnome = case.startswith("gnome")
+        native = case.startswith("hypr")
         if method == "Register":
             assert values[0] == "io.github.alfanick.ConsoleRDP"
             registered.add(sender)
+            if case == "hypr_resume":
+                assert locked
+                GLib.timeout_add(80, local_unlock)
             if case == "legacy_registry":
                 return invocation.return_dbus_error(
                     "org.freedesktop.DBus.Error.UnknownMethod", "No registry"
@@ -173,6 +204,8 @@ def handle(conn, sender, _, iface, method, args, invocation):
                 )
             return invocation.return_value(V("()", ()))
         assert sender in registered
+        if native and method != "Transition":
+            assert iface == PORTAL + "ScreenCast"
         if method == "GetActive":
             assert iface == (GNOME if gnome else KDE)
             if case == "gnome_query_error" and locked:
@@ -221,13 +254,17 @@ def handle(conn, sender, _, iface, method, args, invocation):
                 )
         elif method == "SelectSources":
             assert (
-                opts["multiple"] != gnome
-                and opts["cursor_mode"] == (2 if case == "gnome_resumed" else 4)
+                opts["multiple"] != (gnome or native)
+                and opts["cursor_mode"] == (2 if native or case == "gnome_resumed" else 4)
                 and opts["types"] == 1
             )
-            assert "restore_token" not in opts and "persist_mode" not in opts
+            if native:
+                assert opts.get("restore_token") == tokens.pop("hypr", None)
+                assert opts["persist_mode"] == 2
+            else:
+                assert "restore_token" not in opts and "persist_mode" not in opts
         elif method == "Start":
-            if case == "denied":
+            if case in ("denied", "hypr_denied"):
                 code = 1
             elif case != "cancel":
                 result = start(gnome)
@@ -274,9 +311,15 @@ def test():
     run("unavailable")
     assert kde.is_symlink()
     kde.unlink()
+    for malformed in ("X" * 21 + "/", "X" * 21, "X" * 22 + "\0" * 14):
+        kde.write_text(malformed)
+        kde.chmod(0o600)
+        run("unavailable")
+        kde.unlink()
     run("kde")
     assert kde.stat().st_mode & 0o777 == 0o600
     old = kde.read_text()
+    assert len(old) == 22
     run("kde")
     assert old != kde.read_text()
     run("invalid_identity")
@@ -309,6 +352,28 @@ def test():
     run("gnome_temporary")
     assert not gnome.exists()
     local_unlock()
+    hypr = Path("hyprland.token")
+    run("hypr_no_input")
+    run("hypr_denied")
+    run("hypr_wrong")
+    run("hypr_unnamed")
+    assert not hypr.exists()
+    run("hypr")
+    assert Path("native.log").read_text().splitlines() == [
+        "map", "shift 1", "mods 1", "a 1", "a 0", "shift 0", "mods 0",
+        "move", "btn 1", "wheel", "btn 0", "paste",
+    ]
+    assert hypr.stat().st_mode & 0o777 == 0o600
+    run("hypr_no_clipboard")
+    run("hypr_lock")
+    saved = hypr.read_text()
+    run("hypr_resume")
+    assert not locked and hypr.read_text() != saved
+    run("hypr_revoke")
+    assert not hypr.exists()
+    run("hypr_lost")
+    run("hypr_no_lock")
+    print("PASS Hyprland ScreenCast, control consent, virtual devices, text clipboard and lock")
     run("unplug")
     assert run("list") == "DP-1\t2560x1440\n"
     run("single", "auto")

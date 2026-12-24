@@ -9,7 +9,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <freerdp/input.h>
@@ -17,6 +19,8 @@
 #include <winpr/input.h>
 #include <winpr/sysinfo.h>
 #include "portal_input.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "../X11/x11_touch.h"
 
 #define TAG SERVER_TAG("shadow.portal.input")
@@ -64,10 +68,97 @@ struct portal_input
 	BOOL pressed[KEY_CNT];
 	int wheel[2];
 	struct xkb_keymap* keymap;
+	struct xkb_state* xkb;
+	const PortalNative* native;
+	struct zwp_virtual_keyboard_v1* virtualKeyboard;
+	struct zwlr_virtual_pointer_v1* virtualPointer;
 	UINT32 locked, group;
 	BOOL modifiersKnown;
 	UINT16 surrogate;
 };
+
+/* The virtual keyboard owns its XKB state. Keep the exact keymap sent to
+ * the compositor for Unicode lookup. XKB_DEFAULT_* may override the layout. */
+static BOOL prepare_native(PortalInput* input)
+{
+	input->native = portal_session_native(input->shadow->session);
+	if (!input->native)
+		return FALSE;
+	struct xkb_context* context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	if (!context)
+		return FALSE;
+	input->keymap = xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	xkb_context_unref(context);
+	return input->keymap != NULL;
+}
+
+/* No virtual devices exist until an authenticated controller activates.
+ * All requests, including the keymap fd, use the lock observer's connection. */
+static BOOL start_native(PortalInput* input)
+{
+	const PortalNative* n = input->native;
+	char* map = xkb_keymap_get_as_string(input->keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+	if (!map)
+		return FALSE;
+	const size_t size = strlen(map) + 1;
+	const int fd = memfd_create("console-rdp-xkb", MFD_CLOEXEC);
+	const BOOL ok = fd >= 0 && size <= UINT32_MAX && write(fd, map, size) == (ssize_t)size &&
+	                lseek(fd, 0, SEEK_SET) == 0;
+	free(map);
+	if (ok)
+	{
+		input->xkb = xkb_state_new(input->keymap);
+		input->virtualKeyboard =
+		    zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(n->keyboard, n->seat);
+		input->virtualPointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+		    n->pointer, n->seat, n->output);
+	}
+	if (!ok || !input->xkb || !input->virtualKeyboard || !input->virtualPointer)
+	{
+		if (fd >= 0)
+			close(fd);
+		return FALSE;
+	}
+	zwp_virtual_keyboard_v1_keymap(input->virtualKeyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
+	                               (uint32_t)size);
+	close(fd);
+	input->modifiersKnown = TRUE;
+	return TRUE;
+}
+
+static void stop_native(PortalInput* input)
+{
+	if (input->virtualKeyboard)
+		zwp_virtual_keyboard_v1_destroy(input->virtualKeyboard);
+	if (input->virtualPointer)
+		zwlr_virtual_pointer_v1_destroy(input->virtualPointer);
+	input->virtualKeyboard = NULL;
+	input->virtualPointer = NULL;
+	xkb_state_unref(input->xkb);
+	input->xkb = NULL;
+	input->modifiersKnown = FALSE;
+	input->locked = input->group = 0;
+}
+
+static void native_key(PortalInput* input, UINT32 code, BOOL down, BOOL button)
+{
+	if (button)
+	{
+		zwlr_virtual_pointer_v1_button(input->virtualPointer, GetTickCount(), code, down);
+		zwlr_virtual_pointer_v1_frame(input->virtualPointer);
+		return;
+	}
+	zwp_virtual_keyboard_v1_key(input->virtualKeyboard, GetTickCount(), code, down);
+	if (xkb_state_update_key(input->xkb, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP))
+	{
+		input->locked = xkb_state_serialize_mods(input->xkb, XKB_STATE_MODS_LOCKED);
+		input->group = xkb_state_serialize_layout(input->xkb, XKB_STATE_LAYOUT_EFFECTIVE);
+		zwp_virtual_keyboard_v1_modifiers(
+		    input->virtualKeyboard, xkb_state_serialize_mods(input->xkb, XKB_STATE_MODS_DEPRESSED),
+		    xkb_state_serialize_mods(input->xkb, XKB_STATE_MODS_LATCHED), input->locked,
+		    input->group);
+	}
+}
 
 static BOOL queue_action(PortalShadow* shadow, const InputAction action)
 {
@@ -289,7 +380,9 @@ static BOOL set_down(PortalInput* input, UINT32 code, BOOL down)
 	if (!code || code >= KEY_CNT || input->pressed[code] == down)
 		return TRUE;
 	const BOOL button = code >= BTN_MOUSE && code < BTN_JOYSTICK;
-	if (input->ei)
+	if (input->native)
+		native_key(input, code, down, button);
+	else if (input->ei)
 	{
 		struct ei_device* device = button ? input->button : input->keyboard;
 		if (!device || paused(device))
@@ -346,7 +439,8 @@ static BOOL sync_lock(PortalInput* input, const char* name, UINT32 code, BOOL re
 		return TRUE;
 	if (!set_down(input, code, TRUE) || !set_down(input, code, FALSE))
 		return FALSE;
-	input->locked ^= 1U << index;
+	if (!input->native)
+		input->locked ^= 1U << index;
 	return TRUE;
 }
 
@@ -401,7 +495,7 @@ static BOOL type_char(PortalInput* input, UINT32 ch)
 		return TRUE;
 	if (ch == '\n')
 		ch = '\r';
-	if (!input->ei)
+	if (!input->ei && !input->native)
 	{
 		const xkb_keysym_t sym = xkb_utf32_to_keysym(ch);
 		if (sym == XKB_KEY_NoSymbol)
@@ -476,6 +570,14 @@ static BOOL wheel(PortalInput* input, UINT32 flags)
 	input->wheel[axis] += delta;
 	const int steps = input->wheel[axis] / 120;
 	input->wheel[axis] %= 120;
+	if (input->native && steps)
+	{
+		zwlr_virtual_pointer_v1_axis_discrete(input->virtualPointer, GetTickCount(), axis,
+		                                      wl_fixed_from_int(steps * 15), steps);
+		zwlr_virtual_pointer_v1_axis_source(input->virtualPointer, WL_POINTER_AXIS_SOURCE_WHEEL);
+		zwlr_virtual_pointer_v1_frame(input->virtualPointer);
+		return TRUE;
+	}
 	return !steps || notify(input, "NotifyPointerAxisDiscrete", "ui", axis, steps);
 }
 
@@ -492,7 +594,14 @@ static BOOL process_pointer(PortalInput* input, const InputAction* action)
 	if (action->kind == INPUT_RELATIVE)
 	{
 		__atomic_store_n(&input->shadow->pointerInput, (LONG64)GetTickCount64(), __ATOMIC_RELAXED);
-		if (input->ei)
+		if (input->native)
+		{
+			zwlr_virtual_pointer_v1_motion(input->virtualPointer, GetTickCount(),
+			                               wl_fixed_from_int(action->x),
+			                               wl_fixed_from_int(action->y));
+			zwlr_virtual_pointer_v1_frame(input->virtualPointer);
+		}
+		else if (input->ei)
 		{
 			if (input->relative && !paused(input->relative))
 			{
@@ -512,7 +621,14 @@ static BOOL process_pointer(PortalInput* input, const InputAction* action)
 			__atomic_store_n(&input->shadow->pointerInput, (LONG64)GetTickCount64(),
 			                 __ATOMIC_RELAXED);
 			to_logical(input, input->pointerRegion, FALSE, &x, &y);
-			if (input->ei)
+			if (input->native)
+			{
+				zwlr_virtual_pointer_v1_motion_absolute(
+				    input->virtualPointer, GetTickCount(), (uint32_t)(x + 0.5), (uint32_t)(y + 0.5),
+				    (uint32_t)input->stream.width, (uint32_t)input->stream.height);
+				zwlr_virtual_pointer_v1_frame(input->virtualPointer);
+			}
+			else if (input->ei)
 			{
 				ei_device_pointer_motion_absolute(input->absolute, x, y);
 				frame(input, input->absolute);
@@ -770,7 +886,7 @@ static BOOL apply_action(PortalInput* input, const InputAction* action)
 	}
 }
 
-BOOL portal_input_dispatch(PortalShadow* shadow)
+static BOOL dispatch_input(PortalShadow* shadow)
 {
 	PortalInput* input = shadow->input;
 	if (!input)
@@ -789,7 +905,10 @@ BOOL portal_input_dispatch(PortalShadow* shadow)
 		{
 			input->count = 0;
 			pthread_mutex_unlock(&input->mutex);
-			return release_all(input);
+			const BOOL ok = release_all(input);
+			if (input->native)
+				stop_native(input);
+			return ok;
 		}
 		const BOOL pending = input->count > 0;
 		InputAction action = { 0 };
@@ -802,6 +921,13 @@ BOOL portal_input_dispatch(PortalShadow* shadow)
 		pthread_mutex_unlock(&input->mutex);
 		if (reset && !release_all(input))
 			return FALSE;
+		if (input->native)
+		{
+			if (reset)
+				stop_native(input);
+			if (!input->virtualKeyboard && !start_native(input))
+				return FALSE;
+		}
 		if (!pending)
 			return TRUE;
 		if (!apply_action(input, &action))
@@ -809,6 +935,16 @@ BOOL portal_input_dispatch(PortalShadow* shadow)
 	}
 	portal_shadow_wake(shadow);
 	return TRUE;
+}
+
+BOOL portal_input_dispatch(PortalShadow* shadow)
+{
+	if (!dispatch_input(shadow))
+		return FALSE;
+	const PortalInput* input = shadow->input;
+	/* Never leave input buffered for the next poll timeout. Backpressure
+	 * means a stalled compositor, so terminate instead of replaying later. */
+	return !input || !input->native || wl_display_flush(input->native->display) >= 0;
 }
 
 int portal_input_fd(PortalShadow* shadow)
@@ -831,6 +967,8 @@ BOOL portal_input_init(PortalShadow* shadow)
 	}
 	input->shadow = shadow;
 	input->stream = *stream;
+	if (stream->hyprland && !prepare_native(input))
+		goto fail;
 	const int fd = portal_session_take_eis_fd(shadow->session);
 	if (fd >= 0)
 	{
@@ -852,11 +990,15 @@ BOOL portal_input_init(PortalShadow* shadow)
 	shadow->common.MouseEvent = mouse;
 	shadow->common.ExtendedMouseEvent = extended_mouse;
 	shadow->common.RelMouseEvent = relative_mouse;
-	shadow->common.touchBackend = &portalTouch;
-	WLog_INFO(TAG, "Input via %s, devices 0x%" PRIx32, shadow->eis ? "EIS" : "RemoteDesktop Notify",
+	shadow->common.touchBackend = input->native ? NULL : &portalTouch;
+	WLog_INFO(TAG, "Input via %s, devices 0x%" PRIx32,
+	          input->native ? "virtual"
+	          : shadow->eis ? "EIS"
+	                        : "RemoteDesktop Notify",
 	          stream->devices);
 	return TRUE;
 fail:
+	xkb_keymap_unref(input->keymap);
 	if (input->ei)
 		ei_unref(input->ei);
 	pthread_mutex_destroy(&input->mutex);
@@ -871,6 +1013,12 @@ void portal_input_uninit(PortalShadow* shadow)
 		return;
 	shadow->input = NULL;
 	(void)release_all(input);
+	if (input->native)
+	{
+		stop_native(input);
+		xkb_keymap_unref(input->keymap);
+		(void)wl_display_flush(input->native->display);
+	}
 	if (input->ei)
 	{
 		struct ei_device** devices[] = { &input->keyboard, &input->button,   &input->scroll,

@@ -9,6 +9,7 @@
 #include "xdg-output-unstable-v1-server-protocol.h"
 
 static struct wl_global* secondary;
+extern void mock_native_init(struct wl_display* display);
 
 static void output_bind(struct wl_client* c, void* data, uint32_t ver, uint32_t id)
 {
@@ -71,6 +72,7 @@ int main(void)
 	wl_global_create(d, &zxdg_output_manager_v1_interface, 2, NULL, mgr_bind);
 	wl_global_create(d, &wl_output_interface, 1, NULL, output_bind);
 	secondary = wl_global_create(d, &wl_output_interface, 1, &secondary, output_bind);
+	mock_native_init(d);
 	wl_event_loop_add_signal(wl_display_get_event_loop(d), SIGUSR1, unplug, NULL);
 	wl_display_run(d);
 	return 0;

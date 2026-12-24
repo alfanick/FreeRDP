@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+[[ $EUID != 0 && $PACMAN_LANE =~ ^(arch|omarchy)$ && $PACMAN_REVISION =~ ^[1-9][0-9]*$ ]]
+base=$(realpath "$(dirname "$0")/..")
+core=$1
+dest=$2
+version=$(cat "$base/VERSION")
+work=$(dirname "$core")
+cd "$work"
+
+# Require package owners for direct ELF dependencies. Where Arch publishes
+# soname provides, makepkg binds these to the exact ABI used at build time.
+dependencies() {
+  local dir=$1 so path
+  while read -r so; do
+    [[ $so != libconsole-rdp-* ]] || continue
+    [[ $so =~ ^[A-Za-z0-9_+.-]+\.so(\.[0-9.]+)?$ ]]
+    path=$(realpath -e "/usr/lib/$so")
+    pacman -Qqo -- "$path"
+    if [[ $so == *.so.* ]] && pacman -T "${so%%.so.*}.so=${so##*.so.}-64" >/dev/null; then
+      echo "${so%%.so.*}.so"
+    fi
+  done < <(readelf -d "$dir/shadow" "$dir"/lib/*.so.3 |
+            sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' | sort -u)
+}
+for variant in x11 wayland; do
+  backend=$variant
+  if [[ $variant == wayland ]]; then backend=portal; fi
+  dir=$core/usr/lib/console-rdp/$backend
+  dependencies "$dir" | sort -u > "$variant.deps"
+  grep -Fxq 'libavcodec.so' "$variant.deps"
+  grep -Fxq 'libaom.so' "$variant.deps"
+  if grep -Eq '^(freerdp|winpr|console-rdp)' "$variant.deps"; then exit 1; fi
+  mkdir -p "$variant/usr/lib/console-rdp"
+  mv "$dir" "$variant/usr/lib/console-rdp/"
+done
+grep -Fxq libx11 x11.deps
+grep -Fxq libei wayland.deps
+if grep -Fxq libx11 wayland.deps || grep -Fxq libei x11.deps; then exit 1; fi
+
+install -Dm644 "$base/arch/console-rdp.hook" "$core/usr/share/libalpm/hooks/99-console-rdp.hook"
+install -d "$core/usr/share/licenses/console-rdp"
+cp "$core"/usr/share/doc/console-rdp/{LICENSE*,NOTICE*} "$core/usr/share/licenses/console-rdp/"
+restart=$core/usr/lib/console-rdp/restart-on-upgrade
+cat > "$restart" <<'SCRIPT'
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin
+unit=console-rdp.service
+marker=/run/console-rdp-upgrade
+[ -d /run/systemd/system ] && [ -f "$marker" ] || exit 0
+read -r comparison < "$marker"
+unlink "$marker"
+[ "$comparison" = 1 ] || exit 0
+SCRIPT
+# Keep active-user and packaged-unit filtering identical to the APT upgrade.
+grep -q '^manager()' "$base/postinst"
+sed -n '/^manager()/,$p' "$base/postinst" >> "$restart"
+chmod 755 "$restart"
+
+mv "$core" core
+cp "$base/arch/console-rdp.install" .
+sed -e "s/@VERSION@/$version/" -e "s/@REVISION@/$PACMAN_REVISION/" \
+    -e "s/@X11_DEPS@/$(paste -sd' ' x11.deps)/" \
+    -e "s/@WAYLAND_DEPS@/$(paste -sd' ' wayland.deps)/" \
+    "$base/arch/PKGBUILD" > PKGBUILD
+makepkg --noconfirm --nosign
+for package in console-rdp console-rdp-x11 console-rdp-wayland; do
+  suffix=$version-$PACMAN_REVISION-x86_64.pkg.tar.zst
+  file=$package-$suffix
+  metadata=$(bsdtar -xOf "$file" .PKGINFO)
+  grep -Fxq "pkgname = $package" <<< "$metadata"
+  if [[ $package != console-rdp ]]; then
+    grep -Fxq "depend = console-rdp=$version-$PACMAN_REVISION" <<< "$metadata"
+    grep -Eq '^depend = libavcodec\.so=[[:digit:]]+-64$' <<< "$metadata"
+  fi
+  cp "$file" "$dest/$package-$PACMAN_LANE-$suffix"
+done

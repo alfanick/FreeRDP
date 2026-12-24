@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <freerdp/log.h>
@@ -50,6 +51,18 @@ static BOOL is_setting(const char* key, const char* expected)
 	return setting && !strcmp(setting, expected);
 }
 
+static BOOL desktop_has(const char* desktop, const char* name)
+{
+	while (desktop && *desktop)
+	{
+		const size_t len = strcspn(desktop, ":");
+		if (len == strlen(name) && !strncasecmp(desktop, name, len))
+			return TRUE;
+		desktop = desktop[len] ? desktop + len + 1 : nullptr;
+	}
+	return FALSE;
+}
+
 BOOL portal_shadow_interactive(PortalShadow* p)
 {
 	return value(&p->interactive) > 0 && !value(&p->locked) && !value(&p->stopping);
@@ -82,8 +95,10 @@ static void report(PortalShadow* p, const char* state)
 		    "state=%s\nmonitor=%s\nwidth=%u\nheight=%u\nlogical_width=%d\nlogical_height=%d\n"
 		    "input=%s\nclipboard=%d\ntouch=%d\n",
 		    state, s ? s->connector : "", p->width, p->height, s ? s->width : 0, s ? s->height : 0,
-		    p->eis ? "eis" : "portal", p->clipboard != nullptr,
-		    s && (s->devices & 4) && p->common.touchBackend);
+		    s && s->hyprland ? "virtual"
+		    : p->eis         ? "eis"
+		                     : "portal",
+		    p->clipboard != nullptr, s && (s->devices & 4) && p->common.touchBackend);
 		if (close(fd) || written < 0 || rename(tmp, path))
 			unlink(tmp);
 	}
@@ -163,7 +178,7 @@ static DWORD WINAPI run(LPVOID arg)
 			}
 			report(p, locked ? "locked" : "ready");
 		}
-		if (!portal_input_dispatch(p))
+		if (!portal_input_dispatch(p) || !portal_clipboard_dispatch(p))
 			break;
 		BOOL refresh = FALSE;
 		wMessage message = WINPR_C_ARRAY_INIT;
@@ -178,7 +193,8 @@ static DWORD WINAPI run(LPVOID arg)
 			if (message.Free)
 				message.Free(&message);
 		}
-		if (!portal_video_dispatch(p, !locked && value(&p->active) > 0, refresh))
+		if (!portal_clipboard_dispatch(p) ||
+		    !portal_video_dispatch(p, !locked && value(&p->active) > 0, refresh))
 			break;
 	}
 
@@ -205,24 +221,29 @@ static int portal_init(rdpShadowSubsystem* sub)
 	store(&denied, 0);
 	store(&retry, 0);
 	const char* desktop = getenv("XDG_CURRENT_DESKTOP");
-	const BOOL kde = desktop && strstr(desktop, "KDE");
-	const BOOL gnome = desktop && strstr(desktop, "GNOME");
-	if (!sub->server->authentication || (!kde && !gnome) || !getenv("WAYLAND_DISPLAY"))
+	const BOOL hyprland = desktop_has(desktop, "Hyprland");
+	const BOOL kde = !hyprland && desktop_has(desktop, "KDE");
+	const BOOL gnome = desktop_has(desktop, "GNOME");
+	if (!sub->server->authentication || (!kde && !gnome && !hyprland) || !getenv("WAYLAND_DISPLAY"))
 	{
-		WLog_ERR(TAG, "An authenticated KDE or GNOME Wayland session is required");
+		WLog_ERR(TAG, "An authenticated KDE, GNOME or Hyprland Wayland session is required");
 		goto fail;
 	}
-	const PortalSessionOptions options = { .kde = kde,
-		                                   .touch = is_setting("FREERDP_SHADOW_TOUCH", "1"),
-		                                   .clipboard =
-		                                       is_setting("FREERDP_SHADOW_CLIPBOARD", "1") ||
-		                                       is_setting("FREERDP_SHADOW_CLIPBOARD", "rich"),
-		                                   .useEis = TRUE,
-		                                   .embedCursor = !is_setting("FREERDP_SHADOW_CURSOR", "0"),
-		                                   .monitor = getenv("FREERDP_SHADOW_PORTAL_MONITOR"),
-		                                   .stateDir = getenv("FREERDP_SHADOW_PORTAL_STATE"),
-		                                   .cancelFd =
-		                                       GetEventFileDescriptor(sub->server->StopEvent) };
+	const PortalSessionOptions options = {
+		.kde = kde,
+		.hyprland = hyprland,
+		.nativeInput = is_setting("FREERDP_SHADOW_HYPRLAND_INPUT", "1"),
+		.nativeClipboard = is_setting("FREERDP_SHADOW_HYPRLAND_CLIPBOARD", "1"),
+		.touch = is_setting("FREERDP_SHADOW_TOUCH", "1"),
+		.clipboard = is_setting("FREERDP_SHADOW_CLIPBOARD", "1") ||
+		             is_setting("FREERDP_SHADOW_CLIPBOARD", "text") ||
+		             is_setting("FREERDP_SHADOW_CLIPBOARD", "rich"),
+		.useEis = TRUE,
+		.embedCursor = !is_setting("FREERDP_SHADOW_CURSOR", "0"),
+		.monitor = getenv("FREERDP_SHADOW_PORTAL_MONITOR"),
+		.stateDir = getenv("FREERDP_SHADOW_PORTAL_STATE"),
+		.cancelFd = GetEventFileDescriptor(sub->server->StopEvent)
+	};
 	report(p, "authorizing");
 	p->session = portal_session_open(&options);
 	if (!p->session)
@@ -243,8 +264,10 @@ static int portal_init(rdpShadowSubsystem* sub)
 	p->locked = portal_session_locked(p->session);
 	if (options.clipboard && stream->clipboard && !portal_clipboard_init(p))
 		WLog_WARN(TAG, "Clipboard bridge unavailable");
-	sub->captureBackend = stream->kde ? "Wayland (KDE)" : "Wayland (GNOME)";
-	sub->inputBackend = p->eis ? "EIS" : "portal";
+	sub->captureBackend = hyprland      ? "Wayland (Hyprland)"
+	                      : stream->kde ? "Wayland (KDE)"
+	                                    : "Wayland (GNOME)";
+	sub->inputBackend = hyprland ? "virtual" : p->eis ? "EIS" : "portal";
 	sub->captureWidth = p->width;
 	sub->captureHeight = p->height;
 	sub->logicalWidth = (UINT32)stream->width;

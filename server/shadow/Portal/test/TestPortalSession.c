@@ -8,12 +8,14 @@
 #include <unistd.h>
 
 #include "portal_session.h"
+extern void test_native(PortalSession* session);
 
 /* MockPortal emits the requested signal before replying. Only the display
  * hotplug goes through the separate Wayland event loop. */
 static BOOL transition(PortalSession* s, const char* event)
 {
-	const BOOL unplug = !strcmp(event, "unplug");
+	const BOOL unplug =
+	    !strcmp(event, "unplug") || !strcmp(event, "hypr_lock") || !strcmp(event, "hypr_lost");
 	assert(sd_bus_call_method(portal_session_bus(s), "org.freedesktop.portal.Desktop",
 	                          "/org/freedesktop/portal/desktop", "org.example.MockPortal",
 	                          "Transition", nullptr, nullptr, "so", event,
@@ -36,10 +38,14 @@ int main(int argc, char** argv)
 
 	int cancel[2];
 	assert(!pipe(cancel));
+	const BOOL native = !strncmp(mode, "hypr", 4);
 	const PortalSessionOptions opts = { .monitor = argv[2],
-		                                .embedCursor = !strcmp(mode, "gnome_resumed"),
+		                                .hyprland = native,
+		                                .nativeInput = strcmp(mode, "hypr_no_input") != 0,
+		                                .nativeClipboard = strcmp(mode, "hypr_no_clipboard") != 0,
+		                                .embedCursor = native || !strcmp(mode, "gnome_resumed"),
 		                                .stateDir = getenv("XDG_RUNTIME_DIR"),
-		                                .kde = strncmp(mode, "gnome", 5) != 0,
+		                                .kde = !native && strncmp(mode, "gnome", 5) != 0,
 		                                .touch = TRUE,
 		                                .clipboard = strcmp(mode, "no_clipboard") != 0,
 		                                .useEis = TRUE,
@@ -50,7 +56,10 @@ int main(int argc, char** argv)
 	PortalSession* s = portal_session_open(&opts);
 	close(cancel[0]);
 	close(cancel[1]);
-	if (!strcmp(mode, "denied") || !strcmp(mode, "gnome_wrong") || !strcmp(mode, "ambiguous"))
+	if (!strcmp(mode, "denied") || !strcmp(mode, "gnome_wrong") || !strcmp(mode, "ambiguous") ||
+	    !strcmp(mode, "hypr_no_input") || !strcmp(mode, "hypr_wrong") ||
+	    !strcmp(mode, "hypr_unnamed") || !strcmp(mode, "hypr_no_lock") ||
+	    !strcmp(mode, "hypr_denied"))
 	{
 		assert(!s && portal_session_denied());
 		return 0;
@@ -65,20 +74,30 @@ int main(int argc, char** argv)
 	const BOOL single = !strcmp(mode, "single");
 	assert(st && st->singleOutput == single && st->kde == opts.kde);
 	assert(st->width == 2560 && st->height == 1440 && st->x == (single ? 0 : 2560));
-	assert(st->devices == 7 && st->cursorMode == (opts.embedCursor ? 2 : 4) &&
-	       st->clipboard == opts.clipboard);
+	assert(st->hyprland == native && st->devices == (native ? 3 : 7) &&
+	       st->cursorMode == (opts.embedCursor ? 2 : 4) &&
+	       st->clipboard == (opts.clipboard && opts.nativeClipboard));
 	assert(st->node == (single ? 57 : 68) && st->serial == UINT64_C(12345678901) + st->node);
 	assert(!strcmp(st->connector, single ? "DP-1" : "DP-2"));
 	const int pw = portal_session_take_pipewire_fd(s);
 	const int ei = portal_session_take_eis_fd(s);
 	assert(pw >= 0 && (fcntl(pw, F_GETFD) & FD_CLOEXEC) && portal_session_take_pipewire_fd(s) < 0);
-	const BOOL expectEis =
-	    strcmp(mode, "gnome_legacy") != 0 && (single || dlsym(RTLD_DEFAULT, "ei_disconnect"));
+	const BOOL expectEis = !native && strcmp(mode, "gnome_legacy") != 0 &&
+	                       (single || dlsym(RTLD_DEFAULT, "ei_disconnect"));
 	assert((ei >= 0) == expectEis && portal_session_take_eis_fd(s) < 0);
 	close(pw);
 	if (ei >= 0)
 		close(ei);
 	assert(!portal_session_locked(s));
+	if (!strcmp(mode, "hypr"))
+		test_native(s);
+	if (!strcmp(mode, "hypr_no_clipboard"))
+		assert(!portal_session_native(s)->clipboard);
+	if (!strcmp(mode, "hypr_lock") || !strcmp(mode, "hypr_lost"))
+	{
+		assert(!transition(s, mode) && portal_session_locked(s));
+		assert(portal_session_suspended(s) == !strcmp(mode, "hypr_lock"));
+	}
 	if (!strcmp(mode, "lock"))
 	{
 		assert(transition(s, "lock") && portal_session_locked(s));
@@ -86,7 +105,8 @@ int main(int argc, char** argv)
 	}
 	const BOOL suspend = !strcmp(mode, "gnome_suspend");
 	if (suspend || !strcmp(mode, "gnome_revoke") || !strcmp(mode, "gnome_temporary") ||
-	    !strcmp(mode, "gnome_query_error") || !strcmp(mode, "revoke"))
+	    !strcmp(mode, "gnome_query_error") || !strcmp(mode, "revoke") ||
+	    !strcmp(mode, "hypr_revoke"))
 	{
 		assert(!transition(s, "revoke") && portal_session_locked(s));
 		assert(portal_session_revoked(s) == !suspend && portal_session_suspended(s) == suspend);

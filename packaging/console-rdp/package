@@ -23,6 +23,7 @@ install -Dm644 "$base/runtime/io.github.alfanick.ConsoleRDP.desktop" \
 install -Dm644 "$base/runtime/console-rdp.service" "$root/usr/lib/systemd/user/console-rdp.service"
 install -m644 LICENSE "$base/"{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1,UPSTREAM} "$doc/"
 install -m644 "$base/NOTICE" "$doc/copyright"
+install -m644 server/shadow/Portal/protocols/NOTICE "$doc/NOTICE.wayland"
 
 # Stage only the fork-owned dependencies in the Shadow executable's loader closure.
 stage() {
@@ -67,7 +68,11 @@ for backend in x11 portal; do
   [[ $reported == *"FreeRDP version $upstream "* ]]
   grep -Fq 'libaom.so.' "$work/ldd"
 done
-if [[ $ID == ubuntu || $ID == debian ]]; then
+if [[ $ID == arch ]]; then
+  python3 "$base/sbom.py" "$app" "$dist"
+  "$base/arch/package" "$root" "$dist"
+  exit
+elif [[ $ID == ubuntu || $ID == debian ]]; then
   arch=$(dpkg --print-architecture)
   version="$version-1.$VERSION_CODENAME"
   mkdir -p "$root/DEBIAN" "$work/debian"

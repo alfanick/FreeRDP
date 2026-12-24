@@ -3,6 +3,7 @@
 set -euo pipefail
 p=packaging/console-rdp
 source "$p/signing.sh"
+source "$p/arch/repository.sh"
 version=$(cat "$p/VERSION")
 tag=console-rdp-v$version
 prepare_key "${1:---release}"
@@ -14,18 +15,7 @@ if [[ ${1:-} == --test ]]; then
 else
   [[ ${1:-} == --release ]]
   grep -q "^FINGERPRINT = \"$GPG_FINGERPRINT\"" "$dir/console-rdp-setup.py"
-  if git show-ref --verify --quiet "refs/tags/$tag"; then
-    [[ $(git rev-parse "$tag^{commit}") == "$(git rev-parse HEAD)" ]]
-  else
-    cat > "$GNUPGHOME/sign-tag" <<'GPG'
-#!/bin/sh
-exec gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" "$@"
-GPG
-    chmod 700 "$GNUPGHOME/sign-tag"
-    git -c user.name='Console RDP releases' -c user.email=33990+alfanick@users.noreply.github.com \
-        -c gpg.program="$GNUPGHOME/sign-tag" tag -s -u "$GPG_FINGERPRINT" -m "Console RDP $version" "$tag"
-  fi
-  git verify-tag "$tag"
+  sign_release_tag "$tag" "Console RDP $version"
 fi
 cd "$dir"
 grep -Fxq "    readonly version=$version" setup.sh
@@ -41,6 +31,7 @@ for file in *.deb *.rpm; do
   sign --armor --detach-sign "$file"
   verify "$file.asc" "$file"
 done
+pacman_sign "$version" 1
 LC_ALL=C sha256sum -- setup.sh signing-key.asc console-rdp* > SHA256SUMS
 sign --armor --detach-sign SHA256SUMS
 verify SHA256SUMS.asc SHA256SUMS

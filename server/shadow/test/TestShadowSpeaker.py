@@ -43,7 +43,10 @@ def check(build, work, stack, args):
     for folder in ("pulse", "state", "config", "cache"):
         (work / folder).mkdir(mode=0o700)
     ip = "127.0.0.1"
-    run("ip", "link", "set", "lo", "up")
+    # A network-isolated container already has loopback up and needs no
+    # CAP_NET_ADMIN. Fresh user namespaces start with loopback down.
+    if not run("ip", "-o", "link", "show", "up", "dev", "lo").strip():
+        run("ip", "link", "set", "lo", "up")
     password = secrets.token_hex(12)
     sam = work / "SAM"
     sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",

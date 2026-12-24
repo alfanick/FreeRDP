@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Run only through vm/media. Use the packaged server and a separate synthetic
+# client. The movie backend is not compiled into the released binaries.
+set -euo pipefail
+ulimit -c 0
+[[ $EUID != 0 && $1 =~ ^(arch|omarchy)$ && $2 == net:* ]]
+[[ $(readlink /proc/self/ns/net) != "$2" && $(ls /sys/class/net) == lo ]]
+[[ ! -e /dev/snd && ! -e /dev/video0 && ! -e /dev/dri && -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]
+lane=$1
+parent_ns=$2
+work=$(mktemp -d)
+export HOME="$work" LC_ALL=C PYTHONDONTWRITEBYTECODE=1
+build=$work/client
+mkdir -p "$work/pkg"
+packages=(/artifacts/console-rdp-x11-"$lane"-*.pkg.tar.zst)
+[[ ${#packages[@]} == 1 ]]
+bsdtar -xC "$work/pkg" -f "${packages[0]}" usr/lib/console-rdp/x11
+server=$work/pkg/usr/lib/console-rdp/x11/shadow
+test -x "$server"
+
+cmake -S /src -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_VERSION_FROM_GIT_TAG=OFF -DUSE_GIT_FOR_REVISION=OFF \
+  -DWITH_SERVER=OFF -DWITH_CLIENT=ON -DWITH_CLIENT_SDL=OFF -DWITH_X11=ON \
+  -DWITH_WINPR_TOOLS=ON -DWITH_WAYLAND=OFF -DWITH_MANPAGES=OFF \
+  -DCHANNEL_RDPECAM_CLIENT=ON -DWITH_RDPECAM_MOVIE=ON -DWITH_RDPECAM_GSTREAMER=OFF \
+  -DCMAKE_DISABLE_FIND_PACKAGE_V4L=ON -DCHANNEL_URBDRC=OFF \
+  -DWITH_PULSE=ON -DWITH_ALSA=OFF -DWITH_FFMPEG=ON -DWITH_VIDEO_FFMPEG=ON \
+  -DWITH_DSP_FFMPEG=ON -DWITH_OPUS=ON -DWITH_RDPEUDP=ON -DWITH_LAME=OFF \
+  -DWITH_CUPS=OFF -DWITH_PCSC=OFF -DWITH_KRB5=OFF -DWITH_SAMPLE=OFF \
+  -DWITH_OPENH264=OFF -DCMAKE_DISABLE_FIND_PACKAGE_PAM=ON -DBUILD_TESTING=OFF
+cmake --build "$build" --parallel 4 --target xfreerdp winpr-hash
+mkdir -p "$build/server/shadow/cli"
+ln -s "$server" "$build/server/shadow/cli/freerdp-shadow-cli"
+
+check() {
+  local channel=$1
+  shift
+  echo "Checking $lane $channel $*"
+  timeout -k 5s 90s python -I -B -c '
+import runpy,sys
+from pathlib import Path
+script = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(script.parent))
+runpy.run_path(str(script), run_name="__main__")
+' "server/shadow/test/TestShadow$channel.py" "$build" --parent-net "$parent_ns" "$@"
+}
+check Speaker --codec opus --transport tcp
+check Speaker --codec opus --transport udp
+check Microphone --codec opus
+check Camera
+check Camera --front-hd

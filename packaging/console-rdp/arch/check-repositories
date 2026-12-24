@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Inside a network-isolated disposable Arch container.
+set -euo pipefail
+fingerprint=$(gpg --show-keys --with-colons /site/signing-key.asc | awk -F: '$1=="fpr"{print $10;exit}')
+[[ $fingerprint =~ ^[A-F0-9]{40}$ ]]
+pacman-key --init
+pacman-key --add /site/signing-key.asc
+pacman-key --lsign-key "$fingerprint"
+cd /tmp
+for lane in arch omarchy; do
+  mkdir -p "$lane/db" "$lane/cache"
+  cp -r /site/pacman/"$lane"/x86_64 "$lane/repo"
+  cat > "$lane.conf" <<CONF
+[options]
+Architecture = auto
+DBPath = /tmp/$lane/db
+CacheDir = /tmp/$lane/cache
+[console-rdp]
+SigLevel = Required TrustedOnly
+Server = file:///tmp/$lane/repo
+CONF
+  pm=(pacman --config "/tmp/$lane.conf" --noconfirm)
+  "${pm[@]}" -Sy
+  "${pm[@]}" -Fy
+  "${pm[@]}" -Sddw console-rdp console-rdp-x11 console-rdp-wayland
+  for file in "$lane"/repo/*.pkg.tar.zst; do
+    sha256sum "$file" | awk -v f="$lane/cache/${file##*/}" '{print $1 "  " f}' | sha256sum -c -
+  done
+  mv "$lane/cache" "$lane/good"
+  mkdir "$lane/cache"
+  # Keep the archive size unchanged so ALPM must check its contents.
+  file=("$lane"/repo/console-rdp-x11-*.pkg.tar.zst)
+  printf 'tampered' | dd of="${file[0]}" conv=notrunc bs=1 seek=256 status=none
+  if "${pm[@]}" -Sddw console-rdp-x11; then
+    echo 'Tampered pacman package accepted' >&2
+    exit 1
+  fi
+  echo tampered >> "$lane/repo/console-rdp.db"
+  if "${pm[@]}" -Syy; then
+    echo 'Tampered pacman database accepted' >&2
+    exit 1
+  fi
+  unlink "$lane/repo/console-rdp.db.sig"
+  if "${pm[@]}" -Syy; then
+    echo 'Unsigned pacman database accepted' >&2
+    exit 1
+  fi
+done

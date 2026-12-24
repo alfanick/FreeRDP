@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Exercise both installation orders, co-installation and removal.
+set -euo pipefail
+first=$1
+second=wayland
+if [[ $first == wayland ]]; then second=x11; fi
+suffix="$PACMAN_LANE-$(cat packaging/console-rdp/VERSION)-$PACMAN_REVISION-x86_64.pkg.tar.zst"
+core=/out/console-rdp-$suffix
+app=/usr/lib/console-rdp
+install=(pacman -U --noconfirm)
+add_backend() {
+  local selected
+  selected=$(XDG_SESSION_TYPE=$1 python -I -B -c '
+import runpy
+setup = runpy.run_path("packaging/console-rdp/runtime/console-rdp-setup.py")
+print(*setup["backend_packages"]("pacman"))
+')
+  [[ $selected == console-rdp-"$1" ]]
+  shift
+  "${install[@]}" "$@" "/out/$selected-$suffix"
+}
+check() {
+  local variant=$1
+  [[ $variant != wayland ]] || variant=portal
+  local dir=$app/$variant
+  XDG_SESSION_TYPE=$1 python -I -B -c '
+from pathlib import Path
+import ctypes, runpy, sys
+app = Path(sys.argv[1])
+setup = runpy.run_path("/usr/lib/console-rdp/console-rdp-setup.py")
+assert setup["shadow"]() == app / "shadow" and setup["backend_loads"]()
+assert ctypes.CDLL(str(app / "lib/libconsole-rdp-winpr3.so.3")).NTOWFv1A
+' "$dir"
+  ldd "$dir/shadow" >/tmp/closure
+  [[ $(grep -c "=> $dir/lib/" /tmp/closure) == 6 ]]
+  grep -Fq libaom.so /tmp/closure
+  if grep -E 'not found|lib(freerdp|winpr)' /tmp/closure; then exit 1; fi
+  "$dir/shadow" /subsystem >/tmp/subsystems 2>&1 || :
+  if [[ $variant == portal ]]; then
+    grep -Fq 'portal:' /tmp/subsystems
+  else
+    grep -Fq 'X11:' /tmp/subsystems
+  fi
+}
+# Run the actual package's transaction hooks against a fake system manager.
+# An ALPM upgrade can be a pkgrel bump, a reinstall or a downgrade.
+check_upgrade() (
+  work=$(mktemp -d)
+  cd "$work"
+  bsdtar -xOf "$core" .INSTALL | sed "s|/run/|$work/|g" > scriptlet
+  sed -e "s|/run/|$work/|g" -e "s|^export PATH=|export PATH=$work:|" \
+      "$app/restart-on-upgrade" > hook
+  grep -Fxq "export PATH=$work:/usr/bin:/bin" hook
+  cat > systemctl <<'STUB'
+#!/bin/sh
+echo "$*" >> calls
+case " $* " in
+  *" list-units "*) for user in 0 1000 1001 1002; do echo "user@$user.service loaded active running"; done ;;
+  *" --machine=1001@.host"*" is-active "*) exit 3 ;;
+  *" --machine=1002@.host"*" show "*) echo /other/console-rdp.service ;;
+  *" show "*) echo /usr/lib/systemd/user/console-rdp.service ;;
+esac
+STUB
+  chmod 755 systemctl
+  source ./scriptlet
+  post_upgrade 1.0-2 1.0-1
+  test ! -e console-rdp-upgrade
+  mkdir -p systemd/system
+  for previous in 1.0-2 1.0-3; do
+    post_upgrade 1.0-2 "$previous"
+    sh hook
+    test ! -e console-rdp-upgrade
+    test ! -e calls
+  done
+  post_upgrade 1.0-2 1.0-1
+  sh hook
+  sh hook
+  test ! -e console-rdp-upgrade
+  [[ $(grep -c ' try-restart ' calls) == 1 ]]
+  grep -Fq -- '--machine=1000@.host try-restart console-rdp.service' calls
+)
+add_backend "$first" "$core"
+if pacman -Q "console-rdp-$second"; then exit 1; fi
+check "$first"
+pacman -S --needed --noconfirm freerdp
+add_backend "$second"
+"${install[@]}" "$core"
+test -f /usr/share/applications/io.github.alfanick.ConsoleRDP.desktop
+# The official image excludes usr/share/doc at install time.
+test -f /usr/share/licenses/console-rdp/NOTICE.wayland
+bsdtar -tf "$core" > /tmp/packaged
+grep -Fxq usr/share/doc/console-rdp/NOTICE.wayland /tmp/packaged
+test -x "$app/restart-on-upgrade"
+test -f /usr/share/libalpm/hooks/99-console-rdp.hook
+check_upgrade
+grep -Fxq RestartPreventExitStatus=77 /usr/lib/systemd/user/console-rdp.service
+console-rdp --help
+rdpctl --help
+check x11
+check wayland
+pacman -R --noconfirm console-rdp-x11 console-rdp-wayland console-rdp
+pacman -Q freerdp
+test ! -e "$app"
+test ! -e /usr/share/applications/io.github.alfanick.ConsoleRDP.desktop

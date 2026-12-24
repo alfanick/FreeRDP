@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 BASE = "https://alfanick.github.io/FreeRDP"
 FINGERPRINT = "F74988044310FCCBF47A968253D3BEA044B61822"
+NIX_PACKAGE = False  # set at build time, never from user environment
 LIB = Path("/usr/lib/console-rdp")
 SCRIPT = LIB / "console-rdp-setup.py"
 UNIT = "console-rdp.service"
@@ -36,6 +37,13 @@ KEY = TLS / "shadow.key"
 CERT = TLS / "shadow.crt"
 DRIVES = HOME / "RDP-Drives"
 GEO_UNIT = Path("/etc/systemd/system/console-rdp-geoclue@.service")
+NIX_PROFILE = HOME / ".local/state/console-rdp/profile"
+NIX_MODULE = Path("/etc/console-rdp/module")
+PACMAN_CONF = Path("/etc/pacman.conf")
+PACMAN_INCLUDE = "Include = /etc/pacman.d/console-rdp.conf"
+PACMAN_OWNER = Path("/etc/pacman.d/console-rdp.key-owner")
+OMA_HOOK = HOME / ".config/omarchy/hooks/pre-refresh-pacman.d/console-rdp"
+OMA_BIN = Path("/usr/share/omarchy/bin")
 FEATURE = "FREERDP_SHADOW_"
 SYSTEM_PATH = "/usr/bin:/usr/sbin:/bin:/sbin"
 
@@ -92,6 +100,11 @@ class Repository:
     file: Path
 
     def content(self):
+        if self.manager == "pacman":
+            return (
+                "[console-rdp]\nSigLevel = Required TrustedOnly\n"
+                f"Server = {BASE}/pacman/{self.release}/$arch\n"
+            )
         if self.manager == "apt":
             return (
                 f"Types: deb\nURIs: {BASE}/apt/{self.release}/\nSuites: ./\n"
@@ -105,10 +118,34 @@ class Repository:
         )
 
 
+def apt_architecture_matches(machine):
+    # A Raspberry Pi OS armhf installation may be running an aarch64 kernel.
+    native = run("dpkg", "--print-architecture")
+    expected = {"aarch64": "arm64", "x86_64": "amd64"}.get(machine)
+    return native.returncode == 0 and native.stdout.strip() == expected
+
+
 def repository(info, machine):
     if machine not in ("x86_64", "aarch64"):
         return None
     distro, version = info.get("ID"), info.get("VERSION_ID", "")
+    if distro == "nixos" and version.split(".")[:2] == ["26", "11"] and NIX_PACKAGE:
+        return Repository("nix", "26.11", NIX_PROFILE, NIX_MODULE)
+    if distro in ("arch", "omarchy") and machine == "x86_64":
+        lane = "arch"
+        if distro == "omarchy" or OMA_BIN.is_dir() or Path("/usr/bin/omarchy").exists():
+            channel = OMA_BIN / "omarchy-channel-current"
+            if not channel.is_file():
+                return None
+            env = dict(os.environ, PATH=f"{OMA_BIN}:{SYSTEM_PATH}")
+            env.setdefault("OMARCHY_PATH", str(OMA_BIN.parent))
+            check = subprocess.run([channel], capture_output=True, text=True, timeout=10, env=env)
+            if check.returncode or check.stdout.strip() != "stable":
+                return None
+            lane = "omarchy"
+        return Repository(
+            "pacman", lane, Path("/etc/pacman.d/console-rdp.asc"), Path("/etc/pacman.d/console-rdp.conf")
+        )
     if distro == "fedora" and version in ("44", "45"):
         return Repository(
             "dnf",
@@ -122,7 +159,7 @@ def repository(info, machine):
         suite = {"22": "noble", "27": "resolute"}.get(version.split(".")[0])
         if info.get("UBUNTU_CODENAME", suite) != suite:
             return None
-    elif distro == "debian" and version == "13":
+    elif version == "13" and (distro == "debian" or (distro == "raspbian" and machine == "aarch64")):
         suite = "trixie"
     else:
         return None
@@ -183,6 +220,8 @@ def repo_files(repo, tmp):
 def backend_packages(manager):
     # The package accepts either complete library set. Tell the solver which
     # one to use for this desktop, including when both sessions are installed.
+    if manager == "pacman":
+        return ["console-rdp-wayland" if wayland_session() else "console-rdp-x11"]
     if manager == "apt":
         if wayland_session():
             return ["libei1", "libwayland-client0", "libxkbcommon0"]
@@ -222,7 +261,10 @@ def backend_loads():
 def ensure_backend(repo):
     if backend_loads():
         return
-    if not repo or not shadow().is_file():
+    if repo and repo.manager == "pacman":
+        update_packages(repo)
+        return
+    if not repo or NIX_PACKAGE or not shadow().is_file():
         raise SetupError("Install the current Console RDP package with setup.sh.")
     packages = backend_packages(repo.manager)
     print(f"The selected backend needs these libraries: {' '.join(packages)}")
@@ -236,12 +278,98 @@ def ensure_backend(repo):
         raise SetupError(f"{shadow()} failed to load. Reinstall the Console RDP package.")
 
 
+def pacman_hook():
+    # Omarchy restores the vendor pacman.conf on channel changes.
+    return f"""#!/usr/bin/env bash
+# Managed by Console RDP
+set -eu
+[[ -r /etc/pacman.d/console-rdp.conf ]] || exit 0
+grep -Fqx '{PACMAN_INCLUDE}' /etc/pacman.conf && exit 0
+channel=$(omarchy-channel-current)
+if [[ $channel == stable ]]; then
+  printf '\\n%s\\n' '{PACMAN_INCLUDE}' | sudo tee -a /etc/pacman.conf >/dev/null
+else
+  echo "Console RDP requires Omarchy stable. Repository disabled." >&2
+fi
+"""
+
+
+def pacman_unlink():
+    if system_file(PACMAN_CONF) and PACMAN_INCLUDE in PACMAN_CONF.read_text().splitlines():
+        execute("sudo", "sed", "-i", r"\|^Include = /etc/pacman\.d/console-rdp\.conf$|d", PACMAN_CONF)
+
+
+def pacman_untrust():
+    if system_file(PACMAN_OWNER) and PACMAN_OWNER.read_text().strip() == FINGERPRINT:
+        execute("sudo", "pacman-key", "--delete", FINGERPRINT)
+        execute("sudo", "rm", "--", PACMAN_OWNER)
+
+
+def pacman_install(repo, tmp, rollback):
+    if not system_file(PACMAN_CONF):
+        raise SetupError("Missing pacman configuration.")
+    config = PACMAN_CONF.read_text()
+    if re.search(r"(?m)^\s*\[console-rdp\]", config):
+        raise SetupError("Another Console RDP repository is already configured.")
+    if repo.release == "omarchy":
+        if OMA_HOOK.is_symlink() or (OMA_HOOK.exists() and OMA_HOOK.read_text() != pacman_hook()):
+            raise SetupError(f"Cannot replace existing {OMA_HOOK}.")
+        if not OMA_HOOK.exists():
+            OMA_HOOK.parent.mkdir(parents=True, exist_ok=True)
+            with OMA_HOOK.open("x") as hook:
+                hook.write(pacman_hook())
+            OMA_HOOK.chmod(0o700)
+            rollback.callback(OMA_HOOK.unlink, missing_ok=True)
+    if run("sudo", "pacman-key", "--list-keys", FINGERPRINT).returncode:
+        if system_file(PACMAN_OWNER):
+            raise SetupError("Existing key ownership marker needs inspection.")
+        marker = Path(tmp) / "key-owner"
+        marker.write_text(FINGERPRINT + "\n")
+        execute("sudo", "pacman-key", "--add", repo.key)
+        execute("sudo", "install", "-Dm0644", marker, PACMAN_OWNER)
+        rollback.callback(pacman_untrust)
+        execute("sudo", "pacman-key", "--lsign-key", FINGERPRINT)
+    if PACMAN_INCLUDE not in config.splitlines():
+        subprocess.run(
+            ["sudo", "tee", "-a", PACMAN_CONF],
+            text=True,
+            input="\n" + PACMAN_INCLUDE + "\n",
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        rollback.callback(pacman_unlink)
+    # Refresh just the independently signed project index. Leave the distro's
+    # own indexes untouched to avoid partial upgrades on rolling systems.
+    execute("sudo", "pacman", "--config", repo.file, "--arch", "x86_64", "-Sy")
+    # Backends depend on the exact core version, including its pkgrel.
+    packages = ["console-rdp", *backend_packages("pacman")]
+    for backend in ("console-rdp-x11", "console-rdp-wayland"):
+        if backend not in packages and not run("pacman", "-Q", backend).returncode:
+            packages.append(backend)
+    try:
+        execute("sudo", "pacman", "-S", "--needed", *(f"console-rdp/{name}" for name in packages))
+    except subprocess.CalledProcessError as error:
+        upgrade = "omarchy-update" if repo.release == "omarchy" else "sudo pacman -Syu"
+        raise SetupError(
+            "Package installation did not complete. If dependencies are out of date, "
+            f"run {upgrade} to update your system and retry setup."
+        ) from error
+
+
 def update_packages(repo):
     print(f"\nSigned {repo.manager.upper()} repository  {BASE}\nSigning key  {FINGERPRINT}")
     print("This installs or upgrades console-rdp and its dependencies for the system.")
     print("The RDP server runs as your desktop user through systemd --user.")
     print("An upgrade restarts running Console RDP services for all users.")
     print("Clients will disconnect. Finish any transfers and reconnect after the upgrade.")
+    if repo.manager == "pacman":
+        print(f"This trusts the project signing key system-wide in pacman and adds {repo.file}.")
+        print(
+            "Setup refreshes only the Console RDP repository. Review the package transaction before accepting."
+        )
+        print("If dependencies are out of date, a full system update may be required.")
+        if repo.release == "omarchy":
+            print(f"Omarchy stable will manage updates. The refresh hook is {OMA_HOOK}.")
     if not confirm("Continue with the package manager?", True):
         raise SetupError("Installation cancelled.")
     execute("sudo", "-v")
@@ -272,7 +400,9 @@ def update_packages(repo):
             source.write_text(repo.content())
             execute("sudo", "install", "-Dm0644", source, repo.file)
             rollback.callback(execute, "sudo", "rm", "-f", "--", repo.file)
-        if repo.manager == "apt":
+        if repo.manager == "pacman":
+            pacman_install(repo, tmp, rollback)
+        elif repo.manager == "apt":
             execute("sudo", "apt-get", "-o", "APT::Update::Error-Mode=any", "update")
             execute("sudo", "apt-get", "--no-remove", "install", "console-rdp", *backend_packages("apt"))
         else:
@@ -286,15 +416,31 @@ def update_packages(repo):
                 "console-rdp",
                 *(backend_packages("dnf") if action == "install" else []),
             )
+        # A successful transaction may already have installed shared files.
+        # Keep its update and signature configuration if diagnostics fail.
+        rollback.pop_all()
         if not shadow().is_file() or not SCRIPT.is_file():
             raise SetupError("Package installation did not complete.")
-        rollback.pop_all()
 
 
 def remove_package(repo):
     with tempfile.TemporaryDirectory() as tmp:
         exists, installed = repo_files(repo, tmp)
-    if repo.manager == "apt":
+    if repo.manager == "pacman":
+        packages = [
+            p
+            for p in ("console-rdp", "console-rdp-wayland", "console-rdp-x11")
+            if not run("pacman", "-Q", p).returncode
+        ]
+        if packages:
+            execute("sudo", "pacman", "-R", *packages)
+        if SCRIPT.exists():
+            raise SetupError("Package still present. Keeping repository files.")
+        pacman_unlink()
+        if OMA_HOOK.is_file() and not OMA_HOOK.is_symlink() and OMA_HOOK.read_text() == pacman_hook():
+            OMA_HOOK.unlink()
+        pacman_untrust()
+    elif repo.manager == "apt":
         execute("sudo", "apt-get", "remove", "console-rdp")
     else:
         execute("sudo", "dnf", "remove", "--no-autoremove", "console-rdp")
@@ -438,6 +584,130 @@ def desktop_config():
     return settings
 
 
+def adopt_desktop():
+    """Avoid importing a forwarded DISPLAY into the desktop or selecting another user's seat."""
+    if not (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
+        return
+    uid = str(os.getuid())
+    runtime = Path("/run/user") / uid
+    private(runtime, True)
+    # SSH may not have pam_systemd. Only use the local user's own manager.
+    os.environ.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+
+    def session():
+        listing = run("loginctl", "list-sessions", "--no-legend", "--no-pager")
+        if listing.returncode:
+            raise SetupError("Cannot verify the local desktop. Run setup at the computer.")
+        candidates = []
+        for line in listing.stdout.splitlines():
+            columns = line.split()
+            if len(columns) < 2 or columns[1] != uid or not CONNECTOR.fullmatch(columns[0]):
+                continue
+            check = run(
+                "loginctl",
+                "show-session",
+                columns[0],
+                "-p",
+                "Active",
+                "-p",
+                "Class",
+                "-p",
+                "Remote",
+                "-p",
+                "User",
+                "-p",
+                "Type",
+                "-p",
+                "LockedHint",
+                "-p",
+                "Seat",
+                "-p",
+                "Desktop",
+                "-p",
+                "Display",
+            )
+            data = dict(item.split("=", 1) for item in check.stdout.splitlines() if "=" in item)
+            if (
+                not check.returncode
+                and data.get("User") == uid
+                and data.get("Class") == "user"
+                and data.get("Remote") == "no"
+                and data.get("Active") == "yes"
+                and data.get("Type") in ("wayland", "x11")
+                and data.get("Seat")
+            ):
+                candidates.append((columns[0], data))
+        if len(candidates) != 1 or candidates[0][1].get("LockedHint") != "no":
+            raise SetupError(
+                "SSH setup needs one unlocked local desktop for your user. Run setup locally."
+            )
+        return candidates[0]
+
+    sid, data = session()
+
+    def environment():
+        reply = run("systemctl", "--user", "show-environment", "--output=json")
+        values = json.loads(reply.stdout) if not reply.returncode else {}
+        # i3 under SDDM can import only DISPLAY and XAUTHORITY. Match the
+        # actual logind display before filling in the missing metadata.
+        if (
+            isinstance(values, dict)
+            and data["Type"] == "x11"
+            and data.get("Display")
+            and data["Display"] == values.get("DISPLAY")
+        ):
+            values.setdefault("XDG_SESSION_TYPE", "x11")
+            values.setdefault("XDG_CURRENT_DESKTOP", data.get("Desktop", ""))
+        # Standalone Hyprland can omit XDG_SESSION_TYPE in its systemd import.
+        if (
+            isinstance(values, dict)
+            and data["Type"] == "wayland"
+            and data.get("Desktop")
+            and data["Desktop"].lower() in str(values.get("XDG_CURRENT_DESKTOP", "")).lower().split(":")
+        ):
+            values.setdefault("XDG_SESSION_TYPE", "wayland")
+        if (
+            not isinstance(values, dict)
+            or values.get("XDG_SESSION_TYPE") != data["Type"]
+            or values.get("XDG_SESSION_ID", sid) != sid
+            or values.get("XDG_SEAT", data["Seat"]) != data["Seat"]
+        ):
+            raise SetupError("The user manager and login session disagree. Run setup locally.")
+        keys = ("DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
+        env = {k: values.get(k, "") for k in keys}
+        if any(not isinstance(v, str) or "\0" in v for v in env.values()):
+            raise SetupError("Invalid display environment.")
+        if data["Type"] == "wayland":
+            name = env["WAYLAND_DISPLAY"]
+            if (
+                not CONNECTOR.fullmatch(name)
+                or (runtime / name).is_symlink()
+                or not (runtime / name).is_socket()
+                or (runtime / name).stat().st_uid != os.getuid()
+            ):
+                raise SetupError("The local Wayland socket is unavailable.")
+        elif (data.get("Display") and data["Display"] != env["DISPLAY"]) or not re.fullmatch(
+            r":[0-9]+(?:\.[0-9]+)?", env["DISPLAY"]
+        ):
+            raise SetupError("Expected a local X11 display.")
+        return env
+
+    env = environment()
+    if not confirm(
+        f"Use your local {data['Type']} desktop on {data['Seat']} (session {sid})? "
+        "Approve sharing at the computer"
+    ):
+        raise SetupError("Desktop selection cancelled.")
+    if session() != (sid, data) or environment() != env:
+        raise SetupError("Local desktop changed. Try setup again.")
+    for k, v in env.items():
+        os.environ.pop(k, None)
+        if v:
+            os.environ[k] = v
+    os.environ["XDG_SESSION_ID"] = sid
+    os.environ["XDG_SEAT"] = data["Seat"]
+
+
 def wayland_session():
     session = os.environ.get("XDG_SESSION_TYPE", "").lower()
     return session == "wayland" or (session != "x11" and bool(os.environ.get("WAYLAND_DISPLAY")))
@@ -504,8 +774,18 @@ def portal_display():
         raise SetupError("Open a terminal inside the Wayland desktop and try again.")
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
     desktops = set(desktop.upper().split(":"))
+    if "HYPRLAND" in desktops:
+        return "Hyprland"
+    if "LABWC" in desktops and Path("/etc/rpi-issue").exists():
+        raise SetupError(
+            "Raspberry Pi OS needs X11. In sudo raspi-config select Advanced Options > "
+            "Wayland > X11 (Openbox), reboot, then run setup again."
+        )
     if not desktops.intersection({"GNOME", "KDE"}):
-        raise SetupError("Wayland support requires a KDE Plasma or GNOME session.")
+        raise SetupError(
+            "Wayland control supports KDE Plasma, GNOME and Hyprland. "
+            "This compositor has not passed the input and lock checks."
+        )
     return "KDE Plasma" if "KDE" in desktops else "GNOME"
 
 
@@ -568,8 +848,52 @@ def portal_status():
     return result
 
 
+def hyprland_grant(desktop, sharing):
+    # ScreenCast alone never authorizes virtual input or the data-control protocol.
+    name = desktop["CONNECTOR"]
+    if name == "auto" or not CONNECTOR.fullmatch(name):
+        raise SetupError("Select a physical output before granting access.")
+    if not shutil.which("zenity"):
+        raise SetupError("Install zenity to grant keyboard and pointer access on the local desktop.")
+
+    def authorize(text):
+        response = subprocess.run(
+            [
+                "zenity",
+                "--question",
+                "--default-cancel",
+                "--no-markup",
+                "--title=Console RDP - Hyprland",
+                "--ok-label=Allow",
+                "--cancel-label=Deny",
+                "--text=" + text,
+            ],
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            env=dict(os.environ, LC_ALL="C.UTF-8", GDK_BACKEND="wayland"),
+        )
+        if response.returncode not in (0, 1):
+            raise SetupError(
+                f"Could not display the local approval dialog (zenity {response.returncode})."
+            )
+        return response.returncode == 0
+
+    print("Approve virtual input locally in Hyprland. Screen sharing will ask separately.", flush=True)
+    if not authorize(
+        f"Allow Console RDP clients to control this desktop while sharing {name}?\n\n"
+        "Virtual keyboard and mouse access affects the whole desktop. "
+        "This choice is saved until you revoke it with console-rdp reauthorize."
+    ):
+        raise SetupError("Local keyboard and pointer access declined.")
+    clip = sharing["CLIPBOARD"] != "0" and authorize(
+        "Also allow authenticated clients to read and replace clipboard text while connected? "
+        "This permission is saved separately from screen sharing."
+    )
+    return f"{name}\n{int(clip)}\n".encode()
+
+
 def portal_environment(desktop, sharing):
-    portal_display()
+    platform_name = portal_display()
     directory = CONFIG / "wayland"
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory, True)
@@ -582,6 +906,21 @@ def portal_environment(desktop, sharing):
         FEATURE + "PORTAL_MONITOR": desktop["CONNECTOR"],
         FEATURE + "PORTAL_STATUS": str(status),
     }
+    if platform_name == "Hyprland":
+        grant = directory / "hyprland.approval"
+        if not grant.exists():
+            raise SetupError("Open console-rdp setup to grant Hyprland input access locally.")
+        private(grant)
+        fields = grant.read_text().splitlines()
+        if len(fields) != 2 or fields[0] != desktop["CONNECTOR"] or fields[1] not in ("0", "1"):
+            raise SetupError("Hyprland approval does not match the selected output. Run setup again.")
+        env[FEATURE + "HYPRLAND_INPUT"] = "1"
+        if fields[1] == "1" and sharing["CLIPBOARD"] != "0":
+            env[FEATURE + "HYPRLAND_CLIPBOARD"] = "1"
+            env[FEATURE + "CLIPBOARD"] = "1"
+        else:
+            env[FEATURE + "CLIPBOARD"] = "0"
+        return env
     if desktop["PEN"] == "1" and sharing["TOUCH"] == "1" and os.access("/dev/uinput", os.W_OK):
         env[FEATURE + "PEN"] = "1"
     return env
@@ -608,6 +947,12 @@ def configure_portal(desktop, sharing):
             print("For copy and paste, also turn on Allow Clipboard Access if offered.")
     print("The session stays authorized between connections. Older portals may ask again at login.")
     effective["PEN"] = "0"
+    if platform_name == "Hyprland":
+        print(
+            "Hyprland supports virtual keyboard and pointer, with optional text clipboard. "
+            "Touch and pen are unavailable."
+        )
+        return effective
     if sharing["TOUCH"] == "1":
         if len(choices) == 1 and os.access("/dev/uinput", os.W_OK):
             print("The optional pen uses a virtual Linux input device outside the desktop portal.")
@@ -773,9 +1118,13 @@ def choose_features(old, perf):
     settings["LOCATION"] = str(
         int(confirm("Allow on-demand client location requests?", old.get("LOCATION") == "1"))
     )
-    geo = settings["LOCATION"] == "1" and confirm(
-        "Install the system GeoClue bridge for authorized apps (requires sudo)?",
-        owns_geo(),
+    geo = (
+        not NIX_PACKAGE
+        and settings["LOCATION"] == "1"
+        and confirm(
+            "Install the system GeoClue bridge for authorized apps (requires sudo)?",
+            owns_geo(),
+        )
     )
     tuning = PERFORMANCE | perf
     tuning["UDP"] = str(
@@ -1063,7 +1412,15 @@ def serve():
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
     env["XDG_CONFIG_HOME"] = str(CONFIG)
     if backend == "portal":
-        env.update(portal_environment(desktop, sharing))
+        try:
+            env.update(portal_environment(desktop, sharing))
+        except SetupError as exc:
+            print(f"console-rdp: {exc}", file=sys.stderr)
+            return 77
+        if env.get(FEATURE + "HYPRLAND_INPUT"):
+            env.pop(FEATURE + "TOUCH", None)
+            if env.get(FEATURE + "CLIPBOARD") == "0":
+                env.pop(FEATURE + "CLIPBOARD")
     command = [
         "stdbuf",
         "-oL",
@@ -1092,6 +1449,8 @@ def serve():
             try:
                 code = process.wait(timeout=10)
                 if code == 77:
+                    if env.get(FEATURE + "HYPRLAND_INPUT"):
+                        (CONFIG / "wayland/hyprland.approval").unlink(missing_ok=True)
                     return 77
                 if code:
                     raise SetupError(f"Shadow exited with status {code}.")
@@ -1195,26 +1554,37 @@ def portal_diagnostics(record):
         if sources & 1 and modes & 6
         else "Enable your desktop's ScreenCast portal with monitor and cursor support.",
     )
-    record(
-        "RemoteDesktop",
-        "ok" if devices & 3 == 3 else "blocked",
-        f"v{version}, keyboard and pointer"
-        if devices & 3 == 3
-        else "Your desktop's RemoteDesktop portal must offer both keyboard and pointer.",
-    )
-    if version == 1:
-        record("approval", "optional", "This portal may ask again at every login or service restart.")
-    record(
-        "touch",
-        "ok" if devices & 4 else "optional",
-        "available on approval" if devices & 4 else "not offered by this portal",
-    )
-    clipboard = portal_property("Clipboard", "version")
-    record(
-        "clipboard",
-        "ok" if clipboard else "optional",
-        f"portal v{clipboard}" if clipboard else "not offered by this portal",
-    )
+    if name == "Hyprland":
+        record(
+            "input",
+            "ok" if shutil.which("zenity") else "install",
+            "virtual keyboard and pointer require local approval and a compositor lock observer",
+        )
+        record("clipboard", "optional", "text with separate local approval")
+        record("touch", "optional", "touch and pen unavailable on Hyprland")
+    else:
+        record(
+            "RemoteDesktop",
+            "ok" if devices & 3 == 3 else "blocked",
+            f"v{version}, keyboard and pointer"
+            if devices & 3 == 3
+            else "Your desktop's RemoteDesktop portal must offer both keyboard and pointer.",
+        )
+        if version == 1:
+            record(
+                "approval", "optional", "This portal may ask again at every login or service restart."
+            )
+        record(
+            "touch",
+            "ok" if devices & 4 else "optional",
+            "available on approval" if devices & 4 else "not offered by this portal",
+        )
+        clipboard = portal_property("Clipboard", "version")
+        record(
+            "clipboard",
+            "ok" if clipboard else "optional",
+            f"portal v{clipboard}" if clipboard else "not offered by this portal",
+        )
     pipewire = (portal_runtime() / "pipewire-0").is_socket()
     record(
         "PipeWire",
@@ -1239,7 +1609,10 @@ def reauthorize():
         raise SetupError("Run console-rdp setup in the Wayland desktop first.")
     if active_peer():
         raise SetupError("Disconnect RDP before resetting the Wayland approval.")
-    token = directory / ("kde.token" if name == "KDE Plasma" else "gnome.token")
+    token = (
+        directory
+        / {"KDE Plasma": "kde.token", "GNOME": "gnome.token", "Hyprland": "hyprland.token"}[name]
+    )
     if not confirm(f"Stop Console RDP, forget the {name} approval and request access again?"):
         return
     import_display()
@@ -1247,6 +1620,10 @@ def reauthorize():
     if token.exists() or token.is_symlink():
         private(token)
         token.unlink()
+    if name == "Hyprland":
+        grant = directory / "hyprland.approval"
+        grant.unlink(missing_ok=True)
+        write_private(grant, hyprland_grant(desktop_config(), configuration()[1]))
     execute("systemctl", "--user", "start", UNIT)
     print(f"Approve the request on the {name} desktop, then run console-rdp status.")
 
@@ -1288,6 +1665,12 @@ def doctor(repo, info, as_json=False):
         checks[key] = {"status": status, "detail": message}
 
     depth = x11_depth()
+    if repo and repo.manager == "apt" and not apt_architecture_matches(platform.machine()):
+        record(
+            "architecture",
+            "blocked",
+            "Use a 64-bit OS matching the kernel. 32-bit armhf is unsupported.",
+        )
     record(
         "platform",
         "ok" if repo else "blocked",
@@ -1314,10 +1697,18 @@ def doctor(repo, info, as_json=False):
             "systemctl", "--user", "is-active", "--quiet", "graphical-session.target"
         ).returncode
         if not graphical:
+            login_file = DESKTOP_ENTRY.replace("/usr/bin/console-rdp", stable_command())
+            configured = (
+                AUTOSTART.is_file()
+                and not AUTOSTART.is_symlink()
+                and AUTOSTART.read_text() == login_file
+            )
             record(
                 "autostart",
-                "warning",
-                "Desktop does not currently activate graphical-session.target.",
+                "ok" if configured else "optional",
+                "Desktop login hook installed."
+                if configured
+                else "Setup will offer a desktop login hook.",
             )
     if shadow().is_file() and not backend_loads():
         record("libraries", "install", "Run console-rdp setup to install the session libraries.")
@@ -1401,6 +1792,9 @@ def summary(address, network, sharing, perf, user, geo, desktop):
     extras = [
         k.lower() for k in ("AUDIO", "MICROPHONE", "CAMERA", "TOUCH", "LOCATION") if sharing[k] != "0"
     ]
+    if wayland_session() and portal_display() == "Hyprland":
+        extras = [item for item in extras if item != "touch"]
+        sharing = sharing | {"CLIPBOARD": "1" if sharing["CLIPBOARD"] != "0" else "0"}
     if wayland_session() and desktop["PEN"] == "1":
         extras.append("pen via uinput")
     if geo:
@@ -1424,11 +1818,104 @@ NoDisplay=true
 """
 
 
+def module_managed():
+    return NIX_PACKAGE and NIX_MODULE.is_file()
+
+
+def stable_command():
+    if not NIX_PACKAGE:
+        return "/usr/bin/console-rdp"
+    if module_managed():
+        return "/run/current-system/sw/bin/console-rdp"
+    return str(NIX_PROFILE / "bin/console-rdp")
+
+
+def packaged_unit():
+    if not NIX_PACKAGE:
+        return Path("/usr/lib/systemd/user") / UNIT
+    if module_managed():
+        return Path("/etc/systemd/user") / UNIT
+    return NIX_PROFILE / "lib/systemd/user" / UNIT
+
+
+def profile_links(enabled):
+    if not NIX_PACKAGE or module_managed():
+        return
+    entry = "io.github.alfanick.ConsoleRDP.desktop"
+    links = {
+        HOME / ".config/systemd/user" / UNIT: packaged_unit(),
+        HOME / ".local/share/applications" / entry: NIX_PROFILE / "share/applications" / entry,
+        **{
+            HOME / ".local/bin" / exe: NIX_PROFILE / "bin" / exe
+            for exe in ("console-rdp", "rdpctl", "rdp-location")
+        },
+    }
+    if enabled:
+        for target, source in links.items():
+            ours = target.is_symlink() and target.readlink() == source
+            if not source.is_file() or (not ours and (target.exists() or target.is_symlink())):
+                raise SetupError(f"Cannot link {target} to {source}. Review this path.")
+    for target, source in links.items():
+        if target.is_symlink() and target.readlink() == source:
+            if not enabled:
+                target.unlink()
+        elif enabled:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.symlink_to(source)
+
+
+def session_hook(enabled):
+    """Offer a login command on desktops that do not process XDG autostart."""
+    desktops = os.getenv("XDG_CURRENT_DESKTOP", "").lower().split(":")
+    cmd = stable_command()
+    if not re.fullmatch(r"[a-zA-Z0-9_./+-]+", cmd):
+        if enabled:
+            print("Use the desktop's autostart preferences to run", cmd, "login")
+        return
+    hypr = HOME / ".config/hypr"
+    entries = [
+        ("i3", HOME / ".config/i3/config", f"exec --no-startup-id {cmd} login"),
+        ("i3", HOME / ".i3/config", f"exec --no-startup-id {cmd} login"),
+        (
+            "hyprland",
+            hypr / "autostart.lua",
+            f'hl.on("hyprland.start", function() hl.exec_cmd("{cmd} login") end)',
+        ),
+        (
+            "hyprland",
+            hypr / "hyprland.lua",
+            f'hl.on("hyprland.start", function() hl.exec_cmd("{cmd} login") end)',
+        ),
+        ("hyprland", hypr / "hyprland.conf", f"exec-once = {cmd} login"),
+    ]
+    for desktop, path, line in entries:
+        if enabled and desktop not in desktops:
+            continue
+        if not path.is_file() or path.is_symlink() or path.stat().st_uid != os.getuid():
+            continue
+        text = path.read_text()
+        comment = "--" if path.suffix == ".lua" else "#"
+        block = f"\n{comment} Console RDP login\n{line}\n"
+        if not enabled:
+            if block in text:
+                path.write_text(text.replace(block, ""))
+            continue
+        if line not in text:
+            print(f"Login command   {line}")
+            if confirm(f"Append this login command to {path}?", True):
+                with path.open("a") as cfg:
+                    cfg.write(block)
+        return
+    if enabled and set(desktops) & {"i3", "hyprland"}:
+        print(f"Add this command to your desktop autostart configuration: {cmd} login")
+
+
 def desktop_fallback(enabled):
     # Some desktops never activate graphical-session.target. Still use the
     # same service, importing the desktop environment once at graphical login.
+    entry_text = DESKTOP_ENTRY.replace("/usr/bin/console-rdp", stable_command())
     if AUTOSTART.exists() or AUTOSTART.is_symlink():
-        if AUTOSTART.is_symlink() or not AUTOSTART.is_file() or AUTOSTART.read_text() != DESKTOP_ENTRY:
+        if AUTOSTART.is_symlink() or not AUTOSTART.is_file() or AUTOSTART.read_text() != entry_text:
             if enabled:
                 raise SetupError(f"Cannot install desktop autostart over an existing {AUTOSTART}.")
             return
@@ -1437,7 +1924,7 @@ def desktop_fallback(enabled):
     elif enabled:
         AUTOSTART.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with AUTOSTART.open("x") as entry:
-            entry.write(DESKTOP_ENTRY)
+            entry.write(entry_text)
 
 
 def import_display():
@@ -1457,9 +1944,11 @@ def configure():
     if wayland_session():
         portal_display()
     elif x11_depth() not in (24, 30, 32):
-        raise SetupError("Requires an X11 desktop at depth 24, 30 or 32, or KDE/GNOME on Wayland.")
+        raise SetupError(
+            "Requires an X11 desktop at depth 24, 30 or 32, or KDE, GNOME or Hyprland on Wayland."
+        )
     fragment = property_value("FragmentPath")
-    if fragment and Path(fragment).resolve() != Path("/usr/lib/systemd/user") / UNIT:
+    if fragment and Path(fragment).resolve() != packaged_unit().resolve():
         raise SetupError(
             f"An existing unit overrides the packaged one at {fragment}. "
             "Back up and retire it before continuing."
@@ -1494,10 +1983,16 @@ def configure():
     for directory in (CONFIG, TLS.parent, TLS):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         private(directory, True)
+    if wayland_session() and portal_display() == "Hyprland":
+        directory = CONFIG / "wayland"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        private(directory, True)
+        grant = hyprland_grant(desktop, sharing)
+        write_private(directory / "hyprland.approval", grant)
     if not SAM.exists():
         new_password(user)
     fp = certificate(address)
-    if geo or owns_geo():
+    if not NIX_PACKAGE and (geo or owns_geo()):
         try:
             geoclue(geo)
         except (OSError, subprocess.CalledProcessError):
@@ -1514,10 +2009,16 @@ def configure():
         del saved_perf["EXPERIMENTAL_CODEC"]
     save_config("performance.conf", saved_perf, FEATURE)
     shortcut(sharing["DRIVE_LINK"] == "1" and sharing["DRIVES"] != "0")
+    profile_links(True)
+    if module_managed():
+        (CONFIG / "disabled").unlink(missing_ok=True)
     execute("systemctl", "--user", "daemon-reload")
-    execute("systemctl", "--user", "enable", UNIT)
+    if not module_managed():
+        execute("systemctl", "--user", "enable", UNIT)
     graphical = run("systemctl", "--user", "is-active", "--quiet", "graphical-session.target")
     desktop_fallback(graphical.returncode != 0)
+    if graphical.returncode:
+        session_hook(True)
     upgraded = os.environ.pop("CONSOLE_RDP_PACKAGE_RESTART", "")
     if (
         upgraded
@@ -1546,7 +2047,7 @@ def configure():
         f"\nUsername  {user}\nVerify TLS SHA-256  {fp}"
         f"\n\nYour settings\n  {CONFIG}/network.conf\n  {CONFIG}/sharing.conf\n  {CONFIG}/performance.conf"
         f"\nPrivate credentials\n  {SAM}\n  {CERT}\n  {KEY}"
-        f"\nService  /usr/lib/systemd/user/{UNIT}"
+        f"\nService  {packaged_unit()}"
         "\n\nconsole-rdp setup    console-rdp doctor    console-rdp password    rdpctl status"
     )
     if wayland_session():
@@ -1564,11 +2065,32 @@ def uninstall(repo):
         raise SetupError("Disconnect RDP before uninstalling.")
     if not confirm("Disable Console RDP for your user and remove its optional GeoClue integration?"):
         return
-    execute("systemctl", "--user", "disable", "--now", UNIT)
-    geoclue(False)
+    if module_managed():
+        if CONFIG.is_dir():
+            private(CONFIG, True)
+            write_private(CONFIG / "disabled", b"Disabled by console-rdp uninstall\n")
+        execute("systemctl", "--user", "stop", UNIT)
+        print(
+            "Remove your username from services.console-rdp.users and rebuild NixOS to disable autostart."
+        )
+    else:
+        execute("systemctl", "--user", "disable", "--now", UNIT)
+    if not NIX_PACKAGE:
+        geoclue(False)
+    session_hook(False)
+    profile_links(False)
     desktop_fallback(False)
     shortcut(False)
     print(f"Kept your settings and credentials in {CONFIG}.")
+    if NIX_PACKAGE:
+        if not module_managed() and confirm("Remove the dedicated Console RDP user profile?"):
+            if NIX_PROFILE.is_symlink():
+                NIX_PROFILE.unlink()
+            for link in NIX_PROFILE.parent.glob("profile-*-link"):
+                if re.fullmatch(r"profile-[0-9]+-link", link.name) and link.is_symlink():
+                    link.unlink()
+            execute("systemctl", "--user", "daemon-reload")
+        return
     if repo and confirm("Remove the shared package and repository for all local users?"):
         if GEO_UNIT.exists():
             raise SetupError("Another user has enabled GeoClue. Keeping the shared package.")
@@ -1602,6 +2124,12 @@ def main():
     try:
         info = platform.freedesktop_os_release()
         repo = repository(info, platform.machine())
+        if args.command == "login" and (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
+            raise SetupError(
+                "The login command is for local desktop autostart. Use console-rdp setup over SSH."
+            )
+        if args.command in ("setup", "configure", "reauthorize") and sys.stdin.isatty():
+            adopt_desktop()
         if args.command == "doctor":
             return 0 if doctor(repo, info, args.json)[0] else 1
         if os.getuid() == 0:
@@ -1616,9 +2144,10 @@ def main():
                 return 77
             return serve() or 0
         elif args.command == "login":
-            if (wayland_session() or x11_depth() in (24, 30, 32)) and not run(
-                "systemctl", "--user", "is-enabled", "--quiet", UNIT
-            ).returncode:
+            if (wayland_session() or x11_depth() in (24, 30, 32)) and (
+                module_managed()
+                or not run("systemctl", "--user", "is-enabled", "--quiet", UNIT).returncode
+            ):
                 import_display()
                 execute("systemctl", "--user", "start", UNIT)
         elif args.command == "status":
@@ -1635,7 +2164,7 @@ def main():
             print("Password changed. New connections use the updated credential.")
         elif args.command == "uninstall":
             uninstall(repo)
-        elif args.command == "setup" and Path(__file__).resolve() != SCRIPT:
+        elif args.command == "setup" and not NIX_PACKAGE and Path(__file__).resolve() != SCRIPT:
             if doctor(repo, info)[1]:
                 raise SetupError("Resolve the blocked checks before installing.")
             before = property_value("InvocationID")
@@ -1643,9 +2172,13 @@ def main():
             after = property_value("InvocationID")
             if before and after and before != after:
                 os.environ["CONSOLE_RDP_PACKAGE_RESTART"] = after
+            # This process already verified the session and replaced any
+            # forwarded display. Do not ask twice across the installer handoff.
+            os.environ.pop("SSH_CONNECTION", None)
+            os.environ.pop("SSH_TTY", None)
             os.execv("/usr/bin/console-rdp", ["console-rdp", "configure"])
         else:
-            if args.command == "setup" and doctor(repo, info)[1]:
+            if doctor(repo, info)[1]:
                 raise SetupError("Resolve the blocked checks before continuing.")
             ensure_backend(repo)
             configure()

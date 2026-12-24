@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# From the checkout root: packaging/console-rdp/vm/media arch dist
+set -euo pipefail
+[[ $1 =~ ^(arch|omarchy)$ && $(uname -m) == x86_64 ]]
+artifacts=$(realpath "$2")
+base=packaging/console-rdp/vm
+iid=$(mktemp)
+trap 'unlink "$iid" 2>/dev/null || :' EXIT
+docker build --build-arg "SYSTEM=$1" --iidfile "$iid" -f "$base/media.Dockerfile" "$base"
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+  -v "$PWD:/src:ro" -v "$artifacts:/artifacts:ro" "$(cat "$iid")" \
+  "$base/media-run" "$1" "$(readlink /proc/self/ns/net)"

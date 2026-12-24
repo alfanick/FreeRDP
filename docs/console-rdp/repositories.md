@@ -2,7 +2,7 @@
 
 The [interactive installer](install.md) sets up these repositories automatically. Use the manual method below if you want to check the release first or manage package sources yourself. Package installation alone leaves desktop sharing disabled for a new user.
 
-Each package includes both X11 and Wayland backends. APT and DNF require a complete set of libraries for at least one backend. The interactive installer requests the libraries for the current desktop. On a manually installed system, `console-rdp setup` can add missing libraries if you switch desktop types. You do not need a second desktop environment.
+Each DEB and RPM includes both X11 and Wayland backends. APT and DNF require a complete set of libraries for at least one backend. The interactive installer requests the libraries for the current desktop. On a manually installed system, `console-rdp setup` can add missing libraries if you switch desktop types. You do not need a second desktop environment.
 
 ## Check the signing key
 
@@ -22,10 +22,10 @@ Expect exactly one primary key with the fingerprint above. Signing subkeys have 
 
 ## Verify the bootstrap or release assets
 
-To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.3.1. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.3.2. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
 
 ```bash
-version=0.3.1
+version=0.3.2
 release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
 (
   set -euo pipefail
@@ -51,7 +51,7 @@ Choose the entry matching the host's distribution. Mint tracks its Ubuntu base.
 | --- | --- |
 | Ubuntu 24.04 or Mint 22.x | `noble` |
 | Ubuntu 26.04 or Mint 27.x | `resolute` |
-| Debian 13 | `trixie` |
+| Debian 13 or Raspberry Pi OS Trixie (64-bit X11) | `trixie` |
 
 Run from the temporary directory with the verified key. Set `suite` to the value from the table. Inspect existing files with these names before replacing them.
 
@@ -101,3 +101,21 @@ Run `console-rdp setup` in your graphical session to configure and start sharing
 **Starting with 0.2.0, upgrades restart running Console RDP user services.** Finish file transfers before updating. Connected clients must reconnect. Stopped units stay stopped. The APT hook skips a reinstall of the same version. Fedora’s systemd RPM integration can restart an active unit on an explicit reinstall as well. See [upgrading](install.md#upgrading) for service checks.
 
 Each product release includes the matching source and dependency inventories. See the [source license](../../LICENSE) and [distribution notices](../../packaging/console-rdp/NOTICE) for terms covering the binaries, FFmpeg linkage and individual components.
+
+## Arch Linux and Omarchy stable
+
+Use the [verified installer](../../setup.sh) on x86-64. Arch and Omarchy use separate binary builds because their system libraries can differ. Setup adds one include to `/etc/pacman.conf` pointing to `/etc/pacman.d/console-rdp.conf`. The server is `https://alfanick.github.io/FreeRDP/pacman/arch/$arch` on Arch and `https://alfanick.github.io/FreeRDP/pacman/omarchy/$arch` on Omarchy stable. Both require trusted signatures on the repository database and packages. Other Omarchy channels and Arch Linux ARM are unsupported.
+
+Setup verifies the primary fingerprint above, saves the key at `/etc/pacman.d/console-rdp.asc` and locally signs a new key in the system pacman keyring. Pacman trusts this key system-wide. If another administrator already installed the key, setup leaves its trust and ownership unchanged. On Omarchy the installer offers the stable repository through the `pre-refresh-pacman.d/console-rdp` hook when the distribution rewrites its configuration.
+
+The base package `console-rdp` supplies the launcher and service. Install **at least one** matching `console-rdp-x11` or `console-rdp-wayland` backend. Both can coexist. Setup requests one for the active desktop and updates any already installed backend to the same revision. It refreshes only the project index. Use your normal system update for regular upgrades, including signed packaging revisions for library changes.
+
+```bash
+pacman -Si console-rdp/console-rdp
+pacman -Q | grep '^console-rdp'
+console-rdp doctor
+```
+
+## NixOS 26.11
+
+Use [the dedicated user profile or the NixOS module](../../nix/README.md). The bootstrap verifies the signed source archive and builds with the locked Nix inputs. Profile updates use the latest installer. Module updates follow the system flake.

@@ -2,6 +2,19 @@
 # GitHub-hosted Linux runner. All package administration runs in throwaway containers.
 set -euo pipefail
 case $1 in
+  arch|omarchy)
+    [[ $(uname -m) == x86_64 ]]
+    revision=${PACMAN_REVISION:-1}
+    [[ $revision =~ ^[1-9][0-9]*$ ]]
+    mkdir -p dist
+    for mode in build x11 wayland; do
+      mount="$PWD/dist:/out:ro"
+      if [[ $mode == build ]]; then mount="$PWD/dist:/out"; fi
+      docker run --rm -v "$PWD:/src:ro" -v "$mount" -w /src docker.io/library/archlinux:base \
+        packaging/console-rdp/arch/container "$1" "$revision" "$mode"
+    done
+    packaging/console-rdp/vm/media "$1" dist
+    exit ;;
   noble) image=ubuntu:24.04 ;;
   resolute) image=ubuntu:26.04 ;;
   trixie) image=debian:13 ;;

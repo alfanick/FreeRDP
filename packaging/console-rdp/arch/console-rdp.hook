@@ -1,0 +1,9 @@
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = console-rdp
+
+[Action]
+Description = Restarting running Console RDP user services on upgrade...
+When = PostTransaction
+Exec = /usr/lib/console-rdp/restart-on-upgrade

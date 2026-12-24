@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# An ALPM Upgrade trigger also matches reinstalls and downgrades. Record the
+# comparison here and restart only after the whole transaction succeeds.
+post_upgrade() {
+  if [[ -d /run/systemd/system ]]; then
+    vercmp "$1" "$2" > /run/console-rdp-upgrade
+  fi
+}

@@ -124,7 +124,7 @@ em { color: var(--accent); font-style: normal; }
 }
 .art img { position: relative; margin-left: auto; width: 96%; }
 .platforms { border-block: 1px solid var(--line); background: #f4f3eb; }
-.platforms .wrap { padding-block: 30px; gap: 7%; }
+.platforms .wrap { padding-block: 30px; gap: 4%; }
 .eyebrow {
   font: bold .795rem/1.4 var(--mono);
   letter-spacing: .11em;
@@ -132,8 +132,8 @@ em { color: var(--accent); font-style: normal; }
   color: #af3614;
 }
 .platforms p { color: #696a63; white-space: nowrap; }
-.platforms ul { flex: 1; gap: 15px; }
-.platforms li { gap: 10px; font-size: 1.12rem; font-weight: 780; color: #484a43; letter-spacing: -.04em; }
+.platforms ul { flex: 1; gap: 15px; flex-wrap: wrap; }
+.platforms li { gap: 9px; font-size: 1.06rem; font-weight: 780; color: #484a43; letter-spacing: -.04em; white-space: nowrap; }
 .platforms img { width: 27px; height: 27px; opacity: .7; }
 
 .sharing {
@@ -267,6 +267,10 @@ code { font: .92em/1.65 var(--mono); overflow-wrap: anywhere; }
 .resources a { word-spacing: normal; }
 .commands p + h3 { margin-top: 40px; }
 .questions { border-top: 1px solid var(--line); }
+.questions table { width: 100%; margin-top: 12px; border-collapse: collapse; text-align: left; font-size: .95rem; }
+.questions th, .questions td { padding: 10px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.questions th:first-child { padding-right: 18px; width: 36%; }
+.questions td { color: var(--soft); }
 details { border-bottom: 1px solid var(--line); }
 details[open] { padding-bottom: 22px; }
 summary { display: flex; align-items: center; justify-content: space-between; gap: 15px; list-style: none; padding-block: 22px; font-size: 1.08rem; }
@@ -278,16 +282,22 @@ footer { gap: 24px; flex-wrap: wrap; padding-block: 34px; border-top: 1px solid 
 footer .brand { font-size: 1.16rem; }
 footer p { margin-right: auto; font-weight: 550; }
 
+@media (max-width: 1319px) {
+  .platforms .wrap { flex-direction: column; gap: 17px; padding-block: 24px; }
+  .platforms li { font-size: .95rem; gap: 6px; }
+  .platforms img { width: 23px; height: 23px; }
+  .platforms ul { width: 100%; }
+}
 @media (max-width: 1100px) {
   .sharing { grid-template-columns: 1fr 1fr; column-gap: 7%; }
   .hero { grid-template-columns: 49% 51%; }
   .button { padding: 14px 16px; font-size: .94rem; }
-  .platforms .wrap { gap: 4%; }
-  .platforms li { font-size: 1rem; gap: 7px; }
-  .platforms img { width: 23px; height: 23px; }
   .section { gap: 5%; }
   .how { grid-template-columns: 1fr 1.18fr; }
   .split { grid-template-columns: 32% minmax(0,1fr); }
+}
+@media (max-width: 1060px) {
+  .platforms ul { display: grid; grid-template-columns: repeat(4, max-content); max-width: 660px; gap: 17px 20px; }
 }
 @media (max-width: 900px) {
   :root { --gutter: 4vw; }
@@ -296,8 +306,6 @@ footer p { margin-right: auto; font-weight: 550; }
   nav a[href="#compare"] { display: none; }
   .button { font-size: .895rem; gap: 7px; padding-inline: 12px; }
   .actions { gap: 10px; }
-  .platforms .wrap { flex-direction: column; gap: 17px; padding-block: 24px; }
-  .platforms ul { width: 100%; justify-content: space-evenly; }
   .how, .split { grid-template-columns: 1fr; gap: 36px; }
   .section h2 + p:not(.eyebrow) { max-width: 60ch; }
   .preview { max-width: 660px; margin-inline: auto; padding: 7%; }
@@ -324,7 +332,6 @@ footer p { margin-right: auto; font-weight: 550; }
   .button { min-height: 48px; font-size: .88rem; }
   .art { max-width: 390px; width: 91%; }
   .art img { margin: auto; width: 100%; }
-  .platforms ul { justify-content: center; gap: 15px 24px; flex-wrap: wrap; }
   .platforms li { font-size: .94rem; }
   .platforms img { width: 21px; height: 21px; }
   .section { padding-block: 64px; }
@@ -338,6 +345,7 @@ footer p { margin-right: auto; font-weight: 550; }
   .preview span { width: 34px; height: 34px; right: 7px; bottom: 7px; }
 }
 @media (max-width: 600px) {
+  .platforms ul { grid-template-columns: repeat(2, max-content); max-width: 310px; gap: 15px 20px; }
   .sharing { grid-template-columns: 1fr; }
   .sharing p { margin: 6px 0 0 34px; }
 }

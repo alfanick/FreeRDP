@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# The native CI build prepares all inputs from the checked-out verified source.
+# arch/package expands the dependency lists from the actual linked libraries.
+pkgbase=console-rdp
+pkgname=(console-rdp console-rdp-x11 console-rdp-wayland)
+pkgver=@VERSION@
+pkgrel=@REVISION@
+pkgdesc='Control an existing Linux desktop over RDP'
+url='https://alfanick.github.io/FreeRDP/'
+arch=(x86_64)
+license=('Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND GPL-3.0-or-later')
+options=(!debug !strip !lto)
+depends=(python openssl systemd iproute2 coreutils fuse3)
+optdepends=('console-rdp-x11: existing X11 desktops' 'console-rdp-wayland: existing Wayland desktops')
+
+package_console-rdp() {
+  install=console-rdp.install
+  cp -a --no-preserve=ownership "$startdir/core/usr" "$pkgdir/"
+}
+
+package_console-rdp-x11() {
+  pkgdesc='Console RDP X11 session backend'
+  depends=("console-rdp=$pkgver-$pkgrel" @X11_DEPS@)
+  optdepends=()
+  cp -a --no-preserve=ownership "$startdir/x11/usr" "$pkgdir/"
+}
+
+package_console-rdp-wayland() {
+  pkgdesc='Console RDP Wayland session backend'
+  depends=("console-rdp=$pkgver-$pkgrel" zenity @WAYLAND_DEPS@)
+  optdepends=()
+  cp -a --no-preserve=ownership "$startdir/wayland/usr" "$pkgdir/"
+}

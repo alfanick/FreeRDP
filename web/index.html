@@ -45,7 +45,7 @@
           Built on FreeRDP
         </div>
         <h1 id="headline">Your Linux<br>desktop.<br><em>Anywhere.</em></h1>
-        <p>Control your <strong>X11 or Wayland</strong> desktop from <strong>Windows App</strong> on iPad. Bring your camera, microphone, audio, drives and clipboard into the same session.</p>
+        <p>Use <strong>Windows App on iPad</strong> to control the desktop already open on your Linux PC. Pick up where you left off, with your apps and files in place.</p>
         <div class="actions">
           <a class="button primary" href="#install"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Install on Linux</a>
           <a class="button" href="#how">Connect an iPad <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -66,6 +66,10 @@
           <li><img src="assets/linuxmint.svg" alt="">Linux Mint</li>
           <li><img src="assets/debian.svg" alt="">Debian</li>
           <li><img src="assets/fedora.svg" alt="">Fedora</li>
+          <li><img src="assets/archlinux.svg" alt="">Arch Linux</li>
+          <li><img src="assets/omarchy.svg" alt="">Omarchy</li>
+          <li><img src="assets/nixos.svg" alt="">NixOS</li>
+          <li><img src="assets/processor.svg" alt="">Raspberry Pi OS</li>
         </ul>
       </div>
     </div>
@@ -85,7 +89,7 @@
       </li>
       <li>
         <h3><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="5" rx="2"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M8 12h8M8 16h5"/></svg>Clipboard</h3>
-        <p>Copy and paste between devices. On Wayland, your desktop portal must allow clipboard sharing.</p>
+        <p>Copy text on your tablet and paste it into a Linux app, or copy in the other direction.</p>
       </li>
     </ul>
 
@@ -117,11 +121,11 @@
       </div>
       <div class="comparison">
         <h3>What does the fork add to FreeRDP?</h3>
-        <p>FreeRDP’s X11 Shadow server shares your desktop and supports reliable UDP. Console RDP adds Wayland sharing for KDE Plasma and GNOME, 10-bit X11 capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
+        <p>Console RDP adds Wayland sharing, 10-bit X11 capture, tablet pointer correction and live quality controls to FreeRDP’s Shadow server. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
         <h3>Why choose RDP over VNC?</h3>
         <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
         <h3>What happens on a mobile connection?</h3>
-        <p>In a 0.2.0 test, Windows App on iPad stayed connected through a switch from Wi-Fi to 5G. After a brief pause, streaming resumed on the same desktop. The server sent about 31 frames per second in the final 28 seconds of the test, using Progressive over TCP. Results vary by network and workload.</p>
+        <p>When we switched an iPad from Wi-Fi to 5G, Windows App paused briefly, then resumed on the same desktop. Your experience will depend on network conditions and what’s on screen.</p>
       </div>
     </section>
 
@@ -130,16 +134,18 @@
         <div>
           <p class="eyebrow">Get started</p>
           <h2 id="install-title">Install on Linux.</h2>
-          <p>Use X11 or a Wayland session on KDE Plasma or GNOME. You need systemd user services. Choose a private network or VPN that both devices can reach.</p>
+          <p>You’ll need a desktop with systemd user services and a private network both devices can reach.</p>
+          <p><a href="#desktops">See tested desktops</a></p>
           <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md">Read the setup guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
         </div>
         <div class="commands">
-          <h3>Ubuntu, Mint, Debian and Fedora</h3>
-          <p>Run this in a desktop terminal as your regular user. The installer requests administrator access for signed packages. The RDP server runs under your own login. <strong>Finish file transfers before upgrading.</strong> APT and DNF restart running Console RDP services. Reconnect to your desktop afterward.</p>
+          <h3>Run this in a desktop terminal</h3>
+          <p>Start as your regular user. Setup asks for administrator access when needed.</p>
           <div class="terminal">
             <code>curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash</code>
           </div>
           <p class="resources"><a href="setup.sh">Inspect installer</a> · <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/repositories.md">Manual install</a> · <a href="#packages">Verify packages</a></p>
+          <p>Where available, <code>setup.sh</code> uses your distribution’s package manager. APT, DNF or pacman can then update Console RDP with your other apps, including through automatic updates that allow third-party repositories.</p>
           <h3>Choose what to share</h3>
           <p>Start with <strong>Desktop</strong> for screen and input. <strong>Full iPad</strong> adds read/write drives, rich clipboard, speakers, microphone, cameras and touch. Each feature needs support and permission from the client and desktop. Pick <strong>Custom</strong> for individual controls. Run <code>console-rdp setup</code> to change your choices later.</p>
         </div>
@@ -153,13 +159,37 @@
         <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#troubleshooting">Troubleshooting <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
       </div>
       <div class="questions">
+        <details id="desktops">
+          <summary>Which Linux desktops have you tested?</summary>
+          <table>
+            <thead><tr><th scope="col">Distribution</th><th scope="col">Desktop session</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Arch Linux and NixOS 26.11</th><td>Xfce and i3 on X11<br>KDE Plasma, GNOME and Hyprland on Wayland</td></tr>
+              <tr><th scope="row">Omarchy stable</th><td>Hyprland on Wayland</td></tr>
+              <tr><th scope="row">Ubuntu 26.04</th><td>KDE Plasma and GNOME on Wayland</td></tr>
+              <tr><th scope="row">Linux Mint 27</th><td>X11</td></tr>
+              <tr><th scope="row">Raspberry Pi OS Trixie</th><td>X11 on emulated ARM64</td></tr>
+            </tbody>
+          </table>
+          <p>We tested Raspberry Pi OS in an emulator and the other desktops on x86-64. We haven’t tested physical Raspberry Pi boards. On Sway and niri we checked protocol availability only.</p>
+          <p>Other combinations with the same desktop interfaces should work, though we haven’t tested each one.</p>
+        </details>
+        <details id="security">
+          <summary>Is the connection encrypted, including UDP?</summary>
+          <p>Yes. TLS protects the main TCP connection. Network Level Authentication (NLA) checks your credentials before you can access the desktop.</p>
+          <p>When both devices use <a href="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/df18a918-58f6-4022-8843-b2c7ec47b948">reliable RDP-UDP</a>, a separate TLS handshake protects the data on that channel. Console RDP requires TLS 1.2 or newer for UDP. If UDP setup fails, the session continues over encrypted TCP.</p>
+          <p>Use a unique RDP password and compare the certificate’s SHA-256 fingerprint with the one setup prints. Check any unexpected change before accepting it.</p>
+          <p>For access away from home, connect both devices to <strong>WireGuard, Tailscale or another private VPN</strong>. Choose the VPN interface in setup and keep both TCP and UDP ports off the public internet.</p>
+        </details>
         <details>
-          <summary>Which Linux desktops are supported?</summary>
-          <p>Packages target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Builds cover x86-64 and ARM64 on the respective Ubuntu, Debian and Fedora bases. Use X11 or Wayland on KDE Plasma or GNOME. The package includes both backends and setup selects the libraries for your session.</p>
+          <summary>Which distributions and processors can I use?</summary>
+          <p>Signed packages cover Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45 on x86-64 and ARM64. Arch Linux and Omarchy stable use separate x86-64 pacman repositories.</p>
+          <p>For Raspberry Pi OS Trixie (64-bit), choose an <strong>X11 session</strong> before running setup. The default labwc Wayland session is unsupported. Setup uses the Debian 13 ARM64 package.</p>
+          <p>On NixOS 26.11, setup builds from signed source using pinned Nix inputs. Run setup again to update your user profile. If you use the NixOS module, update through your system configuration.</p>
         </details>
         <details>
           <summary>How do I approve Wayland sharing?</summary>
-          <p>At the Linux desktop, approve screen and input access for the selected monitor. On GNOME, turn on <strong>Allow Remote Interaction</strong>. Choose whether to allow clipboard access and remember the selection. Older portals can ask again at login or after an upgrade. A Wayland screen lock disconnects the client. Unlock locally before reconnecting.</p>
+          <p>On Linux, approve sharing for the selected monitor. On GNOME, turn on <strong>Allow Remote Interaction</strong>. On Hyprland, approve input and optional clipboard access in the Console RDP prompt. Your desktop may ask again after login. If you lock the desktop, unlock it locally before reconnecting.</p>
           <p>Check access with <code>console-rdp status</code>. Run <code>console-rdp reauthorize</code> to request permission again. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#wayland-approval">Wayland guide</a> for details.</p>
         </details>
         <details>
@@ -169,7 +199,7 @@
         </details>
         <details>
           <summary>Can someone at the computer see what I do?</summary>
-          <p>Yes. You share the physical desktop and control the same session. Keep it on a trusted network, use a unique RDP password and verify the certificate. Avoid exposing the listener to the public internet.</p>
+          <p>Yes. The local monitor shows the same desktop you control remotely. Anyone at the keyboard can interact with it too.</p>
         </details>
         <details>
           <summary>Do I need an iPad, a particular GPU or UDP?</summary>

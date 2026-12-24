@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Only a reproducible soname/loader mismatch requests a new release (42).
+# Mirror failures, malformed metadata and missing package names stop the job.
+set -euo pipefail
+[[ $PRODUCT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+suffix="$PACMAN_LANE-$PRODUCT_VERSION-$PACMAN_REVISION-x86_64.pkg.tar.zst"
+work=$(mktemp -d)
+cd "$work"
+for pkg in console-rdp console-rdp-x11 console-rdp-wayland; do
+  file="/out/$pkg-$suffix"
+  bsdtar -xOf "$file" .PKGINFO > info
+  grep -Fxq "pkgname = $pkg" info
+  grep -Fxq "pkgver = $PRODUCT_VERSION-$PACMAN_REVISION" info
+  grep -Fxq 'arch = x86_64' info
+  sed -n 's/^depend = //p' info >> deps
+  bsdtar -xf "$file" usr
+done
+grep -E '^[a-zA-Z0-9@_+.-]+$' deps | sort -u > packages
+grep -E '^[a-zA-Z0-9_+.-]+\.so=[0-9.]+-64$' deps | sort -u > abi
+grep -Eq '^libavcodec\.so=' abi
+mapfile -t packages < packages
+mapfile -t libs < abi
+pacman -S --needed --noconfirm -- "${packages[@]}"
+if pacman -T "${libs[@]}"; then
+  :
+else
+  status=$?
+  [[ $status == 127 ]] || exit "$status"
+  echo "$PACMAN_LANE requires an ABI rebuild (missing soname provider)"
+  exit 42
+fi
+for backend in x11 portal; do
+  dir=usr/lib/console-rdp/$backend
+  # ldd may automatically select a v4 library on this runner. Test each
+  # baseline library explicitly as well, including nonzero loader exits.
+  for executable in "$dir/shadow" "$dir"/lib/*.so.3 "$dir"/lib/glibc-hwcaps/x86-64-v4/*.so.3; do
+    status=0
+    ldd -r "$executable" > closure 2>&1 || status=$?
+    if grep -E 'not found|undefined symbol|cannot open shared object file' closure; then
+      echo "$PACMAN_LANE requires an ABI rebuild (unresolved symbols)"
+      exit 42
+    fi
+    if (( status )); then cat closure >&2; exit 1; fi
+  done
+done
+echo "$PACMAN_LANE: both published backends remain compatible"

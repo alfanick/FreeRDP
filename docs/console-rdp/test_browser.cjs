@@ -41,6 +41,10 @@ async function check() {
       await page.goto(base);
       await page.evaluate(() => document.fonts.ready);
       assert.equal(await page.locator(".meta a").textContent(), "v" + version);
+      assert.equal(await page.locator(".platforms img").count(), 8);
+      const rows = await page.locator(".platforms li").evaluateAll(items =>
+        new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
+      assert.equal(rows, width <= 600 ? 4 : width <= 1060 ? 2 : 1, "platform rows at " + width);
       await page.locator(".preview").scrollIntoViewIfNeeded();
       await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
       await page.evaluate(() => window.scrollTo(0, 0));
@@ -56,6 +60,10 @@ async function check() {
       assert.equal(await page.evaluate(() => window.copied), "curl -fsSL " + base + "setup.sh | bash");
       await page.locator('a[href="#packages"]').click();
       await page.locator("#packages p").first().waitFor({ timeout: 2000 });
+      await page.locator('a[href="#desktops"]').click();
+      await page.locator("#desktops table").waitFor({ timeout: 2000 });
+      await page.locator("#security summary").click();
+      assert.ok(await page.locator("#security p").first().isVisible());
       await page.evaluate(() => document.querySelectorAll("details").forEach(d => d.open = true));
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
       console.log(engine, width, "OK");

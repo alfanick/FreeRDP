@@ -1,0 +1,49 @@
+name: Console RDP desktop VM
+on:
+  workflow_call:
+    inputs:
+      system:
+        required: true
+        type: string
+      revision:
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VM_DISTRO: ${{ inputs.system }}
+      VM_PORT: '38322'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: packages-${{ inputs.system }}-ubuntu-24.04
+          path: dist/
+      - name: Install isolated VM test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl qemu-system-x86 qemu-utils ovmf genisoimage tesseract-ocr tesseract-ocr-eng python3-xlib python3-pexpect python3-pil freerdp3-x11 xauth xvfb xclip openssh-client
+          VM_DIR="$RUNNER_TEMP/console-vm"
+          echo "VM_DIR=$VM_DIR" >>"$GITHUB_ENV"
+          sudo setfacl -m u:"$USER":rw /dev/kvm
+          install -d -m700 "$VM_DIR"
+      - name: Verify interactive desktop sharing using a native RDP client
+        env:
+          PATH_PREFIX: /usr/bin
+        run: |
+          export PATH="$PATH_PREFIX:$PATH"
+          v=packaging/console-rdp/vm
+          case "$VM_DISTRO" in
+            arch) "$v/arch-install" "$PWD/dist" ;;
+            omarchy) "$v/omarchy-install" "$PWD/dist" ;;
+            *) exit 1 ;;
+          esac

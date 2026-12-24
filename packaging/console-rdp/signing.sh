@@ -29,3 +29,19 @@ sign() {
 verify() {
     gpgv --keyring "$GNUPGHOME/pinned.gpg" "$@"
 }
+
+sign_release_tag() {
+  local tag=$1 message=$2
+  if git show-ref --verify --quiet "refs/tags/$tag"; then
+    [[ $(git rev-parse "$tag^{commit}") == "$(git rev-parse HEAD)" ]]
+  else
+    cat > "$GNUPGHOME/sign-tag" <<'GPG'
+#!/bin/sh
+exec gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" "$@"
+GPG
+    chmod 700 "$GNUPGHOME/sign-tag"
+    git -c user.name='Console RDP releases' -c user.email=33990+alfanick@users.noreply.github.com \
+        -c gpg.program="$GNUPGHOME/sign-tag" tag -s -u "$GPG_FINGERPRINT" -m "$message" "$tag"
+  fi
+  git verify-tag "$tag"
+}

@@ -17,6 +17,10 @@
 #include <winpr/sysinfo.h>
 #include <freerdp/log.h>
 #include "xdg-output-unstable-v1-client-protocol.h"
+#include "hyprland-lock-notify-v1-client-protocol.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "wlr-data-control-unstable-v1-client-protocol.h"
 #include "portal_session.h"
 
 #define TAG SERVER_TAG("shadow.portal.session")
@@ -53,6 +57,10 @@ struct portal_session
 	struct wl_display* display;
 	struct wl_registry* registry;
 	struct zxdg_output_manager_v1* manager;
+	PortalNative native;
+	struct hyprland_lock_notifier_v1* notifier;
+	struct hyprland_lock_notification_v1* notification;
+	uint32_t seatName, pointerName, keyboardName, notifierName, clipboardName;
 	PortalOutput outputs[MAX_OUTPUTS];
 	size_t count;
 	BOOL ready, changed, locked, closed, lost, clipboardRequested, registered;
@@ -127,6 +135,70 @@ static const struct zxdg_output_v1_listener output_listener = { .logical_positio
 	                                                            .done = output_done,
 	                                                            .description = output_description };
 
+static void native_locked(void* data, struct hyprland_lock_notification_v1* notification)
+{
+	PortalSession* s = data;
+	(void)notification;
+	s->locked = TRUE;
+	/* Latch even a lock/unlock pair in the same dispatch. A new session
+	 * must observe a local unlock before it can acquire another stream. */
+	if (s->path[0])
+		s->suspended = TRUE;
+}
+
+static void native_unlocked(void* data, struct hyprland_lock_notification_v1* notification)
+{
+	PortalSession* s = data;
+	(void)notification;
+	s->locked = FALSE;
+}
+
+static const struct hyprland_lock_notification_v1_listener native_lock_listener = {
+	.locked = native_locked, .unlocked = native_unlocked
+};
+
+/* Bind managers only on explicit opt-in. Monitor enumeration never requests
+ * input or clipboard privileges. A second seat makes the selection ambiguous. */
+static void native_global(PortalSession* s, uint32_t name, const char* interface, uint32_t version)
+{
+	if (!strcmp(interface, wl_seat_interface.name))
+	{
+		if (s->seatName)
+			s->changed = TRUE;
+		else
+		{
+			s->seatName = name;
+			s->native.seat = wl_registry_bind(s->registry, name, &wl_seat_interface, 1);
+		}
+	}
+	else if (!s->notifier && !strcmp(interface, hyprland_lock_notifier_v1_interface.name))
+	{
+		s->notifierName = name;
+		s->notifier = wl_registry_bind(s->registry, name, &hyprland_lock_notifier_v1_interface, 1);
+	}
+	else if (!s->native.keyboard &&
+	         !strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name))
+	{
+		s->keyboardName = name;
+		s->native.keyboard =
+		    wl_registry_bind(s->registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+	}
+	else if (!s->native.pointer && version >= 2 &&
+	         !strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name))
+	{
+		s->pointerName = name;
+		s->native.pointer =
+		    wl_registry_bind(s->registry, name, &zwlr_virtual_pointer_manager_v1_interface, 2);
+	}
+	else if (s->clipboardRequested && !s->native.clipboard &&
+	         !strcmp(interface, zwlr_data_control_manager_v1_interface.name))
+	{
+		s->clipboardName = name;
+		s->native.clipboard =
+		    wl_registry_bind(s->registry, name, &zwlr_data_control_manager_v1_interface, 1);
+	}
+}
+
 static void registry_global(void* data, struct wl_registry* registry, uint32_t name,
                             const char* interface, uint32_t version)
 {
@@ -147,12 +219,18 @@ static void registry_global(void* data, struct wl_registry* registry, uint32_t n
 	else if (!s->manager && version >= 2 &&
 	         !strcmp(interface, zxdg_output_manager_v1_interface.name))
 		s->manager = wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, 2);
+	else if (s->stream.hyprland)
+		native_global(s, name, interface, version);
 }
 
 static void registry_remove(void* data, struct wl_registry* registry, uint32_t name)
 {
 	PortalSession* s = data;
 	(void)registry;
+	if (s->stream.hyprland &&
+	    (name == s->seatName || name == s->notifierName || name == s->keyboardName ||
+	     name == s->pointerName || name == s->clipboardName))
+		s->lost = TRUE;
 	for (size_t i = 0; i < s->count; i++)
 	{
 		if (s->outputs[i].global == name)
@@ -172,6 +250,22 @@ static BOOL output_init(PortalSession* s)
 	if (!s->registry || wl_registry_add_listener(s->registry, &registry_listener, s) < 0 ||
 	    wl_display_roundtrip(s->display) < 0 || !s->manager || !s->count || s->changed)
 		return FALSE;
+	if (s->stream.hyprland)
+	{
+		if (!s->native.seat || !s->native.keyboard || !s->native.pointer || !s->notifier)
+		{
+			lastDenied = TRUE;
+			WLog_ERR(TAG, "Hyprland requires one seat, virtual keyboard, virtual pointer v2 and "
+			              "lock notifications");
+			return FALSE;
+		}
+		s->native.display = s->display;
+		s->notification = hyprland_lock_notifier_v1_get_lock_notification(s->notifier);
+		/* Already-locked is sent before the roundtrip below completes. */
+		if (!s->notification || hyprland_lock_notification_v1_add_listener(
+		                            s->notification, &native_lock_listener, s) < 0)
+			return FALSE;
+	}
 
 	for (size_t i = 0; i < s->count; i++)
 	{
@@ -182,7 +276,7 @@ static BOOL output_init(PortalSession* s)
 		if (!o->logical || zxdg_output_v1_add_listener(o->logical, &output_listener, o) < 0)
 			return FALSE;
 	}
-	if (wl_display_roundtrip(s->display) < 0 || s->changed)
+	if (wl_display_roundtrip(s->display) < 0 || s->changed || s->lost)
 		return FALSE;
 	for (size_t i = 0; i < s->count; i++)
 	{
@@ -202,6 +296,18 @@ static BOOL output_init(PortalSession* s)
 
 static void output_clear(PortalSession* s)
 {
+	if (s->notification)
+		hyprland_lock_notification_v1_destroy(s->notification);
+	if (s->notifier)
+		hyprland_lock_notifier_v1_destroy(s->notifier);
+	if (s->native.pointer)
+		zwlr_virtual_pointer_manager_v1_destroy(s->native.pointer);
+	if (s->native.keyboard)
+		zwp_virtual_keyboard_manager_v1_destroy(s->native.keyboard);
+	if (s->native.clipboard)
+		zwlr_data_control_manager_v1_destroy(s->native.clipboard);
+	if (s->native.seat)
+		wl_seat_destroy(s->native.seat);
 	for (size_t i = 0; i < s->count; i++)
 	{
 		PortalOutput* o = &s->outputs[i];
@@ -270,11 +376,19 @@ static const PortalOutput* selected_output(const PortalSession* s, const char* n
 }
 
 /* A restore token belongs to this application and the requested set of devices.
- * xdg-desktop-portal consumes it during SelectDevices. Never log portal replies. */
+ * xdg-desktop-portal consumes it during SelectDevices or SelectSources. */
 static BOOL valid_token(const char* token)
 {
 	sd_id128_t parsed;
-	return token && strlen(token) == 36 && sd_id128_from_string(token, &parsed) == 0;
+	/* xdg-desktop-portal 1.22 uses xdp_generate_token() instead of UUIDs.
+	 * Its 128 bits are encoded as unpadded D-Bus-safe base64. */
+	if (!token)
+		return FALSE;
+	const size_t length = strlen(token);
+	if (length == 22)
+		return strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+		       length;
+	return length == 36 && sd_id128_from_string(token, &parsed) == 0;
 }
 
 static BOOL open_state(PortalSession* s, const char* stateDir, char token[38])
@@ -291,8 +405,9 @@ static BOOL open_state(PortalSession* s, const char* stateDir, char token[38])
 	if (fd < 0)
 		return errno == ENOENT;
 	const BOOL ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-	                !(st.st_mode & 0077) && st.st_nlink == 1 && st.st_size == 36 &&
-	                read(fd, token, 37) == 36 && valid_token(token);
+	                !(st.st_mode & 0077) && st.st_nlink == 1 &&
+	                (st.st_size == 22 || st.st_size == 36) && read(fd, token, 37) == st.st_size &&
+	                strlen(token) == (size_t)st.st_size && valid_token(token);
 	close(fd);
 	return ok;
 }
@@ -309,7 +424,8 @@ static BOOL save_token(PortalSession* s, const char* token)
 	const int fd = openat(s->stateDir, temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return FALSE;
-	const BOOL written = write(fd, token, 36) == 36 && fsync(fd) == 0;
+	const size_t length = strlen(token);
+	const BOOL written = write(fd, token, length) == (ssize_t)length && fsync(fd) == 0;
 	if (close(fd) || !written || renameat(s->stateDir, temporary, s->stateDir, s->tokenName))
 	{
 		unlinkat(s->stateDir, temporary, 0);
@@ -345,7 +461,7 @@ static int owner_changed(sd_bus_message* message, void* data, sd_bus_error* erro
 	(void)error;
 	const char *name = nullptr, *oldOwner = nullptr, *newOwner = nullptr;
 	if (sd_bus_message_read(message, "sss", &name, &oldOwner, &newOwner) > 0 && *oldOwner &&
-	    (!strcmp(name, SERVICE) || !strcmp(name, s->locker)))
+	    (!strcmp(name, SERVICE) || (s->locker && !strcmp(name, s->locker))))
 		s->lost = TRUE;
 	return 0;
 }
@@ -368,7 +484,6 @@ static BOOL query_lock(PortalSession* s, const char* path)
 
 static BOOL setup_bus(PortalSession* s)
 {
-	s->locker = s->stream.kde ? "org.freedesktop.ScreenSaver" : "org.gnome.ScreenSaver";
 	if (sd_bus_open_user(&s->bus) < 0 ||
 	    sd_bus_set_method_call_timeout(s->bus, UINT64_C(10000000)) < 0)
 		return FALSE;
@@ -396,6 +511,9 @@ static BOOL setup_bus(PortalSession* s)
 	if (sd_bus_match_signal(s->bus, nullptr, "org.freedesktop.DBus", "/org/freedesktop/DBus",
 	                        "org.freedesktop.DBus", "NameOwnerChanged", owner_changed, s) < 0)
 		return FALSE;
+	if (s->stream.hyprland)
+		return s->notification != nullptr;
+	s->locker = s->stream.kde ? "org.freedesktop.ScreenSaver" : "org.gnome.ScreenSaver";
 	/* KDE exports two equivalent paths, but ActiveChanged can be emitted
 	 * on either. Match the screen saver service and interface on both. */
 	if (sd_bus_match_signal(s->bus, nullptr, s->locker, nullptr, s->locker, "ActiveChanged",
@@ -413,6 +531,15 @@ BOOL portal_session_dispatch(PortalSession* s, BOOL waylandReadable)
 {
 	if (!s || !s->display || !s->bus || s->closed)
 		return FALSE;
+	/* The PipeWire negotiation loop also calls here. Drain lock events on
+	 * that path before allowing the listener to start. */
+	if (s->stream.hyprland && !waylandReadable)
+	{
+		struct pollfd fd = { wl_display_get_fd(s->display), POLLIN, 0 };
+		if (poll(&fd, 1, 0) < 0 || (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
+			return FALSE;
+		waylandReadable = (fd.revents & POLLIN) != 0;
+	}
 	const int n =
 	    waylandReadable ? wl_display_dispatch(s->display) : wl_display_dispatch_pending(s->display);
 	if (n < 0 || (wl_display_flush(s->display) < 0 && errno != EAGAIN))
@@ -426,6 +553,12 @@ BOOL portal_session_dispatch(PortalSession* s, BOOL waylandReadable)
 		WLog_WARN(TAG, "Display layout changed, closing the current portal session");
 	if (rc < 0 || s->changed || s->lost)
 		return FALSE;
+	if (s->stream.hyprland)
+	{
+		if (s->closed)
+			s->suspended = FALSE; /* Revocation wins even if the desktop locked too. */
+		return !s->closed && !s->suspended;
+	}
 	/* GNOME closes active sessions when locking, sometimes before reporting
 	 * ActiveChanged. Confirm the lock outside the signal callback. A closure
 	 * without a fresh positive response is a revocation, never a restart. */
@@ -471,7 +604,7 @@ static BOOL wait_events(PortalSession* s, int timeout)
 
 static BOOL wait_for_unlock(PortalSession* s)
 {
-	if (!wait_events(s, 0) || !query_lock(s, s->lockPath))
+	if (!wait_events(s, 0) || (!s->stream.hyprland && !query_lock(s, s->lockPath)))
 		return FALSE;
 	if (s->locked)
 		WLog_INFO(TAG, "Waiting for local screen unlock before portal authorization");
@@ -479,7 +612,7 @@ static BOOL wait_for_unlock(PortalSession* s)
 	{
 		/* No authorization timeout while locked. The stop fd remains active.
 		 * Recheck the actual screen saver state before accepting an unlock. */
-		if (!wait_events(s, 5000) || !query_lock(s, s->lockPath))
+		if (!wait_events(s, 5000) || (!s->stream.hyprland && !query_lock(s, s->lockPath)))
 			return FALSE;
 	}
 	return TRUE;
@@ -532,12 +665,7 @@ static BOOL request_options(PortalSession* s, sd_bus_message* call, RequestStage
 				return FALSE;
 			break;
 		case REQUEST_DEVICES:
-			/* Persistence belongs to RemoteDesktop only in a combined session. */
-			if (sd_bus_message_append(call, "{sv}", "types", "u", s->stream.devices) < 0 ||
-			    (s->registered &&
-			     sd_bus_message_append(call, "{sv}", "persist_mode", "u", 2u) < 0) ||
-			    (s->registered && restore && *restore &&
-			     sd_bus_message_append(call, "{sv}", "restore_token", "s", restore) < 0))
+			if (sd_bus_message_append(call, "{sv}", "types", "u", s->stream.devices) < 0)
 				return FALSE;
 			break;
 		case REQUEST_SOURCES:
@@ -550,6 +678,13 @@ static BOOL request_options(PortalSession* s, sd_bus_message* call, RequestStage
 		case REQUEST_START:
 			break;
 	}
+	/* The creating portal owns the token. Never reuse a ScreenCast grant
+	 * for a combined RemoteDesktop session, or vice versa. */
+	if (s->registered && stage == (s->stream.hyprland ? REQUEST_SOURCES : REQUEST_DEVICES) &&
+	    (sd_bus_message_append(call, "{sv}", "persist_mode", "u", 2u) < 0 ||
+	     (restore && *restore &&
+	      sd_bus_message_append(call, "{sv}", "restore_token", "s", restore) < 0)))
+		return FALSE;
 	return sd_bus_message_close_container(call) >= 0;
 }
 
@@ -558,7 +693,7 @@ static sd_bus_message* request(PortalSession* s, RequestStage stage, const char*
 	static const char* const methods[] = { "CreateSession", "SelectDevices", "SelectSources",
 		                                   "Start" };
 	const char* method = methods[stage];
-	const char* interface = stage == REQUEST_SOURCES ? CAST : REMOTE;
+	const char* interface = stage == REQUEST_SOURCES || s->stream.hyprland ? CAST : REMOTE;
 	sd_bus_message *call = nullptr, *reply = nullptr, *signal = nullptr;
 	sd_bus_slot* slot = nullptr;
 	sd_bus_error err = SD_BUS_ERROR_NULL;
@@ -658,15 +793,19 @@ out:
 
 static BOOL select_resources(PortalSession* s, const char* token, BOOL clipboard)
 {
-	sd_bus_message* result = request(s, REQUEST_DEVICES, token);
+	sd_bus_message* result = nullptr;
+	if (!s->stream.hyprland)
+	{
+		result = request(s, REQUEST_DEVICES, token);
+		if (!result)
+			return FALSE;
+		sd_bus_message_unref(result);
+	}
+	result = request(s, REQUEST_SOURCES, s->stream.hyprland ? token : nullptr);
 	if (!result)
 		return FALSE;
 	sd_bus_message_unref(result);
-	result = request(s, REQUEST_SOURCES, nullptr);
-	if (!result)
-		return FALSE;
-	sd_bus_message_unref(result);
-	if (clipboard)
+	if (clipboard && !s->stream.hyprland)
 	{
 		s->clipboardRequested =
 		    sd_bus_call_method(s->bus, SERVICE, DESKTOP, CLIP, "RequestClipboard", nullptr, nullptr,
@@ -743,11 +882,19 @@ static BOOL select_stream(PortalSession* s, sd_bus_message* m, const PortalOutpu
 		if (++count > MAX_OUTPUTS || !parse_stream(m, &candidate, &hasPosition, &hasSize) ||
 		    sd_bus_message_exit_container(m) < 0)
 			return FALSE;
-		if ((!hasPosition || !hasSize) && !s->stream.singleOutput)
+		/* XDPH 1.5.0 identifies outputs by connector, but reports position
+		 * (0,0) even on secondary displays and physical, not logical, size.
+		 * Only xdg-output can supply geometry for virtual input here. */
+		const BOOL named = s->stream.hyprland && candidate.mapping[0];
+		if (s->stream.hyprland &&
+		    (named ? strcmp(candidate.mapping, output->name) != 0 : !s->stream.singleOutput))
 			return FALSE;
-		if (hasPosition && (candidate.x != output->x || candidate.y != output->y))
+		if (!named && (!hasPosition || !hasSize) && !s->stream.singleOutput)
+			return FALSE;
+		if (!named && hasPosition && (candidate.x != output->x || candidate.y != output->y))
 			continue;
-		if (hasSize && (candidate.width != output->width || candidate.height != output->height))
+		if (!named && hasSize &&
+		    (candidate.width != output->width || candidate.height != output->height))
 			continue;
 		/* No index fallback: it might expose a different monitor after hotplug. */
 		if (s->stream.node)
@@ -817,7 +964,10 @@ static BOOL start_session(PortalSession* s, const PortalOutput* output)
 	}
 	if (rc < 0 || sd_bus_message_exit_container(result) < 0)
 		goto out;
-	s->stream.devices &= granted;
+	if (s->stream.hyprland)
+		s->stream.clipboard = s->clipboardRequested && s->native.clipboard;
+	else
+		s->stream.devices &= granted;
 	if (!s->stream.node ||
 	    (s->stream.devices & (DEV_KEYBOARD | DEV_POINTER)) != (DEV_KEYBOARD | DEV_POINTER))
 	{
@@ -856,11 +1006,12 @@ static int portal_fd(PortalSession* s, const char* interface, const char* method
 
 static BOOL get_capabilities(PortalSession* s, const PortalSessionOptions* options)
 {
-	UINT32 devices = 0, modes = 0;
+	UINT32 devices = DEV_KEYBOARD | DEV_POINTER, modes = 0;
 	if (sd_bus_get_property_trivial(s->bus, SERVICE, DESKTOP, CAST, "AvailableCursorModes", nullptr,
 	                                'u', &modes) < 0 ||
-	    sd_bus_get_property_trivial(s->bus, SERVICE, DESKTOP, REMOTE, "AvailableDeviceTypes",
-	                                nullptr, 'u', &devices) < 0)
+	    (!s->stream.hyprland &&
+	     sd_bus_get_property_trivial(s->bus, SERVICE, DESKTOP, REMOTE, "AvailableDeviceTypes",
+	                                 nullptr, 'u', &devices) < 0))
 		return FALSE;
 	s->stream.devices = DEV_POINTER | DEV_KEYBOARD;
 	if (options->touch && (devices & DEV_TOUCH))
@@ -885,13 +1036,23 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 	lastDenied = FALSE;
 	if (!options)
 		return nullptr;
+	if (options->hyprland && (!options->nativeInput || options->kde))
+	{
+		lastDenied = TRUE;
+		WLog_ERR(TAG, "Hyprland remote control requires explicit local virtual input approval");
+		return nullptr;
+	}
 	PortalSession* s = calloc(1, sizeof(*s));
 	if (!s)
 		return nullptr;
 	s->stateDir = s->pipewireFd = s->eisFd = -1;
 	s->cancelFd = options->cancelFd;
 	s->stream.kde = options->kde;
-	s->tokenName = options->kde ? "kde.token" : "gnome.token";
+	s->stream.hyprland = options->hyprland;
+	s->clipboardRequested = options->hyprland && options->clipboard && options->nativeClipboard;
+	s->tokenName = options->hyprland ? "hyprland.token"
+	               : options->kde    ? "kde.token"
+	                                 : "gnome.token";
 
 	char token[38] = { 0 };
 	const PortalOutput* output = nullptr;
@@ -905,6 +1066,8 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 		WLog_ERR(TAG, "Configured Wayland output is missing or ambiguous");
 		goto fail;
 	}
+	if (options->hyprland)
+		s->native.output = output->output;
 	if (!setup_bus(s) || !get_capabilities(s, options))
 	{
 		WLog_ERR(TAG, "Required Wayland portal capabilities unavailable");
@@ -927,13 +1090,16 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 	 * libei has no version getter. Use the 1.4 ei_disconnect symbol as a
 	 * conservative check on the loaded library, including distro upgrades. */
 	const BOOL multiTouch = !s->stream.singleOutput && (s->stream.devices & DEV_TOUCH);
-	if (options->useEis && (options->kde || s->stream.mapping[0]) &&
+	if (!options->hyprland && options->useEis && (options->kde || s->stream.mapping[0]) &&
 	    (!multiTouch || dlsym(RTLD_DEFAULT, "ei_disconnect")))
 		s->eisFd = portal_fd(s, REMOTE, "ConnectToEIS");
-	if (!portal_session_dispatch(s, FALSE))
+	if (!wait_events(s, 0))
 		goto fail;
 	WLog_INFO(TAG, "Wayland monitor %s, logical %dx%d, %s input, clipboard %s", s->stream.connector,
-	          s->stream.width, s->stream.height, s->eisFd >= 0 ? "EIS" : "portal",
+	          s->stream.width, s->stream.height,
+	          options->hyprland ? "virtual"
+	          : s->eisFd >= 0   ? "EIS"
+	                            : "portal",
 	          s->stream.clipboard ? "enabled" : "off");
 	return s;
 fail:
@@ -986,7 +1152,12 @@ BOOL portal_session_suspended(PortalSession* s)
 
 BOOL portal_session_locked(PortalSession* s)
 {
-	return !s || s->lost || s->closed || s->locked;
+	return !s || s->lost || s->changed || s->closed || s->locked || s->suspended;
+}
+
+const PortalNative* portal_session_native(PortalSession* s)
+{
+	return s && s->stream.hyprland ? &s->native : nullptr;
 }
 
 sd_bus* portal_session_bus(PortalSession* s)

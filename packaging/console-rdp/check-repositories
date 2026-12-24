@@ -2,7 +2,9 @@
 # Only run inside a disposable container. Validate the generated archive using native tools.
 set -euo pipefail
 source /etc/os-release
-if [[ $ID == fedora ]]; then
+if [[ $ID == arch ]]; then
+  exec bash /src/packaging/console-rdp/arch/check-repositories
+elif [[ $ID == fedora ]]; then
   base="/site/rpm/$VERSION_ID/$(uname -m)"
   cat >/etc/yum.repos.d/console-rdp.repo <<REPO
 [console-rdp]

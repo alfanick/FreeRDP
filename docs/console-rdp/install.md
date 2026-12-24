@@ -4,11 +4,15 @@ Share one monitor in an existing Linux X11 or Wayland session with one RDP clien
 
 ## Before you install
 
-- Use Ubuntu 24.04 or 26.04, Linux Mint 22 or 27, Debian 13, or Fedora 44 or 45. The Ubuntu, Debian and Fedora repositories cover x86-64 and ARM64. Mint uses its matching Ubuntu base.
-- Log in to an **X11 desktop** or **KDE Plasma or GNOME on Wayland**. Wayland needs PipeWire and the desktop’s ScreenCast and RemoteDesktop portals. Console RDP detects the session even when Xwayland is running.
+- Use Ubuntu 24.04 or 26.04, Linux Mint 22 or 27, Debian 13, Fedora 44 or 45, [NixOS 26.11](../../nix/README.md), Arch Linux or Omarchy stable. Ubuntu, Debian, Fedora and NixOS have x86-64 and ARM64 builds. Mint uses its matching Ubuntu base. Arch and Omarchy require x86-64. [Raspberry Pi OS](#raspberry-pi-os) uses Debian ARM64 packages.
+- Log in to **X11** or **KDE Plasma, GNOME or Hyprland on Wayland**. Wayland needs PipeWire and the matching desktop portal. Plasma and GNOME also need the RemoteDesktop portal and a working screen lock service. For GNOME use GDM if your session lacks that service.
 - The RDP server runs as **your own user** through `systemd --user`. Administrator access is needed for package installation or upgrades and optional system changes such as the GeoClue bridge. PipeWire camera sharing works without adding kernel modules. A preconfigured v4l2loopback device is an alternative for manual setups.
 - Choose a private LAN or VPN reachable from both devices. Limit access to trusted devices. Avoid exposing the listener to the public internet. Setup leaves firewall rules alone.
 - Have Bash, curl, GnuPG, Python 3, coreutils and sudo available. Optional features depend on PipeWire, a PulseAudio-compatible output, FUSE 3, uinput or GPU access. Missing optional devices do not prevent screen sharing.
+
+## Raspberry Pi OS
+
+Use the **64-bit Trixie desktop**. Check that `dpkg --print-architecture` prints `arm64`. A 64-bit kernel with 32-bit `armhf` packages is unsupported. In `sudo raspi-config`, select **Advanced Options → Wayland → X11 (Openbox)**. Reboot, sign in and run setup. The default labwc Wayland desktop lacks the interfaces required for safe remote control. The desktop test used the official ARM64 image under emulation. Hardware-specific acceleration and performance on physical boards are unverified.
 
 ## Run setup
 
@@ -18,7 +22,11 @@ In a terminal on the desktop you want to share, run the installer as your regula
 curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash
 ```
 
+Connecting over SSH? Setup offers your own local session only if logind identifies one active, unlocked graphical desktop and its display agrees with the user manager. Confirm the selection in your terminal. Grant any screen, keyboard or clipboard permissions at the computer. If setup cannot identify a unique desktop, run it there instead. No display exports are needed.
+
 The [bootstrap](../../setup.sh) downloads a versioned installer and checks its signed manifest against a pinned key. Running a piped command trusts the website to serve that bootstrap. To inspect it first or verify the key independently, follow the [manual instructions](repositories.md).
+
+On Arch and Omarchy, review the pacman transaction. Setup locally trusts the project signing key for pacman, refreshes the signed Console RDP index and selects the matching backend. If dependencies are stale, perform a normal system update and retry. On NixOS the installer builds the verified source in a dedicated profile without sudo. A module-managed installation follows the system configuration.
 
 1. Review the compatibility report. Approve the package manager operation to add the signed repository and install or update `console-rdp`. Run `bash setup.sh doctor` on a downloaded script for the report alone.
 2. Choose an interface and local IP address. If only one address of that family exists on the interface, setup can follow changes to it. A fixed address pins both the device and the address. The default port is 3389. Pick a different free port if another service uses it.
@@ -40,6 +48,7 @@ The [bootstrap](../../setup.sh) downloads a versioned installer and checks its s
 
 Setup lists the desktop's output connectors and logical dimensions. Select one monitor, for example `DP-1`. Approve screen sharing, keyboard and pointer control on that desktop. Setup waits up to two minutes for the listener. If the desktop is still locked or awaiting approval, the user service keeps waiting after setup exits. If your desktop asks which screen to share, select the same single monitor.
 
+- **Hyprland** needs the Hyprland ScreenCast portal, virtual keyboard and pointer protocols, and lock notifications. Approve desktop-wide input locally and grant clipboard text separately if desired. Select the chosen physical monitor in the screen picker. Look for `input=virtual`. Touch and pen are unavailable. Run `console-rdp reauthorize` to clear the saved grants and request them again.
 - **GNOME** can leave **Allow Remote Interaction** off by default. Turn it on to grant keyboard and pointer control. Enable **Allow Clipboard Access** if you chose clipboard sharing. Select **Remember This Selection** to let the portal reuse your approval where supported.
 - **KDE Plasma** may approve multiple outputs together. Console RDP shares only the chosen monitor. If that output disappears or cannot be identified, rerun setup to choose another.
 - An approved session stays open between RDP connections. The desktop can keep its sharing indicator visible. Use the [service controls](#settings-and-updates) to end sharing or start it again.
@@ -76,9 +85,9 @@ Run the following commands from the Linux desktop. The package installs a user u
 
 ### Upgrading
 
-**Finish transfers and save any work on redirected drives first.** Starting with 0.2.0, an APT or DNF upgrade immediately restarts running Console RDP user services, including those of other logged-in users. Clients disconnect and shared drives unmount. Reconnect to the same desktop after the upgrade. Stopped units stay stopped. A first installation still requires setup.
+An APT, DNF or pacman upgrade immediately restarts running Console RDP user services, including those of other logged-in users. Clients disconnect and shared drives unmount. Reconnect to the same desktop after the upgrade. Stopped units stay stopped. A first installation still requires setup.
 
-You can upgrade through your usual package manager. Your settings, RDP password and certificate carry over from 0.1.x and 0.2.x. Existing X11 installs need no reconfiguration. If you switch to Wayland, run `console-rdp setup` in that session. The package includes separate X11 and Wayland servers. Setup can install missing libraries for the selected desktop. If a system policy prevented a restart, check `console-rdp status` and run `systemctl --user restart console-rdp.service` from that desktop after transfers have finished.
+System updates include Console RDP where your package manager enables the repository. For a Nix user profile run the new setup script again. For the module update the flake input and rebuild. Your settings, RDP password and certificate carry over from 0.1.x and 0.2.x. Existing X11 installs need no reconfiguration. If you switch to Wayland, run `console-rdp setup` in that session. The package includes separate X11 and Wayland servers. Setup can install missing libraries for the selected desktop. If a system policy prevented a restart, check `console-rdp status` and run `systemctl --user restart console-rdp.service` from that desktop after transfers have finished.
 
 User settings are private under `~/.config/console-rdp/`.
 

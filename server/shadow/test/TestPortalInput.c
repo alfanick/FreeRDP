@@ -33,6 +33,11 @@ const PortalStream* portal_session_stream(PortalSession* s)
 {
 	return &s->stream;
 }
+const PortalNative* portal_session_native(PortalSession* s)
+{
+	(void)s;
+	return NULL;
+}
 const char* portal_session_path(PortalSession* s)
 {
 	assert(s);

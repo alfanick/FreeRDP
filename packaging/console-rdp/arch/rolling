@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# ABI-only builds are attached to a new signed tag on the same product commit.
+# Never overwrite published binary assets or select a mutable branch as source.
+set -euo pipefail
+p=packaging/console-rdp
+source "$p/signing.sh"
+source "$p/arch/repository.sh"
+work=$(mktemp -d)
+pin=$(awk -F= '/^    readonly fingerprint=/ {print $2}' setup.sh)
+[[ $pin =~ ^[A-F0-9]{40}$ ]]
+
+latest() {
+  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+    --jq '.[] | select(.draft==false and .prerelease==false) | .tag_name' |
+    sort -V > "$work/tags"
+  product=$(sed -nE '/^console-rdp-v[0-9]+\.[0-9]+\.[0-9]+$/p' "$work/tags" | tail -1)
+  [[ -n $product ]]
+  version=${product#console-rdp-v}
+  prefix=console-rdp-pacman-v$version-
+  current=$(awk -v p="$prefix" 'BEGIN{v=1} index($0,p)==1 {
+    s=substr($0,length(p)+1); if(s~/^[1-9][0-9]*$/ && s+0>v) v=s+0
+  } END{print v}' "$work/tags")
+  [[ $current =~ ^[1-9][0-9]*$ ]]
+  # Do not silently fall back to a previous product if GitHub reports a
+  # mutable release or if this repository no longer enforces immutability.
+  local published=("$product") tag
+  if [[ $current != 1 ]]; then published+=("$prefix$current"); fi
+  for tag in "${published[@]}"; do
+    if [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .immutable) != true ]]; then
+      echo "Refusing to rebuild a mutable release: $tag" >&2
+      exit 1
+    fi
+  done
+}
+
+probe() {
+  latest
+  if dpkg --compare-versions "$version" lt 0.3.2; then
+    echo 'needed=false' >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+  export GNUPGHOME=$work/gpg
+  install -dm700 "$GNUPGHOME"
+  gh release download "$product" --dir "$work" --pattern signing-key.asc
+  gpg --batch --import "$work/signing-key.asc"
+  gpg --batch --export "$pin" > "$GNUPGHOME/pinned.gpg"
+  test -s "$GNUPGHOME/pinned.gpg"
+  local release=$product revision needed=false
+  if [[ $current != 1 ]]; then release=$prefix$current; fi
+  for tag in "$product" "$release"; do
+    git verify-tag --raw "$tag" 2>&1 |
+      awk -v pin="$pin" '$2=="VALIDSIG" && $NF==pin {ok=1} END {exit !ok}'
+  done
+  revision=$(git rev-parse "$product^{commit}")
+  [[ $(git rev-parse "$release^{commit}") == "$revision" ]]
+  [[ $(git show "$revision:$p/VERSION") == "$version" ]]
+  gh release download "$release" --dir "$work/packages" --pattern SHA256SUMS \
+    --pattern SHA256SUMS.asc --pattern '*.pkg.tar.zst*'
+  (
+    cd "$work/packages"
+    verify SHA256SUMS.asc SHA256SUMS
+    for lane in arch omarchy; do
+      for name in console-rdp console-rdp-x11 console-rdp-wayland; do
+        file=$name-$lane-$version-$current-x86_64.pkg.tar.zst
+        pacman_verify "$file"
+        pacman_verify "$file.sig"
+        verify "$file.sig" "$file"
+      done
+    done
+  )
+  for lane in arch omarchy; do
+    if docker run --rm -v "$PWD:/src:ro" -v "$work/packages:/out:ro" -w /src \
+         -e "PRODUCT_VERSION=$version" docker.io/library/archlinux:base \
+         "$p/arch/container" "$lane" "$current" abi; then
+      continue
+    else
+      rc=$?
+      [[ $rc == 42 ]] || exit "$rc"
+      needed=true
+    fi
+  done
+  printf 'needed=%s\nrevision=%s\npkgrel=%s\n' "$needed" "$revision" "$((current+1))" >> "$GITHUB_OUTPUT"
+}
+
+validate_head() {
+  latest
+  [[ $GITHUB_REPOSITORY == alfanick/FreeRDP && $GITHUB_REF == refs/heads/x11-console ]]
+  [[ $version == "$(cat "$p/VERSION")" && $PACMAN_REVISION == "$((current+1))" ]]
+  [[ $(git rev-parse "$product^{commit}") == "$(git rev-parse HEAD)" ]]
+  tag=$prefix$PACMAN_REVISION
+}
+
+sign_packages() {
+  local version file
+  version=$(cat "$p/VERSION")
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $PACMAN_REVISION =~ ^[1-9][0-9]*$ ]]
+  (( PACMAN_REVISION > 1 ))
+  # Neither downloaded code nor executable artifacts run in the signing job.
+  [[ $(find dist -mindepth 1 | wc -l) == 8 ]]
+  [[ -z $(find dist -mindepth 1 ! -type f -print -quit) ]]
+  prepare_key "$1"
+  if [[ $1 == --release ]]; then
+    [[ $pin == "$GPG_FINGERPRINT" ]]
+    validate_head
+    sign_release_tag "$tag" "Console RDP $version pacman revision $PACMAN_REVISION"
+  fi
+  install -d "$work/pacman"
+  (
+    cd dist
+    pacman_sign "$version" "$PACMAN_REVISION"
+    printf 'console-rdp-v%s %s\n' "$version" "$(git rev-parse HEAD)" > source.txt
+    gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > signing-key.asc
+    LC_ALL=C sha256sum -- source.txt signing-key.asc console-rdp* > SHA256SUMS
+    sign --armor --detach-sign SHA256SUMS
+    verify SHA256SUMS.asc SHA256SUMS
+    sha256sum --check --strict SHA256SUMS
+  )
+  if [[ $1 == --test ]]; then
+    cp dist/* "$work/pacman/"
+    echo "$PACMAN_REVISION" > "$work/pacman/revision"
+    mkdir "$work/site"
+    cp dist/signing-key.asc "$work/site/"
+    pacman_repositories "$work" "$work/site" "$version"
+    pacman_check "$work/site"
+  fi
+}
+
+publish() {
+  validate_head
+  local commit draft
+  commit=$(git rev-parse HEAD)
+  [[ $(git rev-parse "$tag^{commit}") == "$commit" ]]
+  git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "refs/tags/$tag"
+  [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha) == "$commit" ]]
+  draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+    --jq ".[] | select(.tag_name==\"$tag\" and .draft==true) | .target_commitish")
+  if [[ -n $draft ]]; then
+    [[ $draft == "$commit" ]]
+    gh release upload "$tag" dist/* --clobber
+  else
+    gh release create "$tag" dist/* --draft --verify-tag --target "$commit" --latest=false \
+      --title "Console RDP $version pacman revision $PACMAN_REVISION" \
+      --notes "Signed Arch and Omarchy stable ABI rebuild of [$product](https://github.com/$GITHUB_REPOSITORY/releases/tag/$product)."
+  fi
+  gh release edit "$tag" --draft=false --latest=false
+  [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .immutable) == true ]]
+}
+
+case $1 in
+  probe) probe ;;
+  --test|--release) sign_packages "$1" ;;
+  publish) publish ;;
+  *) exit 2 ;;
+esac

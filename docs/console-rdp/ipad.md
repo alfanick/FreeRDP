@@ -38,7 +38,7 @@ Console RDP leaves your monitor's resolution fixed. Enable client-side scaling t
 
 For the tested iPad profile, choose **2752 × 1976 with pointer correction**. On a 3840 × 2160 depth-30 desktop, the server keeps the full picture, adds 298 pixels of padding above and below, and translates absolute input to the desktop. The 2752 × 1976 setting describes the client's coordinate grid. Other iPad sizes can use a custom grid. Native fit is appropriate when scaling and input already match.
 
-Touch and pen require RDPEI in the client. On Wayland, look for `touch=1` in `console-rdp status`. Pen is a separate opt-in for a single monitor and requires `/dev/uinput` access. On X11, both touch and pen use `/dev/uinput`. Pointer and keyboard input remain available independently.
+Hyprland supports keyboard, pointer and optional clipboard text. Touch and pen are unavailable there. On other supported desktops, touch and pen require RDPEI in the client. On Wayland, look for `touch=1` in `console-rdp status`. Pen is a separate opt-in for a single monitor and requires `/dev/uinput` access. On X11, both touch and pen use `/dev/uinput`. Pointer and keyboard input remain available independently.
 
 ## Check a connection
 

@@ -1,0 +1,20 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# In the ephemeral Arch guest only.
+set -euo pipefail
+[[ $(uname -n) = arch-console-vm && $(systemd-detect-virt) = kvm ]]
+case $1 in
+    i3|xfce|plasma|gnome|sway|niri|hyprland|hyprland-uwsm) ;;
+    *) exit 2 ;;
+esac
+sudo mkdir -p /etc/sddm.conf.d
+printf '[Autologin]\nUser=tester\nSession=%s.desktop\nRelogin=false\n' "$1" |sudo tee /etc/sddm.conf.d/console-rdp.conf >/dev/null
+if [[ $1 = gnome ]]; then
+    printf '[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=tester\n' |sudo tee /etc/gdm/custom.conf >/dev/null
+    sudo install -d /var/lib/AccountsService/users
+    printf '[User]\nSession=gnome\nXSession=gnome\nSystemAccount=false\n' |sudo tee /var/lib/AccountsService/users/tester >/dev/null
+    sudo systemctl enable --force gdm.service
+else
+    sudo systemctl enable --force sddm.service
+fi
+sudo systemctl reboot

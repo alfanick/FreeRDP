@@ -9,7 +9,7 @@ typedef struct portal_session PortalSession;
 
 typedef struct
 {
-	BOOL kde, touch, clipboard, useEis, embedCursor;
+	BOOL kde, hyprland, nativeInput, nativeClipboard, touch, clipboard, useEis, embedCursor;
 	const char* monitor;
 	const char* stateDir;
 	int cancelFd;
@@ -20,9 +20,22 @@ typedef struct
 	UINT32 node, devices, cursorMode;
 	UINT64 serial;
 	int x, y, width, height;
-	BOOL clipboard, singleOutput, kde;
+	BOOL clipboard, singleOutput, kde, hyprland;
 	char mapping[256], connector[256];
 } PortalStream;
+
+/* Only the owner thread may use these borrowed protocol objects. */
+typedef struct
+{
+	struct wl_display* display;
+	struct wl_seat* seat;
+	struct wl_output* output;
+	struct zwp_virtual_keyboard_manager_v1* keyboard;
+	struct zwlr_virtual_pointer_manager_v1* pointer;
+	struct zwlr_data_control_manager_v1* clipboard;
+} PortalNative;
+
+const PortalNative* portal_session_native(PortalSession* session);
 
 /* The subsystem thread owns the session and both event sources. Descriptors
  * returned by take_* transfer ownership to the caller. All others are borrowed. */

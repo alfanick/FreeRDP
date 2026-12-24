@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Disposable KVM guest. Work directory must belong to this test, outside the checkout.
+set -euo pipefail
+umask 077
+: "${VM_DIR:?set VM_DIR to a dedicated directory}"
+cd "$VM_DIR"
+[[ -O . && $(stat -c %a .) == 700 && $PWD != "$HOME" ]]
+port=${VM_PORT:-38222}
+distro=${VM_DISTRO:-arch}
+ssh_opts=(-i vmkey -o IdentitiesOnly=yes -o UserKnownHostsFile="$PWD/known_hosts"
+          -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o BatchMode=yes)
+case ${1:-} in
+init)
+  [[ ! -e system.qcow2 && ! -e vmkey ]]
+  ssh-keygen -q -t ed25519 -N '' -f vmkey
+  openssl rand -hex 14 > pass
+  mkdir seed
+  if [[ $distro = arch ]]; then
+    echo "3de1de012f79d1a1f7b06be245563f37074f02502361016419e3dcb35e64cb29  Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2" | sha256sum -c -
+    qemu-img create -q -f qcow2 -F qcow2 -b "$PWD/Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2" system.qcow2 48G
+    echo 'instance-id: console-rdp-arch' >seed/meta-data
+    cat >seed/user-data <<DATA
+#cloud-config
+hostname: arch-console-vm
+users:
+  - name: tester
+    shell: /bin/bash
+    lock_passwd: false
+    passwd: $(openssl passwd -6 -stdin <pass)
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: [wheel,video,render,audio]
+    ssh_authorized_keys:
+      - $(cat vmkey.pub)
+ssh_pwauth: false
+runcmd:
+  - [systemctl, enable, --now, sshd.service]
+DATA
+  else
+    [[ $distro = omarchy && -e seed-config.json ]]
+    qemu-img create -q -f qcow2 system.qcow2 60G
+    cp vmkey.pub seed/authorized_keys
+    python3 - <<'PY'
+import json
+from pathlib import Path
+from subprocess import check_output
+password = Path("pass").read_text().strip()
+hashed = check_output(["openssl", "passwd", "-6", "-stdin"], input=password, text=True).strip()
+config = json.loads(Path("seed-config.json").read_text())
+config["disk_config"]["disk_encryption"]["encryption_password"] = password
+Path("seed/user_configuration.json").write_text(json.dumps(config))
+credentials = {"root_enc_password": hashed, "encryption_password": password,
+               "users": [{"username": "tester", "enc_password": hashed,
+                          "sudo": True, "groups": []}]}
+Path("seed/user_credentials.json").write_text(json.dumps(credentials))
+PY
+  fi
+  genisoimage -quiet -volid cidata -joliet -rock -output seed.iso seed/
+  cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+  ;;
+boot)
+  [[ ! -f vm.pid ]]
+  devices=(-drive file=system.qcow2,if=virtio,format=qcow2)
+  if [[ $distro = omarchy ]]; then
+    devices=(-device virtio-scsi-pci -drive file=system.qcow2,id=disk,format=qcow2,if=none -device scsi-hd,drive=disk,bootindex=1)
+    if [[ -e omarchy.iso ]]; then devices+=(-drive file=omarchy.iso,id=install,media=cdrom,readonly=on,if=none,format=raw -device scsi-cd,drive=install,bootindex=2); fi
+  fi
+  exec qemu-system-x86_64 -name "console-032-$distro" -machine q35 -accel kvm -cpu host -m 8G -smp 4 \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=vars.fd -vga none -device virtio-vga -device virtio-rng-pci \
+    -device qemu-xhci -device usb-tablet -device usb-kbd "${devices[@]}" \
+    -drive file=seed.iso,format=raw,media=cdrom,readonly=on \
+    -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22,hostfwd=tcp:127.0.0.1:$((port+1))-:3399" \
+    -vnc unix:display.sock -serial file:console.log -monitor unix:monitor.sock,server=on,wait=off -daemonize -pidfile vm.pid
+  ;;
+ssh) shift; exec ssh "${ssh_opts[@]}" -p "$port" tester@127.0.0.1 "$@" ;;
+copy) shift; exec scp -q "${ssh_opts[@]}" -P "$port" "$@" tester@127.0.0.1: ;;
+*) exit 2 ;;
+esac

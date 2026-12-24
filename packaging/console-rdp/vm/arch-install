@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Install pacman artifacts in a new official cloud image and exercise five
+# graphical sessions over loopback. Never import or drive the host desktop.
+set -euo pipefail
+umask 077
+: "${VM_DIR:?set VM_DIR to a private directory}"
+export VM_DISTRO=arch
+vm=$(cd "$(dirname "$0")" && pwd)
+candidate=$(realpath "${1:?Usage: arch-install /path/to/dist}")
+cd "$VM_DIR"
+[[ -O . && $(stat -c %a .) == 700 && $PWD != "$HOME" ]]
+export VM_DIR=$PWD
+packages=("$candidate"/console-rdp-{arch,x11-arch,wayland-arch}-*.pkg.tar.zst)
+[[ ${#packages[@]} == 3 && -r ${packages[0]} && -r ${packages[1]} && -r ${packages[2]} ]]
+version=20261215.640028
+image=Arch-Linux-x86_64-cloudimg-$version.qcow2
+if [[ ! -e $image ]]; then
+    curl -qfLsS --retry 4 -o "$image" "https://geo.mirror.pkgbuild.com/images/v$version/$image"
+fi
+"$vm/guest" init
+"$vm/guest" boot
+ready() {
+    for _ in {1..115}; do
+        if "$vm/guest" ssh "$1" </dev/null >/dev/null 2>&1; then return; fi
+        sleep 2
+    done
+    echo "Guest did not reach required state: $1" >&2
+    return 1
+}
+ready '[[ $(uname -n) = arch-console-vm && $(systemd-detect-virt) = kvm ]]'
+"$vm/guest" copy "$vm/arch-session" "${packages[@]}"
+"$vm/guest" ssh bash -es <<'GUEST'
+sudo systemctl mask systemd-time-wait-sync.service
+sudo sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+sudo pacman -Syu --noconfirm --needed xorg-server xorg-xinit xorg-xrandr xorg-xauth xterm xdotool xclip wl-clipboard xorg-xsetroot xfce4-session xfdesktop xfce4-panel xfwm4 xfce4-settings thunar i3-wm i3lock i3status plasma-desktop plasma-workspace kwin konsole xdg-desktop-portal-kde gnome-shell gnome-session gnome-terminal gnome-control-center gdm sddm xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-desktop-portal-hyprland xdg-desktop-portal-wlr sway swaylock niri hyprland hyprlock foot pipewire-pulse pipewire-audio wireplumber freerdp fuse3 ttf-dejavu zenity dbus-broker mesa qt6-wayland gtk3 python-gobject python-pip python-pexpect jq grim wayland-utils socat net-tools >/tmp/desktop-install.log 2>&1 || { tail -20 /tmp/desktop-install.log; exit 1; }; tail -5 /tmp/desktop-install.log
+sudo pacman -U --noconfirm console-rdp-*.pkg.tar.zst
+mkdir -p ~/.config/i3 ~/.config/hypr
+cp /etc/i3/config ~/.config/i3/config
+# XDPH's default thumbnailer requires GPU buffers absent on software virtio.
+# Keep an actual local confirmation for this VM's one physical output.
+cat > ~/.config/hypr/xdph.conf <<'CONF'
+screencopy {
+    force_shm = true
+    custom_picker_binary = /home/tester/.config/hypr/vm-picker
+}
+CONF
+cat > ~/.config/hypr/vm-picker <<'PICKER'
+#!/bin/bash
+zenity --question --title="Share screen" --default-cancel --ok-label=Share --text="Share Virtual-1?" &&
+    echo '[SELECTION]r/screen:Virtual-1'
+PICKER
+chmod +x ~/.config/hypr/vm-picker
+GUEST
+start_desktop() {
+    local desktop=$1 before
+    before=$("$vm/guest" ssh 'cat /proc/sys/kernel/random/boot_id')
+    [[ $before =~ ^[0-9a-f-]{36}$ ]]
+    echo "Starting Arch $desktop"
+    "$vm/guest" ssh "bash ./arch-session $desktop" || [[ $? = 255 ]]
+    ready "test \"\$(cat /proc/sys/kernel/random/boot_id)\" != '$before' && systemctl --user show-environment | grep -qE '^(WAYLAND_DISPLAY|DISPLAY)='"
+    ready "systemd-run --user --collect --wait --pipe --quiet console-rdp doctor --json | jq -e '.checks | length > 0 and all(.[]; .status != \"blocked\")'"
+    sleep 4
+}
+dialog() {
+    local text
+    for _ in {1..65}; do
+        text=$("$vm/hypr-approve" --text)
+        if grep -Eiq "$1" <<<"$text"; then return; fi
+        sleep 1
+    done
+    echo "Could not identify desktop permission dialog" >&2
+    return 1
+}
+authorize() {
+    ready 'grep -qx state=authorizing "$XDG_RUNTIME_DIR/console-rdp-portal.status"'
+    case "$1" in
+        plasma)
+            dialog 'Remote (Desktop|Control)|control (this|your) (computer|desktop)'
+            python3 "$vm/keys.py" key:tab wait:0.2 key:tab key:ret ;;
+        gnome)
+            dialog 'Remote (Desktop|Interaction)|control (this|your) (computer|desktop)'
+            python3 "$vm/keys.py" key:tab key:spc wait:0.2 key:shift-tab key:shift-tab key:ret ;;
+    esac
+}
+run_desktop() {
+    local desktop=$1 approval="" lock="" seat
+    start_desktop "$desktop"
+    case "$desktop" in
+        plasma|gnome)
+            if [[ $desktop = gnome ]]; then python3 "$vm/keys.py" key:esc wait:0.6; fi
+            authorize "$desktop" &
+            approval=$!
+            seat=$("$vm/guest" ssh "loginctl list-sessions --no-legend | awk '\$4==\"seat0\"{print \$1}'")
+            [[ $seat =~ ^[0-9]+$ ]]
+            lock="loginctl lock-session $seat" ;;
+        hyprland)
+            "$vm/hypr-approve" &
+            approval=$!
+            lock="hyprlock -c /usr/share/hypr/hyprlock.conf" ;;
+    esac
+    python3 -B "$vm/configure.py"
+    if [[ -n $approval ]]; then
+        wait "$approval"
+        ready 'grep -qx state=ready "$XDG_RUNTIME_DIR/console-rdp-portal.status" && grep -qx clipboard=1 "$XDG_RUNTIME_DIR/console-rdp-portal.status"'
+    fi
+    VM_LOCK="$lock" "$vm/client"
+    if [[ $desktop = hyprland ]]; then
+        sleep 12
+        "$vm/guest" ssh 'pgrep -x hyprlock && test -z "$(ss -nltH "sport = :3399")"'
+    elif [[ $desktop = plasma || $desktop = i3 ]]; then
+        start_desktop "$desktop"
+        ready 'test -n "$(ss -nltH "sport = :3399")"'
+        echo "$desktop autostart and approval restore OK"
+    fi
+    "$vm/guest" ssh 'systemctl --user disable --now console-rdp.service && if [[ -f ~/.config/autostart/console-rdp.desktop ]]; then mv ~/.config/autostart/console-rdp.desktop ~/last-autostart; fi'
+}
+for desktop in xfce i3 plasma gnome hyprland; do run_desktop "$desktop"; done

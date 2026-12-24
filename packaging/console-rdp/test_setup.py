@@ -313,6 +313,149 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             combine(x11 | {"libei1 (>= 1.1)"}, portal, "deb")
 
+    def test_rolling_repository_selection(self):
+        with patch.object(installer, "OMA_BIN", self.config / "absent"):
+            repo = installer.repository({"ID": "arch"}, "x86_64")
+            self.assertEqual(repo.release, "arch")
+            self.assertIsNone(installer.repository({"ID": "arch"}, "aarch64"))
+            self.assertIsNone(installer.repository({"ID": "omarchy"}, "x86_64"))
+        self.assertIn("SigLevel = Required TrustedOnly", repo.content())
+        self.assertIn("/pacman/arch/$arch", repo.content())
+        command = self.config / "omarchy-channel-current"
+        command.touch()
+        with patch.object(installer, "OMA_BIN", self.config), patch.object(subprocess, "run") as run:
+            run.return_value = Mock(returncode=0, stdout="stable\n")
+            repo = installer.repository({"ID": "arch"}, "x86_64")
+            self.assertIn("/pacman/omarchy/$arch", repo.content())
+            for channel in ("dev", "edge", "rc", ""):
+                run.return_value.stdout = channel
+                self.assertIsNone(installer.repository({"ID": "arch"}, "x86_64"))
+
+    def test_raspberry_pi_requires_arm64_userspace(self):
+        info = {"ID": "raspbian", "VERSION_ID": "13"}
+        self.assertIsNone(installer.repository(info, "armv7l"))
+        self.assertEqual(installer.repository(info, "aarch64").release, "trixie")
+        with patch.object(installer, "run") as run:
+            run.return_value = Mock(returncode=0, stdout="armhf\n")
+            self.assertFalse(installer.apt_architecture_matches("aarch64"))
+            run.return_value.stdout = "arm64\n"
+            self.assertTrue(installer.apt_architecture_matches("aarch64"))
+
+    def test_nix_profile_and_module(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertIn(
+            (root / "packaging/console-rdp/nix-bootstrap").read_text(), (root / "setup.sh").read_text()
+        )
+        info = {"ID": "nixos", "VERSION_ID": "26.11"}
+        self.assertIsNone(installer.repository(info, "aarch64"))
+        with patch.multiple(
+            installer,
+            NIX_PACKAGE=True,
+            NIX_PROFILE=self.config / "profile",
+            NIX_MODULE=self.config / "module",
+            HOME=self.config,
+        ):
+            self.assertEqual(installer.repository(info, "aarch64").manager, "nix")
+            self.assertEqual(installer.stable_command(), str(self.config / "profile/bin/console-rdp"))
+            with self.assertRaises(installer.SetupError):
+                installer.profile_links(True)
+            self.assertFalse((self.config / ".config/systemd/user").exists())
+            installer.NIX_MODULE.touch()
+            self.assertEqual(installer.stable_command(), "/run/current-system/sw/bin/console-rdp")
+            self.assertIsNone(installer.repository(dict(info, VERSION_ID="26.05"), "x86_64"))
+
+    def test_ssh_session_selection(self):
+        uid = os.getuid()
+        local = dict(
+            Seat="seat0",
+            Type="x11",
+            Active="yes",
+            Class="user",
+            User=str(uid),
+            Remote="no",
+            LockedHint="no",
+            Desktop="i3",
+            Display=":0",
+        )
+        env = {"DISPLAY": ":0", "XAUTHORITY": "/run/test", "PATH": "/untrusted"}
+        sessions = [f"2 {uid} tester"]
+
+        def respond(*args):
+            if args[0] == "systemctl":
+                return Mock(stdout=json.dumps(env), returncode=0)
+            if args[1] == "list-sessions":
+                return Mock(stdout="\n".join(sessions), returncode=0)
+            return Mock(stdout="\n".join(f"{k}={v}" for k, v in local.items()), returncode=0)
+
+        with (
+            patch.object(installer, "run", side_effect=respond),
+            patch.object(installer, "private"),
+            patch.dict(os.environ, SSH_TTY="tty", DISPLAY="localhost:10.0", PATH="/safe"),
+            patch.object(installer, "confirm", return_value=True) as confirm,
+        ):
+            installer.adopt_desktop()
+            self.assertEqual(os.environ["DISPLAY"], ":0")
+            self.assertEqual(os.environ["XDG_CURRENT_DESKTOP"], "i3")
+            self.assertEqual(os.environ["PATH"], "/safe")
+            self.assertEqual(confirm.call_count, 1)
+            for key, value in (
+                ("LockedHint", "yes"),
+                ("Remote", "yes"),
+                ("Display", ":8"),
+                ("Seat", ""),
+                ("Class", "greeter"),
+                ("Active", "no"),
+            ):
+                with patch.dict(local, {key: value}), self.assertRaises(installer.SetupError):
+                    installer.adopt_desktop()
+            sessions.append(f"3 {uid} tester")
+            with self.assertRaises(installer.SetupError):
+                installer.adopt_desktop()
+            sessions.pop()
+            self.assertEqual(confirm.call_count, 1)
+            confirm.side_effect = lambda *a: local.update(LockedHint="yes") or True
+            with self.assertRaisesRegex(installer.SetupError, "changed|unlocked"):
+                installer.adopt_desktop()
+
+    def test_hyprland_local_approval_and_clipboard(self):
+        self.wayland("Hyprland")
+        desktop = dict(installer.DISPLAY_DEFAULTS, CONNECTOR="DP-1")
+        sharing = dict(installer.DESKTOP, CLIPBOARD="1")
+        with self.assertRaisesRegex(installer.SetupError, "locally"):
+            installer.portal_environment(desktop, sharing)
+        with (
+            patch("shutil.which", return_value="/bin/zenity"),
+            patch("subprocess.run", side_effect=[Mock(returncode=i) for i in (1, 0, 1, 0, 0)]) as run,
+        ):
+            with self.assertRaisesRegex(installer.SetupError, "declined"):
+                installer.hyprland_grant(desktop, sharing)
+            for expected in ("0", "1"):
+                grant = installer.hyprland_grant(desktop, sharing)
+                self.assertEqual(run.call_args.kwargs["env"]["GDK_BACKEND"], "wayland")
+                installer.write_private(self.config / "wayland/hyprland.approval", grant)
+                env = installer.portal_environment(desktop, sharing)
+                self.assertEqual(env[installer.FEATURE + "CLIPBOARD"], expected)
+                self.assertEqual(env[installer.FEATURE + "HYPRLAND_INPUT"], "1")
+                self.assertNotIn(installer.FEATURE + "PEN", env)
+            with self.assertRaisesRegex(installer.SetupError, "does not match"):
+                installer.portal_environment(dict(desktop, CONNECTOR="DP-2"), sharing)
+
+    def test_session_login_hook_is_reversible(self):
+        for desktop, name, marker in [("i3", "i3/config", "#"), ("Hyprland", "hypr/hyprland.lua", "--")]:
+            path = self.config / ".config" / name
+            path.parent.mkdir(parents=True)
+            path.write_text(f"{marker} my settings\n")
+            with (
+                patch.object(installer, "HOME", self.config),
+                patch.dict(os.environ, XDG_CURRENT_DESKTOP=desktop),
+                patch.object(installer, "confirm", return_value=True),
+            ):
+                installer.session_hook(True)
+                installer.session_hook(True)
+                self.assertEqual(path.read_text().count(f"{marker} Console RDP login"), 1)
+                installer.session_hook(False)
+                self.assertEqual(path.read_text(), f"{marker} my settings\n")
+
     def test_repositories(self):
         for system, release, code in [
             ("ubuntu", "24.04", "noble"),

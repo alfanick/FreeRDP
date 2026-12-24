@@ -3,9 +3,14 @@ SIL Open Font License 1.1. See OFL.txt.
 https://fontsource.org/fonts/manrope
 @fontsource-variable/manrope 5.3.2
 
-Ubuntu, Linux Mint, Debian, Fedora and GitHub marks from
+Ubuntu, Linux Mint, Debian, Fedora, Arch Linux, Omarchy, NixOS and GitHub marks from
 Simple Icons 16.41.0 (CC0). Trademarks belong to their respective owners.
-https://github.com/simple-icons/simple-icons
+https://github.com/simple-icons/simple-icons/tree/16.41.0/icons
+
+Raspberry Pi is a trademark of Raspberry Pi Ltd.
+The processor illustration (processor.svg) is an original Console RDP icon
+licensed under Apache-2.0. It identifies the ARM64 platform.
+https://www.raspberrypi.com/trademark-rules/
 
 Page layout, CSS, JavaScript and selected assets adapted from GPT Printer
 under the MIT License. Copyright (c) 2026 Amadeus Juskowiak.

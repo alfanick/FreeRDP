@@ -1,0 +1,181 @@
+<!doctype html>
+<!-- Adapted from GPT Printer. See assets/GPT-Printer-MIT.txt. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Console RDP — Your Linux desktop. Anywhere.</title>
+  <meta name="description" content="Control your existing Linux X11 desktop over RDP. Connect from your iPad with Windows App and bring along your files, cameras and audio. Built on FreeRDP.">
+  <meta name="theme-color" content="#faf9f3">
+  <link rel="canonical" href="https://alfanick.github.io/FreeRDP/">
+  <meta property="og:title" content="Console RDP — Your Linux desktop. Anywhere.">
+  <meta property="og:description" content="Pick up where you left off on Linux, from your iPad or another RDP client.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://alfanick.github.io/FreeRDP/">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/manrope.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M4 16V5q0-2 2-2h10"/></symbol>
+  </svg>
+
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="icon.svg" alt="" width="38" height="38">Console RDP</a>
+    <nav aria-label="Main">
+      <a href="#how">How it works</a>
+      <a href="#compare">Compare</a>
+      <a href="#install">Install</a>
+      <a href="#faq">FAQ</a>
+      <a class="github" href="https://github.com/alfanick/FreeRDP"><img src="assets/github.svg" alt="" width="20" height="20">GitHub <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="headline">
+      <div class="pitch">
+        <div class="meta">
+          <a href="https://github.com/alfanick/FreeRDP/releases/tag/console-rdp-v@VERSION@" aria-label="v@VERSION@ release notes"><span></span>v@VERSION@</a>
+          Built on FreeRDP
+        </div>
+        <h1 id="headline">Your Linux<br>desktop.<br><em>Anywhere.</em></h1>
+        <p>Open <strong>Windows App</strong> on your iPad and pick up where you left off on Linux. Control the same desktop you see on your monitor.</p>
+        <div class="actions">
+          <a class="button primary" href="#install"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Install on Linux</a>
+          <a class="button" href="#how">Connect an iPad <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+      </div>
+      <div class="art"><img src="desktop.svg" alt="A monitor and iPad showing the same terminal against an alpine lake wallpaper" fetchpriority="high" width="640" height="520"></div>
+    </section>
+
+    <div class="platforms">
+      <div class="wrap">
+        <p class="eyebrow">Available for</p>
+        <ul>
+          <li><img src="assets/ubuntu.svg" alt="">Ubuntu</li>
+          <li><img src="assets/linuxmint.svg" alt="">Linux Mint</li>
+          <li><img src="assets/debian.svg" alt="">Debian</li>
+          <li><img src="assets/fedora.svg" alt="">Fedora</li>
+        </ul>
+      </div>
+    </div>
+
+    <section class="wrap section how" id="how" aria-labelledby="how-title">
+      <div>
+        <p class="eyebrow">How it works</p>
+        <h2 id="how-title">From desk to iPad.</h2>
+        <ol>
+          <li><h3>Share your screen</h3><p><a href="#install">Install Console RDP</a> on your Linux X11 desktop. Pick a trusted network and a monitor, then set an RDP password.</p></li>
+          <li><h3>Add your PC</h3><p>In <a href="https://apps.apple.com/us/app/windows-app-mobile/id714464092">Windows App for iPad</a>, tap <strong>+ → PC</strong>. Enter the address from setup and choose which devices to share.</p></li>
+          <li><h3>Carry on working</h3><p>Check the certificate, then connect with your RDP login. With the Full iPad preset, you can edit a tablet file on Linux or use your iPad camera in a meeting.</p></li>
+        </ol>
+        <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md">Read the iPad guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+      <figure>
+        <a class="preview" href="demo.svg" data-zoom aria-label="Enlarge the example Linux desktop">
+          <img src="demo.svg" width="1120" height="770" alt="Example X11 desktop showing photos on a redirected drive and live statistics in a terminal" loading="lazy">
+          <span><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
+        </a>
+        <figcaption>Illustrated example with a shared drive and <code>rdpctl status</code>.</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap section split" id="compare" aria-labelledby="compare-title">
+      <div>
+        <p class="eyebrow">Why Console RDP?</p>
+        <h2 id="compare-title">Bring your devices along.</h2>
+        <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/compare.md">Compare features <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+      <div class="comparison">
+        <h3>What does the fork add to FreeRDP?</h3>
+        <p>FreeRDP’s X11 Shadow server shares your desktop and supports reliable UDP. Console RDP adds 10-bit capture, tablet pointer correction and live quality controls. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
+        <h3>Why choose RDP over VNC?</h3>
+        <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
+        <h3>What happens on a mobile connection?</h3>
+        <p>In a Console RDP 0.1.0 test, an iPad controlling a 4K desktop switched from Wi-Fi to 5G. The server briefly stopped receiving frame acknowledgements, then streaming resumed without a reconnect. After the switch the server sent 12–16 motion frames per second using Progressive graphics over TCP. Your connection and client determine the result.</p>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-title">
+      <div class="wrap section split">
+        <div>
+          <p class="eyebrow">Get started</p>
+          <h2 id="install-title">Install on Linux.</h2>
+          <p>You need a running X11 desktop and a systemd user session. Choose a private network or VPN that both devices can reach.</p>
+          <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md">Read the setup guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <div class="commands">
+          <h3>Ubuntu, Mint, Debian and Fedora</h3>
+          <p>Run this in a desktop terminal as your regular user. The installer checks compatibility and sets up signed packages. <strong>Finish file transfers before upgrading.</strong> APT and DNF restart running Console RDP services. Reconnect to your desktop afterward.</p>
+          <div class="terminal">
+            <code>curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash</code>
+          </div>
+          <p class="resources"><a href="setup.sh">Inspect installer</a> · <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/repositories.md">Manual install</a> · <a href="#packages">Verify packages</a></p>
+          <h3>Choose what to share</h3>
+          <p>Start with <strong>Desktop</strong> for screen and input. <strong>Full iPad</strong> adds read/write drives, rich clipboard, speakers, microphone, cameras and touch. Pick <strong>Custom</strong> for individual controls. Run <code>console-rdp setup</code> to change your choices later.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section split" id="faq" aria-labelledby="faq-title">
+      <div>
+        <p class="eyebrow">FAQ</p>
+        <h2 id="faq-title">Good to know.</h2>
+        <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#troubleshooting">Troubleshooting <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+      <div class="questions">
+        <details>
+          <summary>Which Linux desktops are supported?</summary>
+          <p>Packages target Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45. Builds cover x86-64 and ARM64 on the respective Ubuntu, Debian and Fedora bases. Use a real X11 session. Wayland and Xwayland sessions are unsupported.</p>
+        </details>
+        <details>
+          <summary>Can someone at the computer see what I do?</summary>
+          <p>Yes. You share the physical desktop and control the same session. Keep it on a trusted network, use a unique RDP password and verify the certificate. Avoid exposing the listener to the public internet.</p>
+        </details>
+        <details>
+          <summary>Do I need an iPad, a particular GPU or UDP?</summary>
+          <p>Other native RDP clients can connect. Optional hardware acceleration uses VAAPI on compatible GPUs, including supported AMD hardware. UDP and hardware acceleration have separate off switches. TCP and software graphics are available when the client or system lacks support.</p>
+        </details>
+        <details>
+          <summary>Can I try HEVC or AV1?</summary>
+          <p>These experimental desktop codecs are off by default. Run <code>rdpctl codec auto</code> on Linux and reconnect to try HEVC420, then AV1, then standard graphics. We tested VAAPI HEVC and software AV1 with a Linux FreeRDP client. iPad support is unverified.</p>
+          <p>Use <code>rdpctl codec default</code> to restore your saved preference for new connections. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">codec guide</a> for other choices.</p>
+        </details>
+        <details>
+          <summary>Does my iPad continuously send camera and microphone data?</summary>
+          <p>PipeWire requests a stream only when a Linux app opens the device. Close the last app using it to stop the stream. A preview or level meter can keep it active. Location requires separate setup and client support.</p>
+        </details>
+        <details id="packages">
+          <summary>How do I verify the packages?</summary>
+          <p>Check the <a href="signing-key.asc">signing key</a> against the primary fingerprint below. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/repositories.md">verification instructions</a> and <a href="https://github.com/alfanick/FreeRDP/releases/tag/console-rdp-v@VERSION@">signed release files</a>.</p>
+          <p><code>@FINGERPRINT@</code></p>
+        </details>
+        <details>
+          <summary>Will this replace my existing FreeRDP or Remmina?</summary>
+          <p>Console RDP @VERSION@ ships a private runtime built on <a href="https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658">FreeRDP master at 8f9b706</a>. Your distribution manages the regular clients separately. Run <code>console-rdp uninstall</code> to stop sharing and review the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#removal">removal options</a>.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="icon.svg" width="30" height="30" alt="">Console RDP</a>
+    <p>Independent open source project built on <a href="https://www.freerdp.com/">FreeRDP</a>.</p>
+    <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/LICENSE">Source license</a>
+    <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/packaging/console-rdp/NOTICE">Package notices</a>
+    <a href="assets/CREDITS.txt">Credits</a>
+    <a href="https://github.com/alfanick/FreeRDP/releases">Releases</a>
+    <a href="https://github.com/alfanick/FreeRDP">GitHub</a>
+  </footer>
+  <dialog aria-label="Illustrated example desktop">
+    <form method="dialog"><button aria-label="Close example" autofocus>×</button></form>
+    <img src="demo.svg" width="1120" height="770" alt="A file manager showing iPad photos above a terminal reporting a TCP session with Progressive graphics.">
+  </dialog>
+</body>
+</html>

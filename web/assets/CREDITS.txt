@@ -1,0 +1,17 @@
+Manrope Latin variable font, Copyright 2019 The Manrope Project Authors.
+SIL Open Font License 1.1. See OFL.txt.
+https://fontsource.org/fonts/manrope
+@fontsource-variable/manrope 5.3.2
+
+Ubuntu, Linux Mint, Debian, Fedora and GitHub marks from
+Simple Icons 16.41.0 (CC0). Trademarks belong to their respective owners.
+https://github.com/simple-icons/simple-icons
+
+Page layout, CSS, JavaScript and selected assets adapted from GPT Printer
+under the MIT License. Copyright (c) 2026 Amadeus Juskowiak.
+https://github.com/alfanick/gpt-printer
+See GPT-Printer-MIT.txt.
+
+Console RDP illustrations (icon.svg, desktop.svg and demo.svg) and new
+content are licensed under Apache-2.0.
+https://github.com/alfanick/FreeRDP/blob/x11-console/LICENSE

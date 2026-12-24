@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export GPG_PASSPHRASE=ci-test-only
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tag=console-rdp-v$(cat packaging/console-rdp/VERSION)
+release=$work/releases/$tag
+mkdir -p "$release"
+cp -a dist/. "$release/"
+packaging/console-rdp/sign --test "$release"
+export GPG_PRIVATE_KEY GPG_FINGERPRINT
+GPG_PRIVATE_KEY=$(cat "$work/releases/ci-private.asc")
+GPG_FINGERPRINT=$(gpg --show-keys --with-colons "$release/signing-key.asc" | awk -F: '$1=="fpr"{print $10;exit}')
+packaging/console-rdp/repositories "$work/releases" "$work/site"
+(cd "$release"; sha256sum --check --strict SHA256SUMS)
+for image in ubuntu:24.04 ubuntu:26.04 debian:13 registry.fedoraproject.org/fedora:44 registry.fedoraproject.org/fedora:45; do
+  docker run --rm --network none -v "$work/site:/site:ro" -v "$PWD:/src:ro" "$image" \
+    bash /src/packaging/console-rdp/check-repositories
+done
+echo tampered >> "$release/setup.sh"
+if packaging/console-rdp/repositories "$work/releases" "$work/tampered"; then
+  echo "Modified installer accepted" >&2
+  exit 1
+fi

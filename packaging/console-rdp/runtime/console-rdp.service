@@ -1,0 +1,18 @@
+[Unit]
+Description=Console RDP shared X11 desktop
+Documentation=https://alfanick.github.io/FreeRDP/
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+UMask=0077
+LimitCORE=0
+# Keep the normal fusermount3 privileges for redirected drives.
+ExecStart=/usr/bin/console-rdp serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

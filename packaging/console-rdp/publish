@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Adapted from GPT Printer, MIT. See LICENSE.gpt-printer.
+set -euo pipefail
+tag=console-rdp-v$(cat packaging/console-rdp/VERSION)
+target=$(git rev-parse HEAD)
+notes=(--generate-notes)
+if [[ -s "docs/console-rdp/releases/$tag.md" ]]; then notes=(--notes-file "docs/console-rdp/releases/$tag.md"); fi
+[[ $(git rev-parse "refs/tags/$tag^{commit}") == "$target" ]]
+if [[ ${GITHUB_REF:-} != refs/tags/* ]]; then
+    # Publish the signed tag only once checksums, signatures and attestations exist.
+    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "refs/tags/$tag"
+fi
+[[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha) == "$target" ]]
+# A failed upload may have left a draft. Never mutate a published release.
+draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+    --jq ".[] | select(.tag_name==\"$tag\" and .draft==true) | .target_commitish")
+if [[ -n "$draft" ]]; then
+    [[ "$draft" == "$target" ]] || { echo 'Draft targets a different revision' >&2; exit 1; }
+    gh release upload "$tag" dist/* --clobber
+else
+    gh release create "$tag" dist/* --verify-tag --draft --target "$target" "${notes[@]}" --title "Console RDP $tag"
+fi
+gh release edit "$tag" --draft=false

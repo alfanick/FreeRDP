@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Collect the shipped executable's dynamic library closure, including distro source versions."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+app, dest = map(Path, sys.argv[1:])
+release = platform.freedesktop_os_release()
+product = Path(__file__).with_name("VERSION").read_text().strip()
+upstream, revision = Path(__file__).with_name("UPSTREAM").read_text().split()
+components = {}
+debian = release["ID"] in ("ubuntu", "debian")
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def package(path):
+    if not debian:
+        return output("rpm", "-qf", "--qf", "%{NAME}|%{VERSION}-%{RELEASE}|%{SOURCERPM}|%{LICENSE}", path).split("|")
+    for name in (str(path), str(path).removeprefix("/usr")):
+        try:
+            owner = output("dpkg-query", "-S", name).split(": ")[0]
+            return output("dpkg-query", "-W", "-f=${Package}|${Version}|${source:Package}=${source:Version}|", owner).split("|")
+        except subprocess.CalledProcessError:
+            continue
+    raise ValueError(f"No system library owner for {path}")
+
+
+for row in output("ldd", app / "shadow").splitlines():
+    parts = row.split()
+    if len(parts) < 3 or parts[1] != "=>":
+        continue
+    path = Path(parts[2]).resolve(strict=True)
+    if path.is_relative_to(app):
+        continue
+    name, version, src, license_name = package(path)
+    item = {"type": "library", "name": name, "version": version, "scope": "required",
+            "properties": [{"name": "console-rdp:distribution-source", "value": src}]}
+    if license_name:
+        item["licenses"] = [{"license": {"name": license_name}}]
+    components[name] = item
+if not any(n.startswith("libavcodec") for n in components):
+    raise ValueError("Missing FFmpeg library in dependency inventory")
+if not any(n.startswith("libaom") for n in components):
+    raise ValueError("Missing libaom library in dependency inventory")
+for path in sorted((app / "lib").rglob("*.so.3")):
+    name = str(path.relative_to(app))
+    components[name] = {"type": "library", "name": name, "version": upstream + "+console." + product,
+                        "properties": [{"name": "console-rdp:upstream-commit", "value": revision}],
+                        "hashes": [{"alg": "SHA-256", "content": sha256(path.read_bytes()).hexdigest()}]}
+doc = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+       "metadata": {"component": {"type": "application", "name": "console-rdp", "version": product}},
+       "components": [components[k] for k in sorted(components)]}
+file = f"console-rdp-{product}-{release['ID']}-{release['VERSION_ID']}-{platform.machine()}.cdx.json"
+(dest / file).write_text(json.dumps(doc, indent=2) + "\n")

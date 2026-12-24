@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# GitHub-hosted Linux runner. All package administration runs in throwaway containers.
+set -euo pipefail
+case $1 in
+  noble) image=ubuntu:24.04 ;;
+  resolute) image=ubuntu:26.04 ;;
+  trixie) image=debian:13 ;;
+  fc44|fc45) image=registry.fedoraproject.org/fedora:${1#fc} ;;
+  *) exit 2 ;;
+esac
+mkdir -p dist
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" -w /src "$image" \
+  bash -euc '
+    p=packaging/console-rdp
+    "$p/dependencies"
+    "$p/build.sh" /build
+    if [[ $(uname -m) == x86_64 ]]; then
+      "$p/build.sh" /build x86-64-v4
+    fi
+    "$p/package" /build /out
+  '
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/artifacts:ro" "$image" \
+  bash /src/packaging/console-rdp/check-install

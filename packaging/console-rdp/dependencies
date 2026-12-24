@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build dependencies inside a disposable distro container.
+set -eu
+if command -v apt-get >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o Acquire::Retries=3 update
+  apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config \
+    ca-certificates python3 patchelf dpkg-dev openssl libssl-dev libicu-dev libcjson-dev \
+    libjson-c-dev liburiparser-dev libx11-dev libxext-dev libxinerama-dev libxtst-dev \
+    libxfixes-dev libxdamage-dev libxkbfile-dev libxv-dev libxcursor-dev libxrandr-dev \
+    libxcb-xfixes0-dev libfuse3-dev libpipewire-0.3-dev libpulse-dev libavcodec-dev \
+    libavformat-dev libavutil-dev libswresample-dev libswscale-dev libopus-dev libaom-dev \
+    libjpeg-dev libpng-dev zlib1g-dev libxml2-dev uuid-dev libxkbcommon-dev
+else
+  dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ cmake ninja-build make \
+    pkgconf-pkg-config patchelf binutils python3 rpm-build systemd-rpm-macros openssl-devel libicu-devel \
+    json-c-devel uriparser-devel libX11-devel libXext-devel libXinerama-devel \
+    libXtst-devel libXfixes-devel libXdamage-devel libxkbfile-devel libXv-devel \
+    libXcursor-devel libXrandr-devel libxcb-devel fuse3-devel pipewire-devel \
+    pulseaudio-libs-devel ffmpeg-free-devel libaom-devel opus-devel libjpeg-turbo-devel libpng-devel \
+    zlib-devel libxml2-devel libuuid-devel libxkbcommon-devel
+fi

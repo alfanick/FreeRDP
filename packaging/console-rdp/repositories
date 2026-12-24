@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Adapted from GPT Printer, MIT. See LICENSE.gpt-printer.
+set -euo pipefail
+source packaging/console-rdp/signing.sh
+prepare_key
+input=$(realpath "${1:-releases}")
+site=$(realpath -m "${2:-site}")
+mkdir "$site"
+latest=$(printf '%s\n' "$input"/console-rdp-v* | sort -V | tail -1)
+for release in "$input"/console-rdp-v*; do
+  version=${release##*/console-rdp-v}
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  (
+    cd "$release"
+    verify SHA256SUMS.asc SHA256SUMS
+    verified_copy() {
+      local file=$1 dir=$2
+      awk -v name="$file" '$2==name{print $1 "  " name;n++}END{exit n!=1}' SHA256SUMS |
+        sha256sum --check --strict
+      mkdir -p "$dir"
+      cp "$file" "$dir/"
+    }
+    if [[ $release == "$latest" ]]; then verified_copy setup.sh "$site"; fi
+    for suite in noble resolute trixie; do
+      for arch in arm64 amd64; do
+        verified_copy "console-rdp_${version}-1.${suite}_${arch}.deb" "$site/apt/$suite/pool"
+      done
+    done
+    for fedora in 44 45; do
+      for arch in x86_64 aarch64; do
+        verified_copy "console-rdp-$version-1.fc$fedora.$arch.rpm" "$site/rpm/$fedora/$arch"
+      done
+    done
+  )
+done
+for dir in "$site"/apt/*; do
+  (
+    cd "$dir"
+    dpkg-scanpackages --multiversion pool /dev/null > Packages
+    gzip -n -c Packages > Packages.gz
+    apt-ftparchive -o APT::FTPArchive::Release::Origin=console-rdp \
+      -o APT::FTPArchive::Release::Label=console-rdp release . > "$site/Release.tmp"
+    mv "$site/Release.tmp" Release
+    sign --clearsign -o InRelease Release
+    sign --armor --detach-sign -o Release.gpg Release
+    verify InRelease
+    verify Release.gpg Release
+  )
+done
+for dir in "$site"/rpm/*/*; do
+  createrepo_c "$dir"
+  sign --armor --detach-sign "$dir/repodata/repomd.xml"
+  verify "$dir/repodata/repomd.xml.asc" "$dir/repodata/repomd.xml"
+done
+gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > "$site/signing-key.asc"
+cp -R web/. "$site/"
+sed -i -e "s/@VERSION@/${latest##*/console-rdp-v}/g" \
+  -e "s/@FINGERPRINT@/$GPG_FINGERPRINT/g" "$site/index.html"
+[[ $(du -sb "$site" | cut -f1) -lt 950000000 ]]

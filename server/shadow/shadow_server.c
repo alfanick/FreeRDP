@@ -747,13 +747,13 @@ static BOOL open_port(rdpShadowServer* server, char* address)
 			if (!end)
 			{
 				WLog_ERR(TAG, "Could not parse bind-address %s", address);
-				return -1;
+				return FALSE;
 			}
 			*end++ = '\0';
 			if (strlen(end) > 0)
 			{
 				WLog_ERR(TAG, "Excess data after IPv6 address: '%s'", end);
-				return -1;
+				return FALSE;
 			}
 			modaddr++;
 		}

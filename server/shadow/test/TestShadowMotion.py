@@ -6,7 +6,7 @@ Example for an already connected Linux Xvfb pair in a test network namespace:
 
     python3 TestShadowMotion.py :92 :93 --port 39389 --seconds 6
 
-Run freerdp-shadow-cli on a dedicated 3840x2160x30 Xvfb root, then connect
+Run freerdp-shadow-cli on a dedicated 3840x2160x30 (or x24) Xvfb root, then connect
 one xfreerdp on a separate 3840x2160x24 Xvfb at the top left, without a
 window manager. Supply both display cookies through XAUTHORITY. Pass --half
 (or set FREERDP_SHADOW_HALF=1) when testing the half-size server output.
@@ -102,14 +102,17 @@ def pan_scene():
     return Image.fromarray(np.stack((gray, np.roll(gray, 5, 0), np.roll(gray, 9, 1)), axis=2))
 
 
-def upload(root, gc, image):
-    # Pack XRGB2101010 in strips below X11's default maximum request size.
+def upload(root, gc, image, depth):
+    # Pack XRGB2101010 or XRGB8888 in strips below the X11 request size limit.
     width, height = image.size
-    pixmap = root.create_pixmap(width, height, 30)
+    pixmap = root.create_pixmap(width, height, depth)
     for y in range(0, height, 12):
         rgb = np.asarray(image.crop((0, y, width, min(y + 12, height))), dtype=np.uint32)
-        pixels = (rgb[:, :, 0] << 22) | (rgb[:, :, 1] << 12) | (rgb[:, :, 2] << 2)
-        pixmap.put_image(gc, 0, y, width, len(rgb), X.ZPixmap, 30, 0, pixels.tobytes())
+        if depth == 30:
+            pixels = (rgb[:, :, 0] << 22) | (rgb[:, :, 1] << 12) | (rgb[:, :, 2] << 2)
+        else:
+            pixels = (rgb[:, :, 0] << 16) | (rgb[:, :, 1] << 8) | rgb[:, :, 2]
+        pixmap.put_image(gc, 0, y, width, len(rgb), X.ZPixmap, depth, 0, pixels.tobytes())
     return pixmap
 
 
@@ -149,7 +152,7 @@ def observe(viewer, scale, top, stop):
 
 def run(source, viewer, gc, args, scene, horizontal):
     root = source.screen().root
-    pixmap = upload(root, gc, scene())
+    pixmap = upload(root, gc, scene(), args.depth)
     root.copy_area(gc, pixmap, 0, 0, WIDTH, HEIGHT, 0, 0)
     source.sync()
     time.sleep(0.8)
@@ -190,7 +193,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("source", help="30-bit Xvfb hosting the RDP server")
+    parser.add_argument("source", help="Xvfb hosting the RDP server")
+    parser.add_argument("--depth", type=int, choices=(24, 30), default=30)
     parser.add_argument("viewer", help="24-bit Xvfb running the RDP client")
     parser.add_argument("--port", type=int, default=39389)
     parser.add_argument("--seconds", type=int, default=6, help="duration per scene")
@@ -206,7 +210,7 @@ def main():
         parser.error("use a valid TCP port, a positive duration and distinct test displays")
     try:
         with (
-            closing(open_xvfb(args.source, 30)) as source,
+            closing(open_xvfb(args.source, args.depth)) as source,
             closing(open_xvfb(args.viewer, 24, HEIGHT + 2 * args.top)) as viewer,
         ):
             bytes_sent(args.port, args.interface)

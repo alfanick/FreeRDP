@@ -8,6 +8,7 @@
 #include <string.h>
 #ifdef __linux__
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/tcp.h>
 #include <linux/sockios.h>
 #include <sys/ioctl.h>
@@ -37,6 +38,32 @@ static BOOL enabled(const char* name)
 	return s && !strcmp(s, "1");
 }
 
+#if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
+/* Use the interface inherited from the TCP listener. Resolving the interface
+ * again from its IP could accidentally route UDP elsewhere after a change. */
+static BOOL shadow_enable_udp(rdpContext* ctx, int fd)
+{
+	struct sockaddr_storage addr = { 0 };
+	socklen_t size = sizeof(addr);
+	char device[IF_NAMESIZE] = { 0 };
+	socklen_t length = sizeof(device);
+	if (getsockname(fd, (struct sockaddr*)&addr, &size) != 0 ||
+	    getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, &length) != 0 || !length || !device[0])
+		return FALSE;
+
+	const void* src = nullptr;
+	if (addr.ss_family == AF_INET)
+		src = &((const struct sockaddr_in*)&addr)->sin_addr;
+	else if (addr.ss_family == AF_INET6)
+		src = &((const struct sockaddr_in6*)&addr)->sin6_addr;
+	else
+		return FALSE;
+	char ip[INET6_ADDRSTRLEN];
+	return inet_ntop(addr.ss_family, src, ip, sizeof(ip)) &&
+	       freerdp_multitransport_server_enable(ctx, ip, device, TRUE);
+}
+#endif
+
 BOOL shadow_performance_transport(rdpShadowClient* client)
 {
 	rdpContext* ctx = &client->context;
@@ -46,14 +73,7 @@ BOOL shadow_performance_transport(rdpShadowClient* client)
 #if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
 	if (client->server->authentication && enabled("FREERDP_SHADOW_UDP"))
 	{
-		struct sockaddr_in addr = { 0 };
-		socklen_t size = sizeof(addr);
-		char ip[INET_ADDRSTRLEN];
-		if (!getsockname(client->encoder->perf.tcpFd, (struct sockaddr*)&addr, &size) &&
-		    addr.sin_family == AF_INET &&
-		    (ntohl(addr.sin_addr.s_addr) & 0xffc00000u) == 0x64400000u &&
-		    inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip)) &&
-		    freerdp_multitransport_server_enable(ctx, ip, "tailscale0", TRUE))
+		if (shadow_enable_udp(ctx, client->encoder->perf.tcpFd))
 		{
 			client->encoder->perf.udpEnabled = TRUE;
 			return TRUE;

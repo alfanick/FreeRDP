@@ -5,6 +5,8 @@
 Requires TestShadowMotion.py dependencies, xauth, Xvfb, ip, ss, Linux user
 and network namespaces, and a shared build of Shadow, winpr-hash and xfreerdp.
 The blocked UDP scenario also needs nft in the disposable network namespace.
+--drives ro/rw tests FUSE redirection using a private mount namespace and
+a temporary sparse-file fixture. It requires /dev/fuse and fusermount3.
 """
 import argparse
 import contextlib
@@ -18,6 +20,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from TestShadowDrives import prepare, verify
 from TestShadowMicrophone import await_ready, run, stop
 
 
@@ -33,10 +36,15 @@ def check(build, work, stack, args):
         DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
         DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
     )
-    ip = "100.102.55.29"
-    run("ip", "link", "set", "lo", "name", "tailscale0")
-    run("ip", "link", "set", "tailscale0", "up")
-    run("ip", "address", "add", f"{ip}/32", "dev", "tailscale0")
+    interface, ip = {
+        "lan": ("rdptest0", "192.0.2.29"),
+        "vpn": ("tailscale0", "100.102.55.29"),
+        "ipv6": ("rdptest0", "[::1]"),
+    }[args.network]
+    run("ip", "link", "set", "lo", "name", interface)
+    run("ip", "link", "set", interface, "up")
+    if args.network != "ipv6":
+        run("ip", "address", "add", f"{ip}/32", "dev", interface)
     password = secrets.token_hex(12)
     sam = work / "SAM"
     sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",
@@ -49,20 +57,19 @@ def check(build, work, stack, args):
 
     (work / "authority").touch()
     displays = []
-    for depth in (30, 24):
+    for depth, height in ((args.depth, 2160), (24, 2756)):
         number = 200 + secrets.randbelow(3000)
         while Path(f"/tmp/.X11-unix/X{number}").exists():
             number = 200 + secrets.randbelow(3000)
         display = f":{number}"
         run("xauth", "add", display, ".", secrets.token_hex(16))
-        xserver = start("Xvfb", display, "-screen", "0", f"3840x{2160 if depth == 30 else 2756}x{depth}",
+        xserver = start("Xvfb", display, "-screen", "0", f"3840x{height}x{depth}",
                         "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
         await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
         displays.append(display)
 
-
     if args.delay or args.rate:
-        netem = ["tc", "qdisc", "add", "dev", "tailscale0", "root", "netem"]
+        netem = ["tc", "qdisc", "add", "dev", interface, "root", "netem"]
         if args.delay:
             netem.extend(["delay", f"{args.delay}ms"])
         if args.rate:
@@ -78,16 +85,35 @@ def check(build, work, stack, args):
                FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_UDP=str(int(udp)),
                FREERDP_SHADOW_HWACCEL="auto" if args.vaapi else "0",
                FREERDP_SHADOW_AVC444=str(int(args.codec == "444")))
-    shadow = start(build / "server/shadow/cli/freerdp-shadow-cli", f"/bind-address:{ip}",
-                   "/port:39382", "/monitors:0", "/sec:nla", f"/sam-file:{sam}",
-                   "+auth", "+may-view", "+may-interact", "/max-connections:1", env=env)
-    await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
+    server = [build / "server/shadow/cli/freerdp-shadow-cli", "/port:39382", "/monitors:0",
+              "/sec:nla", f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
+              "/max-connections:1"]
+    if args.network == "lan":
+        for addr, dev in [(None, interface), ("0.0.0.0", interface), ("[::]", interface),
+                          ("[::1", interface), ("[::1]extra", interface),
+                          ("[::ffff:127.0.0.1]", interface), ("192.0.2.50", interface),
+                          ("239.1.2.3", interface), (ip, "missing0"), (ip, "")]:
+            bind = [f"/bind-address:{addr}"] if addr else []
+            trial = subprocess.run([*server, *bind], timeout=5, capture_output=True,
+                                   env=dict(env, FREERDP_SHADOW_INTERFACE=dev))
+            if trial.returncode <= 0:
+                raise RuntimeError(f"did not cleanly reject bind {addr!r} on {dev!r}")
+    drive = []
+    mount = work / "rdp-drives"
+    if args.drives:
+        fixture = work / "fixture"
+        prepare(fixture)
+        env.update(FREERDP_SHADOW_DRIVES="rw" if args.drives == "rw" else "1",
+                   FREERDP_SHADOW_DRIVE_LINK="1")
+        drive = [f"/drive:rdptest,{fixture}"]
+    shadow = start(*server, f"/bind-address:{ip}", env=dict(env, FREERDP_SHADOW_INTERFACE=interface))
+    await_ready(shadow, lambda: f"%{interface}".encode() in run("ss", "-lnt", "sport = :39382"))
     gfx = {"progressive": "AVC420:off,AVC444:off,progressive:on",
            "420": "AVC420:on,AVC444:off,progressive:on",
            "444": "AVC420:on,AVC444:on,progressive:on"}[args.codec]
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
                    "/from-stdin", "/cert:ignore", "/sec:nla", "/size:3840x2160", "-clipboard",
-                   f"/gfx:{gfx}", "/multitransport:udp", stdin=subprocess.PIPE,
+                   f"/gfx:{gfx}", "/multitransport:udp", *drive, stdin=subprocess.PIPE,
                    env=dict(os.environ, DISPLAY=displays[1]))
     with client.stdin:
         client.stdin.write((password + "\n").encode())
@@ -105,6 +131,10 @@ def check(build, work, stack, args):
         await_ready(client, lambda: control()["udp_ready"], "establish a UDP tunnel")
     if args.transport == "blocked":
         time.sleep(4)
+    if args.drives:
+        await_ready(client, lambda: mount.is_symlink() and list(mount.resolve().glob("rdptest-*")),
+                    "mount the isolated drive")
+        verify(mount.resolve(), args.drives == "rw")
     initial = control()
     print("Negotiated", initial["codec"], initial["transport"], "hardware", initial["hardware"], flush=True)
     if args.vaapi and not initial["hardware"]:
@@ -122,8 +152,8 @@ def check(build, work, stack, args):
         if rc == 0:
             raise RuntimeError("invalid control command accepted")
     subprocess.run([sys.executable, Path(__file__).with_name("TestShadowMotion.py"),
-                    *displays, "--top", "298", "--port", "39382", "--interface", "tailscale0",
-                    "--seconds", str(args.seconds)], timeout=45+args.seconds*3, check=True)
+                    *displays, "--top", "298", "--port", "39382", "--interface", interface,
+                    "--depth", str(args.depth), "--seconds", str(args.seconds)], timeout=45+args.seconds*3, check=True)
     active = control()
     time.sleep(1)
     for _ in range(150):
@@ -145,12 +175,17 @@ def check(build, work, stack, args):
     print("PASS", args.transport, initial["codec"], json.dumps(final), flush=True)
     stop(client)
     await_ready(shadow, lambda: not endpoint.exists(), "remove control socket")
+    if args.drives:
+        await_ready(shadow, lambda: not mount.is_symlink(), "remove drive link")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--transport", choices=("tcp", "udp", "blocked"), default="tcp")
+    parser.add_argument("--drives", choices=("ro", "rw"))
+    parser.add_argument("--network", choices=("lan", "vpn", "ipv6"), default="lan")
+    parser.add_argument("--depth", type=int, choices=(24, 30), default=30)
     parser.add_argument("--codec", choices=("progressive", "420", "444"), default="progressive")
     parser.add_argument("--vaapi", action="store_true")
     parser.add_argument("--delay", type=int, default=0, help="one-way netem delay in milliseconds")
@@ -161,7 +196,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     ns = os.readlink("/proc/self/ns/net")
     if not args.parent_net:
-        os.execvp("unshare", ["unshare", "-Urn", sys.executable, __file__, *sys.argv[1:],
+        os.execvp("unshare", ["unshare", "-Urnm" if args.drives else "-Urn", sys.executable, __file__, *sys.argv[1:],
                               "--parent-net", ns])
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("the performance test requires its own network namespace")

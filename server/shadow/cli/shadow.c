@@ -54,26 +54,102 @@ static void dump_security_settings(const rdpSettings* settings)
 
 #ifdef __linux__
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Only allow an explicit Tailscale IPv4 address. */
+/* Resolve an explicit local address, never a wildcard or a DNS name. The
+ * launcher pins an interface. Direct CLI use can omit it only when the address
+ * belongs to exactly one interface. */
+static BOOL console_endpoint(const char* address, UINT16 port, struct sockaddr_storage* endpoint,
+                             socklen_t* size, char device[IF_NAMESIZE])
+{
+	const char* requested = getenv("FREERDP_SHADOW_INTERFACE");
+	struct sockaddr_in* v4 = (struct sockaddr_in*)endpoint;
+	struct sockaddr_in6* v6 = (struct sockaddr_in6*)endpoint;
+	if (!address || !port)
+		return FALSE;
+
+	if (inet_pton(AF_INET, address, &v4->sin_addr) == 1)
+	{
+		const UINT32 ip = ntohl(v4->sin_addr.s_addr);
+		if ((ip >> 24) == 0 || (ip >> 24) >= 224)
+			return FALSE;
+		v4->sin_family = AF_INET;
+		v4->sin_port = htons(port);
+		*size = sizeof(*v4);
+	}
+	else if (inet_pton(AF_INET6, address, &v6->sin6_addr) == 1)
+	{
+		if (IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) || IN6_IS_ADDR_MULTICAST(&v6->sin6_addr) ||
+		    IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr))
+			return FALSE;
+		v6->sin6_family = AF_INET6;
+		v6->sin6_port = htons(port);
+		*size = sizeof(*v6);
+	}
+	else
+		return FALSE;
+
+	struct ifaddrs* interfaces = nullptr;
+	if (getifaddrs(&interfaces) != 0)
+		return FALSE;
+	BOOL matched = FALSE;
+	for (const struct ifaddrs* entry = interfaces; entry; entry = entry->ifa_next)
+	{
+		if (!entry->ifa_addr || entry->ifa_addr->sa_family != endpoint->ss_family ||
+		    !(entry->ifa_flags & IFF_UP) || !entry->ifa_name ||
+		    (requested && strcmp(requested, entry->ifa_name) != 0))
+			continue;
+
+		if (endpoint->ss_family == AF_INET)
+		{
+			const struct sockaddr_in* local = (const struct sockaddr_in*)entry->ifa_addr;
+			if (local->sin_addr.s_addr != v4->sin_addr.s_addr)
+				continue;
+		}
+		else
+		{
+			const struct sockaddr_in6* local = (const struct sockaddr_in6*)entry->ifa_addr;
+			if (!IN6_ARE_ADDR_EQUAL(&local->sin6_addr, &v6->sin6_addr))
+				continue;
+			v6->sin6_scope_id = local->sin6_scope_id;
+		}
+
+		const size_t length = strlen(entry->ifa_name);
+		if (!length || length >= IF_NAMESIZE || (matched && strcmp(device, entry->ifa_name) != 0))
+		{
+			matched = FALSE;
+			break;
+		}
+		memcpy(device, entry->ifa_name, length + 1);
+		matched = TRUE;
+	}
+	freeifaddrs(interfaces);
+	return matched;
+}
+
 static BOOL console_open(freerdp_listener* listener, const char* address, UINT16 port)
 {
-	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
-	if (!address || inet_pton(AF_INET, address, &addr.sin_addr) != 1)
+	struct sockaddr_storage addr = { 0 };
+	socklen_t size = 0;
+	char device[IF_NAMESIZE] = { 0 };
+	if (!console_endpoint(address, port, &addr, &size, device))
+	{
+		WLog_ERR(TAG, "Specify a local unicast /bind-address on the selected interface "
+		              "(FREERDP_SHADOW_INTERFACE)");
 		return FALSE;
-	const UINT32 ip = ntohl(addr.sin_addr.s_addr);
-	if ((ip & 0xffc00000u) != 0x64400000u)
-		return FALSE;
-	const char* device = "tailscale0";
-	const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	}
+	const int fd = socket(addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		return FALSE;
 	const int on = 1;
 	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, strlen(device) + 1) ||
 	    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) ||
-	    bind(fd, (struct sockaddr*)&addr, sizeof(addr)) || listen(fd, 8) ||
+	    (addr.ss_family == AF_INET6 &&
+	     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on))) ||
+	    bind(fd, (struct sockaddr*)&addr, size) || listen(fd, 8) ||
 	    !listener->OpenFromSocket(listener, fd))
 	{
 		perror("console RDP listener");
@@ -101,8 +177,13 @@ int main(int argc, char** argv)
 		  "Server IPC socket" },
 		{ "bind-address", COMMAND_LINE_VALUE_REQUIRED, "<bind-address>[,<another address>, ...]",
 		  nullptr, nullptr, -1, nullptr,
+#ifdef __linux__
+		  "Required local IPv4 or [IPv6] address. Set FREERDP_SHADOW_INTERFACE to pin the "
+		  "device." },
+#else
 		  "An address to bind to. Use '[<ipv6>]' for IPv6 addresses, e.g. '[::1]' for "
 		  "localhost" },
+#endif
 		{ "server-side-cursor", COMMAND_LINE_VALUE_BOOL, nullptr, nullptr, nullptr, -1, nullptr,
 		  "hide mouse cursor in RDP client." },
 		{ "monitors", COMMAND_LINE_VALUE_OPTIONAL, "<0,1,2...>", nullptr, nullptr, -1, nullptr,

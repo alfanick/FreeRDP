@@ -994,8 +994,7 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	const UINT32 contentHeight = (UINT32)height * num / den;
 	UINT32 remoteWidth = contentWidth;
 	UINT32 remoteHeight = contentHeight;
-	if (subsystem->depth == 30 && aspect && *aspect &&
-	    !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
+	if (aspect && *aspect && !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
 		WLog_WARN(TAG, "Ignoring invalid or oversized FREERDP_SHADOW_ASPECT");
 
 	RECTANGLE_16* rect = &subsystem->content;

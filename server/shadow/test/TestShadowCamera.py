@@ -80,10 +80,8 @@ def check_camera(build, work, stack, front_hd, vaapi=False):
     for key in tuple(os.environ):
         if key.startswith("FREERDP_SHADOW_") or key == "PIPEWIRE_REMOTE":
             del os.environ[key]
-    ip = "100.102.55.29"
-    run("ip", "link", "set", "lo", "name", "tailscale0")
-    run("ip", "link", "set", "tailscale0", "up")
-    run("ip", "address", "add", f"{ip}/32", "dev", "tailscale0")
+    ip = "127.0.0.1"
+    run("ip", "link", "set", "lo", "up")
     password = secrets.token_hex(12)
     sam = work / "SAM"
     sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",

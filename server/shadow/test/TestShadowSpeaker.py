@@ -42,10 +42,8 @@ def check(build, work, stack, args):
     (work / "alsa.conf").write_text("pcm.!default { type null }\n")
     for folder in ("pulse", "state", "config", "cache"):
         (work / folder).mkdir(mode=0o700)
-    ip = "100.102.55.29"
-    run("ip", "link", "set", "lo", "name", "tailscale0")
-    run("ip", "link", "set", "tailscale0", "up")
-    run("ip", "address", "add", f"{ip}/32", "dev", "tailscale0")
+    ip = "127.0.0.1"
+    run("ip", "link", "set", "lo", "up")
     password = secrets.token_hex(12)
     sam = work / "SAM"
     sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",

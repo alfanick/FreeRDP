@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * H.264 Bitmap Compression
@@ -1053,7 +1054,8 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	if (!h264->subsystem->Compress)
 		return -1;
 
-	if (!avc420_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight))
+	/* Strides here describe one-byte Y samples, independent of the packed RGB input. */
+	if (!avc420_ensure_buffer(h264, nSrcWidth, nSrcWidth, nSrcHeight))
 		return -1;
 
 	if (h264->encodingBuffer)
@@ -1144,7 +1146,7 @@ INT32 avc444_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	const UINT32 codedWidth = (version == 2) ? ((nSrcWidth + 31u) & ~31u) : nSrcWidth;
 	if ((nSrcWidth > UINT16_MAX) || (codedWidth > UINT16_MAX))
 		return -1;
-	if (!yuv_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight, codedWidth))
+	if (!yuv_ensure_buffer(h264, codedWidth, nSrcWidth, nSrcHeight, codedWidth))
 		return -1;
 
 	if (!avc444_ensure_buffer(h264, nSrcHeight))
@@ -1621,6 +1623,9 @@ BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height)
 		h264->subsystem->Uninit(h264);
 
 	h264_buffers_free(h264);
+	h264->encodingBuffer = FALSE;
+	h264->firstLumaFrameDone = FALSE;
+	h264->firstChromaFrameDone = FALSE;
 	h264->width = width;
 	h264->frameWidth = width;
 	h264->height = height;
@@ -1706,6 +1711,9 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 	WINPR_ASSERT(h264);
 	switch (option)
 	{
+		case H264_CONTEXT_OPTION_LOW_LATENCY_VBR:
+			h264->lowLatencyVbr = value != 0;
+			return TRUE;
 		case H264_CONTEXT_OPTION_BITRATE:
 			h264->BitRate = value;
 			return TRUE;
@@ -1794,6 +1802,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 	WINPR_ASSERT(h264);
 	switch (option)
 	{
+		case H264_CONTEXT_OPTION_LOW_LATENCY_VBR:
+			return h264->lowLatencyVbr;
 		case H264_CONTEXT_OPTION_BITRATE:
 			return h264->BitRate;
 		case H264_CONTEXT_OPTION_FRAMERATE:

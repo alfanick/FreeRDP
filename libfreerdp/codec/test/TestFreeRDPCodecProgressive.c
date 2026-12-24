@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 #include <errno.h>
 
 #include <winpr/wtypes.h>
@@ -1644,6 +1645,137 @@ fail:
 	return success;
 }
 
+static UINT64 pixel_error(const BYTE* a, const BYTE* b, UINT32 width, UINT32 height, UINT32 stride)
+{
+	UINT64 total = 0;
+	for (size_t y = 0; y < height; y++)
+	{
+		for (size_t x = 0; x < width * 4; x++)
+		{
+			if ((x % 4) == 3)
+				continue;
+			const int delta = a[y * stride + x] - b[y * stride + x];
+			total += (UINT32)(delta * delta);
+		}
+	}
+	return total;
+}
+
+/* A full-quality original and an upgraded difference must reconstruct exactly
+ * the same pixels, including when a new FIRST supersedes a pending one. */
+static BOOL test_refinement(void)
+{
+	enum
+	{
+		width = 91,
+		height = 69,
+		stride = width * 4 + 12,
+		size = stride * height
+	};
+	const UINT32 fmt = PIXEL_FORMAT_BGRX32;
+	BYTE src[size] = WINPR_C_ARRAY_INIT;
+	BYTE got[size] = WINPR_C_ARRAY_INIT;
+	BYTE want[size] = WINPR_C_ARRAY_INIT;
+	BYTE* payload = nullptr;
+	UINT32 length = 0;
+	BOOL ok = FALSE;
+	PROGRESSIVE_CONTEXT* enc = progressive_context_new(TRUE);
+	PROGRESSIVE_CONTEXT* dec = progressive_context_new(FALSE);
+	PROGRESSIVE_CONTEXT* full = progressive_context_new(TRUE);
+	PROGRESSIVE_CONTEXT* reference = progressive_context_new(FALSE);
+	REGION16 left;
+	region16_init(&left);
+	const RECTANGLE_16 rect = { 0, 0, 64, 64 };
+	UINT32 frame = 0;
+	if (!enc || !full || !dec || !reference || !region16_union_rect(&left, &left, &rect) ||
+	    !progressive_context_set_refinement(enc, TRUE, TRUE) ||
+	    !progressive_context_set_refinement(full, TRUE, FALSE) ||
+	    progressive_create_surface_context(dec, 0, width, height) <= 0 ||
+	    progressive_create_surface_context(reference, 0, width, height) <= 0)
+		goto fail;
+
+	for (size_t y = 0; y < height; y++)
+	{
+		for (size_t x = 0; x < width; x++)
+		{
+			BYTE* pixel = src + y * stride + 4 * x;
+			pixel[0] = (BYTE)(x * 31 + y * 53);
+			pixel[1] = (BYTE)((x * y) ^ (x + y));
+			pixel[2] = (BYTE)((x * 73) ^ (y * 127));
+		}
+	}
+
+	const UINT32 levels[] = { 2, 3, 1, 4, 2, 0, 1 };
+	for (size_t i = 0; i < ARRAYSIZE(levels); i++)
+	{
+		const UINT32 level = levels[i];
+		src[4 * i] ^= 0x57;
+		if (!progressive_context_set_compression(enc, level) ||
+		    progressive_compress(enc, src, size, fmt, width, height, stride, nullptr, &payload,
+		                         &length) != 1)
+			goto fail;
+		/* One full rectangle, one base quant and, for FIRST, one progressive quant. */
+		const size_t offset = 65 + (level ? 16 : 0);
+		if (length < offset + 23 || payload[offset] != (level ? 0xC6 : 0xC5) ||
+		    payload[offset + 1] != 0xCC || payload[offset + 13] != (i ? 1 : 0) ||
+		    progressive_has_pending(enc) != (level != 0))
+			goto fail;
+
+		if (progressive_decompress(dec, payload, length, got, fmt, stride, 0, 0, nullptr, 0,
+		                           ++frame) < 0)
+			goto fail;
+		if (i == 1 || i == 3)
+			continue;
+		const UINT64 error = pixel_error(src, got, width, height, stride);
+		if (level)
+		{
+			if (progressive_compress_upgrade(enc, src, size, fmt, width, height, stride, nullptr,
+			                                 &payload, &length) != 1 ||
+			    length < 91 || payload[65] != 0xC7 || payload[66] != 0xCC ||
+			    progressive_decompress(dec, payload, length, got, fmt, stride, 0, 0, nullptr, 0,
+			                           ++frame) < 0 ||
+			    progressive_has_pending(enc) ||
+			    (i == 0 && pixel_error(src, got, width, height, stride) >= error))
+				goto fail;
+		}
+		if (progressive_compress(full, src, size, fmt, width, height, stride, nullptr, &payload,
+		                         &length) != 1 ||
+		    progressive_decompress(reference, payload, length, want, fmt, stride, 0, 0, nullptr, 0,
+		                           frame) < 0 ||
+		    memcmp(got, want, size) != 0)
+			goto fail;
+	}
+
+	if (!progressive_context_set_compression(enc, 2))
+		goto fail;
+	progressive_invalidate(enc, &left);
+	if (progressive_compress(enc, src, size, fmt, width, height, stride, &left, &payload,
+	                         &length) != 1 ||
+	    payload[81 + 13] != 0 || !progressive_has_pending(enc))
+		goto fail;
+	src[12]++;
+	if (progressive_compress_upgrade(enc, src, size, fmt, width, height, stride, &left, &payload,
+	                                 &length) != 0 ||
+	    progressive_has_pending(enc))
+		goto fail;
+	if (progressive_compress(enc, src, size, fmt, width, height, stride, nullptr, &payload,
+	                         &length) != 1 ||
+	    !progressive_has_pending(enc) || !progressive_context_reset(enc) ||
+	    progressive_has_pending(enc))
+		goto fail;
+	ok = TRUE;
+fail:
+	if (!ok)
+		fprintf(stderr, "Refinement failed at frame %" PRIu32 ", length %" PRIu32 "\n", frame,
+		        length);
+	region16_uninit(&left);
+	progressive_context_free(enc);
+	progressive_context_free(dec);
+	progressive_context_free(full);
+	progressive_context_free(reference);
+	return ok;
+}
+
 int TestFreeRDPCodecProgressive(int argc, char* argv[])
 {
 	if (argc > 1)
@@ -1679,7 +1811,7 @@ int TestFreeRDPCodecProgressive(int argc, char* argv[])
 		if (test_progressive_ms_sample(ms_sample_path) < 0)
 		    goto fail;
 		    */
-		if (!test_encode_decode(ms_sample_path))
+		if (!test_refinement() || !test_encode_decode(ms_sample_path))
 			goto fail;
 		rc = 0;
 	}

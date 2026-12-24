@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026.
 # codec
 
 option(WITH_CURSOR_DUMP "Dump mouse cursor data to binary directory" OFF)
@@ -20,6 +21,7 @@ set(CODEC_SRCS
     bitmap.c
     interleaved.c
     progressive.c
+    progressive_encode.c
     rfx_bitstream.h
     rfx_constants.h
     rfx_decode.c

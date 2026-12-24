@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 
 #include <math.h>
 #include <string.h>
@@ -9,6 +10,11 @@
 
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
+
+#if defined(WITH_VIDEO_FFMPEG) && defined(__linux__) && !defined(WITH_OPENH264)
+#include <libavcodec/avcodec.h>
+#define TEST_FFMPEG_RUNTIME
+#endif
 
 #if defined(WITH_APPLE_VIDEOTOOLBOX) || defined(WITH_MEDIA_FOUNDATION)
 #if defined(WITH_APPLE_VIDEOTOOLBOX)
@@ -969,9 +975,39 @@ static const BYTE avc444_p[] = {
 	0xA5, 0x7B, 0x00, 0x00, 0x01, 0x41, 0x12, 0x68, 0xEC, 0x7F, 0xFA, 0xE1, 0x80,
 };
 
-WINPR_ATTR_NODISCARD
-static BOOL testDecodeAvc444(UINT32 codec)
+/* The same two pictures using constrained baseline, ref=1. FFmpeg's
+ * libopenh264 decoder buffers an additional frame for High profile. */
+static const BYTE baseline_idr[] = {
+	0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x0A,
+	0xDA, 0x10, 0x9A, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC0,
+	0xF1, 0x22, 0x6A, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x02, 0x32, 0xC8, 0x00, 0x00,
+	0x01, 0x65, 0x88, 0x84, 0x3A, 0x11, 0x8A, 0x00, 0x02, 0x45, 0x31, 0xC0, 0x00, 0x42,
+	0xEE, 0x38, 0x00, 0x08, 0x68, 0x49, 0xC9, 0xC9, 0xD7, 0x5D, 0x75, 0xE0, 0x00, 0x00,
+	0x01, 0x65, 0x12, 0x22, 0x10, 0xE8, 0x46, 0x28, 0x00, 0x09, 0x14, 0xC7, 0x00, 0x01,
+	0x0B, 0xB8, 0xE0, 0x00, 0x21, 0xA1, 0x27, 0x27, 0x27, 0x5D, 0x75, 0xD7, 0x80,
+};
+
+static const BYTE baseline_p[] = {
+	0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x23,
+	0xCA, 0x7C, 0x1C, 0x00, 0x04, 0x11, 0x40, 0x00, 0x40, 0xA3, 0xCC, 0x3C,
+	0x3F, 0xFC, 0x8E, 0x00, 0x00, 0x01, 0x41, 0x12, 0x68, 0x8F, 0x13,
+};
+
+typedef struct
 {
+	const BYTE* idr;
+	const BYTE* p;
+	UINT32 idrSize;
+	UINT32 pSize;
+} AVC444_PAIR;
+
+WINPR_ATTR_NODISCARD
+static BOOL testDecodeAvc444(UINT32 codec, const AVC444_PAIR* pair)
+{
+	const BYTE* idr = pair->idr;
+	const BYTE* p = pair->p;
+	const UINT32 idrSize = pair->idrSize;
+	const UINT32 pSize = pair->pSize;
 	BOOL rc = FALSE;
 	const RECTANGLE_16 full = { 0, 0, 64, 64 };
 	const RECTANGLE_16 partial = { 16, 16, 48, 32 };
@@ -991,17 +1027,17 @@ static BOOL testDecodeAvc444(UINT32 codec)
 	memset(separate, 0xA5, sizeof(separate));
 
 	/* Op 0 decodes main and dependent auxiliary frames in one update. */
-	if (avc444_decompress(combinedContext, 0, &full, 1, avc444_idr, sizeof(avc444_idr), &full, 1,
-	                      avc444_p, sizeof(avc444_p), combined, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(combinedContext, 0, &full, 1, idr, idrSize, &full, 1, p, pSize, combined,
+	                      format, stride, 64, 64, codec) != 0)
 		goto fail;
 
 	/* Ops 1 and 2 deliver the same frames as separate partial updates. */
-	if (avc444_decompress(separateContext, 1, &partial, 1, avc444_idr, sizeof(avc444_idr), nullptr,
-	                      0, nullptr, 0, separate, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(separateContext, 1, &partial, 1, idr, idrSize, nullptr, 0, nullptr, 0,
+	                      separate, format, stride, 64, 64, codec) != 0)
 		goto fail;
 	memcpy(luma, &separate[sampleOffset], sizeof(luma));
-	if (avc444_decompress(separateContext, 2, &partial, 1, avc444_p, sizeof(avc444_p), nullptr, 0,
-	                      nullptr, 0, separate, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(separateContext, 2, &partial, 1, p, pSize, nullptr, 0, nullptr, 0,
+	                      separate, format, stride, 64, 64, codec) != 0)
 		goto fail;
 
 	/* Both the main picture and the auxiliary correction must produce output. */
@@ -1109,7 +1145,7 @@ static BOOL testDecodeRegionLimits(void)
 
 /* AVC444 bounds the main and the auxiliary rectangles each */
 WINPR_ATTR_NODISCARD
-static BOOL testDecodeRegionLimitsAvc444(UINT32 codec)
+static BOOL testDecodeRegionLimitsAvc444(UINT32 codec, const AVC444_PAIR* pair)
 {
 	BOOL rc = FALSE;
 	const UINT32 stride = 64 * 4;
@@ -1120,14 +1156,14 @@ static BOOL testDecodeRegionLimitsAvc444(UINT32 codec)
 	pixelRects(rects, ARRAYSIZE(rects));
 	if (!dst || !h264 || !h264_context_reset(h264, 64, 64))
 		goto fail;
-	const INT32 mainRc = avc444_decompress(h264, 0, rects, 1081, avc444_idr, sizeof(avc444_idr),
-	                                       rects, 1080, avc444_p, sizeof(avc444_p), dst,
+	const INT32 mainRc = avc444_decompress(h264, 0, rects, 1081, pair->idr, pair->idrSize,
+	                                       rects, 1080, pair->p, pair->pSize, dst,
 	                                       PIXEL_FORMAT_BGRX32, stride, 64, 64, codec);
-	const INT32 auxRc = avc444_decompress(h264, 0, rects, 1080, avc444_idr, sizeof(avc444_idr),
-	                                      rects, 1081, avc444_p, sizeof(avc444_p), dst,
+	const INT32 auxRc = avc444_decompress(h264, 0, rects, 1080, pair->idr, pair->idrSize,
+	                                      rects, 1081, pair->p, pair->pSize, dst,
 	                                      PIXEL_FORMAT_BGRX32, stride, 64, 64, codec);
-	const INT32 bothRc = avc444_decompress(h264, 0, rects, 1080, avc444_idr, sizeof(avc444_idr),
-	                                       rects, 1080, avc444_p, sizeof(avc444_p), dst,
+	const INT32 bothRc = avc444_decompress(h264, 0, rects, 1080, pair->idr, pair->idrSize,
+	                                       rects, 1080, pair->p, pair->pSize, dst,
 	                                       PIXEL_FORMAT_BGRX32, stride, 64, 64, codec);
 	if ((mainRc != -1017) || (auxRc != -1018) || (bothRc != 0))
 	{
@@ -1245,7 +1281,7 @@ fail:
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL testLastDecodeAvc444(UINT32 codec)
+static BOOL testLastDecodeAvc444(UINT32 codec, const AVC444_PAIR* pair)
 {
 	BOOL rc = FALSE;
 	const RECTANGLE_16 full = { 0, 0, 64, 64 };
@@ -1258,13 +1294,13 @@ static BOOL testLastDecodeAvc444(UINT32 codec)
 		goto fail;
 
 	/* a key frame, and the frame that follows it */
-	if (avc444_decompress(h264, 1, &full, 1, avc444_idr, sizeof(avc444_idr), nullptr, 0, nullptr, 0,
+	if (avc444_decompress(h264, 1, &full, 1, pair->idr, pair->idrSize, nullptr, 0, nullptr, 0,
 	                      dst, format, stride, 64, 64, codec) != 0)
 		goto fail;
 	if (!checkLastDecode(h264, FREERDP_DECODE_PICTURE))
 		goto fail;
 
-	if (avc444_decompress(h264, 2, &full, 1, avc444_p, sizeof(avc444_p), nullptr, 0, nullptr, 0,
+	if (avc444_decompress(h264, 2, &full, 1, pair->p, pair->pSize, nullptr, 0, nullptr, 0,
 	                      dst, format, stride, 64, 64, codec) != 0)
 		goto fail;
 	if (!checkLastDecode(h264, FREERDP_DECODE_PICTURE))
@@ -1273,8 +1309,8 @@ static BOOL testLastDecodeAvc444(UINT32 codec)
 	/* an update of both streams, the second one a key frame: what the decoder made of it */
 	if (!h264_context_reset(h264, 64, 64))
 		goto fail;
-	if (avc444_decompress(h264, 0, &full, 1, avc444_p, sizeof(avc444_p), &full, 1, avc444_idr,
-	                      sizeof(avc444_idr), dst, format, stride, 64, 64, codec) >= 0)
+	if (avc444_decompress(h264, 0, &full, 1, pair->p, pair->pSize, &full, 1, pair->idr,
+	                      pair->idrSize, dst, format, stride, 64, 64, codec) >= 0)
 	{
 		if (!checkLastDecode(h264, FREERDP_DECODE_PICTURE))
 			goto fail;
@@ -1283,7 +1319,7 @@ static BOOL testLastDecodeAvc444(UINT32 codec)
 		goto fail;
 
 	/* an op that does not exist */
-	if (avc444_decompress(h264, 3, &full, 1, avc444_p, sizeof(avc444_p), nullptr, 0, nullptr, 0,
+	if (avc444_decompress(h264, 3, &full, 1, pair->p, pair->pSize, nullptr, 0, nullptr, 0,
 	                      dst, format, stride, 64, 64, codec) >= 0)
 		goto fail;
 	if (!checkLastDecode(h264, FREERDP_DECODE_FAILED))
@@ -1292,7 +1328,7 @@ static BOOL testLastDecodeAvc444(UINT32 codec)
 	/* the same size again after a reset */
 	if (!h264_context_reset(h264, 64, 64))
 		goto fail;
-	if (avc444_decompress(h264, 1, &full, 1, avc444_idr, sizeof(avc444_idr), nullptr, 0, nullptr, 0,
+	if (avc444_decompress(h264, 1, &full, 1, pair->idr, pair->idrSize, nullptr, 0, nullptr, 0,
 	                      dst, format, stride, 64, 64, codec) != 0)
 		goto fail;
 	if (!checkLastDecode(h264, FREERDP_DECODE_PICTURE))
@@ -1711,7 +1747,107 @@ static BOOL testMFVbrRateControl(void)
 
 #endif
 
+#if defined(WITH_VIDEO_FFMPEG)
+/* Set FREERDP_TEST_VAAPI=1 to require a real hardware encode or =0 with
+ * an unusable FREERDP_VAAPI_DEVICE to exercise the software fallback. */
 WINPR_ATTR_NODISCARD
+static BOOL testAdaptive420(void)
+{
+	const char* hardware = getenv("FREERDP_TEST_VAAPI");
+	const UINT32 width = 320;
+	const UINT32 height = 192;
+	const UINT32 stride = width * 4 + 16;
+	const UINT32 format = PIXEL_FORMAT_BGRA32;
+	const RECTANGLE_16 full = { 0, 0, 320, 192 };
+	const RECTANGLE_16 partial = { 160, 0, 320, 192 };
+	const UINT32 rates[] = { 4000000, 4000000, 1000000, 1000000, 1000000 };
+	H264_CONTEXT* enc = h264_context_new(TRUE);
+	H264_CONTEXT* dec = h264_context_new(FALSE);
+	BYTE* src = calloc(stride, height);
+	BYTE* dst = calloc(stride, height);
+	BOOL ok = FALSE;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	if (!src || !dst || !enc || !dec || !h264_context_reset(enc, width, height) ||
+	    !h264_context_reset(dec, width, height) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_LOW_LATENCY_VBR, 1) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_FRAMERATE, 30) ||
+	    (hardware && !h264_context_set_option(enc, H264_CONTEXT_OPTION_HW_ACCEL, 1)))
+		goto fail;
+
+	for (size_t frame = 0; frame < ARRAYSIZE(rates); frame++)
+	{
+		const RECTANGLE_16* rect = frame ? &partial : &full;
+		const size_t index = frame % 2 ? 1 : 0;
+		for (size_t y = 0; y < height; y++)
+		{
+			for (size_t x = rect->left; x < width; x++)
+			{
+				BYTE* px = src + y * stride + x * 4;
+				px[0] = px[1] = px[2] = 12;
+				px[x < width / 2 ? 2 : index] = 232;
+			}
+		}
+		BYTE* packet = nullptr;
+		UINT32 packetSize = 0;
+		if (!h264_context_set_option(enc, H264_CONTEXT_OPTION_BITRATE, rates[frame]) ||
+		    avc420_compress(enc, src, format, stride, width, height, rect, &packet, &packetSize,
+		                    &meta) <= 0 ||
+		    !packet || !packetSize ||
+		    (hardware && h264_context_get_option(enc, H264_CONTEXT_OPTION_HW_ACCEL) !=
+		                     (UINT32)(strcmp(hardware, "1") == 0)) ||
+		    avc420_decompress(dec, packet, packetSize, dst, format, stride, width, height, &full,
+		                      1) <= 0)
+			goto fail;
+		free_h264_metablock(&meta);
+		const BYTE* red = dst + 64 * stride + 64 * 4;
+		const BYTE* other = red + 160 * 4;
+		if (red[2] < 175 || red[1] > 75 || red[0] > 75 || other[index] < 175 ||
+		    other[1 - index] > 75 || other[2] > 75)
+			goto fail;
+	}
+	ok = TRUE;
+fail:
+	if (!ok)
+		fprintf(stderr, "Adaptive AVC420 failed (hardware requested %s)\n",
+		        hardware ? hardware : "off");
+	free_h264_metablock(&meta);
+	h264_context_free(enc);
+	h264_context_free(dec);
+	free(src);
+	free(dst);
+	return ok;
+}
+#endif
+
+#if defined(WITH_VIDEO_FFMPEG)
+static BOOL testAvc444Reset(void)
+{
+	H264_CONTEXT* encoder = h264_context_new(TRUE);
+	const RECTANGLE_16 full = { 0, 0, 64, 64 };
+	BYTE src[64 * 64 * 4] = WINPR_C_ARRAY_INIT;
+	BOOL ok = encoder != nullptr;
+	for (BYTE version = 1; ok && version <= 2; version++)
+	{
+		BYTE lc = 0;
+		BYTE* mainData = nullptr;
+		BYTE* auxData = nullptr;
+		UINT32 mainSize = 0;
+		UINT32 auxSize = 0;
+		RDPGFX_H264_METABLOCK mainMeta = WINPR_C_ARRAY_INIT;
+		RDPGFX_H264_METABLOCK auxMeta = WINPR_C_ARRAY_INIT;
+		ok = h264_context_reset(encoder, 64, 64) &&
+		     avc444_compress(encoder, src, PIXEL_FORMAT_BGRX32, 256, 64, 64, version, &full, &lc,
+		                     &mainData, &mainSize, &auxData, &auxSize, &mainMeta, &auxMeta) > 0 &&
+		     lc == 0 && mainSize && auxSize;
+		free_h264_metablock(&mainMeta);
+		free_h264_metablock(&auxMeta);
+	}
+	h264_context_free(encoder);
+	return ok;
+}
+#endif
+
 int TestFreeRDPCodecH264(int argc, char* argv[])
 {
 	WINPR_ASSERT(argv);
@@ -1761,6 +1897,16 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 #endif
 
 #if defined(HAVE_H264_SUPPORT)
+	BOOL baseline = FALSE;
+#ifdef TEST_FFMPEG_RUNTIME
+	const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_H264);
+	if (!decoder)
+	{
+		(void)fprintf(stderr, "[%s] no H.264 decoder in the installed FFmpeg\n", __func__);
+		return 77;
+	}
+	baseline = strcmp(decoder->name, "libopenh264") == 0;
+#endif
 	/* Decoder tests also run when no encoder backend is configured. */
 	if (!testContextOptions(FALSE, width, height))
 		return -1;
@@ -1780,19 +1926,44 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 	if (!testDecodeHEVC444())
 		return -1;
-	/* Both AVC444 packing formats must support combined and separate updates. */
-	if (!testLastDecode() || !testLastDecodeAvc444(RDPGFX_CODECID_AVC444) ||
-	    !testLastDecodeAvc444(RDPGFX_CODECID_AVC444v2))
+	if (!testLastDecode() || !testDecodeRegionLimits())
 		return -1;
 
-	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444) || !testDecodeAvc444(RDPGFX_CODECID_AVC444v2))
-		return -1;
-	if (!testDecodeRegionLimits() || !testDecodeRegionLimitsAvc444(RDPGFX_CODECID_AVC444) ||
-	    !testDecodeRegionLimitsAvc444(RDPGFX_CODECID_AVC444v2))
-		return -1;
+	/* Exercise both dependent-frame fixtures where the decoder supports them. */
+	const AVC444_PAIR pairs[] = {
+		{ baseline_idr, baseline_p, sizeof(baseline_idr), sizeof(baseline_p) },
+		{ avc444_idr, avc444_p, sizeof(avc444_idr), sizeof(avc444_p) },
+	};
+	const UINT32 codecs[] = { RDPGFX_CODECID_AVC444, RDPGFX_CODECID_AVC444v2 };
+	for (size_t i = 0; i < (baseline ? 1 : ARRAYSIZE(pairs)); i++)
+	{
+		for (size_t j = 0; j < ARRAYSIZE(codecs); j++)
+		{
+			if (!testLastDecodeAvc444(codecs[j], &pairs[i]) ||
+			    !testDecodeAvc444(codecs[j], &pairs[i]) ||
+			    !testDecodeRegionLimitsAvc444(codecs[j], &pairs[i]))
+				return -1;
+		}
+	}
 #if defined(WITH_MEDIA_FOUNDATION)
 	if (!testDecodeUnderLoad())
 		return -1;
+#endif
+
+#ifdef TEST_FFMPEG_RUNTIME
+	if (!avcodec_find_encoder_by_name("libx264") && !avcodec_find_encoder_by_name("libopenh264"))
+	{
+		/* Shadow probes this before selecting AVC. A hardware-only wrapper
+		 * must not be reported as an available software encoder. */
+		H264_CONTEXT* probe = h264_context_new(TRUE);
+		if (probe)
+		{
+			h264_context_free(probe);
+			return -1;
+		}
+		(void)fprintf(stderr, "[%s] no software H.264 encoder in the installed FFmpeg\n", __func__);
+		return 77;
+	}
 #endif
 
 #if defined(WITH_MEDIA_FOUNDATION)
@@ -1808,6 +1979,10 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	h264_context_free(encoder);
 #endif
 
+#if defined(WITH_VIDEO_FFMPEG)
+	if (!testAvc444Reset())
+		return -1;
+#endif
 	/* Decoder-only builds cannot run the compression tests. */
 	if (!testContextOptions(TRUE, width, height))
 		return -1;
@@ -1817,6 +1992,11 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 	if (!testEncodeAvc444v2Widths())
 		return -1;
+
+#if defined(WITH_VIDEO_FFMPEG)
+	if (!testAdaptive420())
+		return -1;
+#endif
 
 #if defined(_WIN32) && defined(WITH_MEDIA_FOUNDATION)
 	if (!testMFVbrRateControl())

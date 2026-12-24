@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 
 #include <stdlib.h>
 #include <string.h>
@@ -469,6 +470,53 @@ fail:
 	return rc;
 }
 
+/* Change rate between frames. The second input has white pixels everywhere but
+ * only the left half is damaged. Reinitializing libaom would turn both halves white. */
+static BOOL testLiveRate(void)
+{
+	const UINT32 width = 128;
+	const UINT32 height = 64;
+	const UINT32 stride = 4 * width;
+	const RECTANGLE_16 full = { 0, 0, width, height };
+	const RECTANGLE_16 left = { 0, 0, width / 2, height };
+	const UINT32 rates[] = { 4000, 1000 };
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	BYTE* src = calloc(height, stride);
+	BYTE* out = calloc(height, stride);
+	BOOL ok = FALSE;
+	if (!src || !out || !enc || !dec ||
+	    !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, rates[0]) ||
+	    !freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+	for (size_t x = 0; x < ARRAYSIZE(rates); x++)
+	{
+		BYTE* packet = nullptr;
+		UINT32 size = 0;
+		memset(src, x ? 230 : 20, height * stride);
+		if (!freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, rates[x]) ||
+		    freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE) != rates[x] ||
+		    freerdp_av1_compress(enc, src, PIXEL_FORMAT_BGRX32, stride, width, height,
+		                         x ? &left : &full, &packet, &size, &meta) <= 0 ||
+		    !size || freerdp_av1_decompress(dec, packet, size, out, PIXEL_FORMAT_BGRX32, stride,
+		                                    width, height, &full, 1) < 0)
+			goto fail;
+		free_h264_metablock(&meta);
+	}
+	ok = out[32 * stride + 32 * 4] > 180 && out[32 * stride + 96 * 4] < 70 &&
+	     !freerdp_av1_context_set_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE, 0) &&
+	     freerdp_av1_context_get_option(enc, FREERDP_AV1_CONTEXT_OPTION_BITRATE) == rates[1];
+fail:
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return ok;
+}
+
 int TestFreeRDPCodecAV1(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -494,7 +542,7 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 	if (!testSequence(1280, 720, 0) || !testSequence(1280, 720, 1))
 		return -1;
 
-	if (!testTuning(128, 64))
+	if (!testTuning(128, 64) || !testLiveRate())
 		return -1;
 
 	if (!testLastDecode())

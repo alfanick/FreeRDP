@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RemoteFX Codec Library
@@ -66,9 +67,7 @@
  * range is between 6 and 15. The higher value, the higher compression rate
  * and lower quality.
  *
- * This is the default values being use by the MS RDP server, and we will also
- * use it as our default values for the encoder. It can be overridden by setting
- * the context->num_quants and context->quants member.
+ * Level zero uses the default MS RDP server quantizers.
  *
  * The order of the values are:
  * LL3, LH3, HL3, HH3, LH2, HL2, HH2, LH1, HL1, HH1
@@ -1822,6 +1821,31 @@ static inline BOOL rfx_ensure_tiles(RFX_MESSAGE* WINPR_RESTRICT message, size_t 
 	return rfx_allocate_tiles(message, alloc, TRUE);
 }
 
+BOOL rfx_context_set_compression(RFX_CONTEXT* WINPR_RESTRICT context, UINT32 level)
+{
+	if (!context || !context->encoder || level > 4)
+		return FALSE;
+
+	WINPR_ASSERT(NR_QUANT_VALUES == ARRAYSIZE(rfx_default_quantization_values));
+	if (!context->quants)
+	{
+		context->quants =
+		    (UINT32*)winpr_aligned_calloc(1, sizeof(rfx_default_quantization_values), 32);
+		if (!context->quants)
+			return FALSE;
+	}
+
+	/* Double the quantization step for detail bands at each level.
+	 * Preserve more precision in LL3, which carries the coarse image. */
+	for (size_t i = 0; i < NR_QUANT_VALUES; i++)
+		context->quants[i] = rfx_default_quantization_values[i] + (i == 0 ? level / 2 : level);
+	context->numQuant = 1;
+	context->quantIdxY = 0;
+	context->quantIdxCb = 0;
+	context->quantIdxCr = 0;
+	return TRUE;
+}
+
 RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
                                 const RFX_RECT* WINPR_RESTRICT rects, size_t numRects,
                                 const BYTE* WINPR_RESTRICT data, UINT32 w, UINT32 h, size_t s)
@@ -1860,21 +1884,8 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 
 	message->frameIdx = context->frameIdx++;
 
-	if (!context->numQuant)
-	{
-		WINPR_ASSERT(context->quants == nullptr);
-		WINPR_ASSERT(NR_QUANT_VALUES == ARRAYSIZE(rfx_default_quantization_values));
-		if (!(context->quants =
-		          (UINT32*)winpr_aligned_calloc(1, sizeof(rfx_default_quantization_values), 32)))
-			goto skip_encoding_loop;
-
-		CopyMemory(context->quants, &rfx_default_quantization_values,
-		           sizeof(rfx_default_quantization_values));
-		context->numQuant = 1;
-		context->quantIdxY = 0;
-		context->quantIdxCb = 0;
-		context->quantIdxCr = 0;
-	}
+	if (!context->numQuant && !rfx_context_set_compression(context, 0))
+		goto skip_encoding_loop;
 
 	message->numQuant = context->numQuant;
 	message->quantVals = context->quants;

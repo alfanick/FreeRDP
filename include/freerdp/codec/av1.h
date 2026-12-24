@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * AV1 Bitmap Compression
@@ -46,7 +47,7 @@ extern "C"
 	{
 		FREERDP_AV1_CONTEXT_OPTION_PROFILE,
 		FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
-		FREERDP_AV1_CONTEXT_OPTION_BITRATE,
+		FREERDP_AV1_CONTEXT_OPTION_BITRATE, /**< kbit/s, can change between frames */
 		FREERDP_AV1_CONTEXT_OPTION_USAGETYPE,
 		FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, /**< the quality of FREERDP_AV1_Q and FREERDP_AV1_CQ,
 		                                          1 to 63 (lower is better); 0 leaves libaom's */

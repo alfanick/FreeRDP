@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * HEVC Bitmap Compression
@@ -47,6 +48,10 @@ static H264_CONTEXT_OPTION hevc2h264option(FREERDP_HEVC_CONTEXT_OPTION option)
 			return H264_CONTEXT_OPTION_USAGETYPE;
 		case FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL:
 			return H264_CONTEXT_OPTION_HW_ACCEL;
+		case FREERDP_HEVC_CONTEXT_OPTION_LOW_LATENCY_VBR:
+			return H264_CONTEXT_OPTION_LOW_LATENCY_VBR;
+		case FREERDP_HEVC_CONTEXT_OPTION_FRAMERATE:
+			return H264_CONTEXT_OPTION_FRAMERATE;
 		default:
 			return 0;
 	}
@@ -76,6 +81,76 @@ UINT32 freerdp_hevc_context_get_option(FREERDP_HEVC_CONTEXT* hevc,
 {
 	WINPR_ASSERT(hevc);
 	return h264_context_get_option(hevc->context, hevc2h264option(option));
+}
+
+/* A start code consumes 00 00 01 or 00 00 00 01. Other zero bytes remain
+ * part of the previous unit, so the sizes also account for Annex B padding. */
+static size_t hevc_start_code(const BYTE* data, size_t length, size_t offset, size_t* header)
+{
+	for (size_t i = offset; i < length; i++)
+	{
+		if ((data[i] != 1) || (i - offset < 2) || data[i - 1] || data[i - 2])
+			continue;
+		*header = i + 1;
+		return ((i - offset >= 3) && !data[i - 3]) ? i - 3 : i - 2;
+	}
+	return length;
+}
+
+BOOL freerdp_hevc_prepare_bitmap_stream(RDPGFX_HEVC_BITMAP_STREAM* stream, UINT32 capsVersion,
+                                        UINT32* nalSizes, size_t capacity)
+{
+	if (!stream || !stream->data || !stream->length || !nalSizes || !capacity)
+		return FALSE;
+	if ((capsVersion != RDPGFX_CAPVERSION_112) && (capsVersion != RDPGFX_CAPVERSION_113) &&
+	    (capsVersion != RDPGFX_CAPVERSION_115))
+		return FALSE;
+
+	const BYTE* data = stream->data;
+	const size_t length = stream->length;
+	size_t header = 0;
+	const size_t prefix = hevc_start_code(data, length, 0, &header);
+	if (prefix == length)
+		return FALSE;
+	/* Annex B allows leading zero bytes before the first start code. */
+	for (size_t i = 0; i < prefix; i++)
+	{
+		if (data[i] != 0)
+			return FALSE;
+	}
+	size_t start = 0;
+
+	BOOL keyFrame = FALSE;
+	BOOL picture = FALSE;
+	size_t count = 0;
+	do
+	{
+		/* The two-byte HEVC NAL header starts with forbidden_zero_bit and
+		 * ends with a nonzero nuh_temporal_id_plus1. */
+		if ((count >= capacity) || (count >= 512) || (length - header < 2) ||
+		    (data[header] & 0x80) || !(data[header + 1] & 0x07))
+			return FALSE;
+		const BYTE type = (data[header] >> 1) & 0x3f;
+		const size_t payload = header + 2;
+		const size_t end = hevc_start_code(data, length, payload, &header);
+		if (type < 32)
+		{
+			if (end == payload)
+				return FALSE;
+			picture = TRUE;
+			/* BLA, IDR and CRA are random access pictures. */
+			keyFrame |= (type >= 16) && (type <= 21);
+		}
+		nalSizes[count++] = (UINT32)(end - start);
+		start = end;
+	} while (start < length);
+
+	if (!picture)
+		return FALSE;
+	stream->nalSize = nalSizes;
+	stream->cbNalSizes = (UINT32)(count * sizeof(UINT32));
+	stream->frameAttributes = (capsVersion == RDPGFX_CAPVERSION_112) ? -1 : (keyFrame ? 1 : 0);
+	return TRUE;
 }
 
 INT32 freerdp_hevc_compress(FREERDP_HEVC_CONTEXT* hevc, const BYTE* pSrcData, DWORD SrcFormat,

@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * H.264 Bitmap Compression
@@ -72,6 +73,7 @@ extern "C"
 		H264_CONTEXT_OPTION_HEVC444,   /** with H264_CONTEXT_OPTION_HEVC: the stream is HEVC 4:4:4
 		                                  (Range Extensions), select a subsystem that can decode it,
 		                                  fails if none can, decoder only */
+		H264_CONTEXT_OPTION_LOW_LATENCY_VBR, /** Limit bursts and allow live bitrate changes. */
 	} H264_CONTEXT_OPTION;
 
 	FREERDP_API void free_h264_metablock(RDPGFX_H264_METABLOCK* meta);

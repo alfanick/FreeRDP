@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing - FFMPEG backend
@@ -286,9 +287,7 @@ static BOOL ffmpeg_open_context(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
 
 		case AV_CODEC_ID_AAC:
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 31, 102)
-			context->context->profile = FF_PROFILE_AAC_MAIN;
-#elif LIBAVCODEC_VERSION_INT < AV_VERSION_INT(62, 11, 100)
-			context->context->profile = AV_PROFILE_AAC_MAIN;
+			context->context->profile = FF_PROFILE_AAC_LOW;
 #else
 			context->context->profile = AV_PROFILE_AAC_LOW;
 #endif
@@ -373,6 +372,7 @@ static BOOL ffmpeg_open_context(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
 		context->buffered->channels = context->resampled->channels;
 #endif
 		context->buffered->format = context->resampled->format;
+		context->buffered->sample_rate = context->context->sample_rate;
 		context->buffered->nb_samples = context->context->frame_size;
 
 		ret = av_frame_get_buffer(context->buffered, 1);
@@ -855,6 +855,8 @@ BOOL freerdp_dsp_ffmpeg_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 #else
 			const int nrchannels = context->context->channels;
 #endif
+			if (av_frame_make_writable(context->buffered) < 0)
+				return FALSE;
 			const int rc =
 			    av_samples_copy(context->buffered->extended_data, context->resampled->extended_data,
 			                    (int)context->bufferedSamples, copied, inSamples, nrchannels,

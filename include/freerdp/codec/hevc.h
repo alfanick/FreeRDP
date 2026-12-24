@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * HEVC Bitmap Compression
@@ -46,7 +47,9 @@ extern "C"
 		FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL, /**< a FREERDP_HEVC_RATECONTROL value */
 		FREERDP_HEVC_CONTEXT_OPTION_BITRATE,     /**< target bitrate in bit/s */
 		FREERDP_HEVC_CONTEXT_OPTION_USAGETYPE, /**< the encoder's usage (good quality, realtime) */
-		FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL   /**< hardware acceleration support */
+		FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL, /**< hardware acceleration support */
+		FREERDP_HEVC_CONTEXT_OPTION_LOW_LATENCY_VBR, /**< limit bursts and adapt bitrate */
+		FREERDP_HEVC_CONTEXT_OPTION_FRAMERATE /**< target frames per second */
 	} FREERDP_HEVC_CONTEXT_OPTION;
 
 	/** @brief Set a codec option
@@ -73,6 +76,16 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT32 freerdp_hevc_context_get_option(FREERDP_HEVC_CONTEXT* hevc,
 	                                                   FREERDP_HEVC_CONTEXT_OPTION option);
+
+	/** Fill a GFX HEVC bitmap stream's NAL size table and key-frame flag.
+	 * The caller supplies stream->data and stream->length in Annex B format
+	 * and retains nalSizes (capacity in UINT32 entries) through serialization.
+	 * GFX accepts at most 512 entries. Returns FALSE for an unsupported
+	 * capability set, invalid stream, or insufficient table space. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_hevc_prepare_bitmap_stream(RDPGFX_HEVC_BITMAP_STREAM* stream,
+	                                                    UINT32 capsVersion, UINT32* nalSizes,
+	                                                    size_t capacity);
 
 	/** @brief Compress a framebuffer image with HEVC
 	 *

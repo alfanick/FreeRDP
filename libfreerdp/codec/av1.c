@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * AV1 Bitmap Compression
@@ -258,10 +259,29 @@ BOOL freerdp_av1_context_set_option(FREERDP_AV1_CONTEXT* av1, FREERDP_AV1_CONTEX
 			av1->ecfg.rc_end_usage = WINPR_ASSERTING_INT_CAST(enum aom_rc_mode, value);
 			break;
 		case FREERDP_AV1_CONTEXT_OPTION_BITRATE:
-			if (!av1->encoder)
+		{
+			if (!av1->encoder || !value)
 				return FALSE;
+			if (av1->ecfg.rc_target_bitrate == value)
+				return TRUE;
+
+			/* Keep presentation timestamps, prediction references and undamaged
+			 * YUV pixels across bandwidth changes. Only publish an accepted rate. */
+			if (av1->initialized)
+			{
+				aom_codec_enc_cfg_t cfg = av1->ecfg;
+				cfg.rc_target_bitrate = value;
+				const aom_codec_err_t rc = aom_codec_enc_config_set(&av1->ctx, &cfg);
+				if (rc != AOM_CODEC_OK)
+				{
+					WLog_Print(av1->log, WLOG_WARN, "aom_codec_enc_config_set: %s",
+					           aom_codec_err_to_string(rc));
+					return FALSE;
+				}
+			}
 			av1->ecfg.rc_target_bitrate = value;
-			break;
+			return TRUE;
+		}
 		case FREERDP_AV1_CONTEXT_OPTION_USAGETYPE:
 			if (!av1->encoder)
 				return FALSE;

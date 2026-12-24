@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,7 @@
 #include <freerdp/codec/h264.h>
 #include <freerdp/codec/hevc.h>
 
-#define TEST_WIDTH 128
+#define TEST_WIDTH 256 /* Some VA-API drivers require at least 130 columns. */
 #define TEST_HEIGHT 128
 
 /* The four quadrants of the test picture, each a flat colour (R, G, B). */
@@ -121,6 +122,10 @@ static int sps_chroma_format(const BYTE* data, size_t size)
 static int round_trip(UINT32 profile)
 {
 	const char* name = profile ? "4:4:4" : "4:2:0";
+	/* As for AVC, set to 1 to require hardware, or 0 with an unusable device to
+	 * require software fallback. HEVC 4:4:4 always uses the software path. */
+	const char* hardware = getenv("FREERDP_TEST_VAAPI");
+	const BOOL expectHw = hardware && !profile && (strcmp(hardware, "1") == 0);
 	const UINT32 step = TEST_WIDTH * 4;
 	int rc = -1;
 	BYTE* coded = nullptr;
@@ -137,19 +142,25 @@ static int round_trip(UINT32 profile)
 	if (!enc || !dec)
 	{
 		(void)fprintf(stderr, "HEVC %s: no encoder or decoder in this build\n", name);
-		rc = 0;
+		rc = hardware ? -1 : 0;
 		goto fail;
 	}
 	if (!freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, profile) ||
 	    !freerdp_hevc_context_set_option(dec, FREERDP_HEVC_CONTEXT_OPTION_PROFILE, profile))
 	{
 		(void)fprintf(stderr, "HEVC %s: no subsystem takes this profile\n", name);
-		rc = 0;
+		rc = hardware ? -1 : 0;
 		goto fail;
 	}
 	if (!freerdp_hevc_context_reset(enc, TEST_WIDTH, TEST_HEIGHT) ||
 	    !freerdp_hevc_context_reset(dec, TEST_WIDTH, TEST_HEIGHT) ||
-	    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE, 8000000))
+	    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE, 8000000) ||
+	    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_FRAMERATE, 30) ||
+	    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL,
+	                                     FREERDP_HEVC_VBR) ||
+	    !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_LOW_LATENCY_VBR, TRUE) ||
+	    (hardware && !freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,
+	                                                  TRUE)))
 		goto fail;
 
 	fill_picture(src, step);
@@ -159,6 +170,18 @@ static int round_trip(UINT32 profile)
 		(void)fprintf(stderr, "HEVC %s: compress failed\n", name);
 		goto fail;
 	}
+
+	UINT32 sizes[512] = WINPR_C_ARRAY_INIT;
+	RDPGFX_HEVC_BITMAP_STREAM stream = { .length = codedSize, .data = coded };
+	if (!freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_115, sizes,
+	                                        ARRAYSIZE(sizes)) ||
+	    (stream.frameAttributes != 1) || (stream.cbNalSizes < 4 * sizeof(UINT32)))
+		goto fail;
+	size_t total = 0;
+	for (size_t i = 0; i < stream.cbNalSizes / sizeof(UINT32); i++)
+		total += sizes[i];
+	if (total != codedSize)
+		goto fail;
 
 	const int chroma = sps_chroma_format(coded, codedSize);
 	const int want = profile ? 3 : 1;
@@ -173,6 +196,25 @@ static int round_trip(UINT32 profile)
 	                            TEST_HEIGHT, &rect, 1) < 0)
 	{
 		(void)fprintf(stderr, "HEVC %s: decompress failed\n", name);
+		goto fail;
+	}
+
+	/* Change the rate mid-stream and force a small update. A new IDR must retain
+	 * both the HEVC profile and the pixels around the damage. */
+	free_h264_metablock(&meta);
+	src[0] ^= 0xff;
+	const RECTANGLE_16 damage = { 0, 0, 16, 16 };
+	if (!freerdp_hevc_context_set_option(enc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE, 2000000) ||
+	    freerdp_hevc_compress(enc, src, PIXEL_FORMAT_BGRX32, step, TEST_WIDTH, TEST_HEIGHT, &damage,
+	                          &coded, &codedSize, &meta) <= 0 ||
+	    !codedSize ||
+	    freerdp_hevc_decompress(dec, coded, codedSize, dst, PIXEL_FORMAT_BGRX32, step, TEST_WIDTH,
+	                            TEST_HEIGHT, &rect, 1) < 0 ||
+	    freerdp_hevc_context_get_option(enc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL) !=
+	        (UINT32)expectHw)
+	{
+		(void)fprintf(stderr, "HEVC %s: bitrate update failed (expected hardware %d)\n", name,
+		              expectHw);
 		goto fail;
 	}
 
@@ -256,12 +298,58 @@ static int test_default_profile(void)
 	return rc;
 }
 
+static BOOL test_bitmap_stream(void)
+{
+	/* Four- and three-byte prefixes, an emulation-prevention byte, an IDR
+	 * picture, and a non-key picture. Each size includes its start code. */
+	BYTE key[] = { 0, 0, 0, 1, 0x40, 1, 0x80, 0, 0, 3, 1, 0x80,
+	               0, 0, 1, 0x42, 1, 0x80,
+	               0, 0, 0, 1, 0x26, 1, 0x80 };
+	BYTE delta[] = { 0, 0, 1, 2, 1, 0x80 };
+	UINT32 sizes[512] = WINPR_C_ARRAY_INIT;
+	RDPGFX_HEVC_BITMAP_STREAM stream = { .length = sizeof(key), .data = key };
+	const UINT32 versions[] = { RDPGFX_CAPVERSION_112, RDPGFX_CAPVERSION_113,
+	                            RDPGFX_CAPVERSION_115 };
+	for (size_t i = 0; i < ARRAYSIZE(versions); i++)
+	{
+		if (!freerdp_hevc_prepare_bitmap_stream(&stream, versions[i], sizes, 3) ||
+		    (stream.nalSize != sizes) || (stream.cbNalSizes != 12) || (sizes[0] != 12) ||
+		    (sizes[1] != 6) || (sizes[2] != 7) || (stream.frameAttributes != (i ? 1 : -1)))
+			return FALSE;
+	}
+	if (freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_115, sizes, 2) ||
+	    freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_104, sizes, 3))
+		return FALSE;
+
+	stream.length = sizeof(key) - 2;
+	if (freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_113, sizes, 3))
+		return FALSE;
+	stream.data = delta;
+	stream.length = sizeof(delta);
+	if (!freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_113, sizes, 1) ||
+	    (stream.frameAttributes != 0) || (stream.cbNalSizes != 4) || (sizes[0] != sizeof(delta)))
+		return FALSE;
+
+	BYTE slices[513 * sizeof(delta)];
+	for (size_t i = 0; i < 513; i++)
+		memcpy(slices + i * sizeof(delta), delta, sizeof(delta));
+	stream.data = slices;
+	stream.length = 512 * sizeof(delta);
+	if (!freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_115, sizes, 512) ||
+	    (stream.cbNalSizes != 2048))
+		return FALSE;
+	stream.length = sizeof(slices);
+	return !freerdp_hevc_prepare_bitmap_stream(&stream, RDPGFX_CAPVERSION_115, sizes, 512);
+}
+
 int TestFreeRDPCodecHEVC(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
 
 	int rc = 0;
+	if (!test_bitmap_stream())
+		rc = -1;
 	if (test_bitrate() < 0)
 		rc = -1;
 	if (test_default_profile() < 0)

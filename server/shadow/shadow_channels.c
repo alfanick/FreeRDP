@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -18,12 +19,15 @@
 
 #include <freerdp/config.h>
 
-#include <freerdp/channels/cliprdr.h>
-
 #include "shadow.h"
 
 #include "shadow_channels.h"
 #include "shadow_cliprdr.h"
+#include <freerdp/channels/drdynvc.h>
+#include <freerdp/log.h>
+#ifdef WITH_SHADOW_MICROPHONE
+#include "X11/x11_microphone.h"
+#endif
 
 UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 {
@@ -39,20 +43,24 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 			return ERROR_NOT_READY;
 	}
 
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME))
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME) ||
+	    (client->subsystem->rdpsndFormats &&
+	     WTSVirtualChannelManagerIsChannelJoined(client->vcm, DRDYNVC_SVC_CHANNEL_NAME)))
 	{
 		if (shadow_client_rdpsnd_init(client) < 0)
-			return ERROR_NOT_READY;
+			WLog_WARN(SERVER_TAG("shadow"), "Speaker redirection unavailable");
 	}
 
-	if (!shadow_client_audin_init(client))
+	if (client->subsystem->AudinServerReceiveSamples && !shadow_client_audin_init(client))
 		return ERROR_NOT_READY;
 
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, CLIPRDR_SVC_CHANNEL_NAME))
-	{
-		if (shadow_client_cliprdr_init(client) < 0)
-			return ERROR_NOT_READY;
-	}
+	/* Native clipboard hooks can start now. X11 waits for authenticated activation. */
+	if (shadow_client_cliprdr_init(client) < 0)
+		return ERROR_NOT_READY;
+#ifdef WITH_SHADOW_MICROPHONE
+	if (!client->audin)
+		x11_microphone_init(client);
+#endif
 
 	if (shadow_client_rdpgfx_init(client) < 0)
 		return ERROR_NOT_READY;
@@ -68,6 +76,9 @@ void shadow_client_channels_free(rdpShadowClient* client)
 	shadow_client_disp_uninit(client);
 	shadow_client_rdpgfx_uninit(client);
 	shadow_client_cliprdr_uninit(client);
+#ifdef WITH_SHADOW_MICROPHONE
+	x11_microphone_uninit(client);
+#endif
 	shadow_client_audin_uninit(client);
 	shadow_client_rdpsnd_uninit(client);
 	shadow_client_remdesk_uninit(client);

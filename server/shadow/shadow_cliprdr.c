@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -50,6 +51,9 @@
 
 #include "shadow.h"
 #include "shadow_cliprdr.h"
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+#include "X11/x11_clipboard.h"
+#endif
 
 #define TAG SERVER_TAG("shadow.clipboard")
 
@@ -944,18 +948,56 @@ int shadow_client_cliprdr_init(rdpShadowClient* client)
 	const rdpShadowSubsystem* subsystem = client->subsystem;
 	WINPR_ASSERT(subsystem);
 
-	if (!clipboard || !subsystem->ClipboardOffer || !subsystem->ClipboardRead ||
-	    !subsystem->ClipboardProvide)
+	/* Called at post-connect and again on activation. Exactly one handler owns
+	 * the wire channel, including across a reactivation of the same client. */
+	if (client->cliprdr)
+		return 1;
+	if (!WTSVirtualChannelManagerIsChannelJoined(client->vcm, CLIPRDR_SVC_CHANNEL_NAME))
 		return 0;
+
+	const BOOL native =
+	    subsystem->ClipboardOffer && subsystem->ClipboardRead && subsystem->ClipboardProvide;
+	if (native && !clipboard)
+		return 0;
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+	const char* mode = getenv("FREERDP_SHADOW_CLIPBOARD");
+	const BOOL rich = mode && (strcmp(mode, "rich") == 0);
+	if (!native)
+	{
+		/* Never substitute a different display for a partially configured
+		 * native backend, or open the X selection for a view-only client. */
+		if (subsystem->ClipboardOffer || subsystem->ClipboardRead || subsystem->ClipboardProvide ||
+		    !client->activated || client->inLobby || !client->server->authentication ||
+		    !client->server->mayView || !client->server->mayInteract || !client->mayView ||
+		    !client->mayInteract || !mode || (!rich && (strcmp(mode, "1") != 0)))
+			return 0;
+	}
+#else
+	if (!native)
+		return 0;
+#endif
 
 	CliprdrServerContext* cliprdr = cliprdr_server_context_new(client->vcm);
 	if (!cliprdr)
 		return -1;
-
-	cliprdr->custom = client;
 	cliprdr->rdpcontext = &client->context;
-	cliprdr->autoInitializationSequence = TRUE;
 	cliprdr->useLongFormatNames = TRUE;
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+	if (!native)
+	{
+		/* The XCB worker drives both sides of the selection protocol. The
+		 * generic channel thread must not consume the same requests. */
+		if (!x11_clipboard_start(cliprdr, rich))
+		{
+			cliprdr_server_context_free(cliprdr);
+			return -1;
+		}
+		client->cliprdr = cliprdr;
+		return 1;
+	}
+#endif
+	cliprdr->custom = client;
+	cliprdr->autoInitializationSequence = TRUE;
 	cliprdr->ClientCapabilities = shadow_clipboard_client_capabilities;
 	cliprdr->ClientFormatList = shadow_clipboard_client_format_list;
 	cliprdr->ClientFormatDataRequest = shadow_clipboard_client_data_request;
@@ -999,6 +1041,14 @@ void shadow_client_cliprdr_uninit(rdpShadowClient* client)
 	CliprdrServerContext* cliprdr = client->cliprdr;
 	if (!cliprdr)
 		return;
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+	if (x11_clipboard_stop(cliprdr))
+	{
+		client->cliprdr = nullptr;
+		cliprdr_server_context_free(cliprdr);
+		return;
+	}
+#endif
 
 	rdpShadowClipboard* clipboard = client->server->clipboard;
 	WINPR_ASSERT(clipboard);

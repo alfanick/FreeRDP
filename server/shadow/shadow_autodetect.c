@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -27,6 +28,7 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.autodetect")
 
@@ -189,6 +191,18 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
                                                 UINT32 byteCount)
 {
 	ShadowAutoDetect* ad = shadow_autodetect_get(autodetect);
+	if (ad && ad->client->encoder && transport == RDP_TRANSPORT_TCP &&
+	    responseType == RDP_BW_RESULTS_RESPONSE_TYPE_CONTINUOUS && timeDelta >= 10 &&
+	    byteCount >= 4096)
+	{
+		ShadowPerformance* perf = &ad->client->encoder->perf;
+		if (sequenceNumber == perf->sequence)
+		{
+			perf->estimated = (UINT32)MIN((UINT64)byteCount * 8 / timeDelta, 1000000ULL);
+			perf->lastMeasurement = GetTickCount64();
+		}
+		return TRUE;
+	}
 	if (!ad || (responseType != RDP_BW_RESULTS_RESPONSE_TYPE_CONNECTTIME))
 		return TRUE;
 

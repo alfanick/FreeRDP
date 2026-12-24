@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -59,6 +60,13 @@ struct x11_shadow_subsystem
 	HANDLE stopEvent;
 
 	UINT32 bpp;
+	UINT32 scaleNum;
+	UINT32 scaleDen;
+	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
+	BOOL refreshSurface;
+	int deltaRemainderX;
+	int deltaRemainderY;
+	UINT32 buttonsDown;
 	int xfds;
 	UINT32 depth;
 	UINT32 width;
@@ -77,12 +85,13 @@ struct x11_shadow_subsystem
 	BOOL use_xinerama;
 
 	XImage* fb_image;
-	Pixmap fb_pixmap;
 	Window root_window;
 	XShmSegmentInfo fb_shm_info;
 	BOOL fb_shm_attached;
 	BOOL fb_shm_removed;
 
+	BOOL overlayCursor;
+	BOOL cursorOnMonitor;
 	UINT32 cursorHotX;
 	UINT32 cursorHotY;
 	UINT32 cursorWidth;
@@ -94,7 +103,6 @@ struct x11_shadow_subsystem
 	rdpShadowClient* lastMouseClient;
 
 #ifdef WITH_XDAMAGE
-	GC xshm_gc;
 	Damage xdamage;
 	int xdamage_notify_event;
 	XserverRegion xdamage_region;

@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026.
 # FreeRDP: A Remote Desktop Protocol Implementation
 # FreeRDP Shadow Server cmake build script
 #
@@ -32,6 +33,10 @@ set(SRCS
     shadow_screen.h
     shadow_surface.c
     shadow_surface.h
+    shadow_detail.c
+    shadow_detail.h
+    shadow_performance.c
+    shadow_performance.h
     shadow_encoder.c
     shadow_encoder.h
     shadow_bind.c
@@ -87,6 +92,56 @@ if(WITH_WINPR_TOOLS)
   list(APPEND LIBS winpr-tools)
 endif()
 
+option(WITH_SHADOW_SUBSYSTEM "Build actual shadow platform subsystem implementation" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_SHADOW_SUBSYSTEM)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SHADOW_XCB QUIET IMPORTED_TARGET xcb xcb-xfixes)
+    pkg_check_modules(SHADOW_FUSE QUIET IMPORTED_TARGET fuse3)
+    pkg_check_modules(SHADOW_FFMPEG QUIET IMPORTED_TARGET libavcodec libavutil libswscale)
+    pkg_check_modules(SHADOW_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3>=0.3.34)
+  endif()
+  if(WITH_X11 AND CHANNEL_RDPEI_SERVER)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_touch.c)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_TOUCH)
+  endif()
+  if(SHADOW_XCB_FOUND AND CHANNEL_CLIPRDR_SERVER)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_X11_CLIPBOARD)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_clipboard.c X11/x11_clipboard_formats.c)
+    list(APPEND LIBS PkgConfig::SHADOW_XCB)
+  endif()
+  if(SHADOW_FUSE_FOUND AND CHANNEL_RDPDR_SERVER)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_X11_DRIVES)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_drives.c)
+    list(APPEND LIBS PkgConfig::SHADOW_FUSE)
+  endif()
+  if(SHADOW_PIPEWIRE_FOUND AND CHANNEL_AUDIN_SERVER)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_MICROPHONE)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_microphone.c)
+    list(APPEND LIBS PkgConfig::SHADOW_PIPEWIRE)
+  endif()
+  if(CHANNEL_LOCATION_SERVER)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_LOCATION)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_location.c X11/x11_geolocation.c)
+  endif()
+  if(SHADOW_FFMPEG_FOUND AND CHANNEL_RDPECAM_SERVER)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_CAMERA)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_camera.c)
+    list(APPEND LIBS PkgConfig::SHADOW_FFMPEG)
+    if(SHADOW_PIPEWIRE_FOUND)
+      target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_PIPEWIRE_CAMERA)
+      target_sources(${MODULE_NAME} PRIVATE X11/x11_pipewire_camera.c)
+      list(APPEND LIBS PkgConfig::SHADOW_PIPEWIRE)
+    endif()
+  endif()
+  if(WITH_PULSE AND CHANNEL_RDPSND_SERVER)
+    find_package(PulseAudio REQUIRED)
+    target_compile_definitions(${MODULE_NAME} PRIVATE WITH_SHADOW_PULSE)
+    target_sources(${MODULE_NAME} PRIVATE X11/x11_audio.c)
+    list(APPEND LIBS PulseAudio::PulseAudio)
+  endif()
+endif()
+
 target_include_directories(${MODULE_NAME} INTERFACE $<INSTALL_INTERFACE:include/freerdp${FREERDP_VERSION_MAJOR}>)
 target_link_libraries(${MODULE_NAME} PRIVATE ${LIBS})
 
@@ -116,7 +171,6 @@ set(MODULE_NAME "freerdp-shadow-subsystem")
 
 set(SRCS shadow_subsystem_builtin.c)
 
-option(WITH_SHADOW_SUBSYSTEM "Build actual shadow platform subsystem implementation" ON)
 # Each subsystem is a static library; the server picks one when it starts (/subsystem)
 set(SHADOW_SUBSYSTEM_LIBS "")
 set(SHADOW_SUBSYSTEM_DEFS "")

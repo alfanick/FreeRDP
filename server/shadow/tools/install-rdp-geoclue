@@ -1,0 +1,135 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Install a socket-activated GeoClue source for a single desktop user on Linux."""
+
+import argparse
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import tempfile
+
+
+HELPER = Path("/usr/local/libexec/rdp-geoclue")
+CONFIG = Path("/etc/geoclue/conf.d/90-rdp-location.conf")
+PROFILE = Path("/etc/apparmor.d/usr.libexec.geoclue")
+LOCAL = PROFILE.parent / "local" / PROFILE.name
+RULE = b"  /run/rdp-geoclue.sock rw,\n"
+SOCKET = Path("/etc/systemd/system/rdp-geoclue.socket")
+SERVICE = SOCKET.with_name("rdp-geoclue@.service")
+
+
+def settings(uid):
+    if uid < 1:
+        raise ValueError("A non-root desktop UID is required")
+    pwd.getpwuid(uid)
+    caller = os.environ.get("PKEXEC_UID", os.environ.get("SUDO_UID"))
+    if caller and int(caller) != uid:
+        raise ValueError("Run as the intended desktop user")
+    geoclue = pwd.getpwnam("geoclue").pw_uid
+    return {
+        HELPER: Path(__file__).with_name("rdp-geoclue").read_bytes(),
+        CONFIG: b"[network-nmea]\nenable=true\nnmea-socket=/run/rdp-geoclue.sock\n",
+        SOCKET: b"""[Unit]
+Description=Private GeoClue input for the RDP desktop
+
+[Socket]
+ListenStream=/run/rdp-geoclue.sock
+SocketUser=geoclue
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+""",
+        SERVICE: f"""[Unit]
+Description=Forward an RDP position to a GeoClue reader
+
+[Service]
+User={uid}
+Environment=XDG_RUNTIME_DIR=/run/user/{uid}
+ExecStart=/usr/bin/python3 -I {HELPER} {geoclue}
+StandardInput=socket
+StandardOutput=null
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-/root -/home
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+""".encode(),
+    }
+
+
+def run(*args):
+    subprocess.run(args, check=True, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("uid", type=int, help="desktop UID, normally the output of id -u")
+    parser.add_argument("--check", action="store_true", help="validate without installing")
+    args = parser.parse_args()
+    files = settings(args.uid)
+    for path in files:
+        if path.exists() or path.is_symlink():
+            raise SystemExit(f"Existing file, refusing to overwrite {path}")
+    if not CONFIG.parent.is_dir() or not HELPER.parent.is_dir():
+        raise SystemExit("Requires GeoClue conf.d and /usr/local/libexec")
+    aa = PROFILE.exists() and Path("/sys/module/apparmor").exists()
+    if aa and ("<local/usr.libexec.geoclue>" not in PROFILE.read_text() or LOCAL.is_symlink()):
+        raise SystemExit("Unsupported GeoClue AppArmor profile")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for path in (SOCKET, SERVICE):
+            (root / path.name).write_bytes(files[path])
+        run("/usr/bin/systemd-analyze", "verify", root / SOCKET.name, root / SERVICE.name)
+    if args.check:
+        return
+    if os.geteuid() != 0:
+        raise SystemExit("Run with administrator authorization")
+    created = []
+    previous = LOCAL.read_bytes() if aa and LOCAL.exists() else None
+    modified = enabled = False
+    try:
+        for path, data in files.items():
+            with path.open("xb") as out:
+                created.append(path)
+                out.write(data)
+                os.fchmod(out.fileno(), 0o644)
+        if aa and RULE not in (previous or b""):
+            with LOCAL.open("ab") as out:
+                modified = True
+                out.write(b"\n" + RULE)
+            run("/usr/sbin/apparmor_parser", "-r", PROFILE)
+        run("/usr/bin/systemctl", "daemon-reload")
+        enabled = True
+        run("/usr/bin/systemctl", "enable", "--now", SOCKET.name)
+        run("/usr/bin/systemctl", "try-restart", "geoclue.service")
+    except BaseException:
+        if enabled:
+            subprocess.run(["/usr/bin/systemctl", "disable", "--now", SOCKET.name], check=False)
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        if modified:
+            if previous is None:
+                LOCAL.unlink()
+            else:
+                LOCAL.write_bytes(previous)
+            run("/usr/sbin/apparmor_parser", "-r", PROFILE)
+        run("/usr/bin/systemctl", "daemon-reload")
+        run("/usr/bin/systemctl", "try-restart", "geoclue.service")
+        raise
+
+
+if __name__ == "__main__":
+    main()

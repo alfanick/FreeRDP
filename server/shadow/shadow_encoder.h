@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -26,6 +27,7 @@
 #include <freerdp/codecs.h>
 
 #include <freerdp/server/shadow.h>
+#include "shadow_performance.h"
 
 /* GFX frames a client may have unacknowledged before it gets no new one, like xrdp's
  * XRDP_GFX_FRAMES_IN_FLIGHT=8; FREERDP_SHADOW_GFX_FRAMES_IN_FLIGHT overrides it */
@@ -66,6 +68,14 @@ struct rdp_shadow_encoder
 #endif
 	UINT32 fps;
 	UINT32 maxFps;
+	UINT32 inputWidth;
+	UINT32 inputHeight;
+	BOOL adaptive;
+	BOOL tileLogged;
+	UINT32 tileLevel;
+	ShadowPerformance perf;
+	BOOL audioFailed;
+	UINT32 targetBitrate;
 	BOOL frameAck;
 	UINT32 frameId;
 	UINT32 lastAckframeId;

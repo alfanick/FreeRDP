@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Serve one GeoClue NMEA connection on stdin, as the RDP desktop user."""
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import struct
+import sys
+import time
+
+
+def coordinate(value, width):
+    # Round before splitting degrees and minutes to carry 59.9999999 correctly.
+    degrees, minutes = divmod(round(abs(value) * 60_000_000), 60_000_000)
+    return f"{degrees:0{width}d}{minutes / 1_000_000:09.6f}"
+
+
+def gga(fix):
+    lat, lon = fix["location"]["lat"], fix["location"]["lng"]
+    accuracy = fix["accuracy"]
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError
+    # GeoClue 2.7 estimates accuracy from HDOP using a few discrete bands.
+    # Prefer the next coarser band, and omit unknown altitude and satellite count.
+    hdop = 25
+    if accuracy is not None:
+        if not math.isfinite(accuracy) or accuracy < 0:
+            raise ValueError
+        for bound, dilution in ((1, 2), (3, 5), (50, 10), (100, 20)):
+            if accuracy <= bound:
+                hdop = dilution
+                break
+    stamp = datetime.now(timezone.utc).strftime("%H%M%S")
+    body = (f"GPGGA,{stamp},{coordinate(lat, 2)},{'S' if lat < 0 else 'N'},"
+            f"{coordinate(lon, 3)},{'W' if lon < 0 else 'E'},1,,{hdop},,,,,,")
+    checksum = 0
+    for byte in body.encode("ascii"):
+        checksum ^= byte
+    return f"${body}*{checksum:02X}\r\n".encode("ascii")
+
+
+def request(peer, path):
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return None
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
+        local.settimeout(1)
+        local.connect(str(path))
+        line = bytearray()
+        deadline = time.monotonic() + 20
+        while len(line) < 256:
+            ready, _, _ = select.select([peer, local], [], [], max(0, deadline - time.monotonic()))
+            if peer in ready or not ready:
+                return None
+            chunk = local.recv(256)
+            if not chunk:
+                return None
+            line.extend(chunk)
+            if line.endswith(b"\n") and len(line) < 256:
+                return gga(json.loads(line))
+    return None
+
+
+def serve(peer, uid, runtime):
+    if peer.family != socket.AF_UNIX:
+        return
+    _, caller, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if caller != uid or not runtime.is_absolute():
+        return
+    path = runtime / "freerdp-location.sock"
+    # GeoClue connects on demand. Stop immediately when it releases the source,
+    # including while waiting for an RDP client to answer. Never replay a fix.
+    while not select.select([peer], [], [], 0)[0]:
+        delay = 1
+        try:
+            sentence = request(peer, path)
+            if sentence:
+                peer.sendall(sentence)
+            delay = 10
+        except FileNotFoundError:
+            pass  # No RDP session. Stay silent so the normal sources can respond.
+        except (KeyError, OSError, TypeError, ValueError, OverflowError):
+            delay = 10
+        if select.select([peer], [], [], delay)[0]:
+            return
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=0) as connection:
+        serve(connection, int(sys.argv[1]), Path(os.environ["XDG_RUNTIME_DIR"]))

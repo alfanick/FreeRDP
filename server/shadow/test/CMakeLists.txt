@@ -1,3 +1,4 @@
+# Modified by the Console RDP project, 2026.
 set(MODULE_NAME "TestShadow")
 set(MODULE_PREFIX "TEST_SHADOW")
 
@@ -24,6 +25,12 @@ endif()
 
 if(WITH_GFX_AZURE)
   list(APPEND ${MODULE_PREFIX}_TESTS TestShadowEncoderHevc.c)
+endif()
+if(BUILD_TESTING_INTERNAL AND EXPORT_ALL_SYMBOLS)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowPerformance.c)
+endif()
+if(BUILD_TESTING_INTERNAL AND EXPORT_ALL_SYMBOLS AND CHANNEL_RDPSND_SERVER AND NOT WIN32)
+  list(APPEND ${MODULE_PREFIX}_TESTS TestShadowAudio.c)
 endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})

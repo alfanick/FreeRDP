@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+"""Request a single location from the current RDP client and print JSON."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+
+
+class LocationUnavailable(Exception):
+    """A local error that is safe to display without revealing client data."""
+
+
+def read_position():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not runtime.is_absolute():
+        raise LocationUnavailable("Missing private runtime directory.")
+    endpoint = runtime / "freerdp-location.sock"
+    for path, check in ((runtime, stat.S_ISDIR), (endpoint, stat.S_ISSOCK)):
+        info = path.lstat()
+        if (
+            not check(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise LocationUnavailable("Unsafe runtime directory or socket.")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(21)
+        client.connect(str(endpoint))
+        with client.makefile("rb") as stream:
+            line = stream.readline(256)
+    if not line:
+        raise LocationUnavailable(
+            "The RDP server returned no fix. Check the shadow.x11.location server log."
+        )
+    if not line.endswith(b"\n"):
+        raise ValueError
+    fix = json.loads(line)
+    lat, lng = fix["location"]["lat"], fix["location"]["lng"]
+    accuracy = fix["accuracy"]
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise ValueError("Invalid coordinates")
+    if accuracy is not None and (not math.isfinite(accuracy) or accuracy < 0):
+        raise ValueError("Invalid location")
+    return {"location": {"lat": lat, "lng": lng}, "accuracy": accuracy}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="request a fix and report success without showing coordinates",
+    )
+    args = parser.parse_args()
+    try:
+        position = read_position()
+        print(
+            "RDP location fix received."
+            if args.check
+            else json.dumps(position, allow_nan=False)
+        )
+    except LocationUnavailable as exc:
+        sys.exit(str(exc))
+    except (FileNotFoundError, ConnectionRefusedError):
+        sys.exit(
+            "No location socket available. Check the RDP session and FREERDP_SHADOW_LOCATION."
+        )
+    except socket.timeout:
+        sys.exit("The RDP location request timed out.")
+    except OSError:
+        sys.exit("Could not read the RDP location socket.")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        sys.exit("The RDP server returned an invalid location response.")

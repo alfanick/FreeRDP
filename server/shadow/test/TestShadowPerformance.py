@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise graphics, live controls and TCP or UDP using two isolated Xvfb servers.
+
+Requires TestShadowMotion.py dependencies, xauth, Xvfb, ip, ss, Linux user
+and network namespaces, and a shared build of Shadow, winpr-hash and xfreerdp.
+The blocked UDP scenario also needs nft in the disposable network namespace.
+--drives ro/rw tests FUSE redirection using a private mount namespace and
+a temporary sparse-file fixture. It requires /dev/fuse and fusermount3.
+"""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from TestShadowDrives import prepare, verify
+from TestShadowMicrophone import await_ready, run, stop
+
+
+def check(build, work, stack, args):
+    for key in tuple(os.environ):
+        if key.startswith("FREERDP_SHADOW_") or key in ("DISPLAY", "WAYLAND_DISPLAY"):
+            del os.environ[key]
+    os.environ.update(
+        HOME=str(work), XDG_RUNTIME_DIR=str(work), PIPEWIRE_RUNTIME_DIR=str(work),
+        PULSE_SERVER=f"unix:{work}/unavailable", LIBGL_ALWAYS_SOFTWARE="1",
+        XDG_CONFIG_HOME=str(work / "config"), XDG_CACHE_HOME=str(work / "cache"),
+        XDG_STATE_HOME=str(work / "state"), XAUTHORITY=str(work / "authority"),
+        DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
+        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
+    )
+    interface, ip = {
+        "lan": ("rdptest0", "192.0.2.29"),
+        "vpn": ("tailscale0", "100.102.55.29"),
+        "ipv6": ("rdptest0", "[::1]"),
+    }[args.network]
+    run("ip", "link", "set", "lo", "name", interface)
+    run("ip", "link", "set", interface, "up")
+    if args.network != "ipv6":
+        run("ip", "address", "add", f"{ip}/32", "dev", interface)
+    password = secrets.token_hex(12)
+    sam = work / "SAM"
+    sam.write_bytes(run(build / "winpr/tools/hash-cli/winpr-hash",
+                        "-u", "tester", "-p", password, "-f", "sam"))
+
+    def start(*args, **kwargs):
+        process = subprocess.Popen(args, **kwargs)
+        stack.callback(stop, process)
+        return process
+
+    (work / "authority").touch()
+    displays = []
+    for depth, height in ((args.depth, 2160), (24, 2756)):
+        number = 200 + secrets.randbelow(3000)
+        while Path(f"/tmp/.X11-unix/X{number}").exists():
+            number = 200 + secrets.randbelow(3000)
+        display = f":{number}"
+        run("xauth", "add", display, ".", secrets.token_hex(16))
+        xserver = start("Xvfb", display, "-screen", "0", f"3840x{height}x{depth}",
+                        "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
+        await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
+        displays.append(display)
+
+    if args.delay or args.rate:
+        netem = ["tc", "qdisc", "add", "dev", interface, "root", "netem"]
+        if args.delay:
+            netem.extend(["delay", f"{args.delay}ms"])
+        if args.rate:
+            netem.extend(["rate", f"{args.rate}mbit"])
+        run(*netem)
+    udp = args.transport != "tcp"
+    if args.transport == "blocked":
+        run("nft", "add", "table", "inet", "test")
+        run("nft", "add chain inet test input { type filter hook input priority 0; }")
+        run("nft", "add rule inet test input udp dport 39382 drop")
+    video = args.codec in ("av1", "hevc", "auto")
+    mode = args.prefer or (args.codec if video else "off")
+    env = dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_ADAPTIVE="1",
+               FREERDP_SHADOW_EXPERIMENTAL_CODEC=mode,
+               FREERDP_SHADOW_CONTROL="1", FREERDP_SHADOW_KBPS=str(args.kbps),
+               FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_UDP=str(int(udp)),
+               FREERDP_SHADOW_HWACCEL="auto" if args.vaapi else "0",
+               FREERDP_SHADOW_AVC444=str(int(args.codec == "444")))
+    server = [args.server or build / "server/shadow/cli/freerdp-shadow-cli", "/port:39382", "/monitors:0",
+              "/sec:nla", f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
+              "/max-connections:1"]
+    if args.prefer:
+        # A restricted client like Windows App may decline both extensions.
+        tool = Path(__file__).resolve().parents[1] / "tools" / "rdpctl"
+        run(sys.executable, tool, "codec", mode)
+        env["FREERDP_SHADOW_EXPERIMENTAL_CODEC"] = "off"
+    if args.network == "lan":
+        for addr, dev in [(None, interface), ("0.0.0.0", interface), ("[::]", interface),
+                          ("[::1", interface), ("[::1]extra", interface),
+                          ("[::ffff:127.0.0.1]", interface), ("192.0.2.50", interface),
+                          ("239.1.2.3", interface), (ip, "missing0"), (ip, "")]:
+            bind = [f"/bind-address:{addr}"] if addr else []
+            trial = subprocess.run([*server, *bind], timeout=5, capture_output=True,
+                                   env=dict(env, FREERDP_SHADOW_INTERFACE=dev))
+            if trial.returncode <= 0:
+                raise RuntimeError(f"did not cleanly reject bind {addr!r} on {dev!r}")
+    drive = []
+    mount = work / "rdp-drives"
+    if args.drives:
+        # Exercise both possible leftovers after an interrupted package
+        # restart. FUSE auto_unmount can leave the mkdtemp directory in place.
+        previous = work / "rdp-drives-old123"
+        if args.drives == "rw":
+            previous.mkdir(mode=0o700)
+        mount.symlink_to(previous)
+        fixture = work / "fixture"
+        prepare(fixture)
+        env.update(FREERDP_SHADOW_DRIVES="rw" if args.drives == "rw" else "1",
+                   FREERDP_SHADOW_DRIVE_LINK="1")
+        drive = [f"/drive:rdptest,{fixture}"]
+    shadow = start(*server, f"/bind-address:{ip}", env=dict(env, FREERDP_SHADOW_INTERFACE=interface))
+    await_ready(shadow, lambda: f"%{interface}".encode() in run("ss", "-lnt", "sport = :39382"))
+    gfx = {"progressive": "AVC420:off,AVC444:off,progressive:on" + (",HEVC:off,AV1:off" if args.prefer else ""),
+           "420": "AVC420:on,AVC444:off,progressive:on",
+           "hevc": "HEVC:i420,AV1:off,AVC420:off,AVC444:off,progressive:on",
+           "av1": "AV1:i420,HEVC:off,AVC420:off,AVC444:off,progressive:on",
+           "auto": "AV1:i420,HEVC:i420,AVC420:on,AVC444:off,progressive:on",
+           "444": "AVC420:on,AVC444:on,progressive:on"}[args.codec]
+    client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
+                   "/from-stdin", "/cert:ignore", "/sec:nla", "/size:3840x2160", "-clipboard",
+                   f"/gfx:{gfx}", "/multitransport:udp", *drive, stdin=subprocess.PIPE,
+                   env=dict(os.environ, DISPLAY=displays[1]))
+    with client.stdin:
+        client.stdin.write((password + "\n").encode())
+    endpoint = work / "freerdp-shadow-control.sock"
+    await_ready(client, endpoint.is_socket)
+    if endpoint.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError("insecure control socket")
+    ctl = Path(__file__).resolve().parents[1] / "tools" / "rdpctl"
+
+    def control(*cmd):
+        return json.loads(run(sys.executable, ctl, "--json", *cmd))
+
+    await_ready(client, lambda: control()["frames"] > 0, "receive graphics")
+    if args.transport == "udp":
+        await_ready(client, lambda: control()["udp_ready"], "establish a UDP tunnel")
+    if args.transport == "blocked":
+        time.sleep(4)
+    if args.drives:
+        await_ready(client, lambda: mount.is_symlink() and list(mount.resolve().glob("rdptest-*")),
+                    "mount the isolated drive")
+        if previous.exists() or mount.readlink() == previous:
+            raise RuntimeError("drive shortcut still refers to the previous session")
+        verify(mount.resolve(), args.drives == "rw")
+    initial = control()
+    print("Negotiated", initial["codec"], initial["transport"], "hardware", initial["hardware"], flush=True)
+    if args.vaapi and not initial["hardware"]:
+        raise RuntimeError("expected hardware encoder")
+    if not initial["codec"].startswith({"progressive": "Progressive", "420": "AVC420",
+                                       "hevc": "HEVC420", "auto": "HEVC420", "av1": "AV1", "444": "AVC444"}[args.codec]):
+        raise RuntimeError(f"unexpected negotiated codec {initial['codec']}")
+    if args.prefer and not video:
+        if initial["requested_codec"] != mode or not initial["fallback_reason"]:
+            raise RuntimeError(f"missing fallback telemetry {initial}")
+        run(sys.executable, ctl, "codec", "default")
+        if (work / "console-rdp-codec").exists() or control()["requested_codec"] != mode:
+            raise RuntimeError("codec overrides must only apply to new connections")
+    if video and (initial["wire_codec_id"] != (1 if args.codec == "av1" else 16)
+                  or initial["requested_codec"] != mode or initial["fallback_reason"]):
+        raise RuntimeError(f"incorrect wire codec {initial}")
+    if (control("quality", "responsive")["quality"] != "responsive" or
+            control("fps", "25")["target_fps"] != 25 or
+            control("bandwidth", "8000")["limit_kbps"] != 8000 or
+            control("reset")["limit_kbps"] != args.kbps):
+        raise RuntimeError("live settings did not apply")
+    for command in (["fps", "0"], ["bandwidth", "100001"]):
+        rc = subprocess.call([sys.executable, ctl, *command], stderr=subprocess.DEVNULL)
+        if rc == 0:
+            raise RuntimeError("invalid control command accepted")
+    subprocess.run([sys.executable, Path(__file__).with_name("TestShadowMotion.py"),
+                    *displays, "--top", "298", "--port", "39382", "--interface", interface,
+                    "--depth", str(args.depth), "--seconds", str(args.seconds)], timeout=45+args.seconds*3, check=True)
+    active = control()
+    time.sleep(1)
+    for _ in range(150):
+        final = control()
+        if not final["pending_tiles"] and not final["pending_frames"]:
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("idle frame queue did not drain")
+    if final["frames"] <= initial["frames"] or (not video and not final["moves"]):
+        raise RuntimeError("missing motion or move commands")
+    if args.transport == "udp":
+        if final["transport"] != "UDP" or final["udp_gfx"] <= initial["udp_gfx"]:
+            raise RuntimeError("no graphics traffic on UDP")
+    elif final["transport"] != "TCP" or final["udp_gfx"]:
+        raise RuntimeError("TCP fallback failed")
+    if active["pending_tiles"] and final["refined"] <= active["refined"]:
+        raise RuntimeError("missing idle refinements")
+    print("PASS", args.transport, initial["codec"], json.dumps(final), flush=True)
+    stop(client)
+    await_ready(shadow, lambda: not endpoint.exists(), "remove control socket")
+    if args.drives:
+        await_ready(shadow, lambda: not mount.is_symlink(), "remove drive link")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--prefer", choices=("hevc", "av1", "auto"), help="Set a next-connection codec with rdpctl")
+    parser.add_argument("--server", type=Path, help="Benchmark a separate installed Shadow executable")
+    parser.add_argument("--transport", choices=("tcp", "udp", "blocked"), default="tcp")
+    parser.add_argument("--drives", choices=("ro", "rw"))
+    parser.add_argument("--network", choices=("lan", "vpn", "ipv6"), default="lan")
+    parser.add_argument("--depth", type=int, choices=(24, 30), default=30)
+    parser.add_argument("--codec", choices=("progressive", "420", "444", "hevc", "av1", "auto"), default="progressive")
+    parser.add_argument("--vaapi", action="store_true")
+    parser.add_argument("--delay", type=int, default=0, help="one-way netem delay in milliseconds")
+    parser.add_argument("--rate", type=int, default=0, help="isolated interface rate in Mbps")
+    parser.add_argument("--kbps", type=int, default=26000)
+    parser.add_argument("--seconds", type=int, default=6)
+    parser.add_argument("--parent-net", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    ns = os.readlink("/proc/self/ns/net")
+    if not args.parent_net:
+        os.execvp("unshare", ["unshare", "-Urnm" if args.drives else "-Urn", sys.executable, __file__, *sys.argv[1:],
+                              "--parent-net", ns])
+    if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
+        raise RuntimeError("the performance test requires its own network namespace")
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        check(args.build.resolve(), Path(tmp), stack, args)

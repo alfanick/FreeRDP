@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -39,6 +40,26 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_rfx_dirty.h"
+#include "shadow_detail.h"
+#include "shadow_rdpsnd.h"
+#ifdef WITH_SHADOW_TOUCH
+#include "X11/x11_touch.h"
+#endif
+
+#ifdef WITH_SHADOW_CAMERA
+#include "X11/x11_camera.h"
+#endif
+#ifdef WITH_SHADOW_LOCATION
+#include "X11/x11_location.h"
+#endif
+
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+#include "shadow_cliprdr.h"
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+#include "X11/x11_drives.h"
+#endif
 
 #define TAG CLIENT_TAG("shadow")
 
@@ -359,6 +380,11 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxH264,
 	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264)))
+		return FALSE;
+	if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444,
+	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444)) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2,
+	                               freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444v2)))
 		return FALSE;
 	if (!freerdp_settings_set_bool(settings, FreeRDP_DrawAllowSkipAlpha, TRUE))
 		return FALSE;
@@ -682,6 +708,23 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
+	/* Some clients keep sending absolute input in their initial coordinates
+	 * after DesktopResize. Scope this workaround to a matching client size. */
+	const char* grid = getenv("FREERDP_SHADOW_INPUT");
+	if (grid && !server->shareSubRect)
+	{
+		const UINT32 width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+		const UINT32 height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		char size[32] = { 0 };
+		snprintf(size, sizeof(size), "%" PRIu32 "x%" PRIu32, width, height);
+		if (width > 1 && height > 1 && width <= UINT16_MAX && height <= UINT16_MAX &&
+		    (strcmp(grid, size) == 0 || strcmp(grid, "client") == 0))
+		{
+			client->encoder->inputWidth = width;
+			client->encoder->inputHeight = height;
+			WLog_INFO(TAG, "Mapping absolute input from %s to the shared surface", size);
+		}
+	}
 	shadow_client_mark_invalid(client, 0, nullptr);
 	authStatus = -1;
 
@@ -800,6 +843,7 @@ static BOOL shadow_client_refresh_rect(rdpContext* context, BYTE count, const RE
 	rdpShadowClient* client = (rdpShadowClient*)context;
 	RECTANGLE_16* rects = nullptr;
 
+	client->encoder->perf.forceRefresh = TRUE;
 	/* It is invalid if we have area count but no actual area */
 	if (count && !areas)
 		return FALSE;
@@ -837,6 +881,7 @@ static BOOL shadow_client_suppress_output(rdpContext* context, BYTE allow, const
 
 	if (allow)
 	{
+		client->encoder->perf.forceRefresh = TRUE;
 		if (area)
 		{
 			shadow_client_convert_rects(client, &region, area, 1);
@@ -950,34 +995,11 @@ fail:
 	return rc;
 }
 
-static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* client, UINT32 frameId)
-{
-	/*
-	 * Record the last client acknowledged frame id to
-	 * calculate how much frames are in progress.
-	 * Some rdp clients (win7 mstsc) skips frame ACK if it is
-	 * inactive, we should not expect ACK for each frame.
-	 * So it is OK to calculate in-flight frame count according to
-	 * a latest acknowledged frame id.
-	 */
-	WINPR_ASSERT(client);
-	WINPR_ASSERT(client->encoder);
-	client->encoder->lastAckframeId = frameId;
-	client->encoder->lastAckTick = GetTickCount64();
-	client->encoder->everAcked = TRUE;
-}
-
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_surface_frame_acknowledge(rdpContext* context, UINT32 frameId)
 {
 	rdpShadowClient* client = (rdpShadowClient*)context;
-	shadow_client_common_frame_acknowledge(client, frameId);
-	/*
-	 * Reset queueDepth for legacy none RDPGFX acknowledge
-	 */
-	WINPR_ASSERT(client);
-	WINPR_ASSERT(client->encoder);
-	client->encoder->queueDepth = QUEUE_DEPTH_UNAVAILABLE;
+	shadow_performance_ack(client->encoder, frameId, QUEUE_DEPTH_UNAVAILABLE);
 	return TRUE;
 }
 
@@ -992,11 +1014,8 @@ shadow_client_rdpgfx_frame_acknowledge(RdpgfxServerContext* context,
 	WINPR_ASSERT(frameAcknowledge);
 
 	client = (rdpShadowClient*)context->custom;
-	shadow_client_common_frame_acknowledge(client, frameAcknowledge->frameId);
-
-	WINPR_ASSERT(client);
-	WINPR_ASSERT(client->encoder);
-	client->encoder->queueDepth = frameAcknowledge->queueDepth;
+	shadow_performance_ack(client->encoder, frameAcknowledge->frameId,
+	                       frameAcknowledge->queueDepth);
 	return CHANNEL_RC_OK;
 }
 
@@ -1060,6 +1079,19 @@ static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpSha
 	          rdpgfx_caps_version_str(pdu->capsSet->version), pdu->capsSet->version,
 	          rdpgfx_caps_flags_str(pdu->capsSet->flags, buffer, sizeof(buffer)));
 
+	const rdpSettings* clientSettings = client->context.settings;
+	const BOOL avc =
+	    shadow_avc420_enabled(client) && freerdp_settings_get_bool(clientSettings, FreeRDP_GfxH264);
+	ShadowPerformance* perf = &client->encoder->perf;
+	if (!perf->negotiated)
+		perf->negotiated = avc ? "AVC" : "tiles";
+	WLog_INFO(TAG, "Video preference %s, negotiated %s%s%s",
+	          perf->requested ? perf->requested : "off", perf->negotiated,
+	          perf->fallback && *perf->fallback ? ", " : "", perf->fallback ? perf->fallback : "");
+	WLog_INFO(TAG, "Selected %s flags 0x%08" PRIx32 ", AVC %s",
+	          rdpgfx_caps_version_str(client->confirmedCaps.version), client->confirmedCaps.flags,
+	          avc ? "enabled" : "disabled");
+
 	return rc;
 }
 
@@ -1074,7 +1106,7 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 	WINPR_ASSERT(rc);
 
 	WINPR_ASSERT(context->rdpcontext);
-	const rdpSettings* srvSettings = context->rdpcontext->settings;
+	const rdpSettings* srvSettings = client->server->settings;
 	WINPR_ASSERT(srvSettings);
 
 	rdpSettings* clientSettings = client->context.settings;
@@ -1092,20 +1124,44 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 		         rdpgfx_caps_version_str(capsVersion), capsVersion);
 		if (currentCaps->version == capsVersion)
 		{
+			if (currentCaps->length < 4 ||
+			    (h264 && capsVersion != RDPGFX_CAPVERSION_101 &&
+			     (currentCaps->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED)))
+				continue;
+#if defined(WITH_GFX_AZURE)
+			if (client->encoder->perf.preferredCaps == capsVersion &&
+			    capsVersion >= RDPGFX_CAPVERSION_112 &&
+			    (currentCaps->length < 4 || !(currentCaps->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE)))
+				continue;
+#endif
+#if defined(WITH_GFX_AV1)
+			if (capsVersion == RDPGFX_CAPVERSION_FRDP_1 &&
+			    (currentCaps->length < 4 || client->encoder->perf.preferredCaps != capsVersion))
+				continue;
+#endif
 			RDPGFX_CAPSET caps = *currentCaps;
 			RDPGFX_CAPS_CONFIRM_PDU pdu = WINPR_C_ARRAY_INIT;
 			pdu.capsSet = &caps;
 
+			if (capsVersion == RDPGFX_CAPVERSION_101)
+			{
+				/* 10.1's 16-byte payload is reserved and implies AVC support. */
+				if (!h264 || caps.length != 16)
+					continue;
+				caps.flags = 0;
+			}
+			const BOOL experiment = client->encoder->perf.preferredCaps == capsVersion;
+			if (experiment)
+				pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
 			const UINT32 flags = pdu.capsSet->flags;
 
 			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxSmallCache,
 			                               (flags & RDPGFX_CAPS_FLAG_SMALL_CACHE) != 0))
 				return FALSE;
 
-			BOOL avc420 = TRUE;
+			BOOL avc420 = !(flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
 			BOOL avc444 = !(flags & RDPGFX_CAPS_FLAG_AVC_DISABLED);
-			BOOL avc444v2 = avc444;
-
+			BOOL avc444v2 = avc444 && capsVersion >= RDPGFX_CAPVERSION_103;
 			if (!freerdp_settings_get_bool(srvSettings, FreeRDP_GfxAVC444v2) || !h264)
 				avc444v2 = FALSE;
 			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxAVC444v2, avc444v2))
@@ -1137,13 +1193,9 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxPlanar, planar))
 				return FALSE;
 #if defined(WITH_GFX_AV1)
-			const BOOL av1 = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxCodecAV1);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV1, av1))
-				return FALSE;
-			const UINT32 av1Profile =
-			    freerdp_settings_get_uint32(srvSettings, FreeRDP_GfxCodecAV1Profile);
-			if (!freerdp_settings_set_uint32(clientSettings, FreeRDP_GfxCodecAV1Profile,
-			                                 av1Profile))
+			const BOOL av1 = experiment && capsVersion == RDPGFX_CAPVERSION_FRDP_1;
+			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV1, av1) ||
+			    !freerdp_settings_set_uint32(clientSettings, FreeRDP_GfxCodecAV1Profile, 0))
 				return FALSE;
 #endif
 #if defined(WITH_GFX_AV2)
@@ -1157,43 +1209,22 @@ static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpSha
 				return FALSE;
 #endif
 #if defined(WITH_GFX_AZURE)
-			const BOOL hevc = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxCodecHEVC);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
+			const BOOL hevc = experiment && capsVersion >= RDPGFX_CAPVERSION_112 &&
+			                  (flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE);
+			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc) ||
+			    !freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, FALSE))
 				return FALSE;
+			pdu.capsSet->flags &= ~(RDPGFX_CAPS_FLAG_HEVC_I444 | RDPGFX_CAPS_FLAG_AVCMM_ENABLE);
 			if (!hevc)
 				pdu.capsSet->flags &= ~RDPGFX_CAPS_FLAG_HEVC_ENABLE;
-			else
-				pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_HEVC_ENABLE;
-
-			const BOOL hevc444 = freerdp_settings_get_bool(srvSettings, FreeRDP_GfxCodecHEVC444);
-			if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))
-				return FALSE;
-			if (!hevc444)
-				pdu.capsSet->flags &= ~RDPGFX_CAPS_FLAG_HEVC_I444;
-			else
-				pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_HEVC_I444;
 #endif
-
 #if defined(WITH_GFX_AV1)
 			if (currentCaps->version == RDPGFX_CAPVERSION_FRDP_1)
 			{
 				if (!av1)
-					return FALSE;
-
-				pdu.capsSet->flags &=
-				    ~(RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED | RDPGFX_CAPS_FLAG_AV1_I444_DISABLED);
-
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) != 0)
-				{
-					if (av1Profile == 0)
-						return FALSE;
-				}
-
-				if ((av1Profile == 0) ||
-				    ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED) == 0))
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-				if ((currentCaps->flags & RDPGFX_CAPS_FLAG_AV1_I444_DISABLED) != 0)
-					pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+					continue;
+				pdu.capsSet->flags &= ~RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED;
+				pdu.capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
 			}
 #endif
 #if defined(WITH_GFX_AV2)
@@ -1246,12 +1277,18 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(context->rdpcontext);
 
-	const rdpSettings* srvSettings = context->rdpcontext->settings;
+	const rdpSettings* srvSettings = client->server->settings;
 	WINPR_ASSERT(srvSettings);
 
 	rdpSettings* clientSettings = client->context.settings;
 	WINPR_ASSERT(clientSettings);
 
+	if (client->areGfxCapsReady)
+	{
+		client->encoder->perf.resetSurface = TRUE;
+		if (shadow_encoder_reset(client->encoder) < 0)
+			return rc;
+	}
 	/* Request full screen update for new gfx channel */
 	if (!shadow_client_refresh_rect(&client->context, 0, nullptr))
 		return rc;
@@ -1272,67 +1309,120 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		RDPGFX_CAPVERSION_102,    RDPGFX_CAPVERSION_101, RDPGFX_CAPVERSION_10,
 	};
 
-	const BOOL h264 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE) ||
-	                  freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC444, TRUE);
-
-#if defined(WITH_GFX_AV1)
+	ShadowPerformance* perf = &client->encoder->perf;
+	perf->preferredCaps = 0;
+	perf->videoFailed = FALSE;
+	perf->deferred = FALSE;
+	perf->fallback = "";
+	perf->negotiated = nullptr;
+	perf->offers[0] = '\0';
+	const char* mode = perf->requested ? perf->requested : "off";
+	const BOOL automatic = !strcmp(mode, "auto");
+	BOOL offersAvc81 = FALSE;
+	BOOL offersAvc10 = FALSE;
+	BOOL explicit10 = FALSE;
+	BOOL implicit101 = FALSE;
+	BOOL offersVideo = FALSE;
+	size_t used = 0;
+	for (UINT32 i = 0; i < capsAdvertise->capsSetCount; i++)
 	{
-		BOOL av1 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AV1_I420, TRUE) &&
-		           freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV1);
-		if (av1)
+		const RDPGFX_CAPSET* offer = &capsAdvertise->capsSets[i];
+		WLog_INFO(TAG, "Offered %s flags 0x%08" PRIx32 " version 0x%08" PRIx32,
+		          rdpgfx_caps_version_str(offer->version), offer->flags, offer->version);
+		if (sizeof(perf->offers) - used >= 19)
 		{
-			const UINT32 profile =
-			    freerdp_settings_get_uint32(clientSettings, FreeRDP_GfxCodecAV1Profile);
-			switch (profile)
-			{
-				case 0:
-				case 1:
-					break;
-				default:
-					return ERROR_BAD_PROFILE;
-			}
+			const int len = snprintf(perf->offers + used, sizeof(perf->offers) - used,
+			                         "%s%08" PRIx32 "/%08" PRIx32, used ? "," : "", offer->version,
+			                         offer->flags);
+			if (len > 0 && (size_t)len < sizeof(perf->offers) - used)
+				used += (size_t)len;
 		}
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV1, av1))
-			return ERROR_INTERNAL_ERROR;
-	}
-#endif
-#if defined(WITH_GFX_AV2)
-	{
-		BOOL av2 = freerdp_codec_supported(&client->context, FREERDP_CODEC_AV2_I420, TRUE) &&
-		           freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecAV2);
-		if (av2)
+		if (shadow_are_caps_filtered(srvSettings, offer->version))
+			continue;
+		if (offer->version == RDPGFX_CAPVERSION_81 &&
+		    (offer->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED))
+			offersAvc81 = TRUE;
+		/* FreeRDP sends a reserved 10.1 block even with AVC switched off.
+		 * Explicit flags on the other 10.x offers take precedence. */
+		if (offer->version == RDPGFX_CAPVERSION_101)
+			implicit101 |= offer->length == 16;
+		else if (offer->version >= RDPGFX_CAPVERSION_10 && offer->length >= 4)
 		{
-			const UINT32 profile =
-			    freerdp_settings_get_uint32(clientSettings, FreeRDP_GfxCodecAV2Profile);
-			switch (profile)
-			{
-				case 0:
-				case 1:
-					break;
-				default:
-					return ERROR_BAD_PROFILE;
-			}
+			explicit10 = TRUE;
+			offersAvc10 |= (offer->flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0;
 		}
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecAV2, av2))
-			return ERROR_INTERNAL_ERROR;
 	}
-#endif
+	const BOOL offersAvc = offersAvc81 || offersAvc10 || (!explicit10 && implicit101);
+	/* Prefer an eligible offer, never add a capability that was absent. Check actual
+	 * encoder initialization before committing this session to an extension. */
 #if defined(WITH_GFX_AZURE)
+	if (automatic || !strcmp(mode, "hevc"))
 	{
-		BOOL hevc = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE) &&
-		            freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC);
-		BOOL hevc444 = freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I444, TRUE) &&
-		               freerdp_settings_get_bool(clientSettings, FreeRDP_GfxCodecHEVC444);
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC, hevc))
-			return ERROR_INTERNAL_ERROR;
-		if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxCodecHEVC444, hevc444))
-			return ERROR_INTERNAL_ERROR;
+		UINT32 best = 0;
+		for (UINT32 i = 0; i < capsAdvertise->capsSetCount; i++)
+		{
+			const RDPGFX_CAPSET* offer = &capsAdvertise->capsSets[i];
+			if ((offer->version == RDPGFX_CAPVERSION_112 ||
+			     offer->version == RDPGFX_CAPVERSION_113 ||
+			     offer->version == RDPGFX_CAPVERSION_115) &&
+			    offer->length >= 4 && (offer->flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) &&
+			    !shadow_are_caps_filtered(srvSettings, offer->version))
+				best = MAX(best, offer->version);
+		}
+		if (best)
+		{
+			offersVideo = TRUE;
+			if (freerdp_codec_supported(&client->context, FREERDP_CODEC_HEVC_I420, TRUE) &&
+			    shadow_encoder_prepare(client->encoder, FREERDP_CODEC_HEVC_I420) >= 0)
+			{
+				perf->preferredCaps = best;
+				perf->negotiated = "HEVC420";
+			}
+		}
 	}
 #endif
-
-	for (size_t x = 0; x < ARRAYSIZE(capsVersions); x++)
+#if defined(WITH_GFX_AV1)
+	if (!perf->preferredCaps && (automatic || !strcmp(mode, "av1")) &&
+	    !shadow_are_caps_filtered(srvSettings, RDPGFX_CAPVERSION_FRDP_1))
+	{
+		for (UINT32 i = 0; i < capsAdvertise->capsSetCount; i++)
+		{
+			const RDPGFX_CAPSET* offer = &capsAdvertise->capsSets[i];
+			if (offer->version != RDPGFX_CAPVERSION_FRDP_1 || offer->length < 4)
+				continue;
+			offersVideo = TRUE;
+			if (freerdp_codec_supported(&client->context, FREERDP_CODEC_AV1_I420, TRUE) &&
+			    shadow_encoder_prepare(client->encoder, FREERDP_CODEC_AV1_I420) >= 0)
+			{
+				perf->preferredCaps = offer->version;
+				perf->negotiated = "AV1";
+			}
+			break;
+		}
+	}
+#endif
+	if (perf->preferredCaps &&
+	    shadow_client_caps_test_version(context, client, FALSE, capsAdvertise->capsSets,
+	                                    capsAdvertise->capsSetCount, perf->preferredCaps, &rc))
+		return rc;
+	perf->preferredCaps = 0;
+	perf->negotiated = nullptr;
+	if (strcmp(mode, "off"))
+		perf->fallback =
+		    offersVideo ? "encoder unavailable" : "client did not offer requested codec";
+	const BOOL h264 =
+	    offersAvc && freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264) &&
+	    (freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE) ||
+	     freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC444, TRUE)) &&
+	    shadow_encoder_prepare(client->encoder, FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444) >= 0;
+	/* Some clients offer AVC420 only with 8.1 and explicitly disable AVC in
+	 * newer sets, which require both 420 and 444. Preserve their 420 path. */
+	const BOOL prefer81 = h264 && offersAvc81 && !offersAvc10;
+	for (size_t x = 0; !prefer81 && x < ARRAYSIZE(capsVersions); x++)
 	{
 		const UINT32 cur = capsVersions[x];
+		if (cur == RDPGFX_CAPVERSION_101 && explicit10)
+			continue;
 		if (shadow_client_caps_test_version(context, client, h264, capsAdvertise->capsSets,
 		                                    capsAdvertise->capsSetCount, cur, &rc))
 			return rc;
@@ -1344,7 +1434,8 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 		{
 			const RDPGFX_CAPSET* currentCaps = &capsAdvertise->capsSets[index];
 
-			if (currentCaps->version == RDPGFX_CAPVERSION_81)
+			if (currentCaps->version == RDPGFX_CAPVERSION_81 &&
+			    (!prefer81 || (currentCaps->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED)))
 			{
 				RDPGFX_CAPSET caps = *currentCaps;
 				RDPGFX_CAPS_CONFIRM_PDU pdu = WINPR_C_ARRAY_INIT;
@@ -1364,8 +1455,16 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 				                               (flags & RDPGFX_CAPS_FLAG_SMALL_CACHE) != 0))
 					return rc;
 
-				if (!freerdp_codec_supported(&client->context, FREERDP_CODEC_AVC420, TRUE))
+#ifndef WITH_GFX_H264
+				if (!freerdp_settings_set_bool(clientSettings, FreeRDP_GfxH264, FALSE))
+					return rc;
+#endif
+				if (!h264 || !freerdp_settings_get_bool(srvSettings, FreeRDP_GfxH264))
 					pdu.capsSet->flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
+				if (!freerdp_settings_set_bool(
+				        clientSettings, FreeRDP_GfxH264,
+				        (pdu.capsSet->flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0))
+					return rc;
 
 				return shadow_client_send_caps_confirm(context, client, &pdu);
 			}
@@ -1456,6 +1555,7 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 	if (shadow_encoder_prepare(encoder, flags) < 0)
 	{
 		WLog_ERR(TAG, "Failed to prepare encoder FREERDP_CODEC_AV1");
+		encoder->perf.videoFailed = TRUE;
 		return FALSE;
 	}
 
@@ -1466,6 +1566,7 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 	if (rc < 0)
 	{
 		WLog_ERR(TAG, "freerdp_av1_compress failed");
+		encoder->perf.videoFailed = TRUE;
 		return FALSE;
 	}
 
@@ -1473,6 +1574,7 @@ static BOOL shadow_client_send_av1(rdpShadowClient* client, const BYTE* pSrcData
 	if (rc > 0)
 	{
 		cmd->codecId = RDPGFX_CODECID_AV1;
+		encoder->perf.frameBytes += avc420.length;
 		cmd->extra = (void*)&avc420;
 
 		error =
@@ -1573,7 +1675,11 @@ static UINT wrapRdpgfxSurfaceFrameCommand(rdpShadowEncoder* encoder, RdpgfxServe
 	start.frameId = shadow_encoder_create_frame_id(encoder);
 	/* the client acknowledges the frame id of the EndFrame PDU */
 	end.frameId = start.frameId;
-	return IFCALLRESULT(CHANNEL_RC_OK, context->SurfaceFrameCommand, context, cmd, &start, &end);
+	const UINT status =
+	    IFCALLRESULT(CHANNEL_RC_OK, context->SurfaceFrameCommand, context, cmd, &start, &end);
+	if (status == CHANNEL_RC_OK)
+		encoder->perf.sentCodecId = cmd->codecId;
+	return status;
 }
 
 #if defined(WITH_GFX_AZURE)
@@ -1623,6 +1729,7 @@ static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcDat
 	if (shadow_encoder_prepare(encoder, flags) < 0)
 	{
 		WLog_ERR(TAG, "Failed to prepare encoder FREERDP_CODEC_HEVC");
+		encoder->perf.videoFailed = TRUE;
 		return FALSE;
 	}
 
@@ -1633,20 +1740,34 @@ static BOOL shadow_client_send_hevc(rdpShadowClient* client, const BYTE* pSrcDat
 	if (rc < 0)
 	{
 		WLog_ERR(TAG, "freerdp_hevc_compress failed");
+		encoder->perf.videoFailed = TRUE;
 		return FALSE;
+	}
+
+	if (rc == 2)
+	{
+		free_h264_metablock(&hevc.meta);
+		shadow_client_mark_invalid(client, 1, damage);
+		encoder->perf.deferred = TRUE;
+		return TRUE;
 	}
 
 	/* rc > 0 means new data */
 	if (rc > 0)
 	{
+		encoder->perf.frameBytes += hevc.length;
 		cmd->codecId = RDPGFX_CODECID_HEVC420;
 		if ((flags & FREERDP_CODEC_HEVC_I444) != 0)
 			cmd->codecId = RDPGFX_CODECID_HEVC444;
 
-		// TODO: Extract NAL
-		UINT32 nalArray[1] = { hevc.length };
-		hevc.cbNalSizes = sizeof(nalArray);
-		hevc.nalSize = nalArray;
+		UINT32 nalArray[512];
+		if (!freerdp_hevc_prepare_bitmap_stream(&hevc, client->confirmedCaps.version, nalArray,
+		                                        ARRAYSIZE(nalArray)))
+		{
+			free_h264_metablock(&hevc.meta);
+			encoder->perf.videoFailed = TRUE;
+			return FALSE;
+		}
 		cmd->extra = (void*)&hevc;
 
 		error =
@@ -1711,7 +1832,16 @@ static BOOL shadow_client_send_avc444(rdpShadowClient* client, const BYTE* pSrcD
 	/* rc > 0 means new data */
 	if (rc > 0)
 	{
-		avc444.cbAvc420EncodedBitstream1 = rdpgfx_estimate_h264_avc420(&avc444.bitstream[0]);
+		if (avc444.LC == 2)
+		{
+			/* A chroma-only PDU carries its sole stream in slot zero. */
+			const RDPGFX_AVC420_BITMAP_STREAM tmp = avc444.bitstream[0];
+			avc444.bitstream[0] = avc444.bitstream[1];
+			avc444.bitstream[1] = tmp;
+		}
+		else if (avc444.LC == 0)
+			avc444.cbAvc420EncodedBitstream1 = rdpgfx_estimate_h264_avc420(&avc444.bitstream[0]);
+		encoder->perf.frameBytes += avc444.bitstream[0].length + avc444.bitstream[1].length;
 		cmd->extra = (void*)&avc444;
 		error =
 		    wrapRdpgfxSurfaceFrameCommand(client->encoder, client->rdpgfx, cmd, cmdstart, cmdend);
@@ -1761,6 +1891,19 @@ static BOOL shadow_client_send_avc420(rdpShadowClient* client, const BYTE* pSrcD
 	regionRect.bottom = (UINT16)cmd->bottom;
 	rc = avc420_compress(encoder->h264, pSrcData, SrcFormat, nSrcStep, nWidth, nHeight, &regionRect,
 	                     &avc420.data, &avc420.length, &avc420.meta);
+	if (rc < 0 && encoder->server->h264HwAccel && !encoder->perf.software &&
+	    h264_context_get_option(encoder->h264, H264_CONTEXT_OPTION_HW_ACCEL))
+	{
+		WLog_WARN(TAG, "Hardware encoding failed, restarting AVC420 in software");
+		encoder->perf.software = TRUE;
+		free_h264_metablock(&avc420.meta);
+		memset(&avc420, 0, sizeof(avc420));
+		if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_HW_ACCEL, 0) ||
+		    !h264_context_reset(encoder->h264, nWidth, nHeight))
+			return FALSE;
+		rc = avc420_compress(encoder->h264, pSrcData, SrcFormat, nSrcStep, nWidth, nHeight,
+		                     &regionRect, &avc420.data, &avc420.length, &avc420.meta);
+	}
 	if (rc < 0)
 	{
 		WLog_ERR(TAG, "avc420_compress failed");
@@ -1769,19 +1912,14 @@ static BOOL shadow_client_send_avc420(rdpShadowClient* client, const BYTE* pSrcD
 
 	if (rc == 2)
 	{
-		/* Rate control deferred this input. Put the damage back into the
-		 * surface region: capture backends treat a non-empty region as pending
-		 * work and publish another frame even when the desktop itself does not
-		 * change again. The caller holds the surface lock while encoding. */
-		rdpShadowSurface* surface =
-		    client->inLobby ? client->server->lobby : client->server->surface;
-		if (surface &&
-		    !region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion), &regionRect))
-			return FALSE;
+		/* The live surface can already belong to the capture thread. */
+		shadow_client_mark_invalid(client, 1, &regionRect);
+		encoder->perf.deferred = TRUE;
 	}
 	else if (rc > 0)
 	{
 		cmd->codecId = RDPGFX_CODECID_AVC420;
+		encoder->perf.frameBytes += avc420.length;
 		cmd->extra = (void*)&avc420;
 		error =
 		    wrapRdpgfxSurfaceFrameCommand(client->encoder, client->rdpgfx, cmd, cmdstart, cmdend);
@@ -1795,6 +1933,136 @@ static BOOL shadow_client_send_avc420(rdpShadowClient* client, const BYTE* pSrcD
 		return FALSE;
 	}
 	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+/* AVC is optional on mobile clients. For the RFX family compare against the
+ * client's last frame, move matching pixels on the client first, and only
+ * encode the corrections. The encoder source is always the entire desktop. */
+static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, UINT32 stride,
+                                     UINT32 format, UINT16 width, UINT16 height, BOOL progressive,
+                                     const RECTANGLE_16* damage, RDPGFX_SURFACE_COMMAND* cmd,
+                                     const RDPGFX_START_FRAME_PDU* start,
+                                     const RDPGFX_END_FRAME_PDU* end)
+{
+	rdpShadowEncoder* enc = client->encoder;
+	RdpgfxServerContext* gfx = client->rdpgfx;
+	const UINT32 codec = progressive ? FREERDP_CODEC_PROGRESSIVE : FREERDP_CODEC_REMOTEFX;
+	if (shadow_encoder_prepare(enc, codec) < 0 || format != PIXEL_FORMAT_BGRX32 || !stride ||
+	    height > UINT32_MAX / stride)
+		return FALSE;
+	UINT16 count = 0;
+	RFX_RECT* tiles = nullptr;
+	RFX_RECT* all = nullptr;
+	wStream* stream = nullptr;
+	BOOL ok = FALSE;
+	RDPGFX_SURFACE_TO_SURFACE_PDU move = WINPR_C_ARRAY_INIT;
+	RDPGFX_POINT16 destination = WINPR_C_ARRAY_INIT;
+	RDPGFX_SURFACE_COMMAND bounds = *cmd;
+	const BOOL valid = enc->gfxSnapshotValid && enc->gfxSnapshotWidth == width &&
+	                   enc->gfxSnapshotHeight == height && enc->gfxSnapshotStep == stride;
+	const BOOL moved = valid && gfx->SurfaceToSurface && !getenv("FREERDP_SHADOW_NO_MOVE") &&
+	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
+	if (valid)
+	{
+		bounds.left = damage->left;
+		bounds.right = damage->right;
+		bounds.top = damage->top;
+		bounds.bottom = damage->bottom;
+	}
+	if (shadow_rfx_plan_tiles(enc, data, stride, &bounds, width, height, &tiles, &count) < 0)
+		goto out;
+	if (!count && !moved)
+	{
+		ok = TRUE;
+		goto out;
+	}
+
+	enc->perf.codec = progressive ? "Progressive" : "RemoteFX";
+	const UINT32 level = shadow_performance_level(enc, count);
+	RDPGFX_START_FRAME_PDU first = *start;
+	RDPGFX_END_FRAME_PDU last = *end;
+	first.frameId = last.frameId = shadow_encoder_create_frame_id(enc);
+	if (gfx->StartFrame(gfx, &first) != CHANNEL_RC_OK)
+		goto out;
+	if (moved)
+	{
+		move.surfaceIdSrc = move.surfaceIdDest = cmd->surfaceId;
+		if (gfx->SurfaceToSurface(gfx, &move) != CHANNEL_RC_OK)
+			goto out;
+	}
+	const UINT16 original = count;
+	if (count)
+	{
+		all = malloc(count * sizeof(RFX_RECT));
+		if (!all)
+			goto out;
+		memcpy(all, tiles, count * sizeof(RFX_RECT));
+	}
+	if (!shadow_detail_filter(enc, cmd, data, stride, tiles, &count, level, progressive, moved))
+		goto out;
+	if (count && progressive)
+	{
+		if (!progressive_context_set_refinement(enc->progressive, TRUE, TRUE) ||
+		    !progressive_context_set_compression(enc->progressive, level))
+			goto out;
+		REGION16 region;
+		region16_init(&region);
+		BOOL ready = TRUE;
+		for (UINT16 i = 0; i < count; i++)
+		{
+			const RFX_RECT* t = &tiles[i];
+			const RECTANGLE_16 r = { t->x, t->y, (UINT16)(t->x + t->width),
+				                     (UINT16)(t->y + t->height) };
+			if (!region16_union_rect(&region, &region, &r))
+			{
+				ready = FALSE;
+				break;
+			}
+		}
+		const int rc =
+		    ready ? progressive_compress(enc->progressive, data, stride * height, format, width,
+		                                 height, stride, &region, &cmd->data, &cmd->length)
+		          : -1;
+		region16_uninit(&region);
+		if (rc <= 0)
+			goto out;
+		cmd->codecId = RDPGFX_CODECID_CAPROGRESSIVE;
+	}
+	else if (count)
+	{
+		stream = Stream_New(nullptr, 4096);
+		if (!stream || !rfx_context_set_compression(enc->rfx, level) ||
+		    !rfx_compose_message(enc->rfx, stream, tiles, count, data, width, height, stride) ||
+		    Stream_GetPosition(stream) > UINT32_MAX)
+			goto out;
+		cmd->codecId = RDPGFX_CODECID_CAVIDEO;
+		cmd->data = Stream_Buffer(stream);
+		cmd->length = (UINT32)Stream_GetPosition(stream);
+	}
+
+	if ((count && gfx->SurfaceCommand(gfx, cmd) != CHANNEL_RC_OK) ||
+	    gfx->EndFrame(gfx, &last) != CHANNEL_RC_OK)
+		goto out;
+	if (count)
+		enc->perf.sentCodecId = cmd->codecId;
+	enc->perf.frameBytes += cmd->length;
+	shadow_rfx_commit_tiles(enc, data, stride, all, original, cmd->length);
+	if (!enc->tileLogged)
+	{
+		WLog_INFO(TAG, "Adaptive %s tile updates enabled",
+		          progressive ? "Progressive" : "RemoteFX");
+		enc->tileLogged = TRUE;
+	}
+	ok = TRUE;
+out:
+	if (!ok)
+		shadow_rfx_invalidate_snapshot(enc);
+	cmd->data = nullptr;
+	Stream_Free(stream, TRUE);
+	free(tiles);
+	free(all);
+	return ok;
 }
 
 WINPR_ATTR_NODISCARD
@@ -2057,6 +2325,7 @@ static BOOL shadow_avc444_enabled(const rdpShadowClient* client)
 		case RDPGFX_CAPVERSION_104:
 		case RDPGFX_CAPVERSION_105:
 		case RDPGFX_CAPVERSION_106:
+		case RDPGFX_CAPVERSION_106_ERR:
 		case RDPGFX_CAPVERSION_107:
 #if defined(WITH_GFX_AZURE)
 		case RDPGFX_CAPVERSION_111:
@@ -2108,8 +2377,33 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	if (!settings || !encoder)
 		return FALSE;
 
-	if (client->first_frame)
+	const RECTANGLE_16 fullDamage = { 0, 0, srcWidth, srcHeight };
+	if (client->first_frame || encoder->perf.forceRefresh)
 	{
+		damage = &fullDamage;
+		encoder->perf.scrollUntil = 0;
+		shadow_performance_clear(encoder);
+		shadow_rfx_invalidate_snapshot(encoder);
+		if (encoder->progressive)
+			progressive_invalidate(encoder->progressive, nullptr);
+#if defined(WITH_GFX_AV1)
+		if (!encoder->perf.videoFailed && encoder->av1 &&
+		    freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV1) &&
+		    !freerdp_av1_context_reset(encoder->av1, nWidth, nHeight))
+			encoder->perf.videoFailed = TRUE;
+#endif
+#if defined(WITH_GFX_AZURE)
+		if (!encoder->perf.videoFailed && encoder->hevc &&
+		    freerdp_settings_get_bool(settings, FreeRDP_GfxCodecHEVC) &&
+		    !freerdp_hevc_context_reset(encoder->hevc, nWidth, nHeight))
+			encoder->perf.videoFailed = TRUE;
+#endif
+		if (encoder->perf.videoFailed)
+			encoder->perf.fallback = "video encoder unavailable, switched to tiles";
+		if (encoder->h264 && freerdp_settings_get_bool(settings, FreeRDP_GfxH264) &&
+		    !h264_context_reset(encoder->h264, nWidth, nHeight))
+			return FALSE;
+		encoder->perf.forceRefresh = FALSE;
 		if (encoder->rfx)
 		{
 			if (!rfx_context_reset(encoder->rfx, nWidth, nHeight))
@@ -2129,6 +2423,9 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 	cmd.bottom = cmd.top + nHeight;
 	cmd.width = nWidth;
 	cmd.height = nHeight;
+	if (encoder->perf.scrollUntil)
+		return shadow_client_send_tiles(client, pSrcData, nSrcStep, SrcFormat, srcWidth, srcHeight,
+		                                TRUE, damage, &cmd, &cmdstart, &cmdend);
 
 #if defined(WITH_GFX_AV2)
 	if (freerdp_settings_get_bool(settings, FreeRDP_GfxCodecAV2))
@@ -2142,18 +2439,36 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 #endif
 
 #if defined(WITH_GFX_AV1)
-	if (shadow_client_av1_enabled(client))
+	if (!encoder->perf.videoFailed && shadow_client_av1_enabled(client))
 	{
-		return shadow_client_send_av1(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
-		                              damage, &cmd, &cmdstart, &cmdend);
+		encoder->perf.codec = "AV1";
+		if (SrcFormat == PIXEL_FORMAT_BGRX32)
+			shadow_detail_avc(encoder, pSrcData, nSrcStep, &cmd, damage);
+		const BOOL sent = shadow_client_send_av1(client, pSrcData, nSrcStep, SrcFormat, nWidth,
+		                                         nHeight, damage, &cmd, &cmdstart, &cmdend);
+		if (!encoder->perf.videoFailed)
+			return sent; /* A write failure cannot be replayed. */
+		damage = &fullDamage;
+		encoder->gfxSnapshotValid = FALSE;
+		encoder->perf.fallback = "video encoder failed, switched to tiles";
+		WLog_WARN(TAG, "%s", encoder->perf.fallback);
 	}
 #endif
 
 #if defined(WITH_GFX_AZURE)
-	if (shadow_client_hevc_enabled(client))
+	if (!encoder->perf.videoFailed && shadow_client_hevc_enabled(client))
 	{
-		return shadow_client_send_hevc(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
-		                               damage, &cmd, &cmdstart, &cmdend);
+		encoder->perf.codec = "HEVC420";
+		if (SrcFormat == PIXEL_FORMAT_BGRX32)
+			shadow_detail_avc(encoder, pSrcData, nSrcStep, &cmd, damage);
+		const BOOL sent = shadow_client_send_hevc(client, pSrcData, nSrcStep, SrcFormat, nWidth,
+		                                          nHeight, damage, &cmd, &cmdstart, &cmdend);
+		if (!encoder->perf.videoFailed)
+			return sent; /* A write failure cannot be replayed. */
+		damage = &fullDamage;
+		encoder->gfxSnapshotValid = FALSE;
+		encoder->perf.fallback = "video encoder failed, switched to tiles";
+		WLog_WARN(TAG, "%s", encoder->perf.fallback);
 	}
 #endif
 
@@ -2167,6 +2482,9 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 		if (shadow_avc444_enabled(client))
 		{
 			cmd.codecId = GfxAVC444v2 ? RDPGFX_CODECID_AVC444v2 : RDPGFX_CODECID_AVC444;
+			encoder->perf.codec = GfxAVC444v2 ? "AVC444v2" : "AVC444";
+			if (SrcFormat == PIXEL_FORMAT_BGRX32)
+				shadow_detail_avc(encoder, pSrcData, nSrcStep, &cmd, damage);
 			return shadow_client_send_avc444(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
 			                                 &cmd, &cmdstart, &cmdend);
 		}
@@ -2174,11 +2492,19 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 
 	if (GfxH264 && shadow_avc420_enabled(client))
 	{
+		encoder->perf.codec = "AVC420";
+		if (SrcFormat == PIXEL_FORMAT_BGRX32)
+			shadow_detail_avc(encoder, pSrcData, nSrcStep, &cmd, damage);
 		return shadow_client_send_avc420(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
 		                                 &cmd, &cmdstart, &cmdend);
 	}
 
 #endif
+	const BOOL useRfx = freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0);
+	if (encoder->adaptive && !client->server->shareSubRect &&
+	    (useRfx || freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive)))
+		return shadow_client_send_tiles(client, pSrcData, nSrcStep, SrcFormat, srcWidth, srcHeight,
+		                                !useRfx, damage, &cmd, &cmdstart, &cmdend);
 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0))
 	{
 		/* The RFX source image dims must be those of the image pSrcData
@@ -2678,7 +3004,8 @@ out:
  * @return TRUE on success (or nothing need to be updated)
  */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus)
+static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
+                                              void** subscriber)
 {
 	BOOL ret = TRUE;
 	INT64 nXSrc = 0;
@@ -2712,24 +3039,6 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	if (!surface)
 		return FALSE;
 
-#if defined(WITH_RDPEUDP_SERVER)
-	/* Link saturated. Accumulate dirty regions for a later frame to avoid queuing stale images. */
-	FreeRDP_UdpSendState sendState = WINPR_C_ARRAY_INIT;
-	sendState.size = sizeof(sendState);
-	if (freerdp_peer_get_udp_send_state(context->peer, &sendState) && sendState.writeBlocked)
-	{
-		BOOL kept = TRUE;
-		EnterCriticalSection(&surface->lock);
-		EnterCriticalSection(&(client->lock));
-		rects = region16_rects(&(surface->invalidRegion), &numRects);
-		for (UINT32 index = 0; kept && (index < numRects); index++)
-			kept = region16_union_rect(&(client->invalidRegion), &(client->invalidRegion),
-			                           &rects[index]);
-		LeaveCriticalSection(&(client->lock));
-		LeaveCriticalSection(&surface->lock);
-		return kept;
-	}
-#endif
 
 	{
 		EnterCriticalSection(&(client->lock));
@@ -2739,7 +3048,10 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		region16_clear(&(client->invalidRegion));
 		LeaveCriticalSection(&(client->lock));
 		if (!res)
-			goto out;
+		{
+			region16_uninit(&invalidRegion);
+			return FALSE;
+		}
 	}
 
 	EnterCriticalSection(&surface->lock);
@@ -2821,6 +3133,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 				                          .bottom =
 				                              WINPR_ASSERTING_INT_CAST(UINT16, nYSrc + nHeight) };
 			const BOOL fullframegfx =
+			    client->encoder->perf.preferredCaps ||
 #if defined(WITH_GFX_AV1)
 			    shadow_client_av1_enabled(client) ||
 #endif
@@ -2837,6 +3150,16 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			}
 
 			/* Create primary surface if have not */
+			if (client->encoder->perf.resetSurface)
+			{
+				if (pStatus->gfxSurfaceCreated && !shadow_client_rdpgfx_release_surface(client))
+				{
+					ret = FALSE;
+					goto out;
+				}
+				pStatus->gfxSurfaceCreated = FALSE;
+				client->encoder->perf.resetSurface = FALSE;
+			}
 			if (!pStatus->gfxSurfaceCreated)
 			{
 				/* Only init surface when we have h264 supported */
@@ -2853,11 +3176,92 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			WINPR_ASSERT(nWidth <= UINT16_MAX);
 			WINPR_ASSERT(nHeight >= 0);
 			WINPR_ASSERT(nHeight <= UINT16_MAX);
+			/* Overlap X11 capture and video encoding. Copy once into a per-peer
+			 * buffer also used for idle detail. Once consumed, never access
+			 * the live surface again during this round. */
+			ShadowPerformance* perf = &client->encoder->perf;
+			const UINT16 sw = (UINT16)(surfaceRect.right - surfaceRect.left);
+			const UINT16 sh = (UINT16)(surfaceRect.bottom - surfaceRect.top);
+			if (client->encoder->adaptive && !server->shareSubRect && fullframegfx &&
+			    nWidth == sw && nHeight == sh && SrcFormat == PIXEL_FORMAT_BGRX32 &&
+			    ((perf->preferredCaps && !perf->videoFailed) ||
+			     (freerdp_settings_get_bool(settings, FreeRDP_GfxH264) &&
+			      shadow_avc420_enabled(client))) &&
+			    nSrcStep >= 4u * sw && sh && nSrcStep <= UINT32_MAX / sh)
+			{
+				const size_t bytes = nSrcStep * (size_t)sh;
+				/* Prefer copy + tile corrections over re-encoding a shifted
+				 * desktop as a movie. Re-enter AVC with a clean keyframe. */
+				const UINT64 now = GetTickCount64();
+				const BYTE* last = perf->scrollUntil ? client->encoder->gfxSnapshot : perf->video;
+				const BOOL stable = !perf->forceRefresh && !client->first_frame && last &&
+				                    perf->width == sw && perf->height == sh &&
+				                    perf->stride == nSrcStep;
+				if (stable && !perf->videoFailed &&
+				    freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive) &&
+				    !getenv("FREERDP_SHADOW_NO_MOVE") &&
+				    (perf->scrollUntil > now ||
+				     shadow_rfx_is_scroll(pSrcData, last, nSrcStep, &damage)))
+				{
+					if (!perf->scrollUntil)
+					{
+						/* Seed from the source of the previous AVC frame. Its
+						 * decoded pixels are approximate, so revisit after motion. */
+						if (client->encoder->progressive)
+							progressive_invalidate(client->encoder->progressive, nullptr);
+						if (shadow_rfx_seed(client->encoder, last, nSrcStep, sw, sh))
+						{
+							perf->scrollUntil = now + 500;
+							if (perf->dirty)
+							{
+								memset(perf->dirty, 1, perf->dirtyCount);
+								perf->pending = (UINT32)perf->dirtyCount;
+							}
+						}
+					}
+					else if (perf->scrollUntil <= now)
+						perf->scrollUntil = now + 500;
+				}
+				else if (perf->scrollUntil)
+				{
+					perf->forceRefresh = TRUE;
+					perf->scrollUntil = 0;
+				}
+				if (!perf->scrollUntil)
+				{
+					if (bytes != perf->videoSize)
+					{
+						BYTE* tmp = realloc(perf->video, bytes);
+						if (!tmp)
+						{
+							ret = FALSE;
+							goto out;
+						}
+						perf->video = tmp;
+						perf->videoSize = bytes;
+					}
+					memcpy(perf->video, pSrcData, bytes);
+					pSrcData = perf->video;
+					perf->width = sw;
+					perf->height = sh;
+					perf->stride = nSrcStep;
+					LeaveCriticalSection(&surface->lock);
+					surface = nullptr;
+					if (subscriber && *subscriber)
+					{
+						(void)shadow_multiclient_consume(*subscriber);
+						*subscriber = nullptr;
+					}
+				}
+			}
+			perf->deferred = FALSE;
+			const UINT32 before = client->encoder->frameId;
+			const UINT64 start = GetTickCount64();
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
-			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight,
-			    (UINT16)(surfaceRect.right - surfaceRect.left),
-			    (UINT16)(surfaceRect.bottom - surfaceRect.top), &damage);
+			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight, sw, sh, &damage);
+			if (ret && before != client->encoder->frameId)
+				shadow_performance_sent(client->encoder, start);
 		}
 		else
 		{
@@ -2892,7 +3296,8 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	}
 
 out:
-	LeaveCriticalSection(&surface->lock);
+	if (surface)
+		LeaveCriticalSection(&surface->lock);
 	region16_uninit(&invalidRegion);
 	return ret;
 }
@@ -3178,11 +3583,7 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 					    IFCALLRESULT(CHANNEL_RC_OK, client->rdpsnd->SendSamples, client->rdpsnd,
 					                 msg->buf, msg->nFrames, msg->wTimestamp);
 					if (CHANNEL_RC_OK != error)
-					{
-						shadow_client_free_queued_message(message);
-						rdpsnd_server_context_unlock(client->rdpsnd);
-						return -1;
-					}
+						client->encoder->audioFailed = TRUE;
 				}
 				rdpsnd_server_context_unlock(client->rdpsnd);
 			}
@@ -3195,15 +3596,13 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 			const SHADOW_MSG_OUT_AUDIO_OUT_VOLUME* msg =
 			    (const SHADOW_MSG_OUT_AUDIO_OUT_VOLUME*)message->wParam;
 
-			if (client->activated && client->rdpsnd && client->rdpsnd->Activated)
+			if (client->activated && client->rdpsnd && client->rdpsnd->Activated &&
+			    client->rdpsnd->selected_client_format < client->rdpsnd->num_client_formats)
 			{
 				const UINT error = IFCALLRESULT(CHANNEL_RC_OK, client->rdpsnd->SetVolume,
 				                                client->rdpsnd, msg->left, msg->right);
 				if (CHANNEL_RC_OK != error)
-				{
-					shadow_client_free_queued_message(message);
-					return -1;
-				}
+					client->encoder->audioFailed = TRUE;
 			}
 
 			break;
@@ -3267,8 +3666,10 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 				continue;
 			}
 
-			/* frees the message */
+			/* Serialize playback with format negotiation and channel replacement. */
+			EnterCriticalSection(&client->vcmLock);
 			const int rc = shadow_client_subsystem_process_message(client, &message);
+			LeaveCriticalSection(&client->vcmLock);
 			if ((rc < 0) && !warned)
 			{
 				warned = TRUE;
@@ -3327,10 +3728,14 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
 
-	if ((encoder->maxInFlight == 0) || !status->gfxOpened || !client->areGfxCapsReady ||
+	if (!status->gfxOpened || !client->areGfxCapsReady ||
 	    !freerdp_settings_get_bool(client->context.settings, FreeRDP_SupportGraphicsPipeline))
 		return FALSE;
 
+	if (shadow_performance_wait(encoder))
+		return TRUE;
+	if (!encoder->maxInFlight)
+		return FALSE;
 	/* 0 when the client suspended its acknowledgements */
 	const UINT32 inFlight = shadow_encoder_inflight_frames(encoder);
 	encoder->statsMaxInFlight = MAX(encoder->statsMaxInFlight, inFlight);
@@ -3338,7 +3743,7 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 		return FALSE;
 
 	const UINT64 now = GetTickCount64();
-	if (!encoder->everAcked && (now - encoder->lastAckTick >= SHADOW_GFX_ACK_STALL_MS))
+	if (now - encoder->lastAckTick >= SHADOW_GFX_ACK_STALL_MS)
 	{
 		if (!encoder->warnedNoAck)
 		{
@@ -3348,7 +3753,8 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 			          " in flight)",
 			          SHADOW_GFX_ACK_STALL_MS, inFlight);
 		}
-		/* the next one after another stall period */
+		/* Bound the ledger even for a client which never resumes ACKs. */
+		encoder->lastAckframeId = encoder->frameId - encoder->maxInFlight + 1;
 		encoder->lastAckTick = now;
 		return FALSE;
 	}
@@ -3395,6 +3801,15 @@ static BOOL shadow_client_output_blocked(rdpShadowClient* client)
 	freerdp_peer* peer = client->context.peer;
 	WINPR_ASSERT(peer);
 	WINPR_ASSERT(peer->IsWriteBlocked);
+
+#if defined(WITH_RDPEUDP_SERVER)
+	/* Route saturated UDP through the same damage and retry path as TCP.
+	 * This also holds idle refinements until the graphics tunnel drains. */
+	FreeRDP_UdpSendState sendState = WINPR_C_ARRAY_INIT;
+	sendState.size = sizeof(sendState);
+	if (freerdp_peer_get_udp_send_state(peer, &sendState) && sendState.writeBlocked)
+		return TRUE;
+#endif
 
 	/* the sound thread writes with this lock: a write in progress looks like no output left */
 	EnterCriticalSection(&client->vcmLock);
@@ -3455,6 +3870,21 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	wMessage audioVolumeMsg = WINPR_C_ARRAY_INIT;
 	HANDLE ChannelEvent = nullptr;
 	void* UpdateSubscriber = nullptr;
+#ifdef WITH_SHADOW_CAMERA
+	x11ShadowCamera* camera = nullptr;
+	BOOL cameraStarted = FALSE;
+#endif
+#ifdef WITH_SHADOW_TOUCH
+	x11ShadowTouch* touch = nullptr;
+	BOOL touchStarted = FALSE;
+#endif
+#ifdef WITH_SHADOW_LOCATION
+	x11ShadowLocation* location = nullptr;
+	BOOL locationStarted = FALSE;
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+	x11Drives* drives = nullptr;
+#endif
 	HANDLE UpdateEvent = nullptr;
 	freerdp_peer* peer = nullptr;
 	rdpContext* context = nullptr;
@@ -3492,6 +3922,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	peer->Logon = shadow_client_logon;
 	shadow_input_register_callbacks(peer->context->input);
 
+	if (!shadow_performance_transport(client))
+		goto out;
 	rc = peer->Initialize(peer);
 	if (!rc)
 		goto out;
@@ -3545,6 +3977,21 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			UpdateEvent = shadow_multiclient_getevent(UpdateSubscriber);
 			WINPR_ASSERT(UpdateEvent);
 
+			/* Never publish desktop resources before authenticated activation. */
+			if (server->authentication && client->mayView && !client->inLobby)
+			{
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+				if (client->mayInteract && shadow_client_cliprdr_init(client) < 0)
+					WLog_WARN(TAG, "Clipboard redirection unavailable");
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+				const char* mount = getenv("FREERDP_SHADOW_DRIVES");
+				if (mount && client->mayInteract &&
+				    (strcmp(mount, "1") == 0 || strcmp(mount, "rw") == 0))
+					drives = x11_drives_start(client);
+#endif
+			}
+
 			/* The full screen refresh requested by shadow_client_activate may
 			 * already have been published without us, request it again */
 			if (!shadow_client_refresh_request(client))
@@ -3577,8 +4024,17 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 #endif
 
 		/* a frame that waits for an acknowledgement also goes out after a stall */
-		DWORD timeout = MIN(client->encoder->gfxHeld ? 100 : INFINITE,
-		                    shadow_client_autodetect_timeout(client));
+		rdpShadowEncoder* enc = client->encoder;
+		shadow_performance_tick(enc);
+		DWORD timeout = enc->gfxHeld || enc->perf.deferred ||
+		                        (enc->perf.pending && GetTickCount64() >= enc->perf.deadline &&
+		                         !client->suppressOutput)
+		                    ? 4
+		                : enc->adaptive && client->activated ? 80
+		                                                     : INFINITE;
+		if (client->rdpsnd)
+			timeout = MIN(timeout, 100u);
+		timeout = MIN(timeout, shadow_client_autodetect_timeout(client));
 		/* With a UDP tunnel on offer the channel manager is checked every second: it moves
 		 * the channels to the tunnel once it has waited long enough for the client's answers
 		 * to their creation, and nothing signals that moment. Use a deadline rather than
@@ -3626,6 +4082,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 		if (UpdateEvent && (WaitForSingleObject(UpdateEvent, 0) == WAIT_OBJECT_0))
 		{
+			void* round = UpdateSubscriber;
 			/* The UpdateEvent means to start sending current frame. It is
 			 * triggered from subsystem implementation and it should ensure
 			 * that the screen and primary surface meta data (width, height,
@@ -3648,7 +4105,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 							WLog_ERR(TAG, "Failed to resize the graphics pipeline");
 							break;
 						}
-						if (!shadow_client_send_surface_update(client, &gfxstatus))
+						if (!shadow_client_send_surface_update(client, &gfxstatus, &round))
 						{
 							WLog_ERR(TAG, "Failed to send surface update");
 							break;
@@ -3677,7 +4134,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				else
 				{
 					/* Send frame */
-					if (!shadow_client_send_surface_update(client, &gfxstatus))
+					if (!shadow_client_send_surface_update(client, &gfxstatus, &round))
 					{
 						WLog_ERR(TAG, "Failed to send surface update");
 						break;
@@ -3699,7 +4156,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			 * The return value of shadow_multiclient_consume is whether or not
 			 * the subscriber really consumes the event. It's not cared currently.
 			 */
-			(void)shadow_multiclient_consume(UpdateSubscriber);
+			if (round)
+				(void)shadow_multiclient_consume(round);
 		}
 
 		WINPR_ASSERT(peer->CheckFileDescriptor);
@@ -3733,6 +4191,30 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 					break;
 
 				case DRDYNVC_STATE_READY:
+#ifdef WITH_SHADOW_TOUCH
+					if (!touchStarted && server->authentication && client->mayView &&
+					    client->mayInteract && !client->inLobby)
+					{
+						touchStarted = TRUE;
+						touch = x11_touch_start(client);
+					}
+#endif
+#ifdef WITH_SHADOW_CAMERA
+					if (!cameraStarted && server->authentication && client->mayView &&
+					    client->mayInteract && !client->inLobby)
+					{
+						cameraStarted = TRUE;
+						camera = x11_camera_start(client);
+					}
+#endif
+#ifdef WITH_SHADOW_LOCATION
+					if (!locationStarted && server->authentication && client->mayView &&
+					    client->mayInteract && !client->inLobby)
+					{
+						locationStarted = TRUE;
+						location = x11_location_start(client);
+					}
+#endif
 #if defined(CHANNEL_AUDIN_SERVER)
 					if (client->audin && !IFCALLRESULT(TRUE, client->audin->IsOpen, client->audin))
 					{
@@ -3794,6 +4276,14 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				nextChannelCheck = now + 1000;
 		}
 
+		EnterCriticalSection(&client->vcmLock);
+		if (client->encoder->audioFailed)
+		{
+			client->encoder->audioFailed = FALSE;
+			shadow_client_rdpsnd_failed(client);
+		}
+		shadow_client_rdpsnd_tick(client);
+		LeaveCriticalSection(&client->vcmLock);
 #if defined(CHANNEL_RDPGFX_SERVER)
 		if (gfxevent)
 		{
@@ -3808,11 +4298,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 		/* an acknowledgement (or a stall), or the output that drained, let the waiting damage
 		 * go: one frame of the surface as it is now, not the frames that were skipped */
-		if (client->encoder->gfxHeld && client->activated && !client->suppressOutput &&
-		    !shadow_client_output_blocked(client) &&
+		if ((client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
+		    !client->suppressOutput && !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
-			if (!shadow_client_send_surface_update(client, &gfxstatus))
+			if (!shadow_client_send_surface_update(client, &gfxstatus, nullptr))
 			{
 				WLog_ERR(TAG, "Failed to send surface update");
 				goto fail;
@@ -3821,6 +4311,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 		if (client->activated)
 			shadow_client_gfx_stats(client);
+		if (enc->perf.pending && client->activated && !client->inLobby && client->mayView &&
+		    !client->suppressOutput && !enc->gfxHeld && gfxstatus.gfxSurfaceCreated &&
+		    client->areGfxCapsReady && !enc->perf.deferred &&
+		    !shadow_client_output_blocked(client) &&
+		    !shadow_client_gfx_must_wait(client, &gfxstatus) && !shadow_detail_idle(enc))
+			goto fail;
 
 		if (WaitForSingleObject(MessageQueue_Event(MsgQueue), 0) == WAIT_OBJECT_0)
 		{
@@ -3912,6 +4408,18 @@ fail:
 
 	/* The sound thread uses the channels: stop it first */
 	shadow_client_sound_thread_stop(client);
+#ifdef WITH_SHADOW_TOUCH
+	x11_touch_stop(touch);
+#endif
+#ifdef WITH_SHADOW_LOCATION
+	x11_location_stop(location);
+#endif
+#ifdef WITH_SHADOW_CAMERA
+	x11_camera_stop(camera);
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+	x11_drives_stop(drives);
+#endif
 
 	/* Free channels early because we establish channels in post connect */
 #if defined(CHANNEL_AUDIN_SERVER)
@@ -3975,12 +4483,16 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	peer->ContextNew = shadow_client_context_new;
 	peer->ContextFree = shadow_client_context_free;
 
+	/* Context creation transfers ownership to the transport and clears peer->sockfd.
+	 * Borrow its descriptor for TCP_INFO only during this connection. */
+	const int acceptedFd = peer->sockfd;
 	if (!freerdp_peer_context_new_ex(peer, server->settings))
 		return FALSE;
 
 	client = (rdpShadowClient*)peer->context;
 	WINPR_ASSERT(client);
 
+	client->encoder->perf.tcpFd = acceptedFd;
 #if defined(WITH_RDPEUDP_SERVER)
 	FreeRDP_UdpPeerCallbacks callbacks = WINPR_C_ARRAY_INIT;
 	callbacks.size = sizeof(callbacks);

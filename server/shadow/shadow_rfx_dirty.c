@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -99,6 +100,242 @@ static BOOL shadow_rfx_snapshot_ensure(rdpShadowEncoder* encoder, UINT16 width, 
 	return TRUE;
 }
 
+/* A shift is a source offset relative to a destination, never the reverse.
+ * Only use the samples to find a candidate. The caller still plans every
+ * damaged tile against the result of the copy, including the exposed edge. */
+#define MOVE_LIMIT 512
+#define MOVE_GRID 128
+
+static const BYTE* shadow_rfx_pixel(const BYTE* data, UINT32 step, int x, int y)
+{
+	return data + (size_t)y * step + (size_t)x * RFX_BYTES_PER_PIXEL;
+}
+
+static BOOL shadow_rfx_find_shift(const BYTE* data, const BYTE* previous, UINT32 step,
+                                  const RECTANGLE_16* rect, int* dx, int* dy)
+{
+	/* Sample changed, textured strips at staggered positions to avoid
+	 * voting for blank space or always hitting the gaps between text lines. */
+	UINT16 votes[2][2 * MOVE_LIMIT + 1] = { 0 };
+	int best = 0;
+	int probes = 0;
+	const int width = rect->right - rect->left;
+	const int height = rect->bottom - rect->top;
+	const int maxX = MIN(MOVE_LIMIT, width / 2);
+	const int maxY = MIN(MOVE_LIMIT, height / 2);
+	for (int i = 0; i < 256 && probes < 64; i++)
+	{
+		const int x = rect->left + (i * 73 % 256) * (width - 16) / 256;
+		const int y = rect->top + (i * 137 % 256) * height / 256;
+		const BYTE* now = shadow_rfx_pixel(data, step, x, y);
+		if (!memcmp(now, shadow_rfx_pixel(previous, step, x, y), 64))
+			continue;
+		if (!memcmp(now, now + 4, 60) &&
+		    (y + 1 == rect->bottom || !memcmp(now, now + step, 64)))
+			continue;
+		probes++;
+		for (int axis = 0; axis < 2; axis++)
+		{
+			const int start = axis ? MAX(-maxY, rect->top - y) : MAX(-maxX, rect->left - x);
+			const int end = axis ? MIN(maxY, rect->bottom - y - 1) : MIN(maxX, rect->right - x - 16);
+			for (int d = start; d <= end; d++)
+			{
+				const int sx = axis ? x : x + d;
+				const int sy = axis ? y + d : y;
+				if (d == 0 || memcmp(now, shadow_rfx_pixel(previous, step, sx, sy), 64))
+					continue;
+				const int n = ++votes[axis][d + MOVE_LIMIT];
+				if (n > best || (n == best && abs(d) < abs(*dx + *dy)))
+				{
+					best = n;
+					*dx = axis ? 0 : d;
+					*dy = axis ? d : 0;
+				}
+			}
+		}
+		/* A strong early consensus avoids searching up to 64 strips for
+		 * the common case of a single large scroll. */
+		if (best >= 8 && best * 4 >= probes * 3)
+			return TRUE;
+	}
+	return best >= 3 && best * 4 >= probes;
+}
+
+BOOL shadow_rfx_seed(rdpShadowEncoder* e, const BYTE* src, UINT32 step, UINT16 width, UINT16 height)
+{
+	if (!src || step < 4u * width || !shadow_rfx_snapshot_ensure(e, width, height, step))
+		return FALSE;
+	memcpy(e->gfxSnapshot, src, (size_t)step * height);
+	const size_t n = ((width + 63u) / 64) * ((height + 63u) / 64);
+	for (size_t i = 0; i < n; i++)
+		e->gfxTileEncoded[i] = TRUE;
+	return TRUE;
+}
+
+BOOL shadow_rfx_is_scroll(const BYTE* data, const BYTE* previous, UINT32 step,
+                          const RECTANGLE_16* damage)
+{
+	int dx = 0, dy = 0;
+	return damage && damage->right - damage->left >= 128 && damage->bottom - damage->top >= 128 &&
+	       shadow_rfx_find_shift(data, previous, step, damage, &dx, &dy);
+}
+
+/* Estimate the benefit from three spaced scanlines per tile. A mismatch
+ * costs one, a likely saved tile earns one and a blank background is neutral.
+ * This only chooses the copy rectangle. shadow_rfx_plan_tiles still verifies
+ * each candidate tile against the post-copy snapshot. */
+static int shadow_rfx_move_score(const BYTE* data, const BYTE* previous, UINT32 step,
+                                 int x, int y, int right, int bottom, int dx, int dy)
+{
+	const size_t bytes = (size_t)(right - x) * RFX_BYTES_PER_PIXEL;
+	BOOL changed = FALSE;
+	const int interval = MAX(1, (bottom - y) / 3);
+	for (int row = y + interval / 2; row < bottom; row += interval)
+	{
+		const BYTE* now = shadow_rfx_pixel(data, step, x, row);
+		if (memcmp(now, shadow_rfx_pixel(previous, step, x + dx, row + dy), bytes))
+			return -1;
+		if (!changed && memcmp(now, shadow_rfx_pixel(previous, step, x, row), bytes))
+			changed = TRUE;
+	}
+	return changed ? 1 : 0;
+}
+
+/* Find the highest scoring rectangular scroll area on the RFX tile grid.
+ * Static toolbars and neighbouring windows should not move with the page.
+ * Intersect the outermost tiles with the actual overlap, without assuming
+ * that either the shift or the start of the desktop is tile aligned. */
+static BOOL shadow_rfx_move_area(const BYTE* data, const BYTE* previous, UINT32 step,
+                                 const RECTANGLE_16* rect, int dx, int dy, RECTANGLE_16* area)
+{
+	const int left = rect->left + MAX(0, -dx);
+	const int top = rect->top + MAX(0, -dy);
+	const int right = rect->right - MAX(0, dx);
+	const int bottom = rect->bottom - MAX(0, dy);
+	const int tile = RFX_TILE_SIZE;
+	const int x0 = left / tile;
+	const int y0 = top / tile;
+	const int x1 = (right + tile - 1) / tile;
+	const int y1 = (bottom + tile - 1) / tile;
+	INT8 score[MOVE_GRID][MOVE_GRID];
+	for (int y = y0; y < y1; y++)
+	{
+		for (int x = x0; x < x1; x++)
+		{
+			score[y][x] = (INT8)shadow_rfx_move_score(data, previous, step, MAX(left, x * tile),
+			                                          MAX(top, y * tile), MIN(right, (x + 1) * tile),
+			                                          MIN(bottom, (y + 1) * tile), dx, dy);
+		}
+	}
+
+	int best = 3; /* Require estimated savings of at least four tiles. */
+	for (int first = y0; first < y1; first++)
+	{
+		int columns[MOVE_GRID] = { 0 };
+		for (int y = first; y < y1; y++)
+		{
+			int sum = 0;
+			int start = x0;
+			for (int x = x0; x < x1; x++)
+			{
+				columns[x] += score[y][x];
+				sum += columns[x];
+				if (sum <= 0)
+				{
+					sum = 0;
+					start = x + 1;
+				}
+				else if (sum > best)
+				{
+					best = sum;
+					area->left = (UINT16)MAX(left, start * tile);
+					area->top = (UINT16)MAX(top, first * tile);
+					area->right = (UINT16)MIN(right, (x + 1) * tile);
+					area->bottom = (UINT16)MIN(bottom, (y + 1) * tile);
+				}
+			}
+		}
+	}
+	return best > 3;
+}
+
+BOOL shadow_rfx_plan_move(rdpShadowEncoder* encoder, const BYTE* data, UINT32 stride,
+                          const RECTANGLE_16* damage, RDPGFX_SURFACE_TO_SURFACE_PDU* move,
+                          RDPGFX_POINT16* destination)
+{
+	if (!encoder || !data || !damage || !move || !destination || !encoder->gfxSnapshotValid ||
+	    !encoder->gfxSnapshot || !encoder->gfxTileEncoded || encoder->gfxSnapshotStep != stride)
+		return FALSE;
+	const UINT32 w = encoder->gfxSnapshotWidth;
+	const UINT32 h = encoder->gfxSnapshotHeight;
+	if (w != encoder->width || h != encoder->height || stride < w * RFX_BYTES_PER_PIXEL ||
+	    w > MOVE_GRID * RFX_TILE_SIZE || h > MOVE_GRID * RFX_TILE_SIZE ||
+	    damage->right > w || damage->bottom > h ||
+	    damage->right - damage->left < 128 || damage->bottom - damage->top < 128)
+		return FALSE;
+
+	/* An allocated buffer can represent a partially encoded first frame.
+	 * Never reference uninitialised surface tiles, even in the padding. */
+	const size_t cols = (w + RFX_TILE_SIZE - 1) / RFX_TILE_SIZE;
+	const size_t rows = (h + RFX_TILE_SIZE - 1) / RFX_TILE_SIZE;
+	for (size_t i = 0; i < rows * cols; i++)
+	{
+		if (!encoder->gfxTileEncoded[i])
+			return FALSE;
+	}
+
+	int dx = 0;
+	int dy = 0;
+	RECTANGLE_16 area = WINPR_C_ARRAY_INIT;
+	BYTE* snapshot = encoder->gfxSnapshot;
+	if (!shadow_rfx_find_shift(data, snapshot, stride, damage, &dx, &dy))
+		return FALSE;
+
+	/* The capture aligns damage to 16 pixels. Trim unchanged rows before
+	 * intersecting the shift so a partial edge tile cannot pull a black
+	 * letterbox bar into the scrolling picture or move the picture into it. */
+	RECTANGLE_16 active = *damage;
+	const size_t rowBytes = (size_t)(active.right - active.left) * RFX_BYTES_PER_PIXEL;
+	while (active.top < active.bottom &&
+	       !memcmp(shadow_rfx_pixel(data, stride, active.left, active.top),
+	               shadow_rfx_pixel(snapshot, stride, active.left, active.top), rowBytes))
+		active.top++;
+	while (active.bottom > active.top &&
+	       !memcmp(shadow_rfx_pixel(data, stride, active.left, active.bottom - 1),
+	               shadow_rfx_pixel(snapshot, stride, active.left, active.bottom - 1), rowBytes))
+		active.bottom--;
+	if (active.bottom - active.top <= abs(dy) ||
+	    !shadow_rfx_move_area(data, snapshot, stride, &active, dx, dy, &area))
+		return FALSE;
+
+	move->rectSrc.left = (UINT16)(area.left + dx);
+	move->rectSrc.top = (UINT16)(area.top + dy);
+	move->rectSrc.right = (UINT16)(area.right + dx);
+	move->rectSrc.bottom = (UINT16)(area.bottom + dy);
+	destination->x = area.left;
+	destination->y = area.top;
+	move->destPtsCount = 1;
+	move->destPts = destination;
+
+	/* Mirror the client's overlapping same-surface copy. A downward
+	 * scroll must copy the bottom row first to preserve its source. */
+	const size_t bytes = (size_t)(area.right - area.left) * RFX_BYTES_PER_PIXEL;
+	if (bytes == stride)
+	{
+		memmove(snapshot + (size_t)area.top * stride,
+		        snapshot + (size_t)move->rectSrc.top * stride,
+		        bytes * (area.bottom - area.top));
+		return TRUE;
+	}
+	for (int i = 0; i < area.bottom - area.top; i++)
+	{
+		const int y = dy < 0 ? area.bottom - 1 - i : area.top + i;
+		BYTE* dst = snapshot + (size_t)y * stride + (size_t)area.left * RFX_BYTES_PER_PIXEL;
+		memmove(dst, shadow_rfx_pixel(snapshot, stride, area.left + dx, y + dy), bytes);
+	}
+	return TRUE;
+}
+
 int shadow_rfx_plan_tiles(rdpShadowEncoder* encoder, const BYTE* pSrcData, UINT32 nSrcStep,
                           const RDPGFX_SURFACE_COMMAND* cmd, UINT16 srcWidth, UINT16 srcHeight,
                           RFX_RECT** outRects, UINT16* outNumRects)
@@ -155,24 +392,36 @@ int shadow_rfx_plan_tiles(rdpShadowEncoder* encoder, const BYTE* pSrcData, UINT3
 
 		memset(bandChanged, 0, gridW * sizeof(BOOL));
 
-		/* band level fast path: when all rows covered by this tile row are
-		 * identical to the snapshot, every tile in the row is unchanged
-		 * (idle/small dirty frames then only need tileH row memcmps instead
-		 * of one memcmp per tile row); fall back to per tile compares for
-		 * rows that differ */
-		BOOL bandDirty = FALSE;
-
 		if (snapOk)
 		{
-			for (UINT32 r = 0; r < tileH; r++)
+			/* Keep the whole-row fast path until the first changed scanline.
+			 * Then compare tiles in memory order, skipping tiles that already
+			 * need an update. Panning often changes one tile per band. */
+			const size_t start = startTx * RFX_TILE_SIZE;
+			const size_t end = MIN(srcWidth, (endTx + 1) * RFX_TILE_SIZE);
+			const UINT32 count = endTx - startTx + 1;
+			UINT32 pending = count;
+			for (UINT32 r = 0; r < tileH && pending; r++)
 			{
-				const size_t ofs =
-				    ((size_t)(tileY + r)) * nSrcStep + ((size_t)cmd->left * RFX_BYTES_PER_PIXEL);
-				const UINT32 spanBytes = (x1 - cmd->left) * RFX_BYTES_PER_PIXEL;
-				if (memcmp(&pSrcData[ofs], &encoder->gfxSnapshot[ofs], spanBytes) != 0)
+				const size_t row = (size_t)(tileY + r) * nSrcStep;
+				const size_t first = row + start * RFX_BYTES_PER_PIXEL;
+				if (pending == count &&
+				    !memcmp(pSrcData + first, encoder->gfxSnapshot + first,
+				            (end - start) * RFX_BYTES_PER_PIXEL))
+					continue;
+
+				for (UINT32 tx = startTx; tx <= endTx; tx++)
 				{
-					bandDirty = TRUE;
-					break;
+					if (bandChanged[tx])
+						continue;
+					const UINT32 x = tx * RFX_TILE_SIZE;
+					const size_t ofs = row + x * RFX_BYTES_PER_PIXEL;
+					const UINT32 w = MIN(RFX_TILE_SIZE, srcWidth - x);
+					if (memcmp(pSrcData + ofs, encoder->gfxSnapshot + ofs, w * RFX_BYTES_PER_PIXEL))
+					{
+						bandChanged[tx] = TRUE;
+						pending--;
+					}
 				}
 			}
 		}
@@ -180,34 +429,9 @@ int shadow_rfx_plan_tiles(rdpShadowEncoder* encoder, const BYTE* pSrcData, UINT3
 		for (UINT32 tx = startTx; tx <= endTx; tx++)
 		{
 			const UINT32 tileX = tx * RFX_TILE_SIZE;
-			UINT32 tileW = RFX_TILE_SIZE;
-			if ((tileX + RFX_TILE_SIZE) > srcWidth)
-				tileW = srcWidth - tileX;
-
-			BOOL changed = TRUE;
-
-			if (snapOk && encoder->gfxTileEncoded[ty * gridW + tx])
-			{
-				if (bandDirty)
-				{
-					changed = FALSE;
-					for (UINT32 r = 0; r < tileH; r++)
-					{
-						const size_t ofs = ((size_t)(tileY + r)) * nSrcStep +
-						                   ((size_t)tileX * RFX_BYTES_PER_PIXEL);
-						if (memcmp(&pSrcData[ofs], &encoder->gfxSnapshot[ofs],
-						           (size_t)tileW * RFX_BYTES_PER_PIXEL) != 0)
-						{
-							changed = TRUE;
-							break;
-						}
-					}
-				}
-				else
-				{
-					changed = FALSE; /* whole band identical to snapshot */
-				}
-			}
+			const UINT32 tileW = MIN(RFX_TILE_SIZE, srcWidth - tileX);
+			const BOOL changed =
+			    !snapOk || !encoder->gfxTileEncoded[ty * gridW + tx] || bandChanged[tx];
 
 			if (changed)
 			{

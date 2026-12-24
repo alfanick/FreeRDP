@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Build with TestShadowTouch.sh. No real uinput, X11, or RDP session. */
+#undef NDEBUG
+#include <assert.h>
+#include <fcntl.h>
+#include <linux/uinput.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../shadow_input.c"
+#undef TAG
+
+enum
+{
+	SCREEN_FD = 101,
+	PEN_FD = 102
+};
+static int devices;
+static int created;
+static int destroyed;
+static struct input_event recorded[512];
+static int sources[512];
+static size_t count;
+
+static int sink_open(const char* path, int flags)
+{
+	assert(strcmp(path, "/dev/uinput") == 0);
+	assert(flags & O_WRONLY);
+	return SCREEN_FD + devices++;
+}
+
+static int sink_ioctl(int fd, unsigned long op, ...)
+{
+	assert(fd == SCREEN_FD || fd == PEN_FD);
+	created += op == UI_DEV_CREATE;
+	destroyed += op == UI_DEV_DESTROY;
+	return 0;
+}
+
+static int sink_close(int fd)
+{
+	assert(fd == SCREEN_FD || fd == PEN_FD);
+	return 0;
+}
+
+static ssize_t sink_write(int fd, const void* data, size_t size)
+{
+	assert(fd == SCREEN_FD || fd == PEN_FD);
+	assert(size == sizeof(struct input_event) && count < ARRAYSIZE(recorded));
+	memcpy(&recorded[count], data, size);
+	sources[count++] = fd;
+	return (ssize_t)size;
+}
+
+#define open(path, flags) sink_open(path, flags)
+#define write sink_write
+#define close sink_close
+#define ioctl sink_ioctl
+#define access(path, mode) (-1)
+#include "../X11/x11_touch.c"
+#undef open
+#undef write
+#undef close
+#undef ioctl
+#undef access
+
+static int last(int fd, UINT16 type, UINT16 code)
+{
+	for (size_t i = count; i-- > 0;)
+		if (fd == sources[i] && recorded[i].type == type && recorded[i].code == code)
+			return recorded[i].value;
+	assert(!"expected event not received");
+	return -1;
+}
+
+int main(void)
+{
+	/* A 1920x1080 monitor on the right, scaled 1:2 with letterboxing. */
+	x11ShadowSubsystem sub = {
+		.width = 3840, .height = 1080, .scaleNum = 1, .scaleDen = 2, .content = { 0, 90, 960, 630 }
+	};
+	rdpShadowSurface surface = { .x = 1920 };
+	InitializeCriticalSection(&surface.lock);
+	rdpShadowServer server = { .authentication = TRUE,
+		                       .mayView = TRUE,
+		                       .mayInteract = TRUE,
+		                       .surface = &surface,
+		                       .subsystem = &sub.common };
+	rdpShadowEncoder encoder = { .inputWidth = 480, .inputHeight = 360 };
+	rdpShadowClient client = { .activated = TRUE,
+		                       .mayView = TRUE,
+		                       .mayInteract = TRUE,
+		                       .encoder = &encoder,
+		                       .server = &server };
+	rdpSettings* settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
+	assert(settings);
+	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, 960));
+	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, 720));
+	client.context.settings = settings;
+	x11ShadowTouch t = { .client = &client };
+	RdpeiServerContext ctx = { .user_data = &t,
+		                       .clientVersion = RDPINPUT_PROTOCOL_V300,
+		                       .maxTouchPoints = 10 };
+	t.screen = create_device(FALSE, sub.width, sub.height);
+	t.pen = create_device(TRUE, sub.width, sub.height);
+	assert(created == 2 && t.screen == SCREEN_FD && t.pen == PEN_FD);
+	const UINT32 down = RDPINPUT_CONTACT_FLAG_DOWN | RDPINPUT_CONTACT_FLAG_INRANGE |
+	                    RDPINPUT_CONTACT_FLAG_INCONTACT;
+	const UINT32 update = RDPINPUT_CONTACT_FLAG_UPDATE | RDPINPUT_CONTACT_FLAG_INRANGE;
+	RDPINPUT_CONTACT_DATA contacts[] = {
+		{ .contactId = 210, .contactFlags = down, .x = 0, .y = 45 },
+		{ .contactId = 7,
+		  .contactFlags = down,
+		  .x = 479,
+		  .y = 314,
+		  .fieldsPresent = CONTACT_DATA_PRESSURE_PRESENT,
+		  .pressure = 900 },
+		{ .contactId = 250, .contactFlags = down, .x = 17, .y = 3 }
+	};
+	RDPINPUT_TOUCH_FRAME frame = { .contactCount = 3, .contacts = contacts };
+	RDPINPUT_TOUCH_EVENT fingers = { .frameCount = 1, .frames = &frame };
+	assert(touch_event(&ctx, &fingers) == ERROR_INVALID_STATE && count == 0);
+	assert(client_ready(&ctx) == CHANNEL_RC_OK);
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(t.slots[0].active && t.slots[1].active && !t.slots[2].active);
+	assert(t.slots[0].x > 32767 && t.slots[0].x < 32800 && t.slots[0].y == 0);
+	assert(t.slots[1].x == AXIS_MAX && t.slots[1].y == AXIS_MAX);
+	assert(last(SCREEN_FD, EV_ABS, ABS_MT_TRACKING_ID) == 7);
+	assert(last(SCREEN_FD, EV_ABS, ABS_MT_PRESSURE) == 900);
+	assert(last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 1);
+	assert(dismiss_touch(&ctx, 210) == CHANNEL_RC_OK && !t.slots[0].active);
+	assert(last(SCREEN_FD, EV_ABS, ABS_MT_TRACKING_ID) == -1);
+	assert(last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 1);
+	contacts[0].contactFlags = contacts[1].contactFlags = contacts[2].contactFlags =
+	    update | RDPINPUT_CONTACT_FLAG_INCONTACT;
+	contacts[1].y = 359;
+	contacts[2].y = 50;
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 0);
+
+	RDPINPUT_PEN_CONTACT pen = { .deviceId = 4,
+		                         .contactFlags = down,
+		                         .x = 110,
+		                         .y = 180,
+		                         .fieldsPresent = 31,
+		                         .pressure = 2000,
+		                         .tiltX = -100,
+		                         .tiltY = 60,
+		                         .rotation = 90,
+		                         .penFlags = RDPINPUT_PEN_FLAG_BARREL_PRESSED };
+	RDPINPUT_PEN_FRAME ink = { .contactCount = 1, .contacts = &pen };
+	RDPINPUT_PEN_EVENT pens = { .frameCount = 1, .frames = &ink };
+	ctx.clientVersion = RDPINPUT_PROTOCOL_V10;
+	assert(pen_event(&ctx, &pens) == ERROR_INVALID_STATE);
+	ctx.clientVersion = RDPINPUT_PROTOCOL_V200;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK);
+	assert(last(PEN_FD, EV_KEY, BTN_TOUCH) == 1 && last(PEN_FD, EV_KEY, BTN_STYLUS) == 1);
+	assert(last(PEN_FD, EV_ABS, ABS_PRESSURE) == 1024 && last(PEN_FD, EV_ABS, ABS_Z) == 90);
+	assert(last(PEN_FD, EV_ABS, ABS_TILT_X) == -90 && last(PEN_FD, EV_ABS, ABS_TILT_Y) == 60);
+	pen.penFlags = RDPINPUT_PEN_FLAG_INVERTED;
+	pen.contactFlags = update;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK);
+	assert(last(PEN_FD, EV_KEY, BTN_TOOL_PEN) == 0 && last(PEN_FD, EV_KEY, BTN_TOOL_RUBBER) == 1);
+	assert(last(PEN_FD, EV_KEY, BTN_TOUCH) == 0 && last(PEN_FD, EV_ABS, ABS_PRESSURE) == 0);
+	pen.contactFlags |= RDPINPUT_CONTACT_FLAG_CANCELED;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	client.inLobby = TRUE;
+	pen.contactFlags = down;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	client.inLobby = FALSE;
+	client.mayInteract = FALSE;
+	assert(!allowed(&client));
+	client.mayInteract = TRUE;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && t.penTool);
+	contacts[0].contactFlags = down;
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK && t.slots[0].active);
+	close_devices(&t);
+	assert(destroyed == 2 && !t.penTool && t.pen < 0 && t.screen < 0);
+	assert(last(PEN_FD, EV_KEY, BTN_TOOL_RUBBER) == 0 && last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 0);
+	freerdp_settings_free(settings);
+	DeleteCriticalSection(&surface.lock);
+	puts("RDPEI fake sink: multitouch, pen, offsets, scaling, padding and release passed");
+	return 0;
+}

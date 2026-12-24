@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -53,6 +54,20 @@
 extern "C"
 {
 #endif
+
+	WINPR_ATTR_NODISCARD BOOL shadow_rfx_seed(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
+	                                          UINT16 width, UINT16 height);
+	WINPR_ATTR_NODISCARD BOOL shadow_rfx_is_scroll(const BYTE* data, const BYTE* previous,
+	                                               UINT32 step, const RECTANGLE_16* damage);
+
+	/* Optional same-surface copy for RFX/Progressive. On TRUE the snapshot
+	 * already reflects the copy. Supply both surface IDs, plan tiles over the
+	 * original damage, and send the copy before the corrections in one frame.
+	 * Invalidate the snapshot on any failure or abandoned frame. */
+	WINPR_ATTR_NODISCARD
+	BOOL shadow_rfx_plan_move(rdpShadowEncoder* encoder, const BYTE* data, UINT32 stride,
+	                          const RECTANGLE_16* damage, RDPGFX_SURFACE_TO_SURFACE_PDU* move,
+	                          RDPGFX_POINT16* destination);
 
 	/* Return the list of tiles (RFX_RECT, surface absolute coordinates) below
 	 * cmd whose content differs from the last encoded snapshot. rects is

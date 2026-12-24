@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -20,93 +21,250 @@
 
 #include <winpr/crt.h>
 #include <winpr/assert.h>
-#include <winpr/cast.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/log.h>
-#include <freerdp/codec/dsp.h>
+#include <freerdp/channels/drdynvc.h>
 #include <freerdp/server/server-common.h>
 
 #include "shadow.h"
 
 #include "shadow_rdpsnd.h"
+#ifdef WITH_SHADOW_PULSE
+#include "X11/x11_audio.h"
+#endif
 
 #define TAG SERVER_TAG("shadow")
 
-static void rdpsnd_activated(RdpsndServerContext* context)
+#define AUDIO_SETUP_TIMEOUT_MS 5000
+
+/* Owned by the peer loop. No channel worker can race a format switch,
+ * an audio send, or replacement of a rejected DVC with the static channel. */
+typedef struct
 {
-	WINPR_ASSERT(context);
-	rdpsnd_server_context_lock(context);
-	for (size_t i = 0; i < context->num_client_formats; i++)
+	rdpShadowClient* client;
+	UINT64 deadline;
+	BOOL started;
+	BOOL failed;
+	size_t nextFormat;
+#ifdef WITH_SHADOW_PULSE
+	x11ShadowAudio* audio;
+#endif
+} ShadowPlayback;
+
+static void rdpsnd_audio_sent(RdpsndServerContext* context, UINT32 bytes)
+{
+	const ShadowPlayback* playback = context->data;
+	volatile LONG64* count = &playback->client->encoder->perf.audioBytes;
+	LONG64 previous = 0;
+	do
 	{
-		for (size_t j = 0; j < context->num_server_formats; j++)
+		previous = InterlockedCompareExchange64(count, 0, 0);
+	} while (InterlockedCompareExchange64(count, previous + bytes, previous) != previous);
+}
+
+static BOOL rdpsnd_select_next(RdpsndServerContext* context)
+{
+	ShadowPlayback* playback = context->data;
+	while (playback->nextFormat < context->num_server_formats)
+	{
+		const AUDIO_FORMAT* offered = &context->server_formats[playback->nextFormat++];
+		for (UINT16 i = 0; i < context->num_client_formats; i++)
 		{
-			if (audio_format_compatible(&context->server_formats[j], &context->client_formats[i]))
-			{
-				const UINT rc = context->SelectFormat(context, WINPR_ASSERTING_INT_CAST(UINT16, i));
-				rdpsnd_server_context_unlock(context);
-				if (rc != CHANNEL_RC_OK)
-					WLog_WARN(TAG, "SelectFormat failed with %" PRIu32, rc);
-				return;
-			}
+			const AUDIO_FORMAT* format = &context->client_formats[i];
+			if (!audio_format_compatible(offered, format) ||
+			    (format->nAvgBytesPerSec != offered->nAvgBytesPerSec) ||
+			    (format->nBlockAlign != offered->nBlockAlign))
+				continue;
+			if (context->SelectFormat(context, i) != CHANNEL_RC_OK)
+				continue;
+
+			rdpShadowClient* client = playback->client;
+			(void)InterlockedExchange(&client->encoder->perf.speaker, format->wFormatTag);
+#ifdef WITH_SHADOW_PULSE
+			/* Subscribe only after the authenticated, viewable desktop has
+			 * negotiated a usable audio channel and a supported codec. */
+			if (!playback->audio && client->activated && client->mayView && !client->inLobby &&
+			    client->server && client->server->authentication)
+				playback->audio = x11_audio_start(client);
+#endif
+			WLog_INFO(TAG, "Speaker playback over %s: %s, %" PRIu32 " Hz, %" PRIu16 " channels",
+			          context->use_dynamic_virtual_channel ? RDPSND_DVC_CHANNEL_NAME
+			                                               : RDPSND_CHANNEL_NAME,
+			          audio_format_get_tag_string(format->wFormatTag), format->nSamplesPerSec,
+			          format->nChannels);
+			return TRUE;
 		}
 	}
-	rdpsnd_server_context_unlock(context);
+	return FALSE;
+}
 
-	WLog_ERR(TAG, "Could not agree on a audio format with the server\n");
+static void rdpsnd_activated(RdpsndServerContext* context)
+{
+	ShadowPlayback* playback = context->data;
+	playback->nextFormat = 0;
+	playback->failed = !rdpsnd_select_next(context);
+}
+
+static BOOL rdpsnd_prepare(rdpShadowClient* client, BOOL dynamic)
+{
+	RdpsndServerContext* rdpsnd = client->rdpsnd = rdpsnd_server_context_new(client->vcm);
+	if (!rdpsnd)
+		return FALSE;
+
+	ShadowPlayback* playback = calloc(1, sizeof(*playback));
+	if (!playback)
+		goto fail;
+	rdpsnd->data = playback;
+	playback->client = client;
+	playback->deadline = GetTickCount64() + AUDIO_SETUP_TIMEOUT_MS;
+	rdpsnd->use_dynamic_virtual_channel = dynamic;
+	rdpsnd->deferFormats = dynamic;
+	rdpsnd->AudioSent = rdpsnd_audio_sent;
+	rdpsnd->latency = 20;
+
+	if (client->subsystem->rdpsndFormats)
+	{
+		const size_t count = client->subsystem->nRdpsndFormats;
+		rdpsnd->server_formats = audio_formats_new(count);
+		if (!rdpsnd->server_formats)
+			goto fail;
+		rdpsnd->num_server_formats = count;
+		for (size_t x = 0; x < count; x++)
+		{
+			if (!audio_format_copy(&client->subsystem->rdpsndFormats[x],
+			                       &rdpsnd->server_formats[x]))
+				goto fail;
+		}
+	}
+	else
+		rdpsnd->num_server_formats = server_rdpsnd_get_formats(&rdpsnd->server_formats);
+
+	/* SelectFormat sizes the input buffer from src_format. Capture is PCM
+	 * even when the preferred wire format is compressed or resampled. */
+	for (size_t i = 0; i < rdpsnd->num_server_formats; i++)
+	{
+		if (rdpsnd->server_formats[i].wFormatTag == WAVE_FORMAT_PCM)
+		{
+			rdpsnd->src_format = &rdpsnd->server_formats[i];
+			break;
+		}
+	}
+	if (!rdpsnd->src_format)
+		goto fail;
+	if (!dynamic)
+	{
+		if (rdpsnd->Initialize(rdpsnd, FALSE) != CHANNEL_RC_OK)
+			goto fail;
+		playback->started = TRUE;
+		rdpsnd->Activated = rdpsnd_activated;
+	}
+	return TRUE;
+fail:
+	shadow_client_rdpsnd_uninit(client);
+	return FALSE;
 }
 
 int shadow_client_rdpsnd_init(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
-	RdpsndServerContext* rdpsnd = client->rdpsnd = rdpsnd_server_context_new(client->vcm);
-
-	if (!rdpsnd)
-	{
-		return 0;
-	}
-
-	rdpsnd->data = client;
-
-	if (client->subsystem->rdpsndFormats)
-	{
-		/* rdpsnd_server_context_free() frees the list: each client gets its own
-		 * copy (shadow_client_rdpsnd_uninit() cleans up after a failure here) */
-		const size_t count = client->subsystem->nRdpsndFormats;
-		rdpsnd->server_formats = audio_formats_new(count);
-		if (!rdpsnd->server_formats)
-			return -1;
-
-		for (size_t x = 0; x < count; x++)
-		{
-			if (!audio_format_copy(&client->subsystem->rdpsndFormats[x],
-			                       &rdpsnd->server_formats[x]))
-				return -1;
-		}
-		rdpsnd->num_server_formats = count;
-	}
-	else
-	{
-		rdpsnd->num_server_formats = server_rdpsnd_get_formats(&rdpsnd->server_formats);
-	}
-
-	if (rdpsnd->num_server_formats > 0)
-		rdpsnd->src_format = &rdpsnd->server_formats[0];
-
-	rdpsnd->Activated = rdpsnd_activated;
-
-	const UINT error = rdpsnd->Initialize(rdpsnd, TRUE);
-	if (error != CHANNEL_RC_OK)
-		return -1;
-	return 1;
+	const BOOL dynamic =
+	    client->subsystem->rdpsndFormats &&
+	    WTSVirtualChannelManagerIsChannelJoined(client->vcm, DRDYNVC_SVC_CHANNEL_NAME);
+	return rdpsnd_prepare(client, dynamic) ? 1 : -1;
 }
 
 void shadow_client_rdpsnd_uninit(rdpShadowClient* client)
 {
 	WINPR_ASSERT(client);
-	if (client->rdpsnd)
+	RdpsndServerContext* context = client->rdpsnd;
+	if (context)
 	{
-		client->rdpsnd->Stop(client->rdpsnd);
-		rdpsnd_server_context_free(client->rdpsnd);
+#ifdef WITH_SHADOW_PULSE
+		const ShadowPlayback* playback = context->data;
+		if (playback)
+			x11_audio_stop(playback->audio);
+#endif
 		client->rdpsnd = nullptr;
+		(void)InterlockedExchange(&client->encoder->perf.speaker, 0);
+		free(context->data);
+		audio_formats_free(context->server_formats, context->num_server_formats);
+		context->server_formats = nullptr;
+		rdpsnd_server_context_free(context);
 	}
+}
+
+static void rdpsnd_fallback(rdpShadowClient* client)
+{
+	const BOOL dynamic = client->rdpsnd->use_dynamic_virtual_channel;
+	shadow_client_rdpsnd_uninit(client);
+	if (dynamic && WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME) &&
+	    rdpsnd_prepare(client, FALSE))
+	{
+		WLog_INFO(TAG, "Using static rdpsnd after dynamic playback was unavailable");
+		return;
+	}
+	WLog_WARN(TAG, "Speaker playback unavailable for this connection");
+}
+
+void shadow_client_rdpsnd_failed(rdpShadowClient* client)
+{
+	if (!client->rdpsnd)
+		return;
+	/* An unavailable encoder can still leave a usable channel. */
+	if (!rdpsnd_select_next(client->rdpsnd))
+		rdpsnd_fallback(client);
+}
+
+static BOOL rdpsnd_poll(RdpsndServerContext* context)
+{
+	ShadowPlayback* playback = context->data;
+	if (!playback->started)
+	{
+		const BYTE state = WTSVirtualChannelManagerGetDrdynvcState(context->vcm);
+		if (state != DRDYNVC_STATE_READY)
+			return state != DRDYNVC_STATE_FAILED;
+		if (context->Initialize(context, FALSE) != CHANNEL_RC_OK)
+			return FALSE;
+		playback->started = TRUE;
+		playback->deadline = GetTickCount64() + AUDIO_SETUP_TIMEOUT_MS;
+	}
+
+	if (context->use_dynamic_virtual_channel)
+	{
+		const UINT ready = context->IsReady(context);
+		if (ready == ERROR_IO_PENDING)
+			return TRUE;
+		if (ready != CHANNEL_RC_OK)
+			return FALSE;
+		if (!context->Activated)
+		{
+			if (context->SendFormats(context) != CHANNEL_RC_OK)
+				return FALSE;
+			context->Activated = rdpsnd_activated;
+			playback->deadline = GetTickCount64() + AUDIO_SETUP_TIMEOUT_MS;
+		}
+	}
+
+	/* Header and body are consumed separately. Limit work per peer tick. */
+	for (size_t n = 0; n < 32; n++)
+	{
+		const UINT rc = rdpsnd_server_handle_messages(context);
+		if (rc == ERROR_NO_DATA)
+			break;
+		if ((rc != CHANNEL_RC_OK) || playback->failed)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+void shadow_client_rdpsnd_tick(rdpShadowClient* client)
+{
+	RdpsndServerContext* context = client->rdpsnd;
+	if (!context || !client->activated)
+		return;
+	const ShadowPlayback* playback = context->data;
+	if (!rdpsnd_poll(context) || ((context->selected_client_format == UINT16_MAX) &&
+	                              (GetTickCount64() >= playback->deadline)))
+		rdpsnd_fallback(client);
 }

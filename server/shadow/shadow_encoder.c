@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -50,8 +51,6 @@ UINT32 shadow_encoder_inflight_frames(rdpShadowEncoder* encoder)
 	 */
 	if (encoder->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT)
 		return 0;
-	if (encoder->lastAckframeId > encoder->frameId)
-		return 1;
 	return encoder->frameId - encoder->lastAckframeId;
 }
 
@@ -68,7 +67,11 @@ UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 	 * Without a window, lower the rate from 2 in flight.
 	 */
 	const UINT64 behindAt = (encoder->maxInFlight > 2) ? (encoder->maxInFlight - 1) : 2;
-	if (inFlightFrames >= behindAt)
+	if (encoder->adaptive)
+	{
+		encoder->fps = MIN(80u, encoder->perf.fps + (encoder->perf.fps + 1) / 2);
+	}
+	else if (inFlightFrames >= behindAt)
 	{
 		UINT64 fps = (100 / (inFlightFrames + 1) * encoder->maxFps) / 100;
 		if (fps > encoder->maxFps)
@@ -271,14 +274,23 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	if (!h264_context_reset(encoder->h264, encoder->width, encoder->height))
 		goto fail;
 
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	if (adaptive && strcmp(adaptive, "1") == 0)
+	{
+		encoder->targetBitrate = encoder->perf.ceiling;
+		if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_LOW_LATENCY_VBR, 1))
+			goto fail;
+	}
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_RATECONTROL,
 	                             encoder->server->h264RateControlMode))
 		goto fail;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_BITRATE,
-	                             encoder->server->h264BitRate))
+	                             encoder->targetBitrate ? encoder->targetBitrate
+	                                                    : encoder->server->h264BitRate))
 		goto fail;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_FRAMERATE,
-	                             encoder->server->h264FrameRate))
+	                             encoder->adaptive ? encoder->perf.fps
+	                                               : encoder->server->h264FrameRate))
 		goto fail;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_QP, encoder->server->h264QP))
 		goto fail;
@@ -310,8 +322,6 @@ static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!encoder->av1)
 		goto fail;
 
-	if (!freerdp_av1_context_reset(encoder->av1, encoder->width, encoder->height))
-		goto fail;
 
 	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_PROFILE, profile))
 		goto fail;
@@ -320,7 +330,10 @@ static int shadow_encoder_init_av1(rdpShadowEncoder* encoder, UINT32 codecs)
 	                                    encoder->server->AV1RateControlMode))
 		goto fail;
 	if (!freerdp_av1_context_set_option(encoder->av1, FREERDP_AV1_CONTEXT_OPTION_BITRATE,
-	                                    encoder->server->AV1BitRate))
+	                                    encoder->adaptive ? encoder->targetBitrate / 1000u
+	                                                      : encoder->server->AV1BitRate))
+		goto fail;
+	if (!freerdp_av1_context_reset(encoder->av1, encoder->width, encoder->height))
 		goto fail;
 
 	encoder->codecs &= ~(FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
@@ -389,14 +402,22 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 	                                     ((codecs & FREERDP_CODEC_HEVC_I444) != 0) ? 1 : 0))
 		goto fail;
 
-	if (!freerdp_hevc_context_reset(encoder->hevc, encoder->width, encoder->height))
+	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,
+	                                     encoder->server->h264HwAccel && !encoder->perf.software) ||
+	    (encoder->adaptive &&
+	     (!freerdp_hevc_context_set_option(encoder->hevc,
+	                                       FREERDP_HEVC_CONTEXT_OPTION_LOW_LATENCY_VBR, TRUE) ||
+	      !freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_FRAMERATE,
+	                                       encoder->perf.fps))) ||
+	    !freerdp_hevc_context_reset(encoder->hevc, encoder->width, encoder->height))
 		goto fail;
 
 	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_RATECONTROL,
 	                                     encoder->server->HEVCRateControlMode))
 		goto fail;
 	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_BITRATE,
-	                                     encoder->server->HEVCBitRate))
+	                                     encoder->adaptive ? encoder->targetBitrate
+	                                                       : encoder->server->HEVCBitRate))
 		goto fail;
 
 	encoder->codecs &= ~(FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444);
@@ -630,8 +651,10 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 
 	encoder->fps = 16;
 	encoder->maxFps = encoder->server->maxFrameRate;
-	encoder->frameId = 0;
-	encoder->lastAckframeId = 0;
+	shadow_performance_clear(encoder);
+	encoder->lastAckframeId = encoder->frameId;
+	encoder->queueDepth = 0;
+	encoder->everAcked = FALSE;
 	encoder->lastAckTick = GetTickCount64();
 	encoder->gfxHeld = FALSE;
 	encoder->frameAck = freerdp_settings_get_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled);
@@ -753,8 +776,11 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	if (!encoder)
 		return nullptr;
 
+	const char* adaptive = getenv("FREERDP_SHADOW_ADAPTIVE");
+	encoder->adaptive = adaptive && strcmp(adaptive, "1") == 0;
 	encoder->client = client;
 	encoder->server = server;
+	shadow_performance_init(encoder);
 	encoder->fps = 16;
 	encoder->maxFps = encoder->server->maxFrameRate;
 	encoder->lastAckTick = GetTickCount64();
@@ -790,5 +816,6 @@ void shadow_encoder_free(rdpShadowEncoder* encoder)
 		return;
 
 	shadow_encoder_uninit(encoder);
+	shadow_performance_close(encoder);
 	free(encoder);
 }

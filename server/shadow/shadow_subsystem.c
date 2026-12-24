@@ -21,6 +21,9 @@
 #include "shadow.h"
 
 #include "shadow_subsystem.h"
+#ifdef WITH_SHADOW_PULSE
+#include "X11/x11_audio.h"
+#endif
 
 static pfnShadowSubsystemEntry pSubsystemEntry = nullptr;
 
@@ -87,6 +90,10 @@ int shadow_subsystem_init(rdpShadowSubsystem* subsystem, rdpShadowServer* server
 		goto fail;
 
 	status = subsystem->ep.Init(subsystem);
+#ifdef WITH_SHADOW_PULSE
+	if (status >= 0)
+		x11_audio_init(subsystem);
+#endif
 	if (status >= 0)
 		return status;
 
@@ -121,6 +128,9 @@ void shadow_subsystem_uninit(rdpShadowSubsystem* subsystem)
 	if (!subsystem)
 		return;
 
+#ifdef WITH_SHADOW_PULSE
+	x11_audio_uninit(subsystem);
+#endif
 	if (subsystem->ep.Uninit)
 		subsystem->ep.Uninit(subsystem);
 

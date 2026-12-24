@@ -37,6 +37,16 @@
 #include "shadow.h"
 #include "shadow_rfx_dirty.h"
 
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+#include "X11/x11_clipboard.h"
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+#include "X11/x11_drives.h"
+#endif
+#ifdef WITH_SHADOW_PULSE
+#include "X11/x11_audio.h"
+#endif
+
 #define TAG CLIENT_TAG("shadow")
 
 #define SHADOW_CLIENT_MAX_INVALID_RECTS 256
@@ -2838,6 +2848,15 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	wMessage audioVolumeMsg = WINPR_C_ARRAY_INIT;
 	HANDLE ChannelEvent = nullptr;
 	void* UpdateSubscriber = nullptr;
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+	x11ShadowClipboard* clipboard = nullptr;
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+	x11Drives* drives = nullptr;
+#endif
+#ifdef WITH_SHADOW_PULSE
+	x11ShadowAudio* audio = nullptr;
+#endif
 	HANDLE UpdateEvent = nullptr;
 	freerdp_peer* peer = nullptr;
 	rdpContext* context = nullptr;
@@ -2920,6 +2939,24 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 			UpdateEvent = shadow_multiclient_getevent(UpdateSubscriber);
 			WINPR_ASSERT(UpdateEvent);
+
+			/* Never publish desktop resources before authenticated activation. */
+			if (server->authentication && client->mayView && !client->inLobby)
+			{
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+				const char* clip = getenv("FREERDP_SHADOW_CLIPBOARD");
+				if (clip && strcmp(clip, "1") == 0 && client->mayInteract)
+					clipboard = x11_clipboard_start(client);
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+				const char* mount = getenv("FREERDP_SHADOW_DRIVES");
+				if (mount && strcmp(mount, "1") == 0 && client->mayInteract)
+					drives = x11_drives_start(client);
+#endif
+#ifdef WITH_SHADOW_PULSE
+				audio = x11_audio_start(client);
+#endif
+			}
 
 			/* The full screen refresh requested by shadow_client_activate may
 			 * already have been published without us, request it again */
@@ -3196,6 +3233,16 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	}
 
 fail:
+
+#ifdef WITH_SHADOW_PULSE
+	x11_audio_stop(audio);
+#endif
+#ifdef WITH_SHADOW_X11_CLIPBOARD
+	x11_clipboard_stop(clipboard);
+#endif
+#ifdef WITH_SHADOW_X11_DRIVES
+	x11_drives_stop(drives);
+#endif
 
 	/* Free channels early because we establish channels in post connect */
 #if defined(CHANNEL_AUDIN_SERVER)

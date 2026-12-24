@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Disposable native distro container only. Never start a service here.
+set -euo pipefail
+dir=${1:-/artifacts}
+if command -v apt-get >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends --no-remove remmina-plugin-rdp
+  apt-get install -y --no-install-recommends --no-remove "$dir"/*.deb
+  apt-get install -y --no-install-recommends --reinstall --no-remove "$dir"/*.deb
+else
+  dnf -y install --setopt=install_weak_deps=False freerdp-libs
+  dnf -y install --setopt=install_weak_deps=False "$dir"/*.rpm
+  dnf -y reinstall "$dir"/*.rpm
+fi
+console-rdp --help
+rdpctl --help
+/usr/bin/python3 -I -c 'import ctypes; assert ctypes.CDLL("/usr/lib/console-rdp/lib/libconsole-rdp-winpr3.so.3").NTOWFv1A'
+ldd /usr/lib/console-rdp/shadow > /tmp/console-check
+[[ $(grep -c '=> /usr/lib/console-rdp/lib/' /tmp/console-check) == 6 ]]
+if grep -E 'not found|lib(freerdp|winpr)' /tmp/console-check; then exit 1; fi
+if command -v apt-get >/dev/null; then
+  apt-get purge -y console-rdp
+  dpkg-query -W remmina-plugin-rdp
+else
+  dnf -y remove --no-autoremove console-rdp
+  rpm -q freerdp-libs
+fi
+test ! -e /usr/lib/console-rdp/shadow

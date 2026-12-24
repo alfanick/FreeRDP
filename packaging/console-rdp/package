@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+base=packaging/console-rdp
+out=$(realpath "${1:-/tmp/console-build}")
+dist=$(realpath -m "${2:-dist}")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+root=$work/console-rdp
+app=$root/usr/lib/console-rdp
+doc=$root/usr/share/doc/console-rdp
+version=$(cat "$base/VERSION")
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+source /etc/os-release
+mkdir -p "$app/lib" "$root/usr/bin" "$doc" "$dist"
+install -m755 "$base/runtime/console-rdp" server/shadow/tools/{rdpctl,rdp-location} "$root/usr/bin/"
+install -m644 "$base/runtime/"{console-rdp-setup,geoclue}.py server/shadow/tools/rdp-geoclue "$app/"
+install -Dm644 "$base/runtime/console-rdp.service" "$root/usr/lib/systemd/user/console-rdp.service"
+install -m644 LICENSE "$base/"{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1} "$doc/"
+install -m644 "$base/NOTICE" "$doc/copyright"
+
+# Stage only the fork-owned dependencies in the Shadow executable's loader closure.
+stage() {
+  local build=$out/$1 dir=$app/lib target bin source soname new
+  bin=$build/server/shadow/cli/freerdp-shadow-cli
+  if [[ $1 == baseline ]]; then
+    install -m755 "$bin" "$app/shadow"
+  else
+    dir=$dir/glibc-hwcaps/$1
+    mkdir -p "$dir"
+  fi
+  local -a changes=() libs=()
+  while read -r soname source; do
+    [[ $soname == libfreerdp* || $soname == libwinpr* ]]
+    new=libconsole-rdp-${soname#lib}
+    install -m755 "$source" "$dir/$new"
+    strip --strip-unneeded "$dir/$new"
+    patchelf --set-soname "$new" "$dir/$new"
+    changes+=(--replace-needed "$soname" "$new")
+    libs+=("$dir/$new")
+  done < <(ldd "$bin" | awk -v p="$build/" 'index($3,p)==1 {print $1,$3}')
+  [[ ${#libs[@]} == 6 ]]
+  for target in "${libs[@]}"; do
+    patchelf "${changes[@]}" --set-rpath '$ORIGIN' "$target"
+  done
+  if [[ $1 == baseline ]]; then
+    strip --strip-unneeded "$app/shadow"
+    patchelf "${changes[@]}" --set-rpath '$ORIGIN/lib' "$app/shadow"
+  fi
+}
+stage baseline
+if [[ -d $out/x86-64-v4 ]]; then stage x86-64-v4; fi
+ldd "$app/shadow" > "$work/ldd"
+if grep -E 'not found|lib(freerdp|winpr)|/tmp/console-build|/result/' "$work/ldd"; then exit 1; fi
+[[ $(grep -c "=> $app/lib/" "$work/ldd") == 6 ]]
+reported=$("$app/shadow" /version 2>&1 || :)
+[[ $reported == *"FreeRDP version 3.33.1"* ]]
+if [[ $ID == ubuntu || $ID == debian ]]; then
+  arch=$(dpkg --print-architecture)
+  version="$version-1.$VERSION_CODENAME"
+  mkdir -p "$root/DEBIAN" "$work/debian"
+  cat > "$work/debian/control" <<CONTROL
+Source: console-rdp
+Section: net
+Priority: optional
+Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
+
+Package: console-rdp
+Architecture: any
+Description: Native RDP sharing for an existing Linux X11 desktop
+CONTROL
+  # Local overrides only, never install an ldconfig entry or a public shlibs file.
+  for f in "$app"/lib/*.so.3; do
+    name=${f##*/}
+    echo "${name%.so.3} 3 console-rdp"
+  done > "$work/debian/shlibs.local"
+  deps=$(cd "$work" && dpkg-shlibdeps -O "-l$app/lib" -xconsole-rdp "$app/shadow" "$app"/lib/*.so.3)
+  [[ $deps == shlibs:Depends=* && $deps != *libfreerdp* && $deps != *libwinpr* ]]
+  cat > "$root/DEBIAN/control" <<CONTROL
+Package: console-rdp
+Version: $version
+Architecture: $arch
+Section: net
+Priority: optional
+Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
+Homepage: https://alfanick.github.io/FreeRDP/
+Depends: python3, openssl, systemd, iproute2, coreutils, fuse3, libx11-6, ${deps#shlibs:Depends=}
+Description: Native RDP sharing for an existing Linux X11 desktop
+ Run console-rdp setup from your desktop terminal to get started.
+CONTROL
+  dpkg-deb --root-owner-group --build "$root" "$dist/"
+else
+  [[ $ID == fedora ]]
+  rpmbuild -bb --define "_topdir $work/rpm" --define "stage $root" \
+    --define "product_version $version" --define "dist .fc$VERSION_ID" "$base/console-rdp.spec"
+  pkg=$(find "$work/rpm/RPMS" -name 'console-rdp-*.rpm')
+  rpm -qp --provides "$pkg" > "$work/provides"
+  rpm -qp --requires "$pkg" > "$work/requires"
+  if grep -E 'lib(console-rdp-|freerdp|winpr)' "$work/"{provides,requires}; then exit 1; fi
+  cp "$pkg" "$dist/"
+fi
+python3 "$base/sbom.py" "$app" "$dist"

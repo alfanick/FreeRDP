@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+version=$(cat packaging/console-rdp/VERSION)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+tag=console-rdp-v$version
+case ${REQUEST:-} in
+  publish) ;;
+  rebuild) echo rebuild; exit ;;
+  push)
+    if ! previous=$(git show "$BEFORE:packaging/console-rdp/VERSION" 2>/dev/null); then
+      echo skip; exit
+    fi
+    if [[ $version == "$previous" ]]; then
+      if git diff --quiet "$BEFORE" HEAD -- web packaging/console-rdp/repositories; then
+        echo skip
+      elif gh release view "$tag" --json isDraft --jq .isDraft | grep -qx false; then
+        echo rebuild
+      else echo skip; fi
+      exit
+    fi
+    dpkg --compare-versions "$version" gt "$previous"
+    ;;
+  *) echo skip; exit ;;
+esac
+if git show-ref --verify --quiet "refs/tags/$tag"; then
+  [[ $(git rev-parse "$tag^{commit}") == "$(git rev-parse HEAD)" ]] || exit 1
+  if gh release view "$tag" --json isDraft --jq .isDraft | grep -qx false; then
+    echo rebuild; exit
+  fi
+fi
+echo publish

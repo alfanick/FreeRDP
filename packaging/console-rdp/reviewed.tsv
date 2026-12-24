@@ -1,0 +1,56 @@
+GHSA-223f-xp9f-5p4c	2026-12-06T16:49:39Z	backport 2a90e34 fc33d0c 25cc51a
+GHSA-23fv-6wrf-5hfq	2026-11-17T11:15:56Z	fixed in 3.33.1
+GHSA-2f2x-cvpp-3636	2026-12-07T17:52:31Z	backport 7e85844 + window icon length accounting
+GHSA-3664-pr8r-3254	2026-11-17T11:14:41Z	fixed in 3.33.1
+GHSA-3f35-rx2m-4g6q	2026-12-06T16:44:25Z	backport 8562250
+GHSA-3q46-x4pm-jmwg	2026-12-06T16:44:35Z	backport fa9e2d3 2a90e34 fc33d0c
+GHSA-3wx3-895w-2f4x	2026-12-02T05:24:39Z	client or proxy functionality outside shipped server
+GHSA-4279-pc2j-g5qx	2026-12-06T16:37:57Z	client or proxy functionality outside shipped server
+GHSA-4m5j-rqj3-q4v6	2026-12-06T16:44:16Z	backport 3.34.0 RDPDR write length guard
+GHSA-52h3-ghq9-mp86	2026-12-06T16:43:43Z	no RAIL order decoding by X11 Shadow
+GHSA-52rf-pppx-qm55	2026-11-17T11:14:35Z	fixed in 3.33.1
+GHSA-57j3-mvp3-mv9h	2026-12-06T16:42:38Z	backport fe59073
+GHSA-59wv-c4gf-xchm	2026-12-03T11:30:57Z	no client input sender
+GHSA-632x-m3j5-h676	2026-12-03T09:51:15Z	backport 3.34.0 CLIPRDR packet length guard
+GHSA-76c4-7552-ffhv	2026-11-16T10:09:03Z	fixed in 3.33.1
+GHSA-84f6-q483-jwjc	2026-12-06T16:45:21Z	backport 8562250 and server format validation
+GHSA-8844-jx5x-hc9w	2026-12-19T08:22:21Z	client or proxy functionality outside shipped server
+GHSA-8g85-3hj3-97rg	2026-12-06T16:47:21Z	LAME disabled
+GHSA-8jhq-738h-2cjp	2026-12-04T08:58:12Z	backport 6c98f23 cdf4754
+GHSA-8jpm-c2mx-528q	2026-12-03T09:45:28Z	client or proxy functionality outside shipped server
+GHSA-9c9j-2r7q-5gx2	2026-11-17T11:16:49Z	fixed in 3.33.1
+GHSA-9vf8-9p84-28m7	2026-12-03T09:40:47Z	client or proxy functionality outside shipped server
+GHSA-9xh2-234q-g859	2026-12-07T17:43:27Z	no Windows client path handling
+GHSA-c6jh-6wvx-5xvr	2026-12-06T16:47:11Z	client or proxy functionality outside shipped server
+GHSA-cgj9-v847-mprc	2026-12-03T11:18:58Z	client or proxy functionality outside shipped server
+GHSA-ch3p-5r9r-w86p	2026-11-17T11:13:36Z	fixed in 3.33.1
+GHSA-f6v9-vx5q-vjpf	2026-11-17T11:16:04Z	fixed in 3.33.1
+GHSA-frvw-9f85-g9wx	2026-12-01T19:25:06Z	no RDP file saving
+GHSA-gjfp-736x-92hj	2026-12-01T19:26:03Z	client or proxy functionality outside shipped server
+GHSA-h5xg-w9g6-4r2j	2026-12-07T18:35:15Z	backport 3.34.0 BER integer fix
+GHSA-hxr8-g765-5ww6	2026-12-06T16:52:50Z	no Azure AD client
+GHSA-j93v-mmg4-jcq4	2026-12-06T16:43:27Z	64-bit only, no RDPEAR client
+GHSA-jjh5-2wqf-563h	2026-12-04T11:17:08Z	backport d53b170 6b64820
+GHSA-jrqx-86jj-48p9	2026-12-06T16:46:18Z	LAME disabled
+GHSA-m33m-4qxh-hq76	2026-11-17T11:13:55Z	fixed in 3.33.1
+GHSA-m6hp-4798-x78x	2026-12-03T09:37:51Z	client or proxy functionality outside shipped server
+GHSA-mggw-279c-7cj9	2026-12-19T08:17:56Z	client or proxy functionality outside shipped server
+GHSA-p3pg-j6gw-g889	2026-12-19T08:03:14Z	no Azure AD client
+GHSA-p5v9-hjw3-5vmc	2026-12-03T09:42:53Z	backport 3d681d3
+GHSA-p5wf-25qm-3x6p	2026-12-03T11:20:21Z	client or proxy functionality outside shipped server
+GHSA-prmq-526m-w8vh	2026-12-02T05:41:11Z	client or proxy functionality outside shipped server
+GHSA-px4h-8gv2-695h	2026-12-01T19:23:43Z	no Remote Assistance files
+GHSA-q3m9-j3f4-8g9j	2026-12-01T19:24:48Z	no Remote Assistance files
+GHSA-q6xv-9q28-5fw9	2026-12-03T09:41:57Z	no RDP file loading, 64-bit only
+GHSA-qf8f-m862-j4mx	2026-12-06T16:43:21Z	client or proxy functionality outside shipped server
+GHSA-qf9q-f4vw-jr8h	2026-12-01T19:22:52Z	client or proxy functionality outside shipped server
+GHSA-r79q-5ghj-ph9p	2026-12-07T17:43:09Z	client or proxy functionality outside shipped server
+GHSA-rhf8-6ghx-jf25	2026-12-06T16:43:36Z	no smartcard redirection
+GHSA-rp99-f9qv-c446	2026-11-17T11:14:46Z	fixed in 3.33.1
+GHSA-v57c-65hw-v6vr	2026-12-06T16:51:01Z	client or proxy functionality outside shipped server
+GHSA-v9fc-6453-9h7x	2026-12-03T11:31:28Z	no emulated smartcards
+GHSA-vfcc-qgxx-x8mh	2026-12-19T08:13:57Z	client or proxy functionality outside shipped server
+GHSA-vfrr-9j6p-4pmp	2026-12-03T09:42:17Z	backport 3.34.0 CLIPRDR response validation
+GHSA-wr95-2j89-rj7q	2026-12-03T16:18:42Z	backport ea12ced
+GHSA-x63q-m64m-pv42	2026-12-03T11:19:25Z	backport 0bb350c ae3f99b 6449fa6
+GHSA-x863-43r4-f7c2	2026-11-17T11:13:47Z	fixed in 3.33.1

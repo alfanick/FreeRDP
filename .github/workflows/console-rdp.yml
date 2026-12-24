@@ -1,0 +1,158 @@
+name: Console RDP
+on:
+  pull_request:
+    branches: [x11-console]
+  push:
+    branches: [x11-console]
+  schedule:
+    - cron: '16 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Publish a tested version or rebuild Pages from signed packages
+        type: choice
+        options: [publish, rebuild, test]
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      operation: ${{ steps.plan.outputs.operation }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release inputs and installer
+        run: |
+          python3 -B packaging/console-rdp/test_setup.py
+          python3 -B docs/console-rdp/test_site.py
+          grep -Fx "    readonly version=$(cat packaging/console-rdp/VERSION)" setup.sh
+          for script in setup.sh packaging/console-rdp/*; do
+            if [[ -f $script ]] && head -1 "$script" | grep -q '^#!.*bash'; then bash -n "$script"; fi
+          done
+      - name: Compare security review with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/review
+      - id: plan
+        if: github.ref == 'refs/heads/x11-console' && github.repository == 'alfanick/FreeRDP'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ inputs.operation || github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          operation=$(packaging/console-rdp/operation)
+          echo "operation=$operation" >> "$GITHUB_OUTPUT"
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [noble, resolute, trixie, fc44, fc45]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: packaging/console-rdp/ci-native ${{ matrix.system }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: packages-${{ matrix.system }}-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist/
+      - run: sudo apt-get update && sudo apt-get install -y rpm apt-utils dpkg-dev createrepo-c gnupg
+      - run: packaging/console-rdp/check-signatures
+
+  release:
+    needs: [check, verify]
+    if: needs.check.outputs.operation == 'publish'
+    runs-on: ubuntu-24.04
+    environment: signing
+    concurrency: console-rdp-release
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist/
+      - run: sudo apt-get update && sudo apt-get install -y rpm gnupg
+      - env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+        run: packaging/console-rdp/sign --release
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: dist/SHA256SUMS
+          create-storage-record: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/publish
+
+  repositories:
+    needs: [check, verify, release]
+    if: >-
+      always() && !cancelled() && needs.verify.result == 'success' &&
+      (needs.release.result == 'success' || needs.check.outputs.operation == 'rebuild')
+    runs-on: ubuntu-24.04
+    concurrency: console-rdp-repositories
+    environment: signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y apt-utils dpkg-dev createrepo-c gnupg
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/console-rdp/collect
+      - env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+        run: packaging/console-rdp/repositories
+      - run: python3 -B docs/console-rdp/test_site.py site
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: site/
+
+  pages:
+    needs: repositories
+    if: always() && !cancelled() && needs.repositories.result == 'success'
+    runs-on: ubuntu-24.04
+    concurrency: console-rdp-pages
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

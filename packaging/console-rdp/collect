@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p releases
+gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+  --jq '.[] | select(.draft==false and .prerelease==false) | .tag_name' |
+  sed -nE '/^console-rdp-v[0-9]+\.[0-9]+\.[0-9]+$/p' | sort -V > releases/tags
+# Keep the most recent verified packages online for upgrades and rollback.
+# Earlier versions remain available at their immutable GitHub Releases.
+while read -r tag; do
+  [[ $tag =~ ^console-rdp-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  gh release download "$tag" --dir "releases/$tag" --pattern '*.deb' --pattern '*.rpm' \
+    --pattern SHA256SUMS --pattern SHA256SUMS.asc --pattern setup.sh
+done < <(tail -n 6 releases/tags)

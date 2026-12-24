@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Adapted from GPT Printer, MIT. See LICENSE.gpt-printer.
+set -euo pipefail
+p=packaging/console-rdp
+source "$p/signing.sh"
+version=$(cat "$p/VERSION")
+tag=console-rdp-v$version
+prepare_key "${1:---release}"
+dir=${2:-dist}
+cp setup.sh "$p/runtime/console-rdp-setup.py" "$dir/"
+git archive --prefix="console-rdp-$version/" --format=tar.gz -o "$dir/console-rdp-$version.tar.gz" HEAD
+if [[ ${1:-} == --test ]]; then
+  sed -i "s/^    readonly fingerprint=.*/    readonly fingerprint=$GPG_FINGERPRINT/" "$dir/setup.sh"
+else
+  [[ ${1:-} == --release ]]
+  grep -q "^FINGERPRINT = \"$GPG_FINGERPRINT\"" "$dir/console-rdp-setup.py"
+  if git show-ref --verify --quiet "refs/tags/$tag"; then
+    [[ $(git rev-parse "$tag^{commit}") == "$(git rev-parse HEAD)" ]]
+  else
+    cat > "$GNUPGHOME/sign-tag" <<'GPG'
+#!/bin/sh
+exec gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" "$@"
+GPG
+    chmod 700 "$GNUPGHOME/sign-tag"
+    git -c user.name='Console RDP releases' -c user.email=33990+alfanick@users.noreply.github.com \
+        -c gpg.program="$GNUPGHOME/sign-tag" tag -s -u "$GPG_FINGERPRINT" -m "Console RDP $version" "$tag"
+  fi
+  git verify-tag "$tag"
+fi
+cd "$dir"
+grep -Fxq "    readonly version=$version" setup.sh
+grep -Fxq "    readonly fingerprint=$GPG_FINGERPRINT" setup.sh
+gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > signing-key.asc
+rpmsign --define "__gpg /usr/bin/gpg" --define "_gpg_name $GPG_FINGERPRINT" \
+  --define "_gpg_digest_algo sha256" \
+  --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $GNUPGHOME/passphrase" \
+  --addsign ./*.rpm
+rpmkeys --dbpath "$GNUPGHOME/rpmdb" --import signing-key.asc
+rpmkeys --dbpath "$GNUPGHOME/rpmdb" --checksig ./*.rpm
+for file in *.deb *.rpm; do
+  sign --armor --detach-sign "$file"
+  verify "$file.asc" "$file"
+done
+LC_ALL=C sha256sum -- setup.sh signing-key.asc console-rdp* > SHA256SUMS
+sign --armor --detach-sign SHA256SUMS
+verify SHA256SUMS.asc SHA256SUMS
+if [[ ${1:-} == --test ]]; then
+  gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/passphrase" \
+    --armor --export-secret-subkeys "$GPG_FINGERPRINT" > ../ci-private.asc
+fi

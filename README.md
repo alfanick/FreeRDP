@@ -1,3 +1,106 @@
+# FreeRDP Shadow for an existing Linux X11 desktop
+
+The **x11-console** branch shares the monitor you are already using over native RDP. It is based on [FreeRDP 3.33.1](https://github.com/FreeRDP/FreeRDP/tree/3.33.1). It targets Linux X11 desktops with 10-bit color and tablet clients such as Windows App on iPad. Local and remote users see and control the same session.
+
+**Linux listener change** — The Shadow CLI on this branch requires an explicit Tailscale IPv4 address in `100.64.0.0/10` and binds its TCP socket to `tailscale0`. Startup fails if that binding fails. Tailnet policy and RDP authentication both apply. The launch example below requires NLA and limits access to one client at a time.
+
+## What changed from upstream
+
+This comparison covers the **X11 Shadow server** in the 3.33.1 release. FreeRDP already implements many of these protocols elsewhere in the project.
+
+| Area | Upstream X11 Shadow | This branch |
+| --- | --- | --- |
+| Capture | X11 depths 24 and 32 | Adds little-endian XRGB2101010 at depth 30. Converts a private capture to 8 bits per channel and leaves the local display unchanged. Uses MIT-SHM when available. |
+| Display and input | Shares the X11 desktop, handles scan codes | Adds optional aspect padding, downscaling, a pointer drawn into the stream, Unicode keyboard input and touch coordinate correction after a desktop resize. |
+| Compression | Includes AVC, RemoteFX and Progressive support | Adapts the libx264 bitrate to frame acknowledgements. Clients that disable AVC can reuse scrolling regions and send changed tiles with variable quantization. |
+| Clipboard | No X11 text bridge | Bidirectional Unicode plain text via CLIPRDR, up to 64 KiB of UTF-8. File clipboard, X11 PRIMARY and rich formats are outside this bridge. |
+| Client files | No X11 drive mount | RDPDR drives mounted through FUSE 3 for the connection, with separate read-only and read/write modes. |
+| Sound | No X11 desktop playback capture | Redirects the default playback monitor to RDPSND through PulseAudio or pipewire-pulse. |
+| Microphone | No X11 virtual input device | Publishes negotiated AUDIN PCM through the PipeWire source **FreeRDP Microphone**. |
+| Camera | No X11 virtual video source | Receives an RDPECAM stream and publishes **FreeRDP Camera** through PipeWire or an existing writable v4l2loopback output. |
+
+This branch adds no smart card, YubiKey, WebAuthn or general USB redirection to Shadow. It follows a release tag and needs explicit upstream security updates.
+
+## Build on Linux
+
+Install the usual FreeRDP development dependencies, CMake, pkg-config, X11, XTest, Xinerama, XFixes and Xext. For all redirections, include the development files for XCB with XFixes, FUSE 3, PulseAudio, PipeWire 0.3.34 or newer, libavcodec, libavutil and libswscale. Use an FFmpeg build with libx264 for live AVC rate control. CMake omits optional bridges when their libraries or server channels are unavailable.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DWITH_SERVER=ON -DWITH_SHADOW=ON -DWITH_X11=ON \
+  -DWITH_FFMPEG=ON -DWITH_VIDEO_FFMPEG=ON -DWITH_SWSCALE=ON \
+  -DWITH_OPENH264=OFF -DWITH_PULSE=ON -DWITH_PAM=OFF \
+  -DCHANNEL_CLIPRDR_SERVER=ON -DCHANNEL_RDPDR_SERVER=ON \
+  -DCHANNEL_RDPSND_SERVER=ON -DCHANNEL_AUDIN_SERVER=ON \
+  -DCHANNEL_RDPECAM_SERVER=ON -DWITH_CLIENT_SDL=OFF
+cmake --build build --parallel --target freerdp-shadow-cli
+```
+
+For a build that will run on the same CPU, set `CFLAGS="-march=native -mtune=native"` and `CXXFLAGS="-march=native -mtune=native"` before configuring a fresh build directory. These flags can make the binaries incompatible with other processors.
+
+## Run in the logged-in X11 session
+
+Use a dedicated, private WinPR SAM file with a separate RDP credential. Keep it and the TLS private key readable only by the desktop user. Verify the server certificate on the client. This example enables graphics and input first. Redirection is opt-in on both ends.
+
+```sh
+umask 077
+ip4="$(tailscale ip -4)" || exit 1
+sam="$HOME/.config/console-rdp/SAM"
+test -s "$sam" || exit 1
+export FREERDP_SHADOW_ADAPTIVE=1 FREERDP_SHADOW_KBPS=26000
+export FREERDP_SHADOW_CURSOR=1
+exec ./build/server/shadow/cli/freerdp-shadow-cli \
+  "/bind-address:$ip4" /port:3389 /monitors:0 /sec:nla +auth \
+  "/sam-file:$sam" +may-view +may-interact /max-connections:1
+```
+
+In Windows App, add the Tailscale address as a PC. Enable the desired devices and folders in its connection settings. Select the forwarded camera or microphone in the Linux application after connecting. PipeWire camera discovery depends on application and portal support.
+
+### Display options
+
+| Environment variable | Effect |
+| --- | --- |
+| `FREERDP_SHADOW_ADAPTIVE=1` | Allows up to 40 captures per second on changing content. Prefers AVC420 when offered and adapts RemoteFX or Progressive tiles otherwise. |
+| `FREERDP_SHADOW_KBPS` | Target budget in kbit/s, from 500 to 100000. The default is 10000. Frame complexity, protocol overhead and redirected data can push traffic above the target. |
+| `FREERDP_SHADOW_ASPECT=2752x1976` | Center the depth-30 picture with black bars matching the requested aspect. For a 3840×2160 desktop this example sends 3840×2756 with 298 pixels above and below. |
+| `FREERDP_SHADOW_INPUT=2752x1976` | Use when a client keeps sending input in its initial coordinate system. Only applies to that initial size. The value `client` enables it at any initial size. Leave unset if input already tracks the resized desktop. |
+| `FREERDP_SHADOW_CURSOR=1` | Composite the XFixes pointer into the depth-30 stream for clients that hide the remote cursor. |
+| `FREERDP_SHADOW_SCALE=2/3` or `FREERDP_SHADOW_HALF=1` | Downsample depth-30 content to 2560×1440 or 1920×1080 from 4K. Dimensions must be divisible by the denominator. Two-thirds takes priority. Leave both unset for native pixels. |
+| `FREERDP_SHADOW_NO_SHM=1` or `FREERDP_SHADOW_NO_MOVE=1` | Disable shared-memory capture or scrolling-region copies for troubleshooting. |
+
+### Redirection options
+
+Only enable features for clients you trust. Desktop sound and clipboard text can leave the computer. Forwarded microphones and cameras become available to local applications during the session.
+
+| Environment variable | Effect |
+| --- | --- |
+| `FREERDP_SHADOW_CLIPBOARD=1` | Share the X11 CLIPBOARD selection as text. |
+| `FREERDP_SHADOW_DRIVES=1` | Mount client drives read-only under `$XDG_RUNTIME_DIR/rdp-drives-XXXXXX/<label>-<id>`. |
+| `FREERDP_SHADOW_DRIVES=rw` | Enable creating, editing, moving and deleting client files. Changes affect the original client files. Close files before disconnecting. |
+| `FREERDP_SHADOW_DRIVE_LINK=1` | For a single connection, maintain a stable `$XDG_RUNTIME_DIR/rdp-drives` symlink while mounted. A home-directory shortcut can point to this path. |
+| `FREERDP_SHADOW_AUDIO=1` | Forward playback from the default output monitor. |
+| `FREERDP_SHADOW_MICROPHONE=1` | Create `freerdp.microphone` when the client supplies audio. |
+| `FREERDP_SHADOW_CAMERA=pipewire` | Publish the first supported camera as `freerdp.camera`. Alternatively set the variable to an explicit v4l2loopback output path. |
+
+Mounting requires a private runtime directory, `/dev/fuse` and a working `fusermount3` helper. A user service with `NoNewPrivileges=yes` may prevent the helper from mounting. Aggregate drive space reporting is limited. A client may restrict which directories and devices it shares.
+
+## Test the fork
+
+The [Shadow tests](server/shadow/test/) include a disposable X11 clipboard test, a read/write drive fixture, a synthetic RDPECAM-to-PipeWire test and a [motion benchmark](server/shadow/test/TestShadowMotion.py). Each script describes its prerequisites. Use isolated test displays and disposable files.
+
+The motion benchmark draws at 60 Hz, counts distinct frame markers seen by a second Xvfb display, and samples server TCP bytes. Scroll and pan measurements depend on scene content, CPU, negotiated codec, client decoding and network conditions. One local run used a Ryzen 7 9700X, two isolated Xvfb displays and an xfreerdp client with AVC disabled. The source was 3840×2160 at depth 30, padded to 3840×2756 for a tablet. The server used Progressive, native CPU flags and a 26000 kbit/s budget. Each scene ran for ten seconds.
+
+| Synthetic scene | Mean visible fps | Lowest one-second fps | Mean TCP Mbps | Peak one-second TCP Mbps |
+| --- | ---: | ---: | ---: | ---: |
+| Scrolling text | 34.3 | 29 | 4.4 | 8.1 |
+| Panning generated texture | 35.6 | 33 | 15.5 | 30.0 |
+
+These local measurements exclude VPN overhead and redirected media. They do not predict an iPad's actual display rate. Video, non-translating changes and cold frames can use substantially more bandwidth.
+
+---
+
+## Upstream README and build badges
+
 # FreeRDP: A Remote Desktop Protocol Implementation
 
 FreeRDP is a free implementation of the Remote Desktop Protocol (RDP), released under the Apache license.

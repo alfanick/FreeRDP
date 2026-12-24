@@ -205,8 +205,10 @@ static inline BOOL shadow_client_rdpgfx_reset_graphic(rdpShadowClient* client)
 
 	pdu.width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 	pdu.height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
-	pdu.monitorCount = client->subsystem->numMonitors;
-	pdu.monitorDefArray = client->subsystem->monitors;
+	/* The desktop is one selected screen, even on a multi-head host. */
+	MONITOR_DEF primary = { 0, 0, (INT32)pdu.width - 1, (INT32)pdu.height - 1, 1 };
+	pdu.monitorCount = 1;
+	pdu.monitorDefArray = &primary;
 	IFCALLRET(context->ResetGraphics, error, context, &pdu);
 
 	if (error)
@@ -2886,7 +2888,12 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	ChannelEvent = WTSVirtualChannelManagerGetEventHandle(client->vcm);
 	WINPR_ASSERT(ChannelEvent);
 
+#if defined(__linux__)
+	/* X11 implements scan codes only. Request them from mobile clients. */
+	rc = freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, FALSE);
+#else
 	rc = freerdp_settings_set_bool(settings, FreeRDP_UnicodeInput, TRUE);
+#endif
 	WINPR_ASSERT(rc);
 	rc = freerdp_settings_set_bool(settings, FreeRDP_HasHorizontalWheel, TRUE);
 	WINPR_ASSERT(rc);

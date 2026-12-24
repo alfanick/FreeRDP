@@ -324,7 +324,8 @@ static BOOL x11_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShado
 	}
 	else
 	{
-		if (flags & PTR_FLAGS_MOVE)
+		/* A touch client may send button coordinates without a preceding move. */
+		if (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3))
 			XTestFakeMotionEvent(x11->display, 0, x, y, CurrentTime);
 
 		if (flags & PTR_FLAGS_BUTTON1)
@@ -849,6 +850,30 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 		XImage* image = XGetImage(subsystem->display, subsystem->root_window, surface->x,
 		                          surface->y, surface->width, surface->height, AllPlanes, ZPixmap);
 
+		if (image && image->depth == 30)
+		{
+			/* Convert the private XImage before both comparison and encoding.
+			 * Keep the most significant eight bits of each ten-bit component. */
+			if (image->bits_per_pixel != 32)
+			{
+				XDestroyImage(image);
+				image = nullptr;
+			}
+			else
+			{
+				for (int y = 0; y < image->height; y++)
+				{
+					UINT32* row = (UINT32*)(image->data + (size_t)y * image->bytes_per_line);
+					for (int x = 0; x < image->width; x++)
+					{
+						const UINT32 pixel = row[x];
+						row[x] = 0xff000000u | ((pixel >> 6) & 0xff0000u) |
+						         ((pixel >> 4) & 0xff00u) | ((pixel >> 2) & 0xffu);
+					}
+				}
+			}
+		}
+
 		if (image)
 		{
 			status = shadow_capture_compare_with_format(
@@ -948,13 +973,12 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
-		if (status < 0)
-			goto fail_capture;
-
-		/* Restore the default error handler */
+		/* Restore the default error handler even on a failed capture. */
 		XSetErrorHandler(nullptr);
 		XSync(subsystem->display, False);
 		XUnlockDisplay(subsystem->display);
+		if (status < 0)
+			goto fail_capture;
 	}
 
 	if (status)
@@ -1411,7 +1435,17 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	subsystem->format = (ImageByteOrder(subsystem->display) == LSBFirst) ? PIXEL_FORMAT_BGRA32
 	                                                                     : PIXEL_FORMAT_ARGB32;
 
-	if ((subsystem->depth != 24) && (subsystem->depth != 32))
+	if (subsystem->depth == 30)
+	{
+		const Visual* vis = DefaultVisualOfScreen(subsystem->screen);
+		if (ImageByteOrder(subsystem->display) != LSBFirst || vis->red_mask != 0x3ff00000 ||
+		    vis->green_mask != 0x000ffc00 || vis->blue_mask != 0x000003ff)
+			return -1;
+		/* Use the XGetImage path below, never a live shared pixmap. */
+		subsystem->use_xshm = FALSE;
+		WLog_INFO(TAG, "Converting XRGB2101010 to BGRA8 for RDP");
+	}
+	else if ((subsystem->depth != 24) && (subsystem->depth != 32))
 	{
 		WLog_ERR(TAG, "unsupported X11 server color depth: %" PRIu32, subsystem->depth);
 		return -1;

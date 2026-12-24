@@ -52,6 +52,40 @@ static void dump_security_settings(const rdpSettings* settings)
 	          boolstr(tls), boolstr(nla), boolstr(ext), boolstr(aad), boolstr(rdstls));
 }
 
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* Only allow an explicit Tailscale IPv4 address. */
+static BOOL console_open(freerdp_listener* listener, const char* address, UINT16 port)
+{
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+	if (!address || inet_pton(AF_INET, address, &addr.sin_addr) != 1)
+		return FALSE;
+	const UINT32 ip = ntohl(addr.sin_addr.s_addr);
+	if ((ip & 0xffc00000u) != 0x64400000u)
+		return FALSE;
+	const char* device = "tailscale0";
+	const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return FALSE;
+	const int on = 1;
+	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device, strlen(device) + 1) ||
+	    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) ||
+	    bind(fd, (struct sockaddr*)&addr, sizeof(addr)) || listen(fd, 8) ||
+	    !listener->OpenFromSocket(listener, fd))
+	{
+		perror("console RDP listener");
+		close(fd);
+		return FALSE;
+	}
+	WLog_INFO(TAG, "Listening on %s%%%s:%u", address, device, port);
+	return TRUE;
+}
+
+#endif
+
 int main(int argc, char** argv)
 {
 	int status = 0;
@@ -198,6 +232,9 @@ int main(int argc, char** argv)
 		goto fail;
 	}
 
+#ifdef __linux__
+	server->listener->Open = console_open;
+#endif
 	if ((status = shadow_server_start(server)) < 0)
 	{
 		WLog_ERR(TAG, "Failed to start server.");

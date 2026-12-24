@@ -253,6 +253,58 @@ fail:
 	return rc;
 }
 
+/* Mixed incompressible and repeated data exercises both paths in one frame,
+ * all literal codes, a match past the 54944 distance boundary, and ring wrap. */
+static int test_ZGfxSegments(void)
+{
+	const UINT32 block = ZGFX_SEGMENTED_MAXSIZE;
+	const UINT32 size = block * 3 + 7;
+	BYTE* src = malloc(size);
+	BYTE* compressed = nullptr;
+	BYTE* decoded = nullptr;
+	ZGFX_CONTEXT* enc = zgfx_context_new(TRUE);
+	ZGFX_CONTEXT* dec = zgfx_context_new(FALSE);
+	UINT32 flags = 0;
+	UINT32 seed = 73;
+	int rc = -1;
+	if (!src || !enc || !dec)
+		goto fail;
+
+	for (UINT32 frame = 0; frame < 16; frame++)
+	{
+		for (UINT32 i = 0; i < size; i++)
+		{
+			seed = seed * 1664525u + 1013904223u;
+			src[i] = (BYTE)(seed >> 24);
+		}
+		for (UINT32 i = 0; i < block; i++)
+			src[i] = (BYTE)(i % (frame + 1));
+		memcpy(src + block + 55112, src + block, block - 55112);
+		/* A near-uniform third segment ends with a small varying literal tail. */
+		memset(src + 2 * block, 0x80, block - 16);
+		src[3 * block - 16] = 0xFF;
+		UINT32 len = 0;
+		UINT32 decodedLen = 0;
+		if (zgfx_compress(enc, src, size, &compressed, &len, &flags) < 0 || len >= size / 2 ||
+		    len < 16 || compressed[0] != ZGFX_SEGMENTED_MULTIPART || compressed[1] != 4 ||
+		    compressed[11] != 0x24 || compressed[len - 8] != 0x04 ||
+		    zgfx_decompress(dec, compressed, len, &decoded, &decodedLen, 0) < 0 ||
+		    decodedLen != size || memcmp(src, decoded, size) != 0)
+			goto fail;
+		free(compressed);
+		free(decoded);
+		compressed = decoded = nullptr;
+	}
+	rc = 0;
+fail:
+	free(src);
+	free(compressed);
+	free(decoded);
+	zgfx_context_free(enc);
+	zgfx_context_free(dec);
+	return rc;
+}
+
 int TestFreeRDPCodecZGfx(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -267,7 +319,7 @@ int TestFreeRDPCodecZGfx(int argc, char* argv[])
 	if (test_ZGfxDecompressFoxMultipart() < 0)
 		return -1;
 
-	if (test_ZGfxCompressConsistent() < 0)
+	if (test_ZGfxCompressConsistent() < 0 || test_ZGfxSegments() < 0)
 		return -1;
 
 	return 0;

@@ -30,6 +30,8 @@
 #include <freerdp/log.h>
 #include <freerdp/codec/zgfx.h>
 
+#include "rfx_bitstream.h"
+
 #define TAG FREERDP_TAG("codec")
 
 /**
@@ -69,6 +71,9 @@ struct S_ZGFX_CONTEXT
 	BYTE HistoryBuffer[2500000];
 	UINT32 HistoryIndex;
 	UINT32 HistoryBufferSize;
+
+	UINT16 positions[1u << 14];
+	const ZGFX_TOKEN* literals[256];
 };
 
 static const ZGFX_TOKEN ZGFX_TOKEN_TABLE[] = {
@@ -488,20 +493,136 @@ fail:
 	return status;
 }
 
-static BOOL zgfx_compress_segment(WINPR_ATTR_UNUSED ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
-                                  wStream* WINPR_RESTRICT s, const BYTE* WINPR_RESTRICT pSrcData,
-                                  UINT32 SrcSize, UINT32* WINPR_RESTRICT pFlags)
+/* [MS-RDPEGFX] 3.1.9.1.2.4. Only reference bytes already sent in this
+ * segment. In particular a fallback to raw bytes or a discarded frame cannot
+ * leave the encoder relying on history that the receiver never saw. */
+static BOOL zgfx_literals(const ZGFX_CONTEXT* zgfx, RFX_BITSTREAM* bs, const BYTE* data,
+                          UINT32 count)
 {
-	/* FIXME: Currently compression not implemented. Just copy the raw source */
-	if (!Stream_EnsureRemainingCapacity(s, SrcSize + 1ull))
+	while (count >= 32)
 	{
-		WLog_ERR(TAG, "Stream_EnsureRemainingCapacity failed!");
-		return FALSE;
+		/* Long unmatched ranges are cheaper as an aligned unencoded run.
+		 * Distance 0 is the escape, followed by a 15-bit count. */
+		const UINT32 chunk = MIN(count, 0x7FFFu);
+		rfx_bitstream_put_bits(bs, 0x11, 5);
+		rfx_bitstream_put_bits(bs, 0, 5);
+		rfx_bitstream_put_bits(bs, chunk, 15);
+		if (bs->bits_left < 8)
+			rfx_bitstream_put_bits(bs, 0, bs->bits_left);
+		if (rfx_bitstream_left(bs) < chunk * 8)
+			return FALSE;
+		memcpy(bs->buffer + bs->byte_pos, data, chunk);
+		bs->byte_pos += chunk;
+		count -= chunk;
+		data += chunk;
 	}
 
-	(*pFlags) |= ZGFX_PACKET_COMPR_TYPE_RDP8; /* RDP 8.0 compression format */
-	Stream_Write_UINT8(s, WINPR_ASSERTING_INT_CAST(uint8_t, *pFlags)); /* header (1 byte) */
-	Stream_Write(s, pSrcData, SrcSize);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		/* For literals in the table the 9-bit escape is reserved. */
+		const ZGFX_TOKEN* tok = zgfx->literals[data[i]];
+		if (tok)
+			rfx_bitstream_put_bits(bs, tok->prefixCode, tok->prefixLength);
+		else
+			rfx_bitstream_put_bits(bs, data[i], 9);
+	}
+	return !rfx_bitstream_eos(bs);
+}
+
+static void zgfx_match(RFX_BITSTREAM* bs, UINT32 distance, UINT32 length)
+{
+	WINPR_ASSERT(distance && distance <= ZGFX_SEGMENTED_MAXSIZE);
+	WINPR_ASSERT(length >= 4 && length <= ZGFX_SEGMENTED_MAXSIZE);
+	for (size_t i = 1; i < ARRAYSIZE(ZGFX_TOKEN_TABLE); i++)
+	{
+		const ZGFX_TOKEN* tok = &ZGFX_TOKEN_TABLE[i];
+		if (tok->tokenType && distance >= tok->valueBase &&
+		    distance - tok->valueBase < (1u << tok->valueBits))
+		{
+			rfx_bitstream_put_bits(bs, tok->prefixCode, tok->prefixLength);
+			/* Only the last distance class we use is wider than 16 bits. */
+			if (tok->valueBits > 16)
+				rfx_bitstream_put_bits(bs, 0, tok->valueBits - 16);
+			rfx_bitstream_put_bits(bs, distance - tok->valueBase, MIN(16u, tok->valueBits));
+			break;
+		}
+	}
+
+	UINT32 bits = 2;
+	while ((1u << (bits + 1)) <= length)
+		bits++;
+	/* Length prefix: bits-1 ones followed by a zero. */
+	rfx_bitstream_put_bits(bs, (1u << bits) - 2, bits);
+	rfx_bitstream_put_bits(bs, length - (1u << bits), bits);
+}
+
+static UINT32 zgfx_encode_segment(ZGFX_CONTEXT* zgfx, const BYTE* data, UINT32 size)
+{
+	if (size < 16)
+		return 0;
+	RFX_BITSTREAM bs = WINPR_C_ARRAY_INIT;
+	/* A stream that fills this buffer would expand after adding the trailer. */
+	rfx_bitstream_attach(&bs, zgfx->OutputBuffer, size - 1);
+	memset(bs.buffer, 0, bs.nbytes);
+	const UINT32 hashBits = size < 2048 ? 10 : 14;
+	memset(zgfx->positions, 0, (1u << hashBits) * sizeof(UINT16));
+
+	UINT32 pending = 0;
+	UINT32 pos = 0;
+	UINT32 misses = 0;
+	while (pos + 4 <= size)
+	{
+		UINT32 key = 0;
+		memcpy(&key, data + pos, sizeof(key));
+		const UINT32 index = (key * 2654435761u) >> (32 - hashBits);
+		UINT32 match = zgfx->positions[index];
+		zgfx->positions[index] = (UINT16)(pos + 1);
+		if (!match || memcmp(data + match - 1, data + pos, 4) != 0)
+		{
+			/* Back off on high entropy input (e.g. previously encoded video). */
+			pos += 1 + (misses++ >> 5);
+			continue;
+		}
+
+		match--;
+		/* Recover equal bytes skipped while probing incompressible data. */
+		while (pos > pending && match && data[match - 1] == data[pos - 1])
+		{
+			match--;
+			pos--;
+		}
+		UINT32 len = 4;
+		while (pos + len < size && data[match + len] == data[pos + len])
+			len++;
+
+		if (!zgfx_literals(zgfx, &bs, data + pending, pos - pending))
+			return 0;
+		zgfx_match(&bs, pos - match, len);
+		if (rfx_bitstream_eos(&bs))
+			return 0;
+		misses = 0;
+		pos += len;
+		pending = pos;
+	}
+	if (!pending || !zgfx_literals(zgfx, &bs, data + pending, size - pending))
+		return 0;
+	const UINT32 bytes = rfx_bitstream_get_processed_bytes(&bs);
+	if (bytes + 1 >= size)
+		return 0;
+	bs.buffer[bytes] = (BYTE)(bs.bits_left % 8);
+	return bytes + 1;
+}
+
+static BOOL zgfx_compress_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WINPR_RESTRICT s,
+                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
+                                  UINT32* WINPR_RESTRICT pFlags)
+{
+	if (!Stream_EnsureRemainingCapacity(s, SrcSize + 1ull))
+		return FALSE;
+	const UINT32 size = zgfx->Compressor ? zgfx_encode_segment(zgfx, pSrcData, SrcSize) : 0;
+	*pFlags = ZGFX_PACKET_COMPR_TYPE_RDP8 | (size ? PACKET_COMPRESSED : 0);
+	Stream_Write_UINT8(s, (BYTE)*pFlags);
+	Stream_Write(s, size ? zgfx->OutputBuffer : pSrcData, size ? size : SrcSize);
 	return TRUE;
 }
 
@@ -509,6 +630,9 @@ int zgfx_compress_to_stream(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WINPR_RE
                             const BYTE* WINPR_RESTRICT pUncompressed, UINT32 uncompressedSize,
                             UINT32* WINPR_RESTRICT pFlags)
 {
+	if (!zgfx || !sDst || !pUncompressed || !pFlags || !uncompressedSize ||
+	    uncompressedSize > UINT16_MAX * (UINT32)ZGFX_SEGMENTED_MAXSIZE)
+		return -1;
 	int fragment = 0;
 	UINT16 maxLength = 0;
 	UINT32 totalLength = 0;
@@ -598,11 +722,20 @@ int zgfx_compress(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, const BYTE* WINPR_RESTRICT 
                   UINT32* WINPR_RESTRICT pFlags)
 {
 	int status = 0;
+	if (!ppDstData || !pDstSize)
+		return -1;
+	*ppDstData = nullptr;
+	*pDstSize = 0;
 	wStream* s = Stream_New(nullptr, SrcSize);
+	if (!s)
+		return -1;
 	status = zgfx_compress_to_stream(zgfx, s, pSrcData, SrcSize, pFlags);
 	const size_t pos = Stream_GetPosition(s);
-	if (pos > UINT32_MAX)
-		status = -1;
+	if (status < 0 || pos > UINT32_MAX)
+	{
+		Stream_Free(s, TRUE);
+		return -1;
+	}
 	else
 	{
 		(*ppDstData) = Stream_Buffer(s);
@@ -625,6 +758,12 @@ ZGFX_CONTEXT* zgfx_context_new(BOOL Compressor)
 	if (zgfx)
 	{
 		zgfx->Compressor = Compressor;
+		for (size_t i = 1; ZGFX_TOKEN_TABLE[i].prefixLength != 0; i++)
+		{
+			const ZGFX_TOKEN* tok = &ZGFX_TOKEN_TABLE[i];
+			if (!tok->tokenType)
+				zgfx->literals[tok->valueBase] = tok;
+		}
 		zgfx->HistoryBufferSize = sizeof(zgfx->HistoryBuffer);
 		zgfx_context_reset(zgfx, FALSE);
 	}

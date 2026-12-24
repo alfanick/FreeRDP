@@ -38,6 +38,7 @@
 #include <winpr/path.h>
 #include <winpr/synch.h>
 #include <winpr/image.h>
+#include <winpr/pool.h>
 #include <winpr/sysinfo.h>
 
 #include <freerdp/log.h>
@@ -901,6 +902,8 @@ static void x11_shadow_overlay_cursor(const x11ShadowSubsystem* sub, BYTE* data,
 		return;
 	const INT64 left = (INT64)sub->common.pointerX - padX - sub->cursorHotX;
 	const INT64 top = (INT64)sub->common.pointerY - padY - sub->cursorHotY;
+	if (top >= height || top + sub->cursorHeight <= 0)
+		return;
 	for (UINT32 y = 0; y < sub->cursorHeight; y++)
 	{
 		if (top + y < 0 || top + y >= height)
@@ -1217,6 +1220,113 @@ static XImage* x11_shadow_read_image(x11ShadowSubsystem* sub, const rdpShadowSur
 	                 AllPlanes, ZPixmap);
 }
 
+typedef struct
+{
+	x11ShadowSubsystem* sub;
+	rdpShadowSurface* surface;
+	const XImage* image;
+	UINT32 start;
+	UINT32 end;
+	RECTANGLE_16 changed;
+} x11CaptureBand;
+
+/* Convert, compare and commit in cache-sized rows. The capture thread
+ * holds the surface lock and joins every disjoint band before publishing. */
+static void CALLBACK x11_shadow_convert_band(WINPR_ATTR_UNUSED PTP_CALLBACK_INSTANCE instance,
+                                             void* context, WINPR_ATTR_UNUSED PTP_WORK work)
+{
+	x11CaptureBand* band = context;
+	x11ShadowSubsystem* sub = band->sub;
+	rdpShadowSurface* surface = band->surface;
+	const XImage* image = band->image;
+	const RECTANGLE_16* r = &sub->content;
+	const UINT32 width = r->right - r->left;
+	UINT32 row[4096];
+	UINT32 x0 = width;
+	UINT32 x1 = 0;
+	UINT32 y0 = band->end;
+	UINT32 y1 = 0;
+	for (UINT32 y = band->start; y < band->end; y++)
+	{
+		const UINT32* src = (const UINT32*)(image->data + (size_t)y * image->bytes_per_line);
+		UINT32* dst = (UINT32*)(surface->data + (size_t)(y + r->top) * surface->scanline) + r->left;
+		for (UINT32 x = 0; x < width; x++)
+		{
+			const UINT32 v = src[x];
+			row[x] = 0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) |
+			         ((v >> 2) & 0xffu);
+		}
+		x11_shadow_overlay_cursor(sub, (BYTE*)row, sizeof(row), width, 1, r->left, r->top + y);
+		if (memcmp(row, dst, width * sizeof(UINT32)) == 0)
+			continue;
+
+		/* Only search outside the bounds already known to have changed. */
+		UINT32 left = 0;
+		UINT32 right = width;
+		while (left + 16 <= x0 && !memcmp(row + left, dst + left, 64))
+			left += 16;
+		while (right >= MAX(x1, left) + 16 && !memcmp(row + right - 16, dst + right - 16, 64))
+			right -= 16;
+		memcpy(dst + left, row + left, (right - left) * sizeof(UINT32));
+		x0 = MIN(x0, left);
+		x1 = MAX(x1, right);
+		y0 = MIN(y0, y);
+		y1 = y + 1;
+	}
+	if (y1)
+		band->changed = (RECTANGLE_16){ (UINT16)(x0 + r->left), (UINT16)(y0 + r->top),
+		                               (UINT16)(x1 + r->left), (UINT16)(y1 + r->top) };
+}
+
+static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* surface,
+                                    const XImage* image, RECTANGLE_16* damage)
+{
+	const RECTANGLE_16* r = &sub->content;
+	const UINT32 width = r->right - r->left;
+	const UINT32 height = r->bottom - r->top;
+	if (width != (UINT32)image->width || height != (UINT32)image->height ||
+	    width > 4096 || r->right > surface->width || r->bottom > surface->height)
+		return -1;
+
+	x11CaptureBand bands[4] = WINPR_C_ARRAY_INIT;
+	PTP_WORK work[ARRAYSIZE(bands)] = WINPR_C_ARRAY_INIT;
+	const UINT32 count = (height >= 1440 && width >= 2560) ? ARRAYSIZE(bands) : 1;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		bands[i].sub = sub;
+		bands[i].surface = surface;
+		bands[i].image = image;
+		bands[i].start = height * i / count;
+		bands[i].end = height * (i + 1) / count;
+		if (i + 1 < count)
+			work[i] = CreateThreadpoolWork(x11_shadow_convert_band, &bands[i], nullptr);
+		if (work[i])
+			SubmitThreadpoolWork(work[i]);
+		else
+			x11_shadow_convert_band(nullptr, &bands[i], nullptr);
+	}
+	for (UINT32 i = 0; i < count; i++)
+	{
+		if (work[i])
+		{
+			WaitForThreadpoolWorkCallbacks(work[i], FALSE);
+			CloseThreadpoolWork(work[i]);
+		}
+		const RECTANGLE_16* rect = &bands[i].changed;
+		if (rect->bottom)
+		{
+			if (!damage->bottom)
+				*damage = *rect;
+			damage->bottom = rect->bottom;
+			damage->left = MIN(damage->left, rect->left);
+			damage->right = MAX(damage->right, rect->right);
+		}
+	}
+	if (sub->refreshSurface)
+		*damage = (RECTANGLE_16){ 0, 0, (UINT16)surface->width, (UINT16)surface->height };
+	return damage->bottom ? 1 : 0;
+}
+
 WINPR_ATTR_NODISCARD
 static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XImage** ppimage,
                                               RECTANGLE_16* invalidRect)
@@ -1245,6 +1355,13 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 				if (image != subsystem->fb_image)
 					XDestroyImage(image);
 				image = nullptr;
+			}
+			else if (subsystem->scaleDen == 1 && image->width <= 4096)
+			{
+				*ppimage = image;
+				status = x11_shadow_update_native(subsystem, surface, image, invalidRect);
+				LeaveCriticalSection(&surface->lock);
+				return status;
 			}
 			else if (subsystem->scaleDen == 2)
 				x11_half_rgb30(image);
@@ -1398,7 +1515,9 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 		if (!empty)
 		{
-			const BOOL success = x11_shadow_surface_update_contents(
+			const BOOL alreadyCopied = image->depth == 30 && subsystem->scaleDen == 1 &&
+			                           image->width <= 4096;
+			const BOOL success = alreadyCopied || x11_shadow_surface_update_contents(
 			    surface, subsystem->format, image, &subsystem->content);
 			if (!success)
 				goto fail_capture;

@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server UDP listener for multitransport tunnels
@@ -199,6 +200,10 @@ static void udplistener_dispatch(freerdp_udp_listener* listener, const udpListen
 
 	udpListenerEntry* entry = HashTable_GetItemValue(listener->entriesByAddress, addr);
 
+	/* The dispatch table is shared by all local listener sockets. */
+	if (entry && (entry->sockfd != INVALID_SOCKET) && (entry->sockfd != sock->sockfd))
+		return;
+
 	BYTE hash[32] = WINPR_C_ARRAY_INIT;
 	const BOOL hasHash = rdpudp_get_syn_cookie_hash(data, length, hash);
 
@@ -230,6 +235,17 @@ static void udplistener_dispatch(freerdp_udp_listener* listener, const udpListen
 		}
 		if (addrlen > sizeof(entry->addr))
 			return;
+		if (entry->flow->expectedPeer.ss_family != 0)
+		{
+			struct sockaddr_storage remote = *addr;
+			if (remote.ss_family == AF_INET)
+				((struct sockaddr_in*)&remote)->sin_port = 0;
+			else if (remote.ss_family == AF_INET6)
+				((struct sockaddr_in6*)&remote)->sin6_port = 0;
+			if (!udpsocket_address_equal(&entry->flow->expectedPeer,
+			                             (const struct sockaddr*)&remote, addrlen))
+				return;
+		}
 		memcpy(&entry->addr, addr, addrlen);
 		entry->addrlen = addrlen;
 		if (!HashTable_Insert(listener->entriesByAddress, &entry->addr, entry))
@@ -400,12 +416,12 @@ static BOOL udplistener_add_socket(freerdp_udp_listener* listener, SOCKET sockfd
 /* Caller must hold the lock. */
 WINPR_ATTR_NODISCARD
 static BOOL udplistener_open_socket(freerdp_udp_listener* listener, const struct sockaddr* addr,
-                                    size_t addrlen)
+                                    size_t addrlen, const char* device)
 {
 	WINPR_ASSERT(listener);
 	WINPR_ASSERT(addr);
 
-	SOCKET sockfd = udpsocket_bind(addr, addrlen);
+	SOCKET sockfd = udpsocket_bind(addr, addrlen, device);
 	if (sockfd == INVALID_SOCKET)
 		return FALSE;
 	if (!udplistener_add_socket(listener, sockfd))
@@ -413,6 +429,8 @@ static BOOL udplistener_open_socket(freerdp_udp_listener* listener, const struct
 		closesocket(sockfd);
 		return FALSE;
 	}
+	if (device)
+		memcpy(listener->sockets[listener->socketCount - 1].device, device, strlen(device) + 1);
 	WLog_INFO(TAG, "waiting for RDP-UDP connections on %s",
 	          (addr->sa_family == AF_INET6) ? "an IPv6 address" : "an IPv4 address");
 	return TRUE;
@@ -440,7 +458,7 @@ static BOOL udplistener_open_address(freerdp_udp_listener* listener, const char*
 	BOOL opened = FALSE;
 	for (const struct addrinfo* ai = result; ai; ai = ai->ai_next)
 	{
-		if (udplistener_open_socket(listener, ai->ai_addr, ai->ai_addrlen))
+		if (udplistener_open_socket(listener, ai->ai_addr, ai->ai_addrlen, nullptr))
 			opened = TRUE;
 	}
 	freeaddrinfo(result);
@@ -836,7 +854,8 @@ BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen
 		for (size_t x = 0; (sockfd == INVALID_SOCKET) && (x < g_listener->socketCount); x++)
 		{
 			const udpListenerSocket* sock = &g_listener->sockets[x];
-			if (udpsocket_address_equal(&sock->addr, (const struct sockaddr*)&local, localLength))
+			if (strcmp(sock->device, flow->device) == 0 &&
+			    udpsocket_address_equal(&sock->addr, (const struct sockaddr*)&local, localLength))
 				sockfd = sock->sockfd;
 		}
 		/* A socket retired a moment ago is still bound until the listener thread closes it,
@@ -847,7 +866,8 @@ BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen
 		     x++)
 		{
 			const udpListenerSocket* sock = &g_listener->retired[x];
-			if (!udpsocket_address_equal(&sock->addr, (const struct sockaddr*)&local, localLength))
+			if (strcmp(sock->device, flow->device) != 0 ||
+			    !udpsocket_address_equal(&sock->addr, (const struct sockaddr*)&local, localLength))
 				continue;
 			sockfd = sock->sockfd;
 			g_listener->sockets[g_listener->socketCount++] = *sock;
@@ -855,7 +875,8 @@ BOOL udplistener_add_flow_on_address(const struct sockaddr* addr, size_t addrlen
 			(void)SetEvent(g_listener->wake);
 		}
 		if ((sockfd == INVALID_SOCKET) &&
-		    udplistener_open_socket(g_listener, (const struct sockaddr*)&local, localLength))
+		    udplistener_open_socket(g_listener, (const struct sockaddr*)&local, localLength,
+		                            flow->device))
 			sockfd = g_listener->sockets[g_listener->socketCount - 1].sockfd;
 		LeaveCriticalSection(&g_listener->lock);
 

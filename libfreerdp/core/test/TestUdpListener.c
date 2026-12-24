@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * UDP listener and flow tests over loopback
@@ -130,6 +131,61 @@ static BOOL pump(freerdp_udp_listener* listener, rdpUdpFlow* flow, BYTE* data, s
 	}
 	return FALSE;
 }
+
+#if defined(__linux__)
+static BOOL console_listener_pins_device_and_remote_address(void)
+{
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	const SOCKET server = udpsocket_bind((const struct sockaddr*)&addr, sizeof(addr), "lo");
+	TEST(server != INVALID_SOCKET);
+	char name[16] = { 0 };
+	socklen_t len = sizeof(name);
+	TEST(getsockopt(server, SOL_SOCKET, SO_BINDTODEVICE, name, &len) == 0);
+	TEST(strcmp(name, "lo") == 0);
+	len = sizeof(addr);
+	TEST(getsockname(server, (struct sockaddr*)&addr, &len) == 0);
+	TEST(udpsocket_bind((const struct sockaddr*)&addr, sizeof(addr), "nonexistent0") ==
+	     INVALID_SOCKET);
+	freerdp_udp_listener* listener = freerdp_udp_listener_new();
+	TEST(listener && freerdp_udp_listener_open_from_socket(listener, (int)server));
+	const BYTE hash[32] = { 82 };
+	rdpUdpFlow* flow = freerdp_udp_flow_new(hash);
+	TEST(flow);
+	struct sockaddr_in expected = { 0 };
+	expected.sin_family = AF_INET;
+	expected.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	memcpy(&flow->expectedPeer, &expected, sizeof(expected));
+	TEST(freerdp_udp_listener_add_flow(listener, flow));
+
+	/* A matching cookie hash from another host must not capture the flow. */
+	const SOCKET stranger = _socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	TEST(stranger != INVALID_SOCKET);
+	struct sockaddr_in other = expected;
+	other.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+	TEST(bind(stranger, (const struct sockaddr*)&other, sizeof(other)) == 0);
+	BYTE syn[SYN_LENGTH] = WINPR_C_ARRAY_INIT;
+	make_syn(syn, hash);
+	TEST(sendto(stranger, syn, sizeof(syn), 0, (const struct sockaddr*)&addr, sizeof(addr)) ==
+	     sizeof(syn));
+	TEST(freerdp_udp_listener_check(listener));
+	TEST(flow->peerLength == 0);
+	const SOCKET client = open_client(ntohs(addr.sin_port));
+	TEST(client != INVALID_SOCKET);
+	TEST(_send(client, (const char*)syn, sizeof(syn), 0) == sizeof(syn));
+	BYTE data[UDPFLOW_MAX_DATAGRAM] = WINPR_C_ARRAY_INIT;
+	size_t length = 0;
+	TEST(pump(listener, flow, data, &length));
+	TEST(length == sizeof(syn) && flow->peerLength == sizeof(expected));
+	TEST(((const struct sockaddr_in*)&flow->peer)->sin_addr.s_addr == expected.sin_addr.s_addr);
+	freerdp_udp_flow_free(flow);
+	freerdp_udp_listener_free(listener);
+	closesocket(client);
+	closesocket(stranger);
+	return TRUE;
+}
+#endif
 
 static BOOL sorts_by_cookie_hash_then_address(void)
 {
@@ -1332,6 +1388,8 @@ static BOOL a_manual_tunnel_runs_on_the_application_thread(void)
 	     !state.writeBlocked && (state.rttMs > 0) &&
 	     freerdp_peer_get_udp_send_state_full(peer, &full) && !full.writeBlocked &&
 	     (full.queuedBytes == 0) && (full.rttMs > 0) && (full.rateBytesPerSecond > 0) &&
+	     (full.counters.sentBytes >= SYN_LENGTH) && (full.counters.receivedBytes >= SYN_LENGTH) &&
+	     (full.counters.cwnd > 0) && (full.counters.version != 0) &&
 	     freerdp_peer_set_udp_send_limit(peer, 1u << 20);
 	if (!rc)
 		(void)printf("%s: no send state for a ready tunnel\n", __func__);
@@ -1606,6 +1664,10 @@ int TestUdpListener(int argc, char* argv[])
 		return -1;
 
 	int rc = -1;
+#if defined(__linux__)
+	if (!console_listener_pins_device_and_remote_address())
+		goto out;
+#endif
 	if (!sorts_by_cookie_hash_then_address())
 		goto out;
 	if (!a_bound_address_rejects_another_cookie_hash())

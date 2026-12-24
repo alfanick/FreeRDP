@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server dynamic virtual channels over the reliable UDP tunnel
@@ -31,6 +32,7 @@
 #include "rdp.h"
 #include "server.h"
 #include "server_tunnel.h"
+#include "multitransport_internal.h"
 
 #define TAG FREERDP_TAG("core.server")
 
@@ -298,6 +300,9 @@ static BOOL wts_soft_sync(WTSVirtualChannelManager* vcm)
 	{
 		rdpPeerChannel* channel =
 		    HashTable_GetItemValue(vcm->dynamicVirtualChannels, (void*)keys[x]);
+		if (channel &&
+		    !multitransport_server_channel(wts_tunnel_multitransport(vcm), channel->channelName))
+			continue;
 		/* Moving other channels now would permanently leave unanswered channels on TCP. Retry
 		 * upon client response or after SOFT_SYNC_MAX_WAIT_MS. */
 		if (channel && (channel->dvc_open_state == DVC_OPEN_STATE_NONE))
@@ -471,6 +476,7 @@ static BOOL wts_tunnel_state_changed(void* custom, UINT32 tunnelType,
 	HashTable_Unlock(vcm->dynamicVirtualChannels);
 	if (!ready && moved)
 	{
+		multitransport_server_failed(wts_tunnel_multitransport(vcm));
 		WLog_WARN(TAG, "UDP tunnel carrying channels failed, terminating the connection");
 		return FALSE;
 	}
@@ -557,6 +563,7 @@ BOOL wts_tunnel_start_soft_sync_if_due(WTSVirtualChannelManager* vcm)
 	if ((state == SOFT_SYNC_STATE_SENT) && (requestStart != 0) &&
 	    (now - requestStart > SOFT_SYNC_RESPONSE_TIMEOUT_MS))
 	{
+		multitransport_server_failed(wts_tunnel_multitransport(vcm));
 		WLog_WARN(TAG, "Soft-Sync Response timed out, terminating the connection");
 		return FALSE;
 	}
@@ -593,6 +600,7 @@ BOOL wts_tunnel_send_message(WTSVirtualChannelManager* vcm, UINT32 id, const BYT
 		vcm->tunnel->written = TRUE;
 	else
 	{
+		multitransport_server_failed(wts_tunnel_multitransport(vcm));
 		WLog_ERR(TAG, "unable to write a dynamic channel PDU to the UDP tunnel");
 		*status = FALSE;
 	}
@@ -618,6 +626,7 @@ BOOL wts_tunnel_after_drain(WTSVirtualChannelManager* vcm, BOOL status)
 	WINPR_ASSERT(vcm->client->context->rdp);
 	if (!multitransport_flush_dvc(vcm->client->context->rdp->multitransport))
 	{
+		multitransport_server_failed(wts_tunnel_multitransport(vcm));
 		WLog_ERR(TAG, "unable to write dynamic channel PDUs over the UDP tunnel");
 		return FALSE;
 	}
@@ -636,8 +645,10 @@ BOOL wts_tunnel_open_channel(WTSVirtualChannelManager* vcm, rdpPeerChannel* chan
 	/* Client responds on the same transport. */
 	BOOL rc = TRUE;
 	HashTable_Lock(vcm->dynamicVirtualChannels);
-	channel->tunnel = (vcm->tunnel->softSyncState != SOFT_SYNC_STATE_NONE) &&
-	                  InterlockedCompareExchange(&vcm->tunnel->tunnelReady, 0, 0);
+	channel->tunnel =
+	    multitransport_server_channel(wts_tunnel_multitransport(vcm), channel->channelName) &&
+	    (vcm->tunnel->softSyncState != SOFT_SYNC_STATE_NONE) &&
+	    InterlockedCompareExchange(&vcm->tunnel->tunnelReady, 0, 0);
 	*onTunnel = channel->tunnel;
 	if (channel->tunnel)
 		rc = wts_queue_drdynvc_pdu(vcm, Stream_Buffer(s), Stream_GetPosition(s), TRUE);
@@ -669,5 +680,8 @@ BOOL wts_tunnel_queue_send_item(rdpPeerChannel* channel, BYTE* buffer, UINT32 le
 	if (!channel->tunnel)
 		return FALSE;
 	*status = wts_queue_item(channel->vcm->drdynvc_channel, buffer, length, TRUE);
+	if (*status)
+		multitransport_server_record(wts_tunnel_multitransport(channel->vcm), channel->channelName,
+		                             length);
 	return TRUE;
 }

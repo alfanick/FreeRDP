@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server UDP listener: platform-specific socket code
@@ -150,7 +151,7 @@ SOCKET udpsocket_new(int family, int type, int protocol)
 	return sockfd;
 }
 
-SOCKET udpsocket_bind(const struct sockaddr* addr, size_t addrlen)
+SOCKET udpsocket_bind(const struct sockaddr* addr, size_t addrlen, const char* device)
 {
 	WINPR_ASSERT(addr);
 
@@ -158,6 +159,17 @@ SOCKET udpsocket_bind(const struct sockaddr* addr, size_t addrlen)
 	if (sockfd == INVALID_SOCKET)
 		return INVALID_SOCKET;
 
+	if (device && device[0])
+	{
+#if defined(SO_BINDTODEVICE)
+		if (_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, device,
+		                WINPR_ASSERTING_INT_CAST(int, strlen(device) + 1)) != 0)
+#endif
+		{
+			closesocket(sockfd);
+			return INVALID_SOCKET;
+		}
+	}
 	const int on = 1;
 	if ((addr->sa_family == AF_INET6) &&
 	    (_setsockopt(sockfd, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&on, sizeof(on)) != 0))

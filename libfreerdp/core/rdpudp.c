@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP-UDP reliable transport ([MS-RDPEUDP] and [MS-RDPEUDP2])
@@ -349,6 +350,7 @@ struct rdp_udp
 	                      accepted */
 	RDPUDP_STATE state;
 	UINT16 version;
+	UINT64 sentBytes, receivedBytes, retransmits;
 	BOOL offerV3;
 	BYTE cookieHash[32];
 
@@ -740,6 +742,7 @@ static BOOL rdpudp_send_raw(rdpUdp* udp, const BYTE* data, size_t length)
 			rdpudp_fail(udp, "sending failed");
 			return FALSE;
 		}
+		udp->sentBytes += length;
 		udp->lastSent = now_ms(udp);
 		return TRUE;
 	}
@@ -3025,6 +3028,7 @@ static BOOL run_timers(rdpUdp* udp)
 			}
 		}
 		p->retransmits++;
+		udp->retransmits++;
 		p->due = now + p->rto;
 		if (udp->server)
 		{
@@ -3321,6 +3325,7 @@ BOOL rdpudp_accept(rdpUdp* udp, rdpUdpSendFn send, void* sendCustom, const BYTE*
 
 	if ((udp->state != RDPUDP_STATE_CLOSED) || !is_syn(syn, length))
 		return FALSE;
+	udp->receivedBytes += length;
 
 	wStream sbuffer = WINPR_C_ARRAY_INIT;
 	wStream* s = Stream_StaticConstInit(&sbuffer, syn, length);
@@ -3441,6 +3446,7 @@ BOOL rdpudp_receive_datagram(rdpUdp* udp, BYTE* data, size_t length)
 
 	if ((udp->state != RDPUDP_STATE_ESTABLISHED) && (udp->state != RDPUDP_STATE_SYN_SENT))
 		return FALSE;
+	udp->receivedBytes += length;
 	if (!process_datagram(udp, data, length))
 	{
 		rdpudp_fail(udp, "failed to process a datagram");
@@ -3508,6 +3514,18 @@ size_t rdpudp_get_send_backlog(const rdpUdp* udp)
 size_t rdpudp_get_send_window(const rdpUdp* udp)
 {
 	return window_limit(udp);
+}
+
+void rdpudp_get_counters(const rdpUdp* udp, rdpUdpCounters* counters)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(counters);
+	counters->sentBytes = udp->sentBytes;
+	counters->receivedBytes = udp->receivedBytes;
+	counters->retransmits = udp->retransmits;
+	counters->version = udp->version;
+	counters->inFlight = WINPR_ASSERTING_INT_CAST(UINT32, udp->inFlight);
+	counters->cwnd = WINPR_ASSERTING_INT_CAST(UINT32, rdpudp_get_send_window(udp));
 }
 
 UINT32 rdpudp_get_rtt(const rdpUdp* udp)

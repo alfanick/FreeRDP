@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server UDP listener for multitransport tunnels
@@ -23,6 +24,7 @@
 
 #include <freerdp/api.h>
 #include <freerdp/server/udp.h>
+#include "rdpudp.h"
 
 /** @brief Internal library implementation of include/freerdp/server/udp.h and the server UDP API,
  * including the listener, flows, relays, and peer flow hooks.
@@ -74,6 +76,7 @@ typedef struct
 	UINT32 rttMs;       /**< Smoothed round-trip time; 0 before the first sample. */
 	UINT64 rateBytesPerSecond; /**< The congestion window rate at rttMs; 0 before the first
 	                              sample is taken. */
+	rdpUdpCounters counters;
 } rdpUdpSendState;
 
 /** @brief Callbacks from FreeRDP_UdpPeerCallbacks and internal hooks. Executed on the thread

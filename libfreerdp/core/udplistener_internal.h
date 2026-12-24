@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server UDP listener: internals shared by its source files
@@ -107,6 +108,10 @@ struct rdp_udp_flow
 	/* Client address, reached via one of the listener's sockets */
 	SOCKET sockfd;
 	struct sockaddr_storage peer;
+	/* Set before registration. A client may use a different UDP source
+	 * port, but the SYN must still originate at its TCP peer address. */
+	struct sockaddr_storage expectedPeer;
+	char device[16];
 	size_t peerLength;
 	udpLocalAddress local; /* Local address used for sending replies */
 
@@ -140,6 +145,7 @@ typedef struct
 typedef struct
 {
 	struct sockaddr_storage addr; /* The address the socket is bound to */
+	char device[16];
 	size_t addrlen;
 	SOCKET sockfd;
 	HANDLE event;
@@ -218,7 +224,8 @@ FREERDP_LOCAL void udpsocket_set_no_inherit(SOCKET sockfd);
 /** Creates a UDP listener socket bound to addr.
  *  @return INVALID_SOCKET on failure */
 WINPR_ATTR_NODISCARD
-FREERDP_LOCAL SOCKET udpsocket_bind(const struct sockaddr* addr, size_t addrlen);
+FREERDP_LOCAL SOCKET udpsocket_bind(const struct sockaddr* addr, size_t addrlen,
+                                    const char* device);
 
 /** Prevents listener socket from reporting ICMP errors from previous replies. */
 FREERDP_LOCAL void udpsocket_ignore_icmp_errors(SOCKET sockfd);

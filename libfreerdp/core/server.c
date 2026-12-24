@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Channels
@@ -44,6 +45,9 @@
 
 #include "server.h"
 #include "server_tunnel.h"
+#if defined(WITH_RDPEUDP_SERVER)
+#include "multitransport_internal.h"
+#endif
 
 #define TAG FREERDP_TAG("core.server")
 #ifdef WITH_DEBUG_DVC
@@ -473,6 +477,11 @@ static BOOL wts_read_drdynvc_pdu_ready(rdpPeerChannel* channel, wStream* s, UINT
 	if (wts_tunnel_is_soft_sync_response(Cmd))
 		return wts_tunnel_read_soft_sync_response(channel->vcm, s);
 
+#if defined(WITH_RDPEUDP_SERVER)
+	if (fromTunnel && dvc)
+		multitransport_server_record(channel->vcm->client->context->rdp->multitransport,
+		                             dvc->channelName, Stream_Length(s));
+#endif
 	const BOOL rc = wts_read_drdynvc_pdu_ready_guarded(s, Cmd, Sp, ChannelId, dvc);
 	if (table)
 		HashTable_Unlock(table);

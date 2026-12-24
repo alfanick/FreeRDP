@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP-UDP reliable transport ([MS-RDPEUDP] and [MS-RDPEUDP2])
@@ -37,6 +38,15 @@
  * Not thread-safe; the caller must serialize access.
  */
 typedef struct rdp_udp rdpUdp;
+
+typedef struct
+{
+	UINT64 sentBytes, receivedBytes, retransmits;
+	UINT32 version, cwnd, inFlight;
+} rdpUdpCounters;
+
+/** Called under the EMT lock, like the remaining RDP-UDP state getters. */
+FREERDP_LOCAL void rdpudp_get_counters(const rdpUdp* udp, rdpUdpCounters* counters);
 
 typedef enum
 {

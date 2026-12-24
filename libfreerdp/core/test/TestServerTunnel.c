@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Soft-Sync triggers of the server's dynamic channels over the UDP tunnel
@@ -23,6 +24,17 @@
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
 #include <winpr/thread.h>
+
+#include <freerdp/channels/rdpgfx.h>
+#include <freerdp/channels/rdpsnd.h>
+#include <freerdp/channels/audin.h>
+#include <freerdp/channels/rdpecam.h>
+#include <freerdp/peer.h>
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#endif
 
 /* Include the source file directly because Soft-Sync triggers are defined as static. */
 // NOLINTNEXTLINE(bugprone-suspicious-include)
@@ -243,11 +255,97 @@ static BOOL tunnel_data_ahead_of_the_response_waits(void)
 	return TRUE;
 }
 
+#if defined(__linux__)
+/* Use a real TCP peer so address checks and the retry table see independent client ports. */
+static BOOL console_routes_and_retries(void)
+{
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in addr = { 0 };
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t len = sizeof(addr);
+	TEST(listener >= 0);
+	TEST(setsockopt(listener, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) == 0);
+	TEST(bind(listener, (const struct sockaddr*)&addr, len) == 0);
+	TEST(getsockname(listener, (struct sockaddr*)&addr, &len) == 0);
+	TEST(listen(listener, 1) == 0);
+	for (int attempt = 0; attempt < 2; attempt++)
+	{
+		const int fd = socket(AF_INET, SOCK_STREAM, 0);
+		TEST(fd >= 0);
+		TEST(connect(fd, (const struct sockaddr*)&addr, len) == 0);
+		const int accepted = accept(listener, nullptr, nullptr);
+		TEST(accepted >= 0);
+		freerdp_peer* peer = freerdp_peer_new(accepted);
+		TEST(peer && freerdp_peer_context_new(peer));
+		rdpContext* ctx = peer->context;
+		TEST(!freerdp_multitransport_server_enable(ctx, "0.0.0.0", "lo", TRUE));
+		TEST(!freerdp_multitransport_server_enable(ctx, "127.0.0.2", "lo", TRUE));
+		TEST(!freerdp_multitransport_server_enable(ctx, "127.0.0.1", nullptr, TRUE));
+		if (attempt == 0)
+		{
+			TEST(freerdp_multitransport_server_enable(ctx, "127.0.0.1", "lo", TRUE));
+			rdpMultitransport* multi = ctx->rdp->multitransport;
+			TEST(multitransport_server_channel(multi, "RDCamera_Device_123"));
+			TEST(multitransport_server_channel(multi, AUDIN_DVC_CHANNEL_NAME));
+			TEST(!multitransport_server_channel(multi, RDPECAM_CONTROL_DVC_CHANNEL_NAME));
+			TEST(!multitransport_server_channel(multi, "rdpsnd"));
+
+			tunnelFixture f;
+			TEST(fixture_init(&f));
+			f.vcm.client = peer;
+			(void)InterlockedIncrement(&f.tunnel.tunnelReady);
+			memcpy(f.channel.channelName, "unknown", sizeof("unknown"));
+			TEST(wts_soft_sync(&f.vcm));
+			TEST(!f.channel.tunnel && f.tunnel.softSyncState == SOFT_SYNC_STATE_NONE);
+			memcpy(f.channel.channelName, RDPGFX_DVC_CHANNEL_NAME, sizeof(RDPGFX_DVC_CHANNEL_NAME));
+			TEST(wts_soft_sync(&f.vcm));
+			TEST(f.channel.tunnel && f.tunnel.softSyncState == SOFT_SYNC_STATE_SENT);
+			BYTE* bytes = calloc(1, 12);
+			BOOL status = FALSE;
+			TEST(bytes && wts_tunnel_queue_send_item(&f.channel, bytes, 12, &status) && status);
+			FreeRDP_MultitransportStats stats = WINPR_C_ARRAY_INIT;
+			TEST(freerdp_multitransport_server_get_stats(ctx, &stats));
+			TEST(stats.gfx && stats.gfxBytes == 12 && !stats.media);
+
+			/* The same allowlist applies to channels opened after Soft-Sync. */
+			rdpPeerChannel late = WINPR_C_ARRAY_INIT;
+			BOOL onTunnel = FALSE;
+			wStream* s = Stream_New(nullptr, 8);
+			TEST(s);
+			Stream_Write_UINT8(s, 0);
+			memcpy(late.channelName, "input", sizeof("input"));
+			TEST(wts_tunnel_open_channel(&f.vcm, &late, s, &onTunnel) && !onTunnel);
+			memcpy(late.channelName, RDPSND_DVC_CHANNEL_NAME, sizeof(RDPSND_DVC_CHANNEL_NAME));
+			TEST(wts_tunnel_open_channel(&f.vcm, &late, s, &onTunnel) && onTunnel);
+			Stream_Free(s, TRUE);
+			TEST(!wts_tunnel_state_changed(&f.vcm, TUNNELTYPE_UDPFECR,
+			                               FREERDP_MULTITRANSPORT_TUNNEL_NONE));
+			fixture_free(&f);
+		}
+		else
+		{
+			TEST(!freerdp_multitransport_server_enable(ctx, "127.0.0.1", "lo", TRUE));
+			TEST(!freerdp_settings_get_bool(ctx->settings, FreeRDP_SupportMultitransport));
+		}
+		freerdp_peer_context_free(peer);
+		freerdp_peer_free(peer);
+		close(fd);
+	}
+	close(listener);
+	return TRUE;
+}
+#endif
+
 int TestServerTunnel(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
 	WINPR_UNUSED(argv);
 
+#if defined(__linux__)
+	if (!console_routes_and_retries())
+		return -1;
+#endif
 	if (!a_create_response_wakes_soft_sync())
 		return -1;
 	if (!soft_sync_leaves_a_lost_tunnel_alone())

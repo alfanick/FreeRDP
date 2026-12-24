@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server side of the reliable UDP multitransport tunnel
@@ -18,6 +19,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include <winpr/atexit.h>
+#include <winpr/sysinfo.h>
 #include <winpr/assert.h>
 #include <winpr/interlocked.h>
 #include <winpr/synch.h>
@@ -27,15 +30,21 @@
 #if !defined(_WIN32)
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #endif
 #include <freerdp/log.h>
 #include <freerdp/server/udp.h>
+#include <freerdp/channels/rdpgfx.h>
+#include <freerdp/channels/rdpsnd.h>
+#include <freerdp/channels/audin.h>
+#include <freerdp/channels/rdpecam.h>
 
 #include "settings.h"
 #include "rdp.h"
 #include "transport.h"
 #include "rdpemt.h"
 #include "udplistener.h"
+#include "udplistener_internal.h"
 #include "multitransport_internal.h"
 #include "../crypto/certificate.h"
 #include "../crypto/privatekey.h"
@@ -56,6 +65,234 @@
 
 /* Request headerTypeId per [MS-RDPBCGR] 2.2.14.3 */
 #define TYPE_ID_AUTODETECT_REQUEST 0x00
+
+static INIT_ONCE retryOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION retryLock;
+static mt_retry retryTable[16];
+
+static void retry_free(void)
+{
+	DeleteCriticalSection(&retryLock);
+}
+
+static BOOL CALLBACK retry_init(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
+                                WINPR_ATTR_UNUSED PVOID* context)
+{
+	if (!InitializeCriticalSectionAndSpinCount(&retryLock, 4000))
+		return FALSE;
+	(void)winpr_atexit(retry_free);
+	return TRUE;
+}
+
+static BOOL server_cooldown(const mt_retry* endpoint, BOOL failed)
+{
+	if (!InitOnceExecuteOnce(&retryOnce, retry_init, nullptr, nullptr))
+		return TRUE;
+	const UINT64 now = GetTickCount64();
+	BOOL blocked = FALSE;
+	EnterCriticalSection(&retryLock);
+	mt_retry* oldest = &retryTable[0];
+	for (size_t i = 0; i < ARRAYSIZE(retryTable); i++)
+	{
+		mt_retry* entry = &retryTable[i];
+		if (entry->until <= now)
+			memset(entry, 0, sizeof(*entry));
+		else if (udpsocket_address_equal(&entry->local, (const struct sockaddr*)&endpoint->local,
+		                                 sizeof(endpoint->local)) &&
+		         udpsocket_address_equal(&entry->peer, (const struct sockaddr*)&endpoint->peer,
+		                                 sizeof(endpoint->peer)))
+		{
+			blocked = TRUE;
+			oldest = entry;
+			break;
+		}
+		if (entry->until < oldest->until)
+			oldest = entry;
+	}
+	if (failed)
+	{
+		*oldest = *endpoint;
+		oldest->until = now + 30000;
+	}
+	LeaveCriticalSection(&retryLock);
+	return blocked;
+}
+
+void multitransport_server_failed(rdpMultitransport* multi)
+{
+	if (multi && multi->device[0] && !server_cooldown(&multi->endpoint, TRUE))
+		WLog_WARN(TAG, "UDP stream lost, reconnects from this peer use TCP for 30 seconds");
+}
+
+BOOL freerdp_multitransport_server_enable(rdpContext* context, const char* bindAddress,
+                                          const char* interfaceName, BOOL media)
+{
+	if (!context || !context->rdp || !context->ServerMode || !context->peer)
+		return FALSE;
+	rdpMultitransport* multi = context->rdp->multitransport;
+	if (!multi || multi->reliable || multi->device[0])
+		return FALSE;
+	rdpSettings* settings = context->settings;
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, FALSE) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, 0))
+		return FALSE;
+#if defined(__linux__) && defined(SO_BINDTODEVICE)
+	if (!interfaceName || !interfaceName[0] || strlen(interfaceName) >= sizeof(multi->device))
+		return FALSE;
+	struct sockaddr_storage local = WINPR_C_ARRAY_INIT;
+	size_t length = 0;
+	size_t peerLength = 0;
+	if (!bindAddress || !transport_get_local_address(context->rdp->transport, &local, &length) ||
+	    !transport_get_peer_address(context->rdp->transport, &multi->endpoint.peer, &peerLength) ||
+	    local.ss_family != multi->endpoint.peer.ss_family)
+		return FALSE;
+	if (local.ss_family == AF_INET)
+	{
+		const struct sockaddr_in* a = (const struct sockaddr_in*)&local;
+		struct in_addr ip = WINPR_C_ARRAY_INIT;
+		if (!a->sin_port || inet_pton(AF_INET, bindAddress, &ip) != 1 || ip.s_addr == INADDR_ANY ||
+		    ip.s_addr != a->sin_addr.s_addr)
+			return FALSE;
+	}
+	else if (local.ss_family == AF_INET6)
+	{
+		const struct sockaddr_in6* a = (const struct sockaddr_in6*)&local;
+		struct in6_addr ip = WINPR_C_ARRAY_INIT;
+		if (!a->sin6_port || inet_pton(AF_INET6, bindAddress, &ip) != 1 ||
+		    IN6_IS_ADDR_UNSPECIFIED(&ip) || IN6_IS_ADDR_V4MAPPED(&ip) ||
+		    memcmp(&ip, &a->sin6_addr, sizeof(ip)) != 0)
+			return FALSE;
+	}
+	else
+		return FALSE;
+	/* The UDP source port is chosen separately from TCP. */
+	if (local.ss_family == AF_INET)
+		((struct sockaddr_in*)&multi->endpoint.peer)->sin_port = 0;
+	else
+		((struct sockaddr_in6*)&multi->endpoint.peer)->sin6_port = 0;
+	multi->endpoint.local = local;
+	if (server_cooldown(&multi->endpoint, FALSE))
+	{
+		WLog_INFO(TAG, "Using TCP during this peer's UDP retry interval");
+		return FALSE;
+	}
+
+	/* The upstream listener binds only when the client accepts the capability.
+	 * Reject a failed device bind before offering a tunnel to the peer. */
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
+	                                 TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
+		return FALSE;
+	multi->media = media;
+	memcpy(multi->device, interfaceName, strlen(interfaceName) + 1);
+	return TRUE;
+#else
+	WINPR_UNUSED(bindAddress);
+	WINPR_UNUSED(interfaceName);
+	WINPR_UNUSED(media);
+	return FALSE;
+#endif
+}
+
+typedef enum
+{
+	MT_DVC_TCP,
+	MT_DVC_GFX,
+	MT_DVC_AUDIO,
+	MT_DVC_MICROPHONE,
+	MT_DVC_CAMERA
+} mt_dvc_kind;
+
+/* Only these dynamic channels opt into the ordered UDP tunnel. A static
+ * rdpsnd, drdynvc itself, clipboard and disk redirection remain on TCP. */
+static mt_dvc_kind wts_route_for(const rdpMultitransport* multi, const char* name)
+{
+	if (strcmp(name, RDPGFX_DVC_CHANNEL_NAME) == 0)
+		return MT_DVC_GFX;
+	if (!multi->media)
+		return MT_DVC_TCP;
+	if (strcmp(name, RDPSND_DVC_CHANNEL_NAME) == 0)
+		return MT_DVC_AUDIO;
+	if (strcmp(name, AUDIN_DVC_CHANNEL_NAME) == 0)
+		return MT_DVC_MICROPHONE;
+	if (strcmp(name, RDPECAM_CONTROL_DVC_CHANNEL_NAME) != 0)
+	{
+		static const char* const prefixes[] = { "RDCamera_Device_", "avfoundation-",
+			                                    "android-camera-", "/dev/video", "usb-" };
+		for (size_t i = 0; i < ARRAYSIZE(prefixes); i++)
+		{
+			const size_t n = strlen(prefixes[i]);
+			if (strncmp(name, prefixes[i], n) == 0 && name[n])
+				return MT_DVC_CAMERA;
+		}
+	}
+	return MT_DVC_TCP;
+}
+
+BOOL multitransport_server_channel(rdpMultitransport* multi, const char* name)
+{
+	return !multi || !multi->device[0] || wts_route_for(multi, name) != MT_DVC_TCP;
+}
+
+void multitransport_server_record(rdpMultitransport* multi, const char* name, size_t length)
+{
+	if (!multi || !multi->device[0])
+		return;
+	const mt_dvc_kind kind = wts_route_for(multi, name);
+	EnterCriticalSection(&multi->lock);
+	switch (kind)
+	{
+		case MT_DVC_GFX:
+			multi->stats.gfxBytes += length;
+			multi->stats.gfx = TRUE;
+			break;
+		case MT_DVC_CAMERA:
+			multi->stats.cameraBytes += length;
+			multi->stats.media = TRUE;
+			break;
+		case MT_DVC_AUDIO:
+			multi->stats.audioBytes += length;
+			multi->stats.media = TRUE;
+			break;
+		case MT_DVC_MICROPHONE:
+			multi->stats.microphoneBytes += length;
+			multi->stats.media = TRUE;
+			break;
+		default:
+			break;
+	}
+	LeaveCriticalSection(&multi->lock);
+}
+
+BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
+                                             FreeRDP_MultitransportStats* stats)
+{
+	if (!context || !context->rdp || !context->ServerMode || !stats)
+		return FALSE;
+	rdpMultitransport* multi = context->rdp->multitransport;
+	if (!multi || !multi->device[0])
+		return FALSE;
+	EnterCriticalSection(&multi->lock);
+	*stats = multi->stats;
+	stats->ready = multi->reliableState == FREERDP_MULTITRANSPORT_TUNNEL_READY;
+	if (multi->reliable)
+	{
+		rdpUdpSendState state = WINPR_C_ARRAY_INIT;
+		rdpemt_get_send_state(multi->reliable, &state);
+		stats->queuedBytes = WINPR_ASSERTING_INT_CAST(UINT32, MIN(state.queuedBytes, UINT32_MAX));
+		stats->rttMs = state.rttMs;
+		stats->version = state.counters.version;
+		stats->inFlight = state.counters.inFlight;
+		stats->cwnd = state.counters.cwnd;
+		stats->sentBytes = state.counters.sentBytes;
+		stats->receivedBytes = state.counters.receivedBytes;
+		stats->retransmits = state.counters.retransmits;
+	}
+	LeaveCriticalSection(&multi->lock);
+	return TRUE;
+}
 
 /* Invokes the application's callback hook; must be called from the main loop thread. */
 static void multitransport_server_notify_link_state(rdpMultitransport* multi,
@@ -195,7 +432,15 @@ static BOOL multitransport_server_route_flow(rdpMultitransport* multi, rdpEmt* e
 	WINPR_ASSERT(emt);
 
 	rdpUdpFlow* flow = rdpemt_get_flow(emt);
-	if (multi->udpCallbacks.OfferTunnel)
+	if (multi->device[0])
+	{
+		/* Never delegate a restricted flow to an unrestricted relay. */
+		if (multi->udpCallbacks.OfferTunnel)
+			return FALSE;
+		flow->expectedPeer = multi->endpoint.peer;
+		memcpy(flow->device, multi->device, sizeof(flow->device));
+	}
+	else if (multi->udpCallbacks.OfferTunnel)
 		return multi->udpCallbacks.OfferTunnel(multi->udpCustom, flow,
 		                                       freerdp_udp_flow_get_cookie_hash(flow));
 
@@ -215,6 +460,9 @@ static BOOL multitransport_server_route_flow(rdpMultitransport* multi, rdpEmt* e
 		WLog_INFO(TAG, "UDP is not offered because the main connection is not over TCP/IP");
 		return FALSE;
 	}
+	if (multi->device[0] && !udpsocket_address_equal(&multi->endpoint.local,
+	                                                 (const struct sockaddr*)&local, localLength))
+		return FALSE;
 	return udplistener_add_flow_on_address((const struct sockaddr*)&local, localLength, flow);
 }
 

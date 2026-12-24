@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Multitransport tunnel ([MS-RDPEMT]) over reliable RDP-UDP
@@ -1736,6 +1737,7 @@ void rdpemt_get_send_state(rdpEmt* emt, rdpUdpSendState* state)
 	state->writeBlocked = emt->writeBlocked;
 	state->queuedBytes = emt->sendQueueBytes + rdpudp_get_send_backlog(emt->udp) * max;
 	state->rttMs = rtt;
+	rdpudp_get_counters(emt->udp, &state->counters);
 	state->rateBytesPerSecond =
 	    (rtt > 0) ? (1000ull * rdpudp_get_send_window(emt->udp) * max) / rtt : 0;
 	LeaveCriticalSection(&emt->lock);

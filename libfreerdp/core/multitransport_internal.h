@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Multitransport internals shared by the client and server code
@@ -49,6 +50,17 @@ typedef struct
 	size_t length;
 } mt_event;
 
+#if defined(WITH_RDPEUDP_SERVER)
+/* Remember a failed migration only for this TCP listener and remote host.
+ * No source port, credentials, or persistent state. */
+typedef struct
+{
+	struct sockaddr_storage local;
+	struct sockaddr_storage peer;
+	UINT64 until;
+} mt_retry;
+#endif
+
 struct rdp_multitransport
 {
 	rdpRdp* rdp;
@@ -56,6 +68,14 @@ struct rdp_multitransport
 	MultiTransportRequestCb MtRequest;
 	MultiTransportResponseCb MtResponse;
 
+#if defined(WITH_RDPEUDP_SERVER)
+	/* Console policy is immutable after peer initialization. Other FreeRDP
+	 * servers retain their regular routing and listener behavior. */
+	mt_retry endpoint;
+	char device[16];
+	BOOL media;
+	FreeRDP_MultitransportStats stats; /* Protected by lock */
+#endif
 	/* Server-side data */
 	UINT32 reliableReqId;
 
@@ -144,6 +164,11 @@ FREERDP_LOCAL BOOL multitransport_notify_state(rdpMultitransport* multi,
 #endif
 
 #if defined(WITH_RDPEUDP_SERVER)
+
+FREERDP_LOCAL void multitransport_server_failed(rdpMultitransport* multi);
+FREERDP_LOCAL BOOL multitransport_server_channel(rdpMultitransport* multi, const char* name);
+FREERDP_LOCAL void multitransport_server_record(rdpMultitransport* multi, const char* name,
+                                                size_t bytes);
 
 /** Prepares the offer to be sent in the server's next request. */
 WINPR_ATTR_NODISCARD

@@ -79,6 +79,8 @@ struct rdp_peer_channel
 
 	char channelName[128];
 	CRITICAL_SECTION writeLock;
+	size_t offset;
+	size_t total;
 };
 
 struct WTSVirtualChannelManager

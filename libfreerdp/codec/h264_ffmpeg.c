@@ -1085,7 +1085,13 @@ static const AVCodec* software_encoder(void)
 	const AVCodec* codec = avcodec_find_encoder_by_name("libx264");
 	if (!codec)
 		codec = avcodec_find_encoder_by_name("libopenh264");
+#if defined(__linux__)
+	/* Generic codec lookup may select an NVENC, VAAPI or V4L2 wrapper.
+	 * An absent software backend must let Shadow negotiate Progressive. */
+	return codec;
+#else
 	return codec ? codec : avcodec_find_encoder(AV_CODEC_ID_H264);
+#endif
 }
 
 static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,

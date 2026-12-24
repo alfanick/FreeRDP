@@ -9,6 +9,11 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
 
+#if defined(WITH_VIDEO_FFMPEG) && defined(__linux__) && !defined(WITH_OPENH264)
+#include <libavcodec/avcodec.h>
+#define TEST_FFMPEG_RUNTIME
+#endif
+
 #if defined(WITH_APPLE_VIDEOTOOLBOX)
 #include <CoreMedia/CoreMedia.h>
 #include <freerdp/codec/video.h>
@@ -432,9 +437,31 @@ static const BYTE avc444_p[] = {
 	0xA5, 0x7B, 0x00, 0x00, 0x01, 0x41, 0x12, 0x68, 0xEC, 0x7F, 0xFA, 0xE1, 0x80,
 };
 
+/* The same two pictures using constrained baseline, ref=1. FFmpeg's
+ * libopenh264 decoder buffers an additional frame for High profile. */
+static const BYTE baseline_idr[] = {
+	0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x0A,
+	0xDA, 0x10, 0x9A, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xC0,
+	0xF1, 0x22, 0x6A, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x02, 0x32, 0xC8, 0x00, 0x00,
+	0x01, 0x65, 0x88, 0x84, 0x3A, 0x11, 0x8A, 0x00, 0x02, 0x45, 0x31, 0xC0, 0x00, 0x42,
+	0xEE, 0x38, 0x00, 0x08, 0x68, 0x49, 0xC9, 0xC9, 0xD7, 0x5D, 0x75, 0xE0, 0x00, 0x00,
+	0x01, 0x65, 0x12, 0x22, 0x10, 0xE8, 0x46, 0x28, 0x00, 0x09, 0x14, 0xC7, 0x00, 0x01,
+	0x0B, 0xB8, 0xE0, 0x00, 0x21, 0xA1, 0x27, 0x27, 0x27, 0x5D, 0x75, 0xD7, 0x80,
+};
+
+static const BYTE baseline_p[] = {
+	0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x23,
+	0xCA, 0x7C, 0x1C, 0x00, 0x04, 0x11, 0x40, 0x00, 0x40, 0xA3, 0xCC, 0x3C,
+	0x3F, 0xFC, 0x8E, 0x00, 0x00, 0x01, 0x41, 0x12, 0x68, 0x8F, 0x13,
+};
+
 WINPR_ATTR_NODISCARD
-static BOOL testDecodeAvc444(UINT32 codec)
+static BOOL testDecodeAvc444(UINT32 codec, BOOL baseline)
 {
+	const BYTE* idr = baseline ? baseline_idr : avc444_idr;
+	const BYTE* p = baseline ? baseline_p : avc444_p;
+	const UINT32 idrSize = baseline ? sizeof(baseline_idr) : sizeof(avc444_idr);
+	const UINT32 pSize = baseline ? sizeof(baseline_p) : sizeof(avc444_p);
 	BOOL rc = FALSE;
 	const RECTANGLE_16 full = { 0, 0, 64, 64 };
 	const RECTANGLE_16 partial = { 16, 16, 48, 32 };
@@ -454,17 +481,17 @@ static BOOL testDecodeAvc444(UINT32 codec)
 	memset(separate, 0xA5, sizeof(separate));
 
 	/* Op 0 decodes main and dependent auxiliary frames in one update. */
-	if (avc444_decompress(combinedContext, 0, &full, 1, avc444_idr, sizeof(avc444_idr), &full, 1,
-	                      avc444_p, sizeof(avc444_p), combined, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(combinedContext, 0, &full, 1, idr, idrSize, &full, 1, p, pSize, combined,
+	                      format, stride, 64, 64, codec) != 0)
 		goto fail;
 
 	/* Ops 1 and 2 deliver the same frames as separate partial updates. */
-	if (avc444_decompress(separateContext, 1, &partial, 1, avc444_idr, sizeof(avc444_idr), nullptr,
-	                      0, nullptr, 0, separate, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(separateContext, 1, &partial, 1, idr, idrSize, nullptr, 0, nullptr, 0,
+	                      separate, format, stride, 64, 64, codec) != 0)
 		goto fail;
 	memcpy(luma, &separate[sampleOffset], sizeof(luma));
-	if (avc444_decompress(separateContext, 2, &partial, 1, avc444_p, sizeof(avc444_p), nullptr, 0,
-	                      nullptr, 0, separate, format, stride, 64, 64, codec) != 0)
+	if (avc444_decompress(separateContext, 2, &partial, 1, p, pSize, nullptr, 0, nullptr, 0,
+	                      separate, format, stride, 64, 64, codec) != 0)
 		goto fail;
 
 	/* Both the main picture and the auxiliary correction must produce output. */
@@ -787,6 +814,16 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	h264_context_free(probe);
 #endif
 
+	BOOL baseline = FALSE;
+#ifdef TEST_FFMPEG_RUNTIME
+	const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_H264);
+	if (!decoder)
+	{
+		(void)fprintf(stderr, "[%s] no H.264 decoder in the installed FFmpeg\n", __func__);
+		return 77;
+	}
+	baseline = strcmp(decoder->name, "libopenh264") == 0;
+#endif
 	/* Decoder tests also run when no encoder backend is configured. */
 	if (!testContextOptions(FALSE, width, height))
 		return -1;
@@ -797,8 +834,25 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 #endif
 	/* Both AVC444 packing formats must support combined and separate updates. */
-	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444) || !testDecodeAvc444(RDPGFX_CODECID_AVC444v2))
+	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444, baseline) ||
+	    !testDecodeAvc444(RDPGFX_CODECID_AVC444v2, baseline))
 		return -1;
+
+#ifdef TEST_FFMPEG_RUNTIME
+	if (!avcodec_find_encoder_by_name("libx264") && !avcodec_find_encoder_by_name("libopenh264"))
+	{
+		/* Shadow probes this before selecting AVC. A hardware-only wrapper
+		 * must not be reported as an available software encoder. */
+		H264_CONTEXT* probe = h264_context_new(TRUE);
+		if (probe)
+		{
+			h264_context_free(probe);
+			return -1;
+		}
+		(void)fprintf(stderr, "[%s] no software H.264 encoder in the installed FFmpeg\n", __func__);
+		return 77;
+	}
+#endif
 
 #if defined(WITH_MEDIA_FOUNDATION) || defined(WITH_OPENH264) || defined(WITH_VIDEO_FFMPEG) || \
     defined(WITH_MEDIACODEC) || defined(WITH_APPLE_VIDEOTOOLBOX)

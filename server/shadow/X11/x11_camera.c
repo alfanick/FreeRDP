@@ -256,6 +256,7 @@ static BOOL camera_prepare(ShadowCameraDevice* camera)
 	if (m->Format != CAM_MEDIA_FORMAT_H264 && m->Format != CAM_MEDIA_FORMAT_MJPG)
 		return TRUE;
 
+#ifdef WITH_FFMPEG_HWACCEL
 	const char* hw = getenv("FREERDP_SHADOW_HWACCEL");
 	if (hw && (!strcmp(hw, "auto") || !strcmp(hw, "1")))
 	{
@@ -263,6 +264,7 @@ static BOOL camera_prepare(ShadowCameraDevice* camera)
 		if (camera->download && camera_decoder(camera, TRUE))
 			return TRUE;
 	}
+#endif
 	return camera_decoder(camera, FALSE);
 }
 
@@ -553,9 +555,13 @@ static unsigned camera_score(const CAM_MEDIA_TYPE_DESCRIPTION* m, BOOL fullHD)
 	switch (m->Format)
 	{
 		case CAM_MEDIA_FORMAT_H264:
+			if (!avcodec_find_decoder(AV_CODEC_ID_H264))
+				return 0;
 			score = 30000;
 			break;
 		case CAM_MEDIA_FORMAT_MJPG:
+			if (!avcodec_find_decoder(AV_CODEC_ID_MJPEG))
+				return 0;
 			score = 20000;
 			break;
 		case CAM_MEDIA_FORMAT_NV12:
@@ -593,7 +599,10 @@ static UINT camera_formats(CameraDeviceServerContext* ctx,
 		}
 	}
 	if (!best)
+	{
+		WLog_WARN(TAG, "No client camera format supported by the installed decoders");
 		return ERROR_NOT_SUPPORTED;
+	}
 	const CAM_MEDIA_TYPE_DESCRIPTION* media = &camera->media;
 	WLog_INFO(TAG, "Camera stream %u, format %u, %ux%u at %u/%u fps", camera->stream,
 	          (unsigned)media->Format, media->Width, media->Height, media->FrameRateNumerator,

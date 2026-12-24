@@ -80,6 +80,11 @@ add_executable(${MODULE_NAME} ${SRCS} ${CURSOR_TESTCASES_H} ${CURSOR_TESTCASES_C
 
 target_link_libraries(${MODULE_NAME} PRIVATE freerdp)
 
+if(WITH_VIDEO_FFMPEG AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WITH_OPENH264 AND NOT BUILD_TESTING_NO_H264)
+  target_include_directories(${MODULE_NAME} SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(${MODULE_NAME} PRIVATE ${FFMPEG_LIBRARIES})
+endif()
+
 if(WITH_APPLE_VIDEOTOOLBOX)
   target_link_libraries(${MODULE_NAME} PRIVATE ${COREMEDIA_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
 endif()
@@ -90,6 +95,10 @@ foreach(test ${TESTS})
   get_filename_component(TestName ${test} NAME_WE)
   add_test(NAME ${TestName} COMMAND ${MODULE_NAME} ${TestName})
 endforeach()
+
+if(NOT BUILD_TESTING_NO_H264)
+  set_tests_properties(TestFreeRDPCodecH264 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")
 

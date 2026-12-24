@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * static channel utility functions
@@ -30,8 +31,15 @@ struct ChannelPduTracker
 	wStream* currentPacket;
 	char buffer[CHANNEL_PDU_LENGTH];
 	size_t offset;
+	size_t maxSize;
 	wLog* log;
 };
+
+void ChannelPduTracker_set_max_size(ChannelPduTracker* tracker, size_t limit)
+{
+	WINPR_ASSERT(tracker);
+	tracker->maxSize = limit;
+}
 
 wStream* ChannelPduTracker_poll(ChannelPduTracker* tracker, BOOL* ok)
 {
@@ -77,6 +85,13 @@ wStream* ChannelPduTracker_poll(ChannelPduTracker* tracker, BOOL* ok)
 	tracker->offset = 0;
 	if ((header->flags & CHANNEL_FLAG_FIRST) != 0)
 		Stream_ResetPosition(tracker->currentPacket);
+
+	const size_t used = Stream_GetPosition(tracker->currentPacket);
+	if (tracker->maxSize && (used > tracker->maxSize || header->length > tracker->maxSize - used))
+	{
+		WLog_Print(tracker->log, WLOG_ERROR, "channel PDU exceeds configured limit");
+		return nullptr;
+	}
 
 	if (!Stream_EnsureRemainingCapacity(tracker->currentPacket, header->length))
 		return nullptr;

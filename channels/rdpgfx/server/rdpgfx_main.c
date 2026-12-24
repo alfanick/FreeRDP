@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Graphics Pipeline Extension
@@ -776,7 +777,7 @@ WINPR_ATTR_NODISCARD static inline UINT rdpgfx_write_hevc(wLog* log, wStream* s,
 	for (size_t x = 0; x < hevc->cbNalSizes / 4; x++)
 		Stream_Write_UINT32(s, hevc->nalSize[x]);
 
-	if (activeCaps->version >= RDPGFX_CAPVERSION_115)
+	if (activeCaps->version == RDPGFX_CAPVERSION_113 || activeCaps->version == RDPGFX_CAPVERSION_115)
 	{
 		if (!Stream_EnsureRemainingCapacity(s, 1))
 			return ERROR_OUTOFMEMORY;

@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Clipboard Virtual Channel Extension
@@ -1559,6 +1560,17 @@ static HANDLE cliprdr_server_get_event_handle(CliprdrServerContext* context)
 static UINT cliprdr_server_check_event_handle(CliprdrServerContext* context)
 {
 	return cliprdr_server_read(context);
+}
+
+BOOL cliprdr_server_set_max_pdu(CliprdrServerContext* context, size_t limit)
+{
+	if (!context || !context->handle)
+		return FALSE;
+	CliprdrServerPrivate* cliprdr = context->handle;
+	if (!cliprdr->channelPduTracker)
+		return FALSE;
+	ChannelPduTracker_set_max_size(cliprdr->channelPduTracker, limit);
+	return TRUE;
 }
 
 CliprdrServerContext* cliprdr_server_context_new(HANDLE vcm)

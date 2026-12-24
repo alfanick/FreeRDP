@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Clipboard Virtual Channel Server Interface
@@ -139,6 +140,10 @@ extern "C"
 	WINPR_ATTR_MALLOC(cliprdr_server_context_free, 1)
 	WINPR_ATTR_NODISCARD
 	FREERDP_API CliprdrServerContext* cliprdr_server_context_new(HANDLE vcm);
+
+	/** Set the receive limit (header included) after Open and before polling. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL cliprdr_server_set_max_pdu(CliprdrServerContext* context, size_t limit);
 
 #ifdef __cplusplus
 }

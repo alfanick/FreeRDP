@@ -22,6 +22,7 @@
 
 #include <winpr/wlog.h>
 #include <winpr/json.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/log.h>
 #include <freerdp/codec/h264.h>
@@ -355,6 +356,8 @@ typedef struct
 	char* device;
 	BOOL useHwDecoder;
 	BOOL useHwEncoder;
+	UINT32 configuredRate;
+	UINT64 lastRateChange;
 #endif
 } H264_CONTEXT_LIBAVCODEC;
 
@@ -460,6 +463,9 @@ static const char* get_hwctx_device(H264_CONTEXT_LIBAVCODEC* sys)
 			return nullptr;
 	}
 
+	/* Empty or "auto" delegates render node selection to FFmpeg. */
+	if (!sys->device || !sys->device[0] || strcmp(sys->device, "auto") == 0)
+		return nullptr;
 	return sys->device;
 }
 #endif
@@ -483,7 +489,7 @@ static int set_hw_frames_ctx(H264_CONTEXT* WINPR_RESTRICT h264)
 	frames_ctx->sw_format = AV_PIX_FMT_NV12;
 	frames_ctx->width = sys->codecEncoderContext->width;
 	frames_ctx->height = sys->codecEncoderContext->height;
-	frames_ctx->initial_pool_size = 20;
+	frames_ctx->initial_pool_size = (sys->type == AV_HWDEVICE_TYPE_VAAPI) ? 4 : 20;
 	if ((err = av_hwframe_ctx_init(hw_frames_ref)) < 0)
 	{
 		WLog_Print(h264->log, WLOG_ERROR,
@@ -520,7 +526,8 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	if (!h264 || !h264->subsystem)
 		return FALSE;
 
-	if ((h264->width > INT_MAX) || (h264->height > INT_MAX))
+	if ((h264->width > INT_MAX) || (h264->height > INT_MAX) || !h264->FrameRate ||
+	    (h264->FrameRate > INT_MAX))
 		return FALSE;
 
 	sys = (H264_CONTEXT_LIBAVCODEC*)h264->pSystemData;
@@ -538,6 +545,21 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 
 	const BOOL live = h264->lowLatencyVbr && h264->RateControlMode == H264_RATECONTROL_VBR &&
 	                  (strcmp(sys->codecEncoder->name, "libx264") == 0);
+#ifdef WITH_FFMPEG_HWACCEL
+	const BOOL vaapi = sys->hwctx && sys->type == AV_HWDEVICE_TYPE_VAAPI;
+	const BOOL vaapiVbr = vaapi && h264->RateControlMode == H264_RATECONTROL_VBR;
+	if (!recreate && vaapiVbr && sys->configuredRate != h264->BitRate)
+	{
+		/* FFmpeg's VAAPI rate-control parameters are fixed at avcodec_open2.
+		 * Coalesce feedback to avoid sending an IDR on every small adjustment.
+		 * A large downshift can take effect immediately on the first change. */
+		const UINT64 elapsed = GetTickCount64() - sys->lastRateChange;
+		const UINT32 rate = h264->BitRate;
+		const UINT32 delta = MAX(rate, sys->configuredRate) - MIN(rate, sys->configuredRate);
+		recreate = (elapsed >= 3000) ||
+		           (delta >= sys->configuredRate / 4 && elapsed >= 1000);
+	}
+#endif
 	if (!recreate)
 	{
 		if (live)
@@ -586,8 +608,27 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 #ifdef WITH_FFMPEG_HWACCEL
 	if (sys->hwctx)
 	{
-		av_opt_set(sys->codecEncoderContext, "preset", "veryslow", AV_OPT_SEARCH_CHILDREN);
-
+		AVCodecContext* codec = sys->codecEncoderContext;
+		if (vaapi)
+		{
+			/* Each RDP update expects its packet synchronously. B-frame
+			 * reordering or a queued hardware frame would return EAGAIN. */
+			codec->max_b_frames = 0;
+			codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+			codec->gop_size = (int)(MIN(h264->FrameRate, 120u) * 4);
+			if (av_opt_set_int(codec, "async_depth", 1, AV_OPT_SEARCH_CHILDREN) < 0)
+				goto EXCEPTION;
+			if (vaapiVbr)
+			{
+				/* Keep the requested link budget as the peak, with a little
+				 * headroom above the average for large desktop changes. */
+				codec->rc_max_rate = h264->BitRate;
+				codec->bit_rate = (int64_t)h264->BitRate * 9 / 10;
+				codec->rc_buffer_size = (int)(h264->BitRate / 2u);
+				if (av_opt_set(codec, "rc_mode", "VBR", AV_OPT_SEARCH_CHILDREN) < 0)
+					goto EXCEPTION;
+			}
+		}
 		sys->codecEncoderContext->pix_fmt = get_hwctx_image_format(sys, h264->log);
 		/* set hw_frames_ctx for encoder's AVCodecContext */
 		if (set_hw_frames_ctx(h264) < 0)
@@ -603,9 +644,21 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 		sys->codecEncoderContext->pix_fmt = AV_PIX_FMT_YUV420P;
 	}
 
-	if (avcodec_open2(sys->codecEncoderContext, sys->codecEncoder, nullptr) < 0)
+	const int rc = avcodec_open2(sys->codecEncoderContext, sys->codecEncoder, nullptr);
+	if (rc < 0)
+	{
+		WLog_Print(h264->log, WLOG_ERROR, "Failed to open %s encoder: %s",
+		           sys->codecEncoder->name, av_err2str(rc));
 		goto EXCEPTION;
-
+	}
+#ifdef WITH_FFMPEG_HWACCEL
+	if (vaapiVbr)
+	{
+		if (sys->configuredRate)
+			sys->lastRateChange = GetTickCount64();
+		sys->configuredRate = h264->BitRate;
+	}
+#endif
 	return TRUE;
 EXCEPTION:
 	libavcodec_destroy_encoder_context(h264);
@@ -821,7 +874,53 @@ fail:
 	return rc;
 }
 
-static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
+#ifdef WITH_FFMPEG_HWACCEL
+/* Reuse a CPU upload frame. Keep the alternating I420 reference planes
+ * intact for partial updates, AVC444 packing and a possible software retry. */
+static int upload_nv12(H264_CONTEXT_LIBAVCODEC* sys)
+{
+	const AVFrame* in = sys->videoFrame;
+	AVFrame* nv12 = sys->cpuVideoFrame;
+	int rc = 0;
+	if (!nv12->buf[0] || nv12->width != in->width || nv12->height != in->height)
+	{
+		av_frame_unref(nv12);
+		nv12->format = AV_PIX_FMT_NV12;
+		nv12->width = in->width;
+		nv12->height = in->height;
+		rc = av_frame_get_buffer(nv12, 32);
+		if (rc < 0)
+			return rc;
+	}
+	if ((rc = av_frame_make_writable(nv12)) < 0)
+		return rc;
+
+	const int chromaWidth = (in->width + 1) / 2;
+	for (int y = 0; y < in->height; y++)
+		memcpy(nv12->data[0] + (ptrdiff_t)y * nv12->linesize[0],
+		       in->data[0] + (ptrdiff_t)y * in->linesize[0], (size_t)in->width);
+	for (int y = 0; y < (in->height + 1) / 2; y++)
+	{
+		const BYTE* u = in->data[1] + (ptrdiff_t)y * in->linesize[1];
+		const BYTE* v = in->data[2] + (ptrdiff_t)y * in->linesize[2];
+		BYTE* uv = nv12->data[1] + (ptrdiff_t)y * nv12->linesize[1];
+		for (int x = 0; x < chromaWidth; x++)
+		{
+			uv[2 * x] = u[x];
+			uv[2 * x + 1] = v[x];
+		}
+	}
+	rc = av_hwframe_transfer_data(sys->hwVideoFrame, nv12, 0);
+	if (rc < 0)
+		return rc;
+	sys->hwVideoFrame->pts = in->pts;
+	sys->hwVideoFrame->colorspace = in->colorspace;
+	sys->hwVideoFrame->chroma_location = in->chroma_location;
+	return 0;
+}
+#endif
+
+static int libavcodec_compress_once(H264_CONTEXT* WINPR_RESTRICT h264,
                                const BYTE** WINPR_RESTRICT pSrcYuv,
                                const UINT32* WINPR_RESTRICT pStride,
                                BYTE** WINPR_RESTRICT ppDstData, UINT32* WINPR_RESTRICT pDstSize)
@@ -898,8 +997,7 @@ static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
 			           av_err2str(status), status);
 			goto fail;
 		}
-		sys->videoFrame->format = AV_PIX_FMT_NV12;
-		if ((status = av_hwframe_transfer_data(sys->hwVideoFrame, sys->videoFrame, 0)) < 0)
+		if ((status = upload_nv12(sys)) < 0)
 		{
 			WLog_Print(h264->log, WLOG_ERROR, "av_hwframe_transfer_data failed (%s [%d])",
 			           av_err2str(status), status);
@@ -978,6 +1076,46 @@ static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
 	else
 		rc = 1;
 fail:
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static const AVCodec* software_encoder(void)
+{
+	const AVCodec* codec = avcodec_find_encoder_by_name("libx264");
+	if (!codec)
+		codec = avcodec_find_encoder_by_name("libopenh264");
+	return codec ? codec : avcodec_find_encoder(AV_CODEC_ID_H264);
+}
+
+static int libavcodec_compress(H264_CONTEXT* WINPR_RESTRICT h264,
+                               const BYTE** WINPR_RESTRICT pSrcYuv,
+                               const UINT32* WINPR_RESTRICT pStride,
+                               BYTE** WINPR_RESTRICT ppDstData, UINT32* WINPR_RESTRICT pDstSize)
+{
+	if (!h264->pSystemData || !ppDstData || !pDstSize || !pSrcYuv || !pStride || !pSrcYuv[0] ||
+	    !pSrcYuv[1] || !pSrcYuv[2])
+		return -1;
+	*ppDstData = nullptr;
+	*pDstSize = 0;
+	const int rc = libavcodec_compress_once(h264, pSrcYuv, pStride, ppDstData, pDstSize);
+#ifdef WITH_FFMPEG_HWACCEL
+	H264_CONTEXT_LIBAVCODEC* sys = h264->pSystemData;
+	if (rc < 0 && sys->hwctx)
+	{
+		/* A device may open but reject the requested profile, resolution or
+		 * rate control. Retry this very frame as an IDR, once, in software. */
+		WLog_Print(h264->log, WLOG_WARN, "Retrying failed hardware encode in software");
+		libavcodec_destroy_encoder_context(h264);
+		av_frame_unref(sys->hwVideoFrame);
+		av_frame_unref(sys->cpuVideoFrame);
+		av_buffer_unref(&sys->hwctx);
+		sys->useHwEncoder = FALSE;
+		h264->hwAccel = FALSE;
+		sys->codecEncoder = software_encoder();
+		return libavcodec_compress_once(h264, pSrcYuv, pStride, ppDstData, pDstSize);
+	}
+#endif
 	return rc;
 }
 
@@ -1086,10 +1224,10 @@ static const char* vaapi_vendor(H264_CONTEXT_LIBAVCODEC* sys)
 
 	const char* vendor = "UNKNOWN";
 #if defined(WITH_VAAPI)
-	if (!hwctx)
+	if (!sys->hwctx || sys->type != AV_HWDEVICE_TYPE_VAAPI)
 		return vendor;
 
-	const AVHWDeviceContext* devctx = (const AVHWDeviceContext*)hwctx->data;
+	const AVHWDeviceContext* devctx = (const AVHWDeviceContext*)sys->hwctx->data;
 	if (!devctx)
 		return vendor;
 
@@ -1310,7 +1448,7 @@ static BOOL load_config(H264_CONTEXT_LIBAVCODEC* sys, BOOL enabled, wLog* log)
 			if (!sys->device)
 			{
 				WLog_Print(log, WLOG_ERROR,
-				           "Failed to copy value of FREERDP_HWCTX_TYPE=%s, aborting", env);
+				           "Failed to copy value of FREERDP_HWCTX_DEVICE=%s, aborting", env);
 				return FALSE;
 			}
 		}
@@ -1361,10 +1499,17 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 	if (!sys)
 		goto EXCEPTION;
 
-	if (!load_config(sys, h264->hwAccel > 0, h264->log))
-		goto EXCEPTION;
-
 	h264->pSystemData = (void*)sys;
+	if (h264->hwAccel && !load_config(sys, TRUE, h264->log))
+	{
+		/* Invalid overrides must not prevent the software backend starting. */
+		if (!h264->Compressor)
+			goto EXCEPTION;
+		h264->hwAccel = FALSE;
+#ifdef WITH_FFMPEG_HWACCEL
+		sys->useHwEncoder = FALSE;
+#endif
+	}
 
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 10, 100)
 	avcodec_register_all();
@@ -1436,6 +1581,8 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 		sys->codecDecoderContext->opaque = (void*)h264;
 
 	fail_hwdevice_create:
+		if (!sys->hwctx)
+			h264->hwAccel = FALSE;
 	}
 #endif
 
@@ -1492,7 +1639,7 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 #endif
 		if (!sys->codecEncoder)
 		{
-			sys->codecEncoder = avcodec_find_encoder(AV_CODEC_ID_H264);
+			sys->codecEncoder = software_encoder();
 			h264->hwAccel = FALSE; /* not supported */
 		}
 

@@ -639,6 +639,78 @@ fail:
 #endif
 
 WINPR_ATTR_NODISCARD
+#if defined(WITH_VIDEO_FFMPEG)
+/* Set FREERDP_TEST_VAAPI=1 to require a real hardware encode or =0 with
+ * an unusable FREERDP_VAAPI_DEVICE to exercise the software fallback. */
+static BOOL testAdaptive420(void)
+{
+	const char* hardware = getenv("FREERDP_TEST_VAAPI");
+	const UINT32 width = 320;
+	const UINT32 height = 192;
+	const UINT32 stride = width * 4 + 16;
+	const UINT32 format = PIXEL_FORMAT_BGRA32;
+	const RECTANGLE_16 full = { 0, 0, 320, 192 };
+	const RECTANGLE_16 partial = { 160, 0, 320, 192 };
+	const UINT32 rates[] = { 4000000, 4000000, 1000000, 1000000, 1000000 };
+	H264_CONTEXT* enc = h264_context_new(TRUE);
+	H264_CONTEXT* dec = h264_context_new(FALSE);
+	BYTE* src = calloc(stride, height);
+	BYTE* dst = calloc(stride, height);
+	BOOL ok = FALSE;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	if (!src || !dst || !enc || !dec || !h264_context_reset(enc, width, height) ||
+	    !h264_context_reset(dec, width, height) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_RATECONTROL, H264_RATECONTROL_VBR) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_LOW_LATENCY_VBR, 1) ||
+	    !h264_context_set_option(enc, H264_CONTEXT_OPTION_FRAMERATE, 30) ||
+	    (hardware && !h264_context_set_option(enc, H264_CONTEXT_OPTION_HW_ACCEL, 1)))
+		goto fail;
+
+	for (size_t frame = 0; frame < ARRAYSIZE(rates); frame++)
+	{
+		const RECTANGLE_16* rect = frame ? &partial : &full;
+		const size_t index = frame % 2 ? 1 : 0;
+		for (size_t y = 0; y < height; y++)
+		{
+			for (size_t x = rect->left; x < width; x++)
+			{
+				BYTE* px = src + y * stride + x * 4;
+				px[0] = px[1] = px[2] = 12;
+				px[x < width / 2 ? 2 : index] = 232;
+			}
+		}
+		BYTE* packet = nullptr;
+		UINT32 packetSize = 0;
+		if (!h264_context_set_option(enc, H264_CONTEXT_OPTION_BITRATE, rates[frame]) ||
+		    avc420_compress(enc, src, format, stride, width, height, rect, &packet, &packetSize,
+		                    &meta) <= 0 ||
+		    !packet || !packetSize ||
+		    (hardware && h264_context_get_option(enc, H264_CONTEXT_OPTION_HW_ACCEL) !=
+		                     (UINT32)(strcmp(hardware, "1") == 0)) ||
+		    avc420_decompress(dec, packet, packetSize, dst, format, stride, width, height, &full,
+		                      1) <= 0)
+			goto fail;
+		free_h264_metablock(&meta);
+		const BYTE* red = dst + 64 * stride + 64 * 4;
+		const BYTE* other = red + 160 * 4;
+		if (red[2] < 175 || red[1] > 75 || red[0] > 75 || other[index] < 175 ||
+		    other[1 - index] > 75 || other[2] > 75)
+			goto fail;
+	}
+	ok = TRUE;
+fail:
+	if (!ok)
+		fprintf(stderr, "Adaptive AVC420 failed (hardware requested %s)\n",
+		        hardware ? hardware : "off");
+	free_h264_metablock(&meta);
+	h264_context_free(enc);
+	h264_context_free(dec);
+	free(src);
+	free(dst);
+	return ok;
+}
+#endif
+
 int TestFreeRDPCodecH264(int argc, char* argv[])
 {
 	WINPR_ASSERT(argv);
@@ -720,6 +792,10 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 	if (!testEncodeOffsetRegion())
 		return -1;
+#if defined(WITH_VIDEO_FFMPEG)
+	if (!testAdaptive420())
+		return -1;
+#endif
 
 #if defined(WITH_APPLE_VIDEOTOOLBOX)
 	H264_CONTEXT* vtEncoder = h264_context_new(TRUE);

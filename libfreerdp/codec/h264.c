@@ -60,7 +60,10 @@ static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, U
 	stride += 32 - stride % 16;
 	pheight += 32 - pheight % 16;
 
-	const size_t nPlanes = h264->hwAccel ? 2 : 3;
+	/* RGB conversion, change detection and the public encoder input all
+	 * operate on planar I420. Only a hardware decoder can expose NV12 here.
+	 * Encoder-specific conversion happens at the hardware upload boundary. */
+	const size_t nPlanes = (!h264->Compressor && h264->hwAccel) ? 2 : 3;
 
 	for (size_t x = 0; x < nPlanes; x++)
 	{
@@ -77,7 +80,7 @@ static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, U
 	    (stride != h264->iStride[0]))
 	{
 		UINT32 iStride[3] = WINPR_C_ARRAY_INIT;
-		if (h264->hwAccel) /* NV12 */
+		if (nPlanes == 2) /* NV12 */
 		{
 			iStride[0] = stride;
 			iStride[1] = stride;
@@ -972,6 +975,9 @@ BOOL h264_context_reset(H264_CONTEXT* h264, UINT32 width, UINT32 height)
 		h264->subsystem->Uninit(h264);
 
 	h264_buffers_free(h264);
+	h264->encodingBuffer = FALSE;
+	h264->firstLumaFrameDone = FALSE;
+	h264->firstChromaFrameDone = FALSE;
 	h264->width = width;
 	h264->height = height;
 

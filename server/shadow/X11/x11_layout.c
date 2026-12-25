@@ -568,7 +568,8 @@ static bool set_size(Display* d, int width, int height, int mmWidth, int mmHeigh
 	return !protocolError;
 }
 
-static bool apply_layout(Display* d, const X11Layout* now, const X11Layout* next)
+static bool apply_layout(Display* d, const X11Layout* now, const X11Layout* next,
+                         const uint8_t tag[16])
 {
 	if (same_layout(now, next))
 		return true;
@@ -584,7 +585,8 @@ static bool apply_layout(Display* d, const X11Layout* now, const X11Layout* next
 	XGrabServer(d);
 	protocolError = false;
 	X11Layout checked = { 0 };
-	bool ok = read_layout(d, &checked) && same_layout(now, &checked);
+	bool ok =
+	    x11_tag(d, root, tag, false) && read_layout(d, &checked) && same_layout(now, &checked);
 	const int w = largest(now->width, next->width);
 	const int h = largest(now->height, next->height);
 	if (ok && (w != now->width || h != now->height))
@@ -609,7 +611,9 @@ static bool apply_layout(Display* d, const X11Layout* now, const X11Layout* next
 		ok = set_size(d, next->width, next->height, next->mmWidth, next->mmHeight);
 	XUngrabServer(d);
 	XSync(d, False);
-	return ok && !protocolError && read_layout(d, &checked) && same_layout(next, &checked);
+	/* Both callers verify the final geometry after settlement. A desktop
+	 * agent can undo a successful write as soon as we release the grab. */
+	return ok && !protocolError;
 }
 
 static bool begin(Display* d, X11Lease** out, X11Box selected)
@@ -649,6 +653,50 @@ fail:
 	return false;
 }
 
+/* A desktop display manager may put its saved configuration back just
+ * after the first mode change. Require two consistent reads, outside the
+ * server grab. A different monitor, mode, transform or missing ownership
+ * tag is never a reason to write a new configuration. */
+typedef enum
+{
+	LAYOUT_READY,
+	LAYOUT_REVERTED,
+	LAYOUT_CHANGED
+} LayoutResult;
+
+static LayoutResult settled_layout(Display* d, const Journal* j)
+{
+	unsigned ready = 0, reverted = 0;
+	for (unsigned attempt = 0; attempt < 6; attempt++)
+	{
+		if (attempt)
+			usleep(40000);
+		if (!x11_tag(d, DefaultRootWindow(d), j->tag, false))
+			return LAYOUT_CHANGED;
+		X11Layout actual = { 0 };
+		if (!read_layout(d, &actual))
+		{
+			ready = reverted = 0;
+			continue;
+		}
+		if (same_layout(&actual, &j->pending))
+		{
+			if (++ready == 2)
+				return LAYOUT_READY;
+			reverted = 0;
+		}
+		else if (same_layout(&actual, &j->original))
+		{
+			if (++reverted == 2)
+				return LAYOUT_REVERTED;
+			ready = 0;
+		}
+		else
+			return LAYOUT_CHANGED;
+	}
+	return LAYOUT_CHANGED;
+}
+
 static bool resize(Display* d, X11Lease** out, X11Box selected, int width, int height,
                    X11Box* result)
 {
@@ -676,16 +724,41 @@ static bool resize(Display* d, X11Lease** out, X11Box selected, int width, int h
 	j->pending = next;
 	if (!save(lease))
 		return fail("cannot update recovery journal");
-	if (!apply_layout(d, &j->applied, &next))
-		return fail("RandR refused the output configuration");
-	j->applied = next;
+	const bool original = same_layout(&j->applied, &j->original);
+	for (unsigned attempt = 0;; attempt++)
+	{
+		if (!apply_layout(d, &j->applied, &next, j->tag))
+			return fail("RandR refused the output configuration");
+		j->applied = next;
+		/* Close the partial-layout recovery window before waiting on the WM. */
+		if (!save(lease))
+			return fail("cannot record applied display configuration");
+		x11_windows_settle(d, &next, &current);
+		const LayoutResult state = settled_layout(d, j);
+		if (state == LAYOUT_READY)
+			break;
+		if (state != LAYOUT_REVERTED || !original)
+			return fail("monitor layout or ownership changed during resize");
+		if (attempt >= 2)
+			return fail("desktop repeatedly restored the original monitor configuration");
+		/* Only replay this exact, already accepted request. Retain the
+		 * original windows and temporary mode. apply_layout rechecks both
+		 * ownership and full source geometry while holding XGrabServer. */
+		fprintf(stderr, "Console RDP: desktop reverted %dx%d during startup, retrying (%u/2)\n",
+		        width, height, attempt + 1);
+		usleep((attempt + 1) * 80000);
+		X11Layout recheck = { 0 };
+		if (!read_layout(d, &recheck) || !same_layout(&recheck, &j->original) ||
+		    !x11_tag(d, DefaultRootWindow(d), j->tag, false))
+			return fail("monitor layout changed before resize retry");
+		j->applied = j->original;
+		if (!save(lease))
+			return fail("cannot journal display retry");
+	}
 	release_modes(d, j, target->mode);
-	x11_windows_settle(d, &next, &current);
-	if (!x11_layout_matches(d, lease))
-		return fail("window manager changed the requested geometry");
 	x11_windows_apply(d, &next, &j->windows, &current, j->tag, false);
 	*result = target->box;
-	return save(lease) || fail("cannot commit recovery journal");
+	return true;
 }
 
 bool x11_layout_resize(Display* d, X11Lease** lease, X11Box selected, int width, int height,
@@ -720,7 +793,7 @@ static bool restore(Display* d, X11Lease** out, X11Box* result)
 		(void)save(lease);
 	}
 	X11Windows current = { 0 };
-	if (!x11_windows_save(d, &now, &current, NULL) || !apply_layout(d, &now, &j->original))
+	if (!x11_windows_save(d, &now, &current, NULL) || !apply_layout(d, &now, &j->original, j->tag))
 		return fail("unable to restore original output configuration");
 	x11_windows_settle(d, &j->original, &current);
 	X11Layout actual = { 0 };

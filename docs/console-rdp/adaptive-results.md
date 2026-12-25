@@ -8,6 +8,17 @@ and painting the viewer. They exclude the physical display, tablet input
 stack and cellular operator. The link names are test fixtures.
 Real 5G results can differ substantially.
 
+## Windows App field check
+
+In a separate iPad session over 5G, Windows App negotiated Progressive over TCP at
+2752×2064. The tester reported responsive typing, a brief slowdown and quick
+recovery in a busy background terminal, smooth terminal and browser scrolling,
+and usable photos and video. Webcam motion was limited. On switching to Wi-Fi
+without reconnecting, the server saw an 11 ms round trip, an empty send queue
+and no frames awaiting acknowledgement. Auto returned to the normal graphics
+path at the same desktop size. These are observations from one session.
+We did not instrument touch-to-display latency on the iPad.
+
 ## Before and after
 
 Every pair reads **0.5.2 → 0.6.0 staging**. Values for lan, wifi,

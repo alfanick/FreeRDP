@@ -4,6 +4,8 @@
 
 Example: python3 -B server/shadow/X11/test/test_dynamic.py /build/baseline
 Build the CLI, winpr-hash and xfreerdp targets first. No host display is used.
+Add --settlement to run just the WM rollback and foreign layout tests. This
+requires shared Xlib, its development headers and a C compiler.
 """
 import argparse
 import contextlib
@@ -94,7 +96,7 @@ def wait(check, label, *processes, timeout=12):
     while time.monotonic() - start < timeout:
         for process in processes:
             if process.poll() is not None:
-                raise RuntimeError(f"{process.args[0]} exited during {label}")
+                raise RuntimeError(f"{process.args[0]} exited with {process.returncode} during {label}")
         result = check()
         if result:
             return result
@@ -112,7 +114,7 @@ def stop(process):
             process.wait()
 
 
-def main(build, work, stack, depth, classic):
+def main(build, work, stack, depth, classic, settlement):
     # Only run on a fresh dummy server in a container without host GPU/input access.
     if not (Path("/run/.containerenv").exists() or Path("/.dockerenv").exists()):
         raise RuntimeError("Run in a disposable container")
@@ -226,9 +228,20 @@ EndSection
                   FREERDP_SHADOW_DYNAMIC_CONTROL="1", FREERDP_SHADOW_INTERFACE="lo",
                   FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_INPUT="2752x1976",
                   FREERDP_SHADOW_SCALE="2/3")
+    pass_fds = ()
+    if settlement:
+        shim = work / "settle-barrier.so"
+        source = Path(__file__).resolve().with_name("settle_barrier.c")
+        run("cc", "-shared", "-fPIC", "-o", shim, source, "-ldl", "-lX11")
+        barrier, child = socket.socketpair()
+        stack.callback(barrier.close)
+        stack.callback(child.close)
+        barrier.settimeout(10)
+        config.update(LD_PRELOAD=str(shim), TEST_SETTLE_FD=str(child.fileno()))
+        pass_fds = (child.fileno(),)
     shadow = start(cli, *(["-gfx"] if classic else []), f"/port:{BASE}", "/monitors:0", "/bind-address:127.0.0.1",
                    "/sec:nla", f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
-                   "/max-connections:1", environment=config)
+                   "/max-connections:1", environment=config, pass_fds=pass_fds)
     control = work / "console-rdp-dynamic.sock"
     wait(control.is_socket, "management socket", shadow)
     sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
@@ -238,23 +251,34 @@ EndSection
 
     def command(cmd="status"):
         sock.send(cmd.encode())
-        result = json.loads(sock.recv(4096))
+        try:
+            result = json.loads(sock.recv(4096))
+        except TimeoutError:
+            if shadow.poll() is not None:
+                raise RuntimeError(f"Shadow exited with {shadow.returncode} during {cmd}")
+            raise
         if result.get("error"):
             raise RuntimeError(result)
         return result
 
-    def connect(port, size, dynamic=False):
+    def launch(port, size, dynamic=False):
         proc = start(client, f"/v:127.0.0.1:{port}", "/u:tester", "/d:", "/from-stdin",
                      "/cert:ignore", "/sec:nla", f"/size:{size}", "-clipboard",
                      "-gfx" if classic else "/gfx:AVC420:off,AVC444:off,progressive:on",
                      *(["/dynamic-resolution"] if dynamic else []), stdin=sp.PIPE, environment=other)
         with proc.stdin:
             proc.stdin.write((password + "\n").encode())
-        window = wait(lambda: next((w for w in client_root.query_tree().children
-                                    if w.get_attributes().map_state == X.IsViewable
-                                    and w.get_geometry().width > 500), None),
-                      "native RDP client", proc, shadow)
-        return proc, window
+        return proc
+
+    def viewer(proc):
+        return wait(lambda: next((w for w in client_root.query_tree().children
+                                  if w.get_attributes().map_state == X.IsViewable
+                                  and w.get_geometry().width > 500), None),
+                    "native RDP client", proc, shadow)
+
+    def connect(port, size, dynamic=False):
+        proc = launch(port, size, dynamic)
+        return proc, viewer(proc)
 
     def restored():
         return (not (work / "console-rdp-x11.layout").exists() and layout(3840, 2160)
@@ -262,6 +286,73 @@ EndSection
 
     assert not command()["listening"]
     assert command(f"yes 127.0.0.1 {DYNAMIC} lo")["listening"]
+    if settlement:
+        child.close()
+
+        def intervene(panel_x, times=1):
+            # The server pauses after XUngrabServer on each armed modeset.
+            # Change the actual dummy CRTCs before it validates the result.
+            barrier.sendall(b"!")
+            peer = launch(DYNAMIC, "2752x1976")
+            for attempt in range(times):
+                assert barrier.recv(1) == b"?"
+                try:
+                    assert layout(*LANDSCAPE), screens()
+                    run("xrandr", "--output", "DUMMY0", "--mode", "3840x2160", "--primary",
+                        "--pos", "0x0", "--output", "DUMMY1", "--mode", "1920x480R",
+                        "--pos", f"{panel_x}x2160")
+                    changed = screens()
+                    assert changed[1].endswith(f"+{panel_x}+2160"), changed
+                finally:
+                    barrier.sendall(b"+!" if attempt + 1 < times else b"+")
+            return peer, changed
+
+        def completed():
+            state = command()
+            if not state["pending"] and (state["exact"] or state["fallbacks"] > initial["fallbacks"]):
+                return state
+
+        initial = command()
+        proc, _ = intervene(1920)
+        window = viewer(proc)
+        state = wait(completed, "exact mode after WM rollback", proc, shadow)
+        assert state["exact"] and state["fallbacks"] == initial["fallbacks"], state
+        assert state["reason"] == "none" and layout(*LANDSCAPE), (state, screens())
+        for stage in ("requested", "applied", "graphics"):
+            assert (state[stage + "_width"], state[stage + "_height"]) == LANDSCAPE, state
+        overlay = static_pattern(root, depth)
+        server_x.sync()
+        wait(lambda: received_pattern(window, *LANDSCAPE), "unscaled image after rollback", proc, shadow)
+        overlay.destroy()
+        server_x.sync()
+        stop(proc)
+        wait(restored, "exact restoration after retry", shadow)
+        assert "console-rdp-" not in run("xrandr", "--current")
+        print("WM rollback retried with exact graphics and no fallback OK", flush=True)
+
+        # A desktop that insists on its original configuration gets the
+        # initial attempt and two retries, then a safe fitted session.
+        proc, _ = intervene(1920, times=3)
+        viewer(proc)
+        state = wait(completed, "bounded retries", proc, shadow)
+        assert state["reason"] == "provider_rejected" and not state["exact"], state
+        assert state["fallbacks"] == initial["fallbacks"] + 1 and restored(), state
+        stop(proc)
+        wait(lambda: not (work / "freerdp-shadow-control.sock").exists(), "fitted disconnect", shadow)
+        print("Persistent WM rollback reached the bounded fallback OK", flush=True)
+
+        # An independently moved lower monitor must keep its new position
+        # even after disconnect and crash recovery.
+        proc, changed = intervene(0)
+        wait(lambda: proc.poll() is not None, "foreign layout disconnect", shadow)
+        state = command()
+        assert state["restore_failed"] and not state["exact"] and screens() == changed, state
+        stop(shadow)
+        assert screens() == changed
+        recovery = sp.run([cli, "/dynamic-recover"], env=env, cwd=work, timeout=10)
+        assert recovery.returncode > 0 and screens() == changed, screens()
+        print("Independent monitor rearrangement protected OK", flush=True)
+        return
     with socket.create_connection(("127.0.0.1", DYNAMIC), timeout=2):
         assert restored() and not command()["pending"]
     time.sleep(.2)
@@ -451,6 +542,7 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     parser.add_argument("--depth", type=int, choices=(24, 30), default=24)
     parser.add_argument("--classic", action="store_true", help="exercise legacy desktop reactivation")
+    parser.add_argument("--settlement", action="store_true", help="exercise external RandR changes")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rdp-x11-") as directory, contextlib.ExitStack() as cleanup:
-        main(args.build.resolve(), Path(directory), cleanup, args.depth, args.classic)
+        main(args.build.resolve(), Path(directory), cleanup, args.depth, args.classic, args.settlement)

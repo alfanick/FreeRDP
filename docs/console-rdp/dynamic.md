@@ -75,6 +75,14 @@ The listener accepts one display, 200–8192 pixels per side, even width and at 
 
 Private recovery files in `$XDG_RUNTIME_DIR` let the user service retry after a crash. If you see `restore_failed`, reconnect any missing displays, unlock locally if necessary, then restart `console-rdp.service` as your user. Inspect the journal before changing the layout again. Recovery is scoped to the original graphical session.
 
+## X11 startup checks in 0.6.0
+
+Some desktops put the saved monitor configuration back just after accepting a new mode. Console RDP checks for two matching reads 40 ms apart after the window manager settles. If the original layout returns during startup, it retries the same mode up to twice, after 80 ms and 160 ms. It rechecks ownership and the complete monitor configuration before each retry. Changing an output or moving another monitor stops retries.
+
+Watch for `desktop reverted` in the user journal. A retry can still end with `exact: true`. If the original layout keeps coming back, the fitted fallback remains available. This includes legacy bitmap clients with a larger canvas than the captured desktop.
+
+The isolated X11 test in [test_dynamic.py](../../server/shadow/X11/test/test_dynamic.py) takes `--settlement` to exercise a single rollback, repeated rollbacks and an independent monitor change. Add `--classic` to exercise legacy bitmap graphics. In a separate Windows App test, the desktop reverted once and the first retry matched the iPad's 2752×2064 request, including the capture and RDP image.
+
 ## Rotation diagnostics in 0.5.2
 
 Run `rdpctl dynamic status --json` before and after rotating. Compare the following fields while connected.

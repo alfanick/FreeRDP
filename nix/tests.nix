@@ -28,7 +28,7 @@ let
       }.${desktop} or "";
     in pkgs.testers.runNixOSTest {
       name = "console-rdp-${desktop}";
-      enableOCR = builtins.elem desktop [ "gnome" "plasma" "hyprland" "i3" ];
+      enableOCR = builtins.elem desktop [ "gnome" "plasma" "i3" ];
       nodes.machine = {
         imports = [ ./module.nix ];
         virtualisation = {
@@ -65,6 +65,9 @@ let
         services.desktopManager.plasma6.enable = desktop == "plasma";
         services.displayManager.autoLogin = lib.mkIf manager { enable = true; user = "alice"; };
         programs.hyprland.enable = desktop == "hyprland";
+        environment.etc."check-hyprland-dialog.py" = lib.mkIf (desktop == "hyprland") {
+          source = ./check-hyprland-dialog.py;
+        };
         programs.niri.enable = desktop == "niri";
         programs.sway.enable = desktop == "sway";
         services.getty.autologinUser = lib.mkIf (!manager) "alice";

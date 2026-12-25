@@ -41,12 +41,16 @@ def wait_dialog(pattern: str) -> None:
         time.sleep(0.5)
 
 
-def approve_zenity(pattern: str, screenshot: str) -> None:
-    # Both test dialogs use --default-cancel. Move from Deny/No to the
-    # affirmative button only after recognizing the expected request.
-    wait_dialog(pattern)
-    machine.screenshot(screenshot)
+def approve_zenity(prompt: str) -> None:
+    # Software rendering can leave the body unreadable to OCR. Require
+    # the exact prompt and check that the same window still has focus.
+    check = user(f"python3 /etc/check-hyprland-dialog.py {prompt}")
+    machine.wait_until_succeeds(check, timeout=WAIT)
+    identity = machine.succeed(check).strip()
+    machine.screenshot(prompt + "-" + desktop)
+    assert identity and machine.succeed(check).strip() == identity
     machine.send_key("tab", delay=KEY_INTERVAL)
+    assert machine.succeed(check).strip() == identity
     machine.send_key("ret")
 
 
@@ -70,7 +74,7 @@ def authorize() -> None:
         for key in keys:
             machine.send_key(key, delay=KEY_INTERVAL)
     elif desktop == "hyprland":
-        approve_zenity(r"share\s+screen|share\s*virtual[- ]1", "approval-" + desktop)
+        approve_zenity("approval")
     machine.wait_until_succeeds("grep -Fx state=ready /run/user/1000/console-rdp-portal.status", timeout=WAIT)
 
 
@@ -166,7 +170,7 @@ if not s.module_managed():
     command = "python3 - <<'PY'\n" + script + "\nPY"
     if desktop == "hyprland":
         launch("rdp-setup", command)
-        approve_zenity(r"clients\s+to\s+control|whole\s+desktop", "consent-" + desktop)
+        approve_zenity("consent")
         machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/wayland/hyprland.approval"), timeout=WAIT)
         machine.wait_until_succeeds(user("test -f ~/.config/console-rdp/performance.conf"), timeout=WAIT)
     else:

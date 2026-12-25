@@ -26,6 +26,7 @@
 #include <winpr/winpr.h>
 #include <winpr/synch.h>
 #include "shadow_telemetry.h"
+#include "shadow_scheduler.h"
 
 struct rdp_shadow_capture
 {
@@ -37,6 +38,7 @@ struct rdp_shadow_capture
 	CRITICAL_SECTION lock;
 	/* Private to this one server. The capture context outlives every client. */
 	ShadowTelemetry telemetry;
+	ShadowCaptureSchedule schedule;
 };
 
 #ifdef __cplusplus

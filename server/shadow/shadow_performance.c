@@ -214,6 +214,7 @@ void shadow_performance_clear(rdpShadowEncoder* e)
 
 void shadow_performance_close(rdpShadowEncoder* e)
 {
+	shadow_scheduler_reset(e);
 	shadow_performance_clear(e);
 	free(e->perf.video);
 #ifdef __linux__
@@ -351,6 +352,10 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 	}
 	else
 		return FALSE;
+	/* Apply eligibility before returning status to the controller. Preserve
+	 * pressure history when switching between enabled predictive levels. */
+	if (e->adaptive)
+		shadow_scheduler_tick(e, GetTickCount64());
 	set_rate(e, e->targetBitrate);
 	p->nextFrame = 0;
 	return TRUE;
@@ -534,6 +539,12 @@ static void control(rdpShadowEncoder* e)
 			    p->playback.recovering ? "true" : "false",
 			    shadow_device_gauge(&p->devices, SD_SPEAKER_PRESSURE));
 			count = (n > 0 && (size_t)n < left) ? count + n - 1 : 0;
+			if (count > 0)
+			{
+				const int extra = shadow_scheduler_status(
+				    out + count - 1, sizeof(out) - (size_t)count + 1, &p->scheduler);
+				count = extra > 0 ? count + extra - 1 : 0;
+			}
 		}
 		if (count > 0 && (size_t)count < sizeof(out))
 			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
@@ -584,6 +595,9 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 #endif
 	if (e->adaptive)
 	{
+		shadow_scheduler_tick(e, now);
+		if (p->scheduler.pressure >= SS_BUSY)
+			p->predictive.cpuHeldUntil = MAX(p->predictive.cpuHeldUntil, now + 500);
 		const ShadowPredictiveInput sample = { .now = now,
 			                                   .limit = p->ceiling / 1000,
 			                                   .rtt = p->rtt,
@@ -597,6 +611,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			                                   .tcpBytes = p->tcpBytes,
 			                                   .udp = &p->udp,
 			                                   .manualQuality = p->quality != 0,
+			                                   .cpuBusy = p->scheduler.pressure >= SS_BUSY,
 			                                   .transportSample = p->lastSample,
 			                                   .encode = p->encodeMs,
 			                                   .fps = p->fps,
@@ -615,13 +630,18 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		    p->predictive.udpGfx ? &p->predictive.udp : &p->predictive.tcp;
 		shadow_playback_update(&p->playback, &p->devices, now, p->activity.lastKey,
 		                       MIN(e->targetBitrate / 1000, p->predictive.safeKbps), level,
-		                       link->queued, p->predictive.active, now < p->activity.videoUntil);
+		                       link->queued, p->predictive.active && !p->predictive.cpuOnly,
+		                       now < p->activity.videoUntil);
 		if (!p->predictive.udpGfx)
 			shadow_playback_feedback(&p->playback, &p->devices, now, link->baseMs);
 		if (p->playback.fps && p->activity.videoFps > p->playback.fps)
 			p->activity.videoFps = p->playback.fps;
 		shadow_device_set(&p->devices, SD_PRESSURE,
 		                  (level && interactive) || p->playback.riskSince ? 2 : level);
+		/* CPU contention may defer camera and bulk I/O. Never change the
+		 * microphone or music codec because a machine is busy. */
+		shadow_device_set(&p->devices, SD_COMPUTE_PRESSURE,
+		                  p->scheduler.pressure >= SS_CONTENDED ? p->scheduler.pressure - 1 : 0);
 		if (p->activity.key && now - p->activity.key > 250)
 			p->activity.key = 0;
 	}
@@ -845,7 +865,7 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 			if (p->playback.suspended && age < 1000)
 				return TRUE;
 		}
-		if (now < a->videoUntil && now >= a->scrollUntil && a->videoFps &&
+		if (!p->predictive.cpuOnly && now < a->videoUntil && now >= a->scrollUntil && a->videoFps &&
 		    (now - p->lastMotion + MIN(14u, p->encodeMs + 5)) * MIN(a->videoFps, p->fps) < 915)
 			return TRUE;
 		const UINT32 pending = shadow_encoder_inflight_frames(e);

@@ -55,6 +55,7 @@ BOOL shadow_predictive_mode(ShadowPredictive* p, const char* mode, UINT64 now)
 		if (strcmp(mode, modes[i]))
 			continue;
 		p->mode = i;
+		p->cpuOnly = FALSE;
 		p->pressure = p->lastPressure = p->misses = 0;
 		p->goodSince = p->badSince = p->cpuHeldUntil = p->pressureUntil = 0;
 		p->intervalMs = 50;
@@ -384,7 +385,7 @@ static void policy(ShadowPredictive* p, const ShadowPredictiveInput* in)
 	{
 		/* Automatic intervention needs corroboration. Return to legacy
 		 * scheduling after 3 s of sustained healthy feedback. */
-		level = p->effective;
+		level = p->cpuOnly ? SHADOW_PREDICT_OFF : p->effective;
 		/* A first repaint or a short Wi-Fi burst can briefly fill the
 		 * send queue even though the path drains quickly. */
 		const UINT64 confirm = rtt < 40 && in->rtt < 70 ? 500 : 100;
@@ -422,11 +423,14 @@ static void policy(ShadowPredictive* p, const ShadowPredictiveInput* in)
 			p->cpuHeldUntil = now + 2000;
 		}
 	}
-	if (level > SHADOW_PREDICT_LOW && now < p->cpuHeldUntil)
+	/* A busy CPU on a fast LAN needs input priority, not a lower link
+	 * estimate or a change to music buffering. Keep the two triggers separate. */
+	p->cpuOnly = !level && in->cpuBusy && !in->manualQuality && p->mode == SHADOW_PREDICT_AUTO;
+	if (p->cpuOnly || (level > SHADOW_PREDICT_LOW && now < p->cpuHeldUntil))
 		level = SHADOW_PREDICT_LOW;
 	effort(p, level, now);
 	p->pressure = p->active ? pressure : 0;
-	p->safeKbps = p->active ? link->safeKbps : in->limit;
+	p->safeKbps = p->active && !p->cpuOnly ? link->safeKbps : in->limit;
 	p->intervalMs = ((p->active || suspect) && (now - p->lastBusy < 1000 || in->inflight ||
 	                                            link->queued || (!p->active && suspect)))
 	                    ? 50

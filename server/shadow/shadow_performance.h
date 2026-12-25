@@ -8,6 +8,7 @@
 #include "shadow_device_metrics.h"
 #include "shadow_telemetry.h"
 #include "shadow_predictive.h"
+#include "shadow_scheduler.h"
 #include "shadow_activity.h"
 #include "shadow_playback.h"
 
@@ -15,6 +16,7 @@ typedef struct
 {
 	int fd, tcpFd;
 	ShadowPredictive predictive;
+	ShadowScheduler scheduler;
 	ShadowActivity activity;
 	ShadowPlaybackBudget playback;
 	char path[108];

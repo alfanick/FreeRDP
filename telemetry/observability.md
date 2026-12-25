@@ -73,7 +73,7 @@ scrape_configs:
           service: console-rdp
 ```
 
-Budget roughly **365 samples per scrape** for a connected 0.6.3 session with both transports and all features built in, or about 2.1 million samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
+Budget roughly **405 samples per scrape** for a connected 0.6.4 session with both transports and all features built in, or about 2.3 million samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
 
 ### Example metrics
 
@@ -207,6 +207,38 @@ sum by (host) (increase(console_rdp_speaker_recoveries_total{job="console-rdp"}[
 
 ```promql
 sum by (host) (increase(console_rdp_speaker_late_total{job="console-rdp"}[2m]))
+```
+
+## CPU scheduling in 0.6.4
+
+Start with `rdpctl status` to see CPU pressure, capacity and the graphics worker limit. `rdpctl status --json` includes the current session's counters and the latest mean runnable wait in microseconds for each available thread role. Both work without the exporter. `rdpctl predictive off` also disables CPU adaptation. With `predictive auto`, use automatic quality to enable it.
+
+All names below start with `console_rdp_scheduler_`. Counters accumulate across sessions for the life of the server. Gauges describe the active connection. Older servers omit this family. A missing optional gauge can mean the kernel or the service's cgroup does not expose it.
+
+| Question | Measurements |
+| --- | --- |
+| How much CPU can the server use? | `eligible_cpus` counts logical CPUs in its affinity mask. `physical_cores` counts the distinct cores behind them when known. `quota_cores` reports the tightest visible finite quota. A quota of 1.5 allows 1.5 CPUs' worth of time per period. `cpu_weight` is a relative weight among sibling groups. |
+| Is CPU contention affecting the session? | `enabled` reports whether the CPU controller is running. `pressure` is 0 for healthy, 1 for busy, 2 for contended and 3 for saturated. `pressure_seconds_total{state}` preserves short episodes. `cpu_pressure_ratio` reports the share of the last interval in which at least one task in the service cgroup was waiting for CPU time (PSI some). |
+| Is the group hitting a quota? | `throttles_total` and `throttled_seconds_total` count throttled periods and throttling time observed in the service cgroup during sampling. The latter can include delays on multiple CPUs at once. |
+| How did the server respond? | `worker_limit` caps graphics parallelism. Zero leaves the normal pool unrestricted. `actions_total{reason}` counts pressure transitions attributed to `runqueue`, `quota`, `stall` or `recover`. `recovering` marks a gradual return toward the lower pressure level. |
+| Which threads are waiting? | `schedstat_available{role}` marks readable kernel statistics for `peer`, `audio` and `capture`. Compare `runnable_wait_seconds_total` with `thread_cpu_seconds_total` and `dispatches_total` for each role. These cover selected threads. Use `console_rdp_process_cpu_seconds_total` for the whole server. |
+| Is work blocked inside the server? | `channel_lock_wait_seconds_total` and `channel_drain_seconds_total` separate waiting for the channel lock from work while draining channels, by peer and audio role. The speaker queue wait already includes lock acquisition. These times can overlap with CPU waits. |
+| What does graphics work cost? | Divide the rate of `worker_queue_seconds_total` by that of `worker_jobs_total` for mean submission-to-start delay. `graphics_seconds_total` and `graphics_passes_total` track wall time and count of measured graphics passes. `cpu_seconds_total` measures CPU time spent sampling and deciding how to respond. |
+
+For **mean runnable wait in milliseconds per dispatch**, divide cumulative time by the corresponding dispatch count. Kernel totals cannot provide individual wait percentiles. Skip unavailable roles and intervals without dispatches.
+
+```promql
+1000 * rate(console_rdp_scheduler_runnable_wait_seconds_total{job="console-rdp"}[2m])
+/ (rate(console_rdp_scheduler_dispatches_total{job="console-rdp"}[2m]) > 0)
+and (console_rdp_scheduler_schedstat_available{job="console-rdp"} == 1)
+```
+
+Compare runnable wait with speaker queue wait, input-to-frame delay and network RTT. Rising runnable waits alongside slow local processing suggest CPU contention. Rising channel drain time alongside queued bytes and RTT points toward the transport. A video slowdown during typing is intentional and can occur with healthy CPU measurements.
+
+For time spent under significant CPU contention over the past two minutes, in seconds per host, use the state counters.
+
+```promql
+sum by (host) (increase(console_rdp_scheduler_pressure_seconds_total{job="console-rdp",state=~"contended|saturated"}[2m]))
 ```
 
 ## Monitoring Hub

@@ -50,16 +50,16 @@ static BOOL destination(struct sockaddr_un* addr)
 
 typedef struct
 {
-	char data[16384];
-	size_t used;
+	char* data;
+	size_t capacity, used;
 } Snapshot;
 
 /* On overflow drop the entire datagram, never a partial JSON object. */
 static void append(Snapshot* out, const char* format, ...)
 {
-	if (out->used >= sizeof(out->data))
+	if (out->used >= out->capacity)
 		return;
-	const size_t left = sizeof(out->data) - out->used;
+	const size_t left = out->capacity - out->used;
 	va_list args;
 	va_start(args, format);
 	const int n = vsnprintf(out->data + out->used, left, format, args);
@@ -148,6 +148,36 @@ static void merge_filter(ShadowFilterTotals* totals, const ShadowPredictiveLink*
 	totals->resets += link->resets;
 }
 
+static void merge_schedule(ShadowTotals* total, const ShadowScheduler* s)
+{
+	ShadowScheduleTotals* t = &total->scheduler;
+	const ShadowScheduleTotals* v = &s->totals;
+	total->schedulerRoles |= s->roles;
+	total->schedulerThrottle |= s->hasThrottle;
+	for (size_t i = 0; i < SS_ROLES; i++)
+	{
+		t->runUs[i] += v->runUs[i];
+		t->waitUs[i] += v->waitUs[i];
+		t->dispatches[i] += v->dispatches[i];
+	}
+	for (size_t i = 0; i < ARRAYSIZE(t->lockUs); i++)
+	{
+		t->lockUs[i] += v->lockUs[i];
+		t->drainUs[i] += v->drainUs[i];
+	}
+	for (size_t i = 0; i < SS_LEVELS; i++)
+		t->stateUs[i] += v->stateUs[i];
+	for (size_t i = 0; i < SS_ACTIONS; i++)
+		t->actions[i] += v->actions[i];
+	t->queueUs += v->queueUs;
+	t->jobs += v->jobs;
+	t->loopUs += v->loopUs;
+	t->loops += v->loops;
+	t->overheadUs += v->overheadUs;
+	t->throttledUs += v->throttledUs;
+	t->throttles += v->throttles;
+}
+
 /* Called once at teardown to fold a completed session into the process
  * totals. While connected we only add this session to a disposable copy. */
 static void collect(ShadowTotals* total, rdpShadowEncoder* e, const Negotiation* mt, BOOL ending)
@@ -191,6 +221,7 @@ static void collect(ShadowTotals* total, rdpShadowEncoder* e, const Negotiation*
 	const ShadowPredictive* q = &p->predictive;
 	merge_filter(&total->tcp, &q->tcp);
 	merge_filter(&total->udp, &q->udp);
+	merge_schedule(total, &p->scheduler);
 	for (size_t i = 0; i < ARRAYSIZE(total->costs); i++)
 		total->costs[i] += q->costs[i];
 	total->cpuUs += q->cpuUs;
@@ -304,6 +335,77 @@ static void predictive(Snapshot* out, const ShadowTotals* t, const rdpShadowEnco
 		number(out, "video_fps", a->videoFps);
 		number(out, "video_scale", a->scale ? a->scale : 1u);
 	}
+}
+
+/* Use flat scalar keys so v1 exporters can ignore new measurements. Never
+ * include thread IDs, CPU lists, cgroup paths or client-controlled labels. */
+static void schedule_fields(Snapshot* out, const ShadowScheduler* s, const ShadowScheduleTotals* t,
+                            UINT32 roles, BOOL throttle)
+{
+	static const char* const names[] = { "peer", "audio", "capture" };
+	WINPR_STATIC_ASSERT(ARRAYSIZE(names) == SS_ROLES);
+	if (s)
+		append(out, ",\"scheduler_enabled\":%s", s->enabled ? "true" : "false");
+	if (s && s->enabled)
+	{
+		number(out, "scheduler_pressure", s->pressure);
+		append(out, ",\"scheduler_recovering\":%s", s->recovering ? "true" : "false");
+		number(out, "scheduler_worker_limit", s->limit);
+		number(out, "scheduler_role_mask", s->roles);
+		if (s->eligible)
+			number(out, "scheduler_eligible_cpus", s->eligible);
+		if (s->physical)
+			number(out, "scheduler_physical_cores", s->physical);
+		if (s->quotaMilli)
+			number(out, "scheduler_quota_milli", s->quotaMilli);
+		if (s->weight)
+			number(out, "scheduler_cpu_weight", s->weight);
+		if (s->hasPsi)
+			number(out, "scheduler_psi_ppm", s->psiPpm);
+	}
+	for (size_t i = 0; i < SS_ROLES; i++)
+	{
+		if (s && s->enabled && (s->roles & (1u << i)))
+			append(out, ",\"scheduler_%s_wait_us\":%" PRIu32, names[i], s->avgWaitUs[i]);
+		if ((roles & (1u << i)) || t->dispatches[i] || t->runUs[i] || t->waitUs[i])
+		{
+			append(out, ",\"scheduler_%s_cpu_us\":%" PRIu64, names[i], t->runUs[i]);
+			append(out, ",\"scheduler_%s_runnable_us\":%" PRIu64, names[i], t->waitUs[i]);
+			append(out, ",\"scheduler_%s_dispatches\":%" PRIu64, names[i], t->dispatches[i]);
+		}
+		if (i < ARRAYSIZE(t->lockUs))
+		{
+			append(out, ",\"scheduler_%s_lock_us\":%" PRIu64, names[i], t->lockUs[i]);
+			append(out, ",\"scheduler_%s_drain_us\":%" PRIu64, names[i], t->drainUs[i]);
+		}
+	}
+	number(out, "scheduler_worker_queue_us", t->queueUs);
+	number(out, "scheduler_worker_jobs", t->jobs);
+	number(out, "scheduler_graphics_us", t->loopUs);
+	number(out, "scheduler_graphics_passes", t->loops);
+	number(out, "scheduler_cpu_us", t->overheadUs);
+	number(out, "scheduler_healthy_us", t->stateUs[SS_HEALTHY]);
+	number(out, "scheduler_busy_us", t->stateUs[SS_BUSY]);
+	number(out, "scheduler_contended_us", t->stateUs[SS_CONTENDED]);
+	number(out, "scheduler_saturated_us", t->stateUs[SS_SATURATED]);
+	number(out, "scheduler_runqueue_actions", t->actions[SS_RUNQUEUE]);
+	number(out, "scheduler_quota_actions", t->actions[SS_QUOTA]);
+	number(out, "scheduler_stall_actions", t->actions[SS_STALL]);
+	number(out, "scheduler_recover_actions", t->actions[SS_RECOVER]);
+	if (throttle || t->throttles || t->throttledUs)
+	{
+		number(out, "scheduler_throttled_us", t->throttledUs);
+		number(out, "scheduler_throttles", t->throttles);
+	}
+}
+
+/* The control socket reports the live session even without an exporter. */
+int shadow_scheduler_status(char* dst, size_t capacity, const ShadowScheduler* s)
+{
+	Snapshot out = { .data = dst, .capacity = capacity };
+	schedule_fields(&out, s, &s->totals, s->roles, s->hasThrottle);
+	append(&out, "}");
+	return out.used < capacity ? (int)out.used : 0;
 }
 
 static void counters(Snapshot* out, const ShadowTotals* t, rdpShadowEncoder* e)
@@ -429,7 +531,8 @@ static void publish(const rdpShadowServer* server, const ShadowTelemetry* state,
 	struct timespec sample = { 0 };
 	if (clock_gettime(CLOCK_MONOTONIC, &sample) != 0)
 		return;
-	Snapshot out = { 0 };
+	char data[16384];
+	Snapshot out = { .data = data, .capacity = sizeof(data) };
 	ShadowTotals totals = state->completed;
 	append(&out, "{\"v\":1");
 	number(&out, "sample_ms", (UINT64)sample.tv_sec * 1000 + (UINT64)sample.tv_nsec / 1000000);
@@ -460,8 +563,10 @@ static void publish(const rdpShadowServer* server, const ShadowTelemetry* state,
 	}
 	counters(&out, &totals, e);
 	predictive(&out, &totals, e, now);
+	schedule_fields(&out, e ? &e->perf.scheduler : nullptr, &totals.scheduler,
+	                totals.schedulerRoles, totals.schedulerThrottle);
 	append(&out, "}");
-	if (out.used >= sizeof(out.data))
+	if (out.used >= out.capacity)
 		return;
 	const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (fd < 0)

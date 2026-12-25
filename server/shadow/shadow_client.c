@@ -3093,8 +3093,8 @@ out:
  * @return TRUE on success (or nothing need to be updated)
  */
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
-                                              void** subscriber)
+static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
+                                       void** subscriber)
 {
 	BOOL sent = FALSE;
 	BOOL ret = TRUE;
@@ -3447,6 +3447,16 @@ out:
 	if (sent && phase == SHADOW_LAYOUT_REPAINT)
 		shadow_dynamic_frame(client, generation, surfaceRect.right, surfaceRect.bottom);
 	return ret;
+}
+
+static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* status,
+                                              void** subscriber)
+{
+	ShadowScheduler* s = &client->encoder->perf.scheduler;
+	const UINT64 start = s->enabled ? shadow_scheduler_clock() : 0;
+	const BOOL ok = shadow_client_surface_pass(client, status, subscriber);
+	shadow_scheduler_observe(s, start);
+	return ok;
 }
 
 /* A size change can go through the graphics pipeline once its surface exists */
@@ -3805,10 +3815,18 @@ static BOOL shadow_client_drain_channels(rdpShadowClient* client, BOOL autoOpen)
 {
 	WINPR_ASSERT(client);
 
+	ShadowScheduler* schedule = &client->encoder->perf.scheduler;
+	const BOOL observe = InterlockedCompareExchange(&schedule->observe, 0, 0) != 0;
+	const UINT64 begin = observe ? shadow_scheduler_clock() : 0;
 	EnterCriticalSection(&client->vcmLock);
+	const UINT64 acquired = observe ? shadow_scheduler_clock() : 0;
+	const BOOL limited = InterlockedCompareExchange(&schedule->constrained, 0, 0) != 0;
 	const BOOL rc = client->channelsHeld ||
-	                WTSVirtualChannelManagerCheckFileDescriptorEx(client->vcm, autoOpen);
+	                WTSVirtualChannelManagerDrain(client->vcm, autoOpen, limited ? 32 : 0);
+	const UINT64 end = observe && !client->channelsHeld ? shadow_scheduler_clock() : 0;
 	LeaveCriticalSection(&client->vcmLock);
+	if (observe)
+		shadow_scheduler_channel(schedule, autoOpen, begin, acquired, end);
 	return rc;
 }
 
@@ -3823,6 +3841,8 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 	WINPR_ASSERT(queue);
 	BOOL warned = FALSE;
 	BOOL broken = FALSE;
+	ShadowScheduler* schedule = &client->encoder->perf.scheduler;
+	shadow_scheduler_audio(schedule, TRUE);
 
 	while (MessageQueue_Wait(queue))
 	{
@@ -3849,9 +3869,14 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 			/* Serialize playback with format negotiation and channel replacement. */
 			if (message.id == SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES_ID && message.context == client)
 				batch += ((const SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES*)message.wParam)->nFrames;
+			const BOOL timed = InterlockedCompareExchange(&schedule->observe, 0, 0) != 0;
+			const UINT64 start = timed ? shadow_scheduler_clock() : 0;
 			EnterCriticalSection(&client->vcmLock);
+			const UINT64 acquired = timed ? shadow_scheduler_clock() : 0;
 			const int rc = shadow_client_subsystem_process_message(client, &message);
 			LeaveCriticalSection(&client->vcmLock);
+			if (timed)
+				shadow_scheduler_channel(schedule, FALSE, start, acquired, 0);
 			if ((rc < 0) && !warned)
 			{
 				warned = TRUE;
@@ -3878,6 +3903,7 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 			break;
 	}
 
+	shadow_scheduler_audio(schedule, FALSE);
 	ExitThread(0);
 	return 0;
 }
@@ -4293,14 +4319,19 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				goto fail;
 		}
 
-		const BOOL earlyInput = enc->perf.predictive.active && client->activated;
+		const BOOL cpuBusy = perf->scheduler.pressure >= SS_BUSY;
+		const BOOL earlyInput = (enc->perf.predictive.active || cpuBusy) && client->activated;
+		const UINT64 passStart = cpuBusy ? GetTickCount64() : 0;
 		WINPR_ASSERT(peer->CheckFileDescriptor);
 		if (earlyInput && !peer->CheckFileDescriptor(peer))
 			goto fail;
 		/* A continually animated pane can claim every eligible frame.
 		 * Let a small, due detail batch compete before background damage.
 		 * Never overtake input, transport backpressure or a layout change. */
-		if (earlyInput && enc->perf.pending && !enc->perf.activity.remaining &&
+		/* Even if each pass takes the entire slice, give stable text a
+		 * bounded opportunity for repair as soon as input and sound allow. */
+		const BOOL detailDue = !cpuBusy || passStart - perf->scheduler.detailTick >= 400;
+		if (earlyInput && detailDue && enc->perf.pending && !enc->perf.activity.remaining &&
 		    enc->perf.activity.regions && !enc->perf.deferred &&
 		    GetTickCount64() >= enc->perf.activity.nextDetail &&
 		    GetTickCount64() - enc->perf.activity.lastKey >= 400 &&
@@ -4391,7 +4422,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				(void)shadow_multiclient_consume(round);
 		}
 
-		if (!earlyInput && !peer->CheckFileDescriptor(peer))
+		if ((!earlyInput || (cpuBusy && GetTickCount64() - passStart >= 2)) &&
+		    !peer->CheckFileDescriptor(peer))
 		{
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			goto fail;
@@ -4545,9 +4577,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 		if (client->activated)
 			shadow_client_gfx_stats(client);
-		if (layoutPhase == SHADOW_LAYOUT_STABLE && enc->perf.pending &&
-		    !enc->perf.activity.remaining && client->activated && !client->inLobby &&
-		    client->mayView && !client->suppressOutput && !enc->gfxHeld &&
+		if ((!cpuBusy || GetTickCount64() - passStart < 4) && layoutPhase == SHADOW_LAYOUT_STABLE &&
+		    enc->perf.pending && !enc->perf.activity.remaining && client->activated &&
+		    !client->inLobby && client->mayView && !client->suppressOutput && !enc->gfxHeld &&
 		    gfxstatus.gfxSurfaceCreated && client->areGfxCapsReady && !enc->perf.deferred &&
 		    !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus) && !shadow_detail_idle(enc))
@@ -4703,7 +4735,10 @@ fail:
 	shadow_client_channels_free(client);
 
 	if (activeSubscription)
+	{
 		shadow_telemetry_disconnected(client->encoder);
+		shadow_scheduler_reset(client->encoder);
+	}
 
 	if (peer->connected && subsystem->ClientDisconnect)
 	{

@@ -73,6 +73,11 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen);
 
+	/** As CheckFileDescriptorEx, yielding after up to maxItems queued items.
+	 * Zero drains normally. Ordering barriers still flush all preceding data. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL WTSVirtualChannelManagerDrain(HANDLE hServer, BOOL autoOpen, UINT32 maxItems);
+
 	/** Bound GFX write bursts on a server with an independent audio drain.
 	 * A nonzero rate also updates pending graphics. Zero restores unpaced
 	 * writes and queued fragments keep their original rate. Servers must pump the

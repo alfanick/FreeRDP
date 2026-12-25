@@ -98,6 +98,7 @@ struct WTSVirtualChannelManager
 	volatile LONG graphicsKbps;
 	wMessageQueue* graphicsQueue;
 	UINT64 graphicsDue;
+	BOOL yieldToGraphics;
 	BYTE drdynvc_state;
 	LONG dvc_channel_id_seq;
 	UINT16 dvc_spoken_version;

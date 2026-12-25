@@ -11,7 +11,9 @@
  * issuing it, without touching its timeout, completion or error handling. */
 static inline UINT32 shadow_drive_chunk(ShadowDeviceMetrics* devices, size_t bytes, UINT32 maximum)
 {
-	const UINT64 pressure = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT64 network = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT64 cpu = shadow_device_gauge(devices, SD_COMPUTE_PRESSURE);
+	const UINT64 pressure = MAX(network, cpu);
 	const UINT32 limit = pressure >= 2 ? 8192u : pressure ? 16384u : maximum;
 	const UINT32 full = (UINT32)MIN(bytes, maximum);
 	if (full > limit)
@@ -23,7 +25,9 @@ static inline UINT32 shadow_drive_chunk(ShadowDeviceMetrics* devices, size_t byt
  * never incur an extra full interval after the response arrives. */
 static inline UINT64 shadow_camera_deadline(ShadowDeviceMetrics* devices, UINT64 sent, UINT64 now)
 {
-	const UINT64 pressure = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT64 network = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT64 cpu = shadow_device_gauge(devices, SD_COMPUTE_PRESSURE);
+	const UINT64 pressure = MAX(network, cpu);
 	const UINT64 interval = pressure >= 2 ? 200 : pressure ? 100 : 0;
 	if (!interval || now - sent >= interval)
 		return 0;

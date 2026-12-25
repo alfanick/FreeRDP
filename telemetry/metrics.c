@@ -18,6 +18,19 @@ static const struct field counters[] = {
 	{ "process_us", "process_cpu_seconds_total", "Server CPU time across all threads", 1e-6 },
 	{ "predictive_us", "predictive_cpu_seconds_total", "Additional scheduler and filter CPU time",
 	  1e-6 },
+	{ "scheduler_cpu_us", "scheduler_cpu_seconds_total", "CPU time spent measuring CPU pressure",
+	  1e-6 },
+	{ "scheduler_worker_queue_us", "scheduler_worker_queue_seconds_total",
+	  "Sum of submission to start delays for measured graphics jobs", 1e-6 },
+	{ "scheduler_worker_jobs", "scheduler_worker_jobs_total", "Measured graphics jobs", 1 },
+	{ "scheduler_graphics_us", "scheduler_graphics_seconds_total",
+	  "Wall time in graphics passes excluding event waits", 1e-6 },
+	{ "scheduler_graphics_passes", "scheduler_graphics_passes_total", "Measured graphics passes",
+	  1 },
+	{ "scheduler_throttled_us", "scheduler_throttled_seconds_total",
+	  "CPU throttling time reported by the service cgroup while sampling", 1e-6 },
+	{ "scheduler_throttles", "scheduler_throttles_total",
+	  "Throttled periods reported by the service cgroup while sampling", 1 },
 	{ "exhaustions", "predictive_budget_exhaustions_total",
 	  "Optional work batches denied by CPU budget", 1 },
 	{ "analysis_tiles", "predictive_analysis_tiles_total", "Tiles inspected for scheduling", 1 },
@@ -47,6 +60,20 @@ static const struct field counters[] = {
 	{ "udp_fallbacks", "udp_fallbacks_total", "UDP fallbacks including incompatible clients", 1 },
 };
 static const struct field gauges[] = {
+	{ "scheduler_enabled", "scheduler_enabled", "CPU scheduling controller enabled", 1 },
+	{ "scheduler_pressure", "scheduler_pressure",
+	  "CPU scheduling pressure from zero (healthy) to three (saturated)", 1 },
+	{ "scheduler_recovering", "scheduler_recovering", "Restoring graphics parallelism", 1 },
+	{ "scheduler_worker_limit", "scheduler_worker_limit",
+	  "Graphics worker limit, zero leaves the existing pool unrestricted", 1 },
+	{ "scheduler_eligible_cpus", "scheduler_eligible_cpus", "Logical CPUs allowed by affinity", 1 },
+	{ "scheduler_physical_cores", "scheduler_physical_cores", "Distinct eligible physical cores",
+	  1 },
+	{ "scheduler_quota_milli", "scheduler_quota_cores", "Tightest visible finite CPU quota",
+	  0.001 },
+	{ "scheduler_cpu_weight", "scheduler_cpu_weight", "Service cgroup CPU weight", 1 },
+	{ "scheduler_psi_ppm", "scheduler_cpu_pressure_ratio",
+	  "Fraction of the last interval with CPU PSI some in the service cgroup", 1e-6 },
 	{ "predictive_active", "predictive_active", "Adaptive scheduler enabled on this path", 1 },
 	{ "predictive_pressure", "predictive_pressure", "Link pressure level from zero to two", 1 },
 	{ "predictive_budget_us", "predictive_cpu_budget_ratio",
@@ -231,6 +258,19 @@ static bool valid(json_object* s)
 	{
 		if (item == d)
 			continue;
+		if (!strncmp(key, "scheduler_", 10))
+		{
+			if (!strcmp(key, "scheduler_enabled") || !strcmp(key, "scheduler_recovering"))
+			{
+				if (!json_object_is_type(item, json_type_boolean))
+					return false;
+			}
+			else if (!unsigned_value(item) ||
+			         (!strcmp(key, "scheduler_pressure") && num(s, key) > 3) ||
+			         (!strcmp(key, "scheduler_psi_ppm") && num(s, key) > 1000000))
+				return false;
+			continue;
+		}
 		if (!strcmp(key, "predictive_tcp") || !strcmp(key, "predictive_udp"))
 		{
 			if (!valid_link(item))
@@ -564,26 +604,83 @@ static void predictive_links(FILE* f, json_object* s, bool active)
 	}
 }
 
+static void time_group(FILE* f, json_object* s, const char* metric, const char* help,
+                       const char* label_name, const struct series* rows)
+{
+	bool first = true;
+	for (size_t i = 0; rows[i].key; i++)
+	{
+		if (!field(s, rows[i].key))
+			continue;
+		if (first)
+			header(f, metric, "counter", help);
+		first = false;
+		fprintf(f, PREFIX "%s{%s=\"%s\"} %.6f\n", metric, label_name, rows[i].value,
+		        num(s, rows[i].key) / 1e6);
+	}
+}
+
+static void scheduler(FILE* f, json_object* s, bool active)
+{
+	time_group(f, s, "scheduler_pressure_seconds_total", "Time at each CPU pressure level", "state",
+	           (struct series[]){ { "scheduler_healthy_us", "healthy" },
+	                              { "scheduler_busy_us", "busy" },
+	                              { "scheduler_contended_us", "contended" },
+	                              { "scheduler_saturated_us", "saturated" },
+	                              { 0 } });
+	group(f, s, "scheduler_actions_total", "counter", "CPU pressure transitions by cause", "reason",
+	      (struct series[]){ { "scheduler_runqueue_actions", "runqueue" },
+	                         { "scheduler_quota_actions", "quota" },
+	                         { "scheduler_stall_actions", "stall" },
+	                         { "scheduler_recover_actions", "recover" },
+	                         { 0 } });
+	time_group(f, s, "scheduler_thread_cpu_seconds_total", "Sampled thread CPU time", "role",
+	           (struct series[]){ { "scheduler_peer_cpu_us", "peer" },
+	                              { "scheduler_audio_cpu_us", "audio" },
+	                              { "scheduler_capture_cpu_us", "capture" },
+	                              { 0 } });
+	time_group(f, s, "scheduler_runnable_wait_seconds_total",
+	           "Time runnable threads waited for CPU service", "role",
+	           (struct series[]){ { "scheduler_peer_runnable_us", "peer" },
+	                              { "scheduler_audio_runnable_us", "audio" },
+	                              { "scheduler_capture_runnable_us", "capture" },
+	                              { 0 } });
+	group(f, s, "scheduler_dispatches_total", "counter", "Sampled thread dispatches", "role",
+	      (struct series[]){ { "scheduler_peer_dispatches", "peer" },
+	                         { "scheduler_audio_dispatches", "audio" },
+	                         { "scheduler_capture_dispatches", "capture" },
+	                         { 0 } });
+	time_group(f, s, "scheduler_channel_lock_wait_seconds_total",
+	           "Wall time waiting to acquire the channel lock", "role",
+	           (struct series[]){ { "scheduler_peer_lock_us", "peer" },
+	                              { "scheduler_audio_lock_us", "audio" },
+	                              { 0 } });
+	time_group(f, s, "scheduler_channel_drain_seconds_total",
+	           "Wall time draining channels with the lock held", "role",
+	           (struct series[]){ { "scheduler_peer_drain_us", "peer" },
+	                              { "scheduler_audio_drain_us", "audio" },
+	                              { 0 } });
+	if (active && field(s, "scheduler_role_mask"))
+	{
+		static const char* const roles[] = { "peer", "audio", "capture" };
+		const uint64_t mask = num(s, "scheduler_role_mask");
+		header(f, "scheduler_schedstat_available", "gauge", "Readable schedstat by thread role");
+		for (size_t i = 0; i < LEN(roles); i++)
+			fprintf(f, PREFIX "scheduler_schedstat_available{role=\"%s\"} %u\n", roles[i],
+			        (unsigned)((mask >> i) & 1u));
+	}
+}
+
 static void predictive(FILE* f, json_object* s, bool active)
 {
 	predictive_links(f, s, active);
-	static const struct series costs[] = { { "filter_us", "filter" },
-		                                   { "motion_us", "motion" },
-		                                   { "analysis_us", "classification" },
-		                                   { "resample_us", "resampling" },
-		                                   { "refine_us", "refinement" } };
-	bool first = true;
-	for (size_t i = 0; i < LEN(costs); i++)
-	{
-		if (!field(s, costs[i].key))
-			continue;
-		if (first)
-			header(f, "predictive_component_cpu_seconds_total", "counter",
-			       "Additional CPU time per stage");
-		first = false;
-		fprintf(f, PREFIX "predictive_component_cpu_seconds_total{component=\"%s\"} %.6f\n",
-		        costs[i].value, num(s, costs[i].key) / 1e6);
-	}
+	static const struct series costs[] = {
+		{ "filter_us", "filter" },           { "motion_us", "motion" },
+		{ "analysis_us", "classification" }, { "resample_us", "resampling" },
+		{ "refine_us", "refinement" },       { 0 }
+	};
+	time_group(f, s, "predictive_component_cpu_seconds_total", "Additional CPU time per stage",
+	           "component", costs);
 	group(f, s, "predictive_backoffs_total", "counter", "CPU or network pressure transitions",
 	      "reason",
 	      (struct series[]){
@@ -828,6 +925,7 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 		histogram(f, histograms[i].name, histograms[i].help, bins, num(s, histograms[i].sum));
 	}
 	predictive(f, s, active);
+	scheduler(f, s, active);
 	if (active)
 		session(f, s);
 	devices(f, field(s, "devices"), active);

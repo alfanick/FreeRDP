@@ -395,6 +395,12 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	RFX_RECT tiles[64];
 	UINT16 n = 0;
 	UINT32 budget = MAX(4096u, e->targetBitrate / (8 * p->fps));
+	/* Keep repairing stable text even while the machine is busy. */
+	if (p->scheduler.pressure)
+	{
+		p->scheduler.detailTick = now;
+		budget = MIN(budget, p->scheduler.pressure >= SS_CONTENDED ? 8192u : 32768u);
+	}
 	UINT64 charge = 0;
 	if (adaptive)
 	{
@@ -504,6 +510,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	}
 	if (kind != 3 && e->progressive && !strcmp(p->codec, "Progressive"))
 	{
+		if (shadow_encoder_prepare(e, FREERDP_CODEC_PROGRESSIVE) < 0)
+			goto out;
 		int rc = 0;
 		if (kind == 2)
 			rc = progressive_compress_upgrade(e->progressive, src, stride * height,
@@ -523,7 +531,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	else if (kind != 3)
 	{
 		stream = Stream_New(nullptr, 4096);
-		if (!stream || !e->rfx || !rfx_context_set_compression(e->rfx, 0) ||
+		if (!stream || !e->rfx || shadow_encoder_prepare(e, FREERDP_CODEC_REMOTEFX) < 0 ||
+		    !rfx_context_set_compression(e->rfx, 0) ||
 		    !rfx_compose_message(e->rfx, stream, tiles, n, src, width, height, stride) ||
 		    Stream_GetPosition(stream) > UINT32_MAX)
 			goto out;

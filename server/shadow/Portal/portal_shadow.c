@@ -16,6 +16,7 @@
 #include <winpr/sysinfo.h>
 
 #include "portal_shadow.h"
+#include "../shadow_scheduler.h"
 #include "portal_input.h"
 #include "portal_clipboard.h"
 #include "portal_video.h"
@@ -149,6 +150,7 @@ static DWORD WINAPI run(LPVOID arg)
 	sd_bus* bus = portal_session_bus(p->session);
 	wMessageQueue* queue = p->common.MsgPipe->In;
 	UINT64 dismissUntil = 0;
+	shadow_capture_thread(p->common.server, TRUE);
 	while (!value(&p->stopping))
 	{
 		PortalShadow* virtualHead = p->virtualOutput;
@@ -266,6 +268,7 @@ static DWORD WINAPI run(LPVOID arg)
 	portal_input_disconnect(p);
 	(void)portal_input_dispatch(p);
 	portal_dynamic_shutdown(p);
+	shadow_capture_thread(p->common.server, FALSE);
 	return 0;
 }
 

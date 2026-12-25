@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: RemoteFX Progressive encoder, [MS-RDPEGFX] 3.2.8.1
  *
@@ -17,6 +18,7 @@
 #include <freerdp/config.h>
 #include <freerdp/codec/progressive.h>
 #include <freerdp/primitives.h>
+#include <winpr/sysinfo.h>
 
 #include "progressive.h"
 #include "rfx_bitstream.h"
@@ -396,10 +398,8 @@ static BOOL encode_upgrade(TILE_JOB* job)
 	return TRUE;
 }
 
-static void CALLBACK encode_tile(WINPR_ATTR_UNUSED PTP_CALLBACK_INSTANCE instance, void* context,
-                                 WINPR_ATTR_UNUSED PTP_WORK work)
+static void encode_tile(TILE_JOB* job)
 {
-	TILE_JOB* job = context;
 	const int capacity = job->upgrade ? PROGRESSIVE_ENCODE_BUFFER_SIZE : 3 * 8192;
 	job->payload = BufferPool_Take(job->ctx->bufferPool, capacity);
 	if (!job->payload)
@@ -433,28 +433,64 @@ static BOOL write_tile(wStream* s, const TILE_JOB* job)
 	return TRUE;
 }
 
-/* Bound temporary storage and finish every worker, including on failure. */
+typedef struct
+{
+	TILE_JOB* jobs;
+	UINT32 count;
+	UINT32 step;
+	UINT64 queueNs;
+} TILE_RANGE;
+
+static void CALLBACK encode_range(WINPR_ATTR_UNUSED PTP_CALLBACK_INSTANCE instance, void* context,
+                                  WINPR_ATTR_UNUSED PTP_WORK work)
+{
+	TILE_RANGE* range = context;
+	if (range->queueNs)
+	{
+		const UINT64 now = winpr_GetTickCount64NS();
+		range->queueNs = now > range->queueNs ? now - range->queueNs : 0;
+	}
+	for (UINT32 i = 0; i < range->count; i += range->step)
+		encode_tile(&range->jobs[i]);
+}
+
+/* Interleave adjacent tiles across the available jobs. Finish every range
+ * before writing the tiles in wire order, including on failure. */
 static BOOL encode_batch(PROGRESSIVE_CONTEXT* ctx, TILE_JOB* jobs, UINT32 count)
 {
-	const BOOL threaded = ctx->rfx_context->priv->UseThreads && count > 1;
+	const RFX_CONTEXT_PRIV* priv = ctx->rfx_context->priv;
+	const UINT32 limit = priv->workerLimit;
+	const UINT32 workers = !priv->UseThreads ? 1 : limit ? MIN(count, limit) : count;
+	TILE_RANGE ranges[MAX_BATCH];
 	BOOL ok = TRUE;
-	for (UINT32 i = 0; i < count; i++)
+	for (UINT32 i = 0; i < workers; i++)
 	{
-		PTP_WORK work = threaded ? CreateThreadpoolWork(encode_tile, &jobs[i], nullptr) : nullptr;
+		TILE_RANGE* range = &ranges[i];
+		*range = (TILE_RANGE){ &jobs[i], count - i, workers, 0 };
+		PTP_WORK work = workers > 1 ? CreateThreadpoolWork(encode_range, range, nullptr) : nullptr;
 		ctx->work_objects[i] = work;
 		if (work)
+		{
+			if (priv->workerObserved)
+				range->queueNs = winpr_GetTickCount64NS();
 			SubmitThreadpoolWork(work);
+		}
 		else
-			encode_tile(nullptr, &jobs[i], nullptr);
+			encode_range(nullptr, range, nullptr);
 	}
-	for (UINT32 i = 0; i < count; i++)
+	for (UINT32 i = 0; i < workers; i++)
 	{
 		const PTP_WORK work = ctx->work_objects[i];
 		if (work)
 		{
 			WaitForThreadpoolWorkCallbacks(work, FALSE);
 			CloseThreadpoolWork(work);
+			if (priv->workerObserved)
+				priv->workerObserved(priv->workerUser, ranges[i].queueNs);
 		}
+	}
+	for (UINT32 i = 0; i < count; i++)
+	{
 		if (ok && !write_tile(ctx->buffer, &jobs[i]))
 			ok = FALSE;
 		if (jobs[i].payload)

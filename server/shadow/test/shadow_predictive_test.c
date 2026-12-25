@@ -5,6 +5,31 @@
 #include <string.h>
 #include "../shadow_predictive.c"
 
+static void check_cpu(void)
+{
+	ShadowPredictive p;
+	shadow_predictive_init(&p, "auto", 1000);
+	ShadowPredictiveInput s = {
+		.now = 1000, .limit = 100000, .rtt = 5, .fps = 30, .cpuBusy = TRUE
+	};
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.active && p.cpuOnly && p.effective == SHADOW_PREDICT_LOW);
+	assert(!p.pressure && p.safeKbps == s.limit && !p.reductions);
+	s.now += 250;
+	s.cpuBusy = FALSE;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(!p.active && !p.cpuOnly && p.safeKbps == s.limit);
+	s.now += 250;
+	s.manualQuality = s.cpuBusy = TRUE;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(!p.active && !p.cpuOnly);
+	assert(shadow_predictive_mode(&p, "off", s.now));
+	s.manualQuality = FALSE;
+	s.now += 250;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(!p.active && !p.cpuOnly);
+}
+
 static void check_model(BOOL ewma)
 {
 	ShadowPredictive p;
@@ -154,6 +179,7 @@ static void check_limits(void)
 
 int main(void)
 {
+	check_cpu();
 	check_model(FALSE);
 	check_model(TRUE);
 	check_udp_delivery();

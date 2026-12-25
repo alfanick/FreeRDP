@@ -693,6 +693,16 @@ int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs)
 			return -1;
 	}
 
+	/* The limit is local to this codec. Never resize the shared WinPR pool. */
+	ShadowScheduler* schedule = &encoder->perf.scheduler;
+	pRfxWorkerObserved observer = schedule->enabled ? shadow_scheduler_worker : nullptr;
+	if ((codecs & FREERDP_CODEC_PROGRESSIVE) && encoder->progressive &&
+	    !progressive_context_set_workers(encoder->progressive, schedule->limit, observer, schedule))
+		return -1;
+	if ((codecs & FREERDP_CODEC_REMOTEFX) && encoder->rfx &&
+	    !rfx_context_set_workers(encoder->rfx, schedule->limit, observer, schedule))
+		return -1;
+
 #if defined(WITH_GFX_AV1)
 	const UINT32 cmask = codecs & (FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);
 	const UINT32 emask = encoder->codecs & (FREERDP_CODEC_AV1_I420 | FREERDP_CODEC_AV1_I444);

@@ -84,6 +84,22 @@ def show(d):
         print(f'Predictive {d["predictive"]}   effective {d["effective"]}   {d["activity"]}   '
               f'forecast queue {d["forecast_ms"]} ms   safe {d["safe_kbps"]:,} kbps   '
               f'budget {d["budget_us"] / 10000:g}% of one core')
+    if d.get("scheduler_enabled"):
+        levels = ("healthy", "busy", "contended", "saturated")
+        pressure = d["scheduler_pressure"]
+        state = levels[pressure] if 0 <= pressure < len(levels) else "unknown"
+        if d.get("scheduler_recovering"):
+            state += " (recovering)"
+        fields = [f"CPU scheduling {state}"]
+        if cpus := d.get("scheduler_eligible_cpus"):
+            fields.append(f'{cpus} eligible CPU{"s" if cpus != 1 else ""}')
+        if d.get("scheduler_quota_milli"):
+            quota = d["scheduler_quota_milli"] / 1000
+            fields.append(f'quota {quota:g} CPU{"s" if quota != 1 else ""}')
+        fields.append(f'graphics worker limit {d["scheduler_worker_limit"] or "unrestricted"}')
+        print("   ".join(fields))
+    elif "scheduler_enabled" in d:
+        print("CPU scheduling inactive")
     if "requested_codec" in d:
         print(f'Video preference {d["requested_codec"]}   GFX 0x{d["gfx_version"]:08x}   '
               f'wire codec 0x{d["wire_codec_id"]:04x}   {d["encoder"]}')

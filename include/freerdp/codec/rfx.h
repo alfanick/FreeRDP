@@ -159,6 +159,17 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL rfx_context_set_compression(RFX_CONTEXT* WINPR_RESTRICT context, UINT32 level);
 
+	/** Called on the encoder's caller thread after a submitted job completes.
+	 * queueNs measures time from submission to the start of the callback. */
+	typedef void (*pRfxWorkerObserved)(void* user, UINT64 queueNs);
+
+	/** Set an encoder's concurrency limit between frames. Zero restores default
+	 * batching, one encodes inline. Never overrides disabled threading.
+	 * The optional observer receives one sample per pool job, excluding inline work. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rfx_context_set_workers(RFX_CONTEXT* context, UINT32 limit,
+	                                         pRfxWorkerObserved observed, void* user);
+
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL rfx_context_set_mode(RFX_CONTEXT* WINPR_RESTRICT context, RLGR_MODE mode);
 

@@ -2764,6 +2764,12 @@ BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
 	return rfx_context_reset(rfx, rfx->width, rfx->height);
 }
 
+BOOL progressive_context_set_workers(PROGRESSIVE_CONTEXT* progressive, UINT32 limit,
+                                     pRfxWorkerObserved observed, void* user)
+{
+	return progressive && rfx_context_set_workers(progressive->rfx_context, limit, observed, user);
+}
+
 BOOL progressive_context_set_compression(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                          UINT32 level)
 {

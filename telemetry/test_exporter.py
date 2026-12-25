@@ -5,10 +5,12 @@ import argparse
 import contextlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import subprocess
 import sys
@@ -64,6 +66,23 @@ def speaker_sample():
         d[key + "_7"] = 1
         d[key + "_13"] = 1
         d[key + "_sum_ms"] = 3053
+    return snap
+
+
+def scheduler_sample():
+    snap = speaker_sample()
+    snap.update(scheduler_enabled=True, scheduler_pressure=2, scheduler_recovering=True,
+                scheduler_eligible_cpus=4, scheduler_physical_cores=2, scheduler_quota_milli=1500,
+                scheduler_cpu_weight=100, scheduler_worker_limit=1, scheduler_role_mask=3,
+                scheduler_psi_ppm=125000, scheduler_graphics_us=1500000, scheduler_graphics_passes=123,
+                scheduler_worker_queue_us=9500, scheduler_worker_jobs=400, scheduler_cpu_us=530,
+                scheduler_throttles=7, scheduler_throttled_us=1250, scheduler_healthy_us=2000000,
+                scheduler_busy_us=900000, scheduler_contended_us=600000, scheduler_saturated_us=0,
+                scheduler_runqueue_actions=2, scheduler_quota_actions=1, scheduler_stall_actions=3,
+                scheduler_recover_actions=5, scheduler_peer_cpu_us=352000, scheduler_peer_runnable_us=5300,
+                scheduler_peer_dispatches=629, scheduler_peer_lock_us=240, scheduler_peer_drain_us=19800,
+                scheduler_audio_cpu_us=86000, scheduler_audio_runnable_us=1200, scheduler_audio_dispatches=60,
+                scheduler_audio_lock_us=4999, scheduler_audio_drain_us=4000)
     return snap
 
 
@@ -240,6 +259,67 @@ class Telemetry(unittest.TestCase):
             self.send(dict(snap, sessions=4, predictive_mode="secret", predictive_activity="secret"))
             self.assertNotIn("secret", self.metrics("console_rdp_sessions_total 4"))
 
+    def test_scheduler(self):
+        with self.start():
+            wait_for(self.sock.exists)
+            self.send(sample())
+            self.assertNotIn("console_rdp_scheduler_", self.metrics("console_rdp_sessions_active 1"))
+            snap = scheduler_sample()
+            for invalid in (dict(scheduler_enabled=1), dict(scheduler_worker_jobs=-1),
+                            dict(scheduler_audio_cpu_us=True), dict(scheduler_peer_dispatches="secret"),
+                            dict(scheduler_role_mask=[]), dict(scheduler_pressure=4),
+                            dict(scheduler_psi_ppm=1000001)):
+                self.send(dict(snap, **invalid))
+            self.metrics("console_rdp_exporter_collection_errors_total 7")
+            self.send(snap)
+            body = self.metrics("console_rdp_scheduler_enabled 1")
+            for line in ("pressure 2", "recovering 1", "eligible_cpus 4", "physical_cores 2",
+                         "quota_cores 1.5", "cpu_weight 100", "cpu_pressure_ratio 0.125", "worker_limit 1",
+                         "throttles_total 7", "throttled_seconds_total 0.001250", "cpu_seconds_total 0.000530",
+                         "worker_queue_seconds_total 0.009500", "worker_jobs_total 400",
+                         "graphics_seconds_total 1.500000", "graphics_passes_total 123",
+                         'pressure_seconds_total{state="contended"} 0.600000',
+                         'actions_total{reason="recover"} 5', 'actions_total{reason="quota"} 1',
+                         'schedstat_available{role="audio"} 1', 'schedstat_available{role="capture"} 0',
+                         'thread_cpu_seconds_total{role="peer"} 0.352000',
+                         'runnable_wait_seconds_total{role="audio"} 0.001200',
+                         'dispatches_total{role="audio"} 60',
+                         'channel_lock_wait_seconds_total{role="audio"} 0.004999',
+                         'channel_drain_seconds_total{role="peer"} 0.019800'):
+                self.assertIn("console_rdp_scheduler_" + line + "\n", body)
+            self.assertNotIn('scheduler_dispatches_total{role="capture"}', body)
+            subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)
+            self.send(dict(snap, active=0, disconnects=3))
+            idle = self.metrics("console_rdp_sessions_active 0")
+            for name in ("enabled", "worker_limit", "quota_cores", "schedstat_available", "cpu_pressure_ratio"):
+                self.assertNotIn("console_rdp_scheduler_" + name, idle)
+            self.assertIn('console_rdp_scheduler_dispatches_total{role="peer"} 629', idle)
+            self.assertIn('console_rdp_scheduler_actions_total{reason="runqueue"} 2', idle)
+            self.send(dict(sample(), scheduler_enabled=False))
+            off = self.metrics("console_rdp_scheduler_enabled 0")
+            for name in ("quota_cores", "cpu_pressure_ratio", "throttles_total"):
+                self.assertNotIn("console_rdp_scheduler_" + name, off)
+
+    def test_scheduler_status(self):
+        show = runpy.run_path(str(ROOT / "server/shadow/tools/rdpctl"))["show"]
+        status = dict(scheduler_sample(), target_fps=30, target_kbps=12000, sent_kbps=10000,
+                      queued_bytes=0, pending_frames=1, pending_tiles=2, ack_ms=33,
+                      speaker_format=0, mic_format=0, camera_bytes=0, gfx_version=1, wire_codec_id=1)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show(status)
+        self.assertIn("CPU scheduling contended (recovering)", out.getvalue())
+        self.assertIn("quota 1.5 CPUs", out.getvalue())
+        self.assertIn("graphics worker limit 1", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show(dict(status, scheduler_eligible_cpus=1, scheduler_worker_limit=0, scheduler_quota_milli=0))
+        self.assertIn("1 eligible CPU   graphics worker limit unrestricted", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show(dict(status, scheduler_enabled=False))
+        self.assertIn("CPU scheduling inactive", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show({k: v for k, v in status.items() if not k.startswith("scheduler_")})
+        self.assertNotIn("CPU scheduling", out.getvalue())
+
     def test_speaker(self):
         with self.start():
             wait_for(self.sock.exists)
@@ -398,9 +478,10 @@ scrape_configs:
             wait_for(self.sock.exists)
 
             def check():
-                self.send(speaker_sample())
+                self.send(scheduler_sample())
                 query = ('console_rdp_frames_per_second{service="console-rdp",host="desktop",site="lab"} '
-                         'and (console_rdp_speaker_queue_wait_seconds_count == 5)')
+                         'and (console_rdp_speaker_queue_wait_seconds_count == 5) '
+                         'and (console_rdp_scheduler_quota_cores == 1.5)')
                 code, _, body = fetch(port, "/api/v1/query?" + urlencode(dict(query=query)))
                 if code == 200:
                     results = json.loads(body)["data"]["result"]

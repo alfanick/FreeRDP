@@ -42,6 +42,8 @@ set(SRCS
     shadow_playback.h
     shadow_predictive.c
     shadow_predictive.h
+    shadow_scheduler.c
+    shadow_scheduler.h
     shadow_activity.c
     shadow_activity.h
     shadow_telemetry.c

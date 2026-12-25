@@ -50,6 +50,7 @@
 
 #include "x11_shadow.h"
 #include "x11_dynamic.h"
+#include "../shadow_scheduler.h"
 #include "../shadow_subsystem.h"
 
 #define TAG SERVER_TAG("shadow.x11")
@@ -1490,6 +1491,7 @@ typedef struct
 	UINT32 start;
 	UINT32 end;
 	RECTANGLE_16 changed;
+	UINT64 queueNs;
 } x11CaptureBand;
 
 /* Convert, compare and commit in cache-sized rows. The capture thread
@@ -1498,6 +1500,11 @@ static void CALLBACK x11_shadow_convert_band(WINPR_ATTR_UNUSED PTP_CALLBACK_INST
                                              void* context, WINPR_ATTR_UNUSED PTP_WORK work)
 {
 	x11CaptureBand* band = context;
+	if (band->queueNs)
+	{
+		const UINT64 now = winpr_GetTickCount64NS();
+		band->queueNs = now > band->queueNs ? now - band->queueNs : 0;
+	}
 	x11ShadowSubsystem* sub = band->sub;
 	rdpShadowSurface* surface = band->surface;
 	const XImage* image = band->image;
@@ -1552,7 +1559,10 @@ static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* s
 
 	x11CaptureBand bands[4] = WINPR_C_ARRAY_INIT;
 	PTP_WORK work[ARRAYSIZE(bands)] = WINPR_C_ARRAY_INIT;
-	const UINT32 count = (height >= 1440 && width >= 2560) ? ARRAYSIZE(bands) : 1;
+	/* The last band runs on this thread and counts towards the limit. */
+	const UINT32 limit =
+	    (height >= 1440 && width >= 2560) ? shadow_capture_workers(sub->common.server) : 1;
+	const UINT32 count = limit ? MIN(limit, ARRAYSIZE(bands)) : ARRAYSIZE(bands);
 	for (UINT32 i = 0; i < count; i++)
 	{
 		bands[i].sub = sub;
@@ -1563,7 +1573,11 @@ static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* s
 		if (i + 1 < count)
 			work[i] = CreateThreadpoolWork(x11_shadow_convert_band, &bands[i], nullptr);
 		if (work[i])
+		{
+			if (limit)
+				bands[i].queueNs = winpr_GetTickCount64NS();
 			SubmitThreadpoolWork(work[i]);
+		}
 		else
 			x11_shadow_convert_band(nullptr, &bands[i], nullptr);
 	}
@@ -1573,6 +1587,8 @@ static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* s
 		{
 			WaitForThreadpoolWorkCallbacks(work[i], FALSE);
 			CloseThreadpoolWork(work[i]);
+			if (limit)
+				shadow_capture_worker_observed(sub->common.server, bands[i].queueNs);
 		}
 		const RECTANGLE_16* rect = &bands[i].changed;
 		if (rect->bottom)
@@ -1930,6 +1946,7 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 	events[nCount++] = subsystem->stopEvent;
 	events[nCount++] = subsystem->common.event;
 	events[nCount++] = MessageQueue_Event(MsgPipe->In);
+	shadow_capture_thread(subsystem->common.server, TRUE);
 	subsystem->common.captureFrameRate = 16;
 	dwInterval = 1000 / subsystem->common.captureFrameRate;
 	frameTime = GetTickCount64() + dwInterval;
@@ -2001,6 +2018,7 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 		}
 	}
 
+	shadow_capture_thread(subsystem->common.server, FALSE);
 	ExitThread(0);
 	return 0;
 }

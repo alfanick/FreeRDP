@@ -42,7 +42,7 @@ typedef struct
 {
 	UINT64 now, lastAck, measured, tcpBytes, frames, transportSample;
 	UINT32 limit, rtt, queued, ack, depth, inflight, estimate, encode, fps;
-	BOOL manualQuality;
+	BOOL manualQuality, cpuBusy;
 	const FreeRDP_MultitransportStats* udp;
 } ShadowPredictiveInput;
 
@@ -51,7 +51,7 @@ typedef struct
 {
 	ShadowPredictiveLink tcp, udp;
 	UINT32 mode, effective, pressure, safeKbps, intervalMs, budgetUs;
-	BOOL active, ewma, udpGfx;
+	BOOL active, ewma, udpGfx, cpuOnly;
 	UINT64 cpuUs, costs[SHADOW_COST_COUNT], exhaustions, backoffs, reductions;
 	UINT64 nextTick, lastBusy, lastRefill, lastRaise, goodSince, badSince, lastFrames;
 	UINT64 cpuHeldUntil, pressureUntil;

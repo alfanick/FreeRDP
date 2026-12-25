@@ -1691,6 +1691,7 @@ struct S_RFX_TILE_COMPOSE_WORK_PARAM
 	RFX_MESSAGE* message;
 	size_t start;
 	size_t end;
+	UINT64 queueNs;
 };
 
 static inline void CALLBACK
@@ -1704,6 +1705,12 @@ rfx_compose_message_tile_work_callback(WINPR_ATTR_UNUSED PTP_CALLBACK_INSTANCE i
 	WINPR_ASSERT(param->message);
 	WINPR_ASSERT(param->message->tiles);
 	WINPR_ASSERT(param->start <= param->end);
+
+	if (param->queueNs)
+	{
+		const UINT64 now = winpr_GetTickCount64NS();
+		param->queueNs = now > param->queueNs ? now - param->queueNs : 0;
+	}
 
 	for (size_t i = param->start; i < param->end; i++)
 	{
@@ -1806,6 +1813,7 @@ static inline BOOL rfx_encode_submit_tile_work(RFX_CONTEXT* WINPR_RESTRICT conte
 		return FALSE;
 	}
 
+	param->queueNs = context->priv->workerObserved ? winpr_GetTickCount64NS() : 0;
 	SubmitThreadpoolWork(context->priv->workObjects[index]);
 	return TRUE;
 }
@@ -1819,6 +1827,17 @@ static inline BOOL rfx_ensure_tiles(RFX_MESSAGE* WINPR_RESTRICT message, size_t 
 
 	const size_t alloc = MAX(message->allocatedTiles + 1024, message->numTiles + count);
 	return rfx_allocate_tiles(message, alloc, TRUE);
+}
+
+BOOL rfx_context_set_workers(RFX_CONTEXT* context, UINT32 limit, pRfxWorkerObserved observed,
+                             void* user)
+{
+	if (!context || !context->encoder)
+		return FALSE;
+	context->priv->workerLimit = limit;
+	context->priv->workerObserved = observed;
+	context->priv->workerUser = user;
+	return TRUE;
 }
 
 BOOL rfx_context_set_compression(RFX_CONTEXT* WINPR_RESTRICT context, UINT32 level)
@@ -1859,6 +1878,8 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 	size_t batchSize = 0;
 	size_t batchStart = 0;
 	size_t submitted = 0;
+	const RFX_CONTEXT_PRIV* priv = context->priv;
+	const BOOL threaded = priv->UseThreads && priv->workerLimit != 1;
 	UINT32 maxNbTiles = 0;
 	BOOL success = FALSE;
 	REGION16 rectsRegion = WINPR_C_ARRAY_INIT;
@@ -1906,9 +1927,11 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 			if (!rfx_ensure_tiles(message, maxNbTiles))
 				goto skip_encoding_loop;
 
-			if (context->priv->UseThreads)
+			if (threaded)
 			{
 				workCount = rfx_encode_work_item_count(maxNbTiles);
+				if (priv->workerLimit)
+					workCount = MIN(workCount, priv->workerLimit);
 				batchSize = (maxNbTiles + workCount - 1) / workCount;
 				if (!setupWorkers(context, workCount))
 					goto skip_encoding_loop;
@@ -2012,7 +2035,7 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 							goto skip_encoding_loop;
 						message->tiles[message->numTiles++] = tile;
 
-						if (context->priv->UseThreads)
+						if (threaded)
 						{
 							if (message->numTiles - batchStart == batchSize)
 							{
@@ -2038,7 +2061,7 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 		}
 	}
 
-	if (context->priv->UseThreads && (batchStart < message->numTiles))
+	if (threaded && (batchStart < message->numTiles))
 	{
 		if (!rfx_encode_submit_tile_work(context, message, submitted, batchStart,
 		                                 message->numTiles))
@@ -2050,7 +2073,7 @@ RFX_MESSAGE* rfx_encode_message(RFX_CONTEXT* WINPR_RESTRICT context,
 skip_encoding_loop:
 
 	/* when using threads ensure all computations are done */
-	if (context->priv->UseThreads)
+	if (threaded)
 	{
 		workObject = context->priv->workObjects;
 		for (size_t i = 0; i < submitted; i++)
@@ -2059,6 +2082,8 @@ skip_encoding_loop:
 			{
 				WaitForThreadpoolWorkCallbacks(*workObject, FALSE);
 				CloseThreadpoolWork(*workObject);
+				if (priv->workerObserved)
+					priv->workerObserved(priv->workerUser, priv->tileWorkParams[i].queueNs);
 			}
 
 			workObject++;

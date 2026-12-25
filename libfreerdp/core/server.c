@@ -799,19 +799,21 @@ static BOOL wts_send_fragment(WTSVirtualChannelManager* vcm, const wMessage* msg
 	return status;
 }
 
-static BOOL wts_send_graphics(WTSVirtualChannelManager* vcm, BOOL flush)
+static BOOL wts_send_graphics(WTSVirtualChannelManager* vcm, BOOL flush, UINT32 remaining)
 {
 	wMessage msg = WINPR_C_ARRAY_INIT;
 	const UINT64 now = GetTickCount64() * 1000;
 	const UINT32 live = (UINT32)InterlockedCompareExchange(&vcm->graphicsKbps, 0, 0);
 	if (vcm->graphicsDue + 8000 < now)
 		vcm->graphicsDue = now - MIN(now, 8000ULL);
-	while ((flush || vcm->graphicsDue <= now) && MessageQueue_Peek(vcm->graphicsQueue, &msg, TRUE))
+	while (remaining && (flush || vcm->graphicsDue <= now) &&
+	       MessageQueue_Peek(vcm->graphicsQueue, &msg, TRUE))
 	{
 		const UINT32 rate = live ? live : msg.id >> 2;
 		const UINT32 length = (UINT32)(UINT_PTR)msg.lParam;
 		if (!wts_send_fragment(vcm, &msg))
 			return FALSE;
+		remaining--;
 		vcm->graphicsDue += (length * 8000ULL + rate - 1) / rate;
 	}
 	if (flush)
@@ -821,6 +823,12 @@ static BOOL wts_send_graphics(WTSVirtualChannelManager* vcm, BOOL flush)
 
 BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen)
 {
+	return WTSVirtualChannelManagerDrain(hServer, autoOpen, 0);
+}
+
+BOOL WTSVirtualChannelManagerDrain(HANDLE hServer, BOOL autoOpen, UINT32 maxItems)
+{
+	UINT32 remaining = maxItems ? maxItems : UINT32_MAX;
 	wMessage message = WINPR_C_ARRAY_INIT;
 	BOOL status = TRUE;
 
@@ -838,8 +846,21 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 	if (!wts_tunnel_start_soft_sync_if_due(vcm))
 		return FALSE;
 
-	while (MessageQueue_Peek(vcm->queue, &message, TRUE))
+	/* A busy independent channel can refill the FIFO between every drain.
+	 * Keep audio first, but reserve the last slot for already due graphics.
+	 * With a one-item budget alternate when both queues stay ready. */
+	const BOOL due = maxItems && vcm->graphicsDue <= GetTickCount64() * 1000 &&
+	                 WTSVirtualChannelManagerGraphicsPending(vcm);
+	const BOOL reserve = due && (maxItems > 1 || vcm->yieldToGraphics);
+	vcm->yieldToGraphics = due && !reserve;
+	if (reserve)
+		remaining--;
+
+	/* A partially consumed queue keeps its manual-reset event signalled.
+	 * Never split a control barrier from the graphics it must follow. */
+	while (remaining && MessageQueue_Peek(vcm->queue, &message, TRUE))
 	{
+		remaining--;
 		if (!message.wParam)
 			continue;
 
@@ -858,7 +879,8 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 			}
 			continue;
 		}
-		if (!tag && WTSVirtualChannelManagerGraphicsPending(vcm) && !wts_send_graphics(vcm, TRUE))
+		if (!tag && WTSVirtualChannelManagerGraphicsPending(vcm) &&
+		    !wts_send_graphics(vcm, TRUE, UINT32_MAX))
 		{
 			free(message.wParam);
 			status = FALSE;
@@ -871,7 +893,7 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 		}
 	}
 	if (status && WTSVirtualChannelManagerGraphicsPending(vcm))
-		status = wts_send_graphics(vcm, FALSE);
+		status = wts_send_graphics(vcm, FALSE, remaining + (reserve ? 1u : 0u));
 
 	return wts_tunnel_after_drain(vcm, status);
 }

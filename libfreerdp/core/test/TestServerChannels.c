@@ -385,6 +385,22 @@ static BOOL test_graphics_pacing(BOOL disconnect)
 	CHECK_PACE(!strcmp(trace.order, "GGGA") && trace.offset == sizeof(trace.frame));
 	CHECK_PACE(!WTSVirtualChannelManagerGraphicsPending(vcm));
 
+	/* Releasing the channel lock after a single fragment must leave
+	 * queued data signalled and keep ordinary FIFO ordering. */
+	trace.offset = 0;
+	memset(trace.order, 0, sizeof(trace.order));
+	CHECK_PACE(write_fragment(f.dvc, trace.frame, sizeof(trace.frame)));
+	CHECK_PACE(write_fragment(audio, "A", 1));
+	CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, FALSE, 1));
+	CHECK_PACE(!strcmp(trace.order, "G"));
+	CHECK_PACE(WaitForSingleObject(WTSVirtualChannelManagerGetEventHandle(vcm), 0) ==
+	           WAIT_OBJECT_0);
+	CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, FALSE, 2));
+	CHECK_PACE(!strcmp(trace.order, "GGG"));
+	CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, TRUE, 0));
+	CHECK_PACE(!strcmp(trace.order, "GGGA") && trace.offset == sizeof(trace.frame));
+	CHECK_PACE(WaitForSingleObject(WTSVirtualChannelManagerGetEventHandle(vcm), 0) == WAIT_TIMEOUT);
+
 	/* Hold the deadline deterministically. The queued fragments retain
 	 * their original rate after the producer restores unpaced writes. */
 	trace.offset = 0;
@@ -423,6 +439,30 @@ static BOOL test_graphics_pacing(BOOL disconnect)
 	}
 	CHECK_PACE(!strcmp(trace.order, "ASGAGG") && trace.offset == sizeof(trace.frame));
 
+	/* A sustained audio backlog must still leave room for due graphics.
+	 * Also exercise alternating progress with a single available slot. */
+	for (UINT32 budget = 1; budget <= 2; budget++)
+	{
+		trace.offset = 0;
+		memset(trace.order, 0, sizeof(trace.order));
+		vcm->graphicsDue = UINT64_MAX / 2;
+		WTSVirtualChannelManagerSetGraphicsPacing(vcm, 1);
+		CHECK_PACE(write_fragment(f.dvc, trace.frame, sizeof(trace.frame)));
+		CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, FALSE, 3));
+		for (unsigned i = 0; i < 3; i++)
+		{
+			vcm->graphicsDue = 0;
+			CHECK_PACE(write_fragment(audio, "A", 1));
+			CHECK_PACE(write_fragment(audio, "A", 1));
+			for (UINT32 j = 0; j < 2; j += budget)
+				CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, FALSE, budget));
+			CHECK_PACE(WTSVirtualChannelManagerGraphicsPending(vcm) == (i < 2));
+		}
+		CHECK_PACE(!strcmp(trace.order, "AGAGAG") && trace.offset == sizeof(trace.frame));
+		CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptor(vcm));
+		CHECK_PACE(!strcmp(trace.order, "AGAGAGAAA"));
+	}
+
 	/* Close is a barrier. It must follow all fragments of its channel,
 	 * even if the handle was freed before the next drain. */
 	trace.offset = 0;
@@ -433,7 +473,9 @@ static BOOL test_graphics_pacing(BOOL disconnect)
 	CHECK_PACE(WTSVirtualChannelClose(f.dvc));
 	f.dvc = nullptr;
 	CHECK_PACE(write_fragment(audio, "A", 1));
-	CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptor(vcm));
+	CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, FALSE, 4));
+	CHECK_PACE(!strcmp(trace.order, "GGGC"));
+	CHECK_PACE(WTSVirtualChannelManagerDrain(vcm, TRUE, 1));
 	CHECK_PACE(!strcmp(trace.order, "GGGCA") && trace.offset == sizeof(trace.frame));
 	CHECK_PACE(!WTSVirtualChannelManagerGraphicsPending(vcm));
 	ok = TRUE;

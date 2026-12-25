@@ -60,6 +60,10 @@ def check_totals(before, after):
                 "ack_sum_ms", "encode_sum_ms"):
         if after[key] < before[key]:
             raise RuntimeError(f"decreasing {key} over disconnect/reconnect")
+    for key in ("scheduler_cpu_us", "scheduler_graphics_us", "scheduler_peer_runnable_us",
+                "scheduler_worker_jobs", "scheduler_worker_queue_us"):
+        if key in before and after.get(key, -1) < before[key]:
+            raise RuntimeError(f"lost scheduler counter {key} over disconnect/reconnect")
     for key in ("ack_hist", "encode_hist"):
         if any(b < a for a, b in zip(before[key], after[key])):
             raise RuntimeError(f"decreasing {key} over disconnect/reconnect")
@@ -219,9 +223,20 @@ def check(build, work, stack, args):
         pref = work / ".config/console-rdp/predictive.conf"
         for name, budget in (("off", 0), ("low", 50000), ("medium", 200000), ("high", 500000), ("auto", 0)):
             tuned = control("predictive", name)
+            if args.telemetry and not args.server:
+                if tuned["scheduler_enabled"] != (name != "off"):
+                    raise RuntimeError("wrong CPU scheduling state in reply for " + name)
+                if name == "off" and "scheduler_worker_limit" in tuned:
+                    raise RuntimeError("stale worker limit with predictive disabled")
             if (tuned["predictive"] != name or tuned["budget_us"] != budget or
                     pref.stat().st_mode & 0o077 or pref.read_text().strip() != name):
                 raise RuntimeError(f"predictive command failed: {tuned}")
+        if args.telemetry and not args.server:
+            if (control("quality", "sharp")["scheduler_enabled"] or
+                    not control("predictive", "low")["scheduler_enabled"] or
+                    control("predictive", "auto")["scheduler_enabled"] or
+                    not control("reset")["scheduler_enabled"]):
+                raise RuntimeError("wrong CPU scheduling state after a quality change")
     for limit in (500, 100001, 250000, 4294967):
         if control("bandwidth", str(limit))["limit_kbps"] != limit:
             raise RuntimeError(f"live limit {limit} did not apply")
@@ -264,6 +279,11 @@ def check(build, work, stack, args):
                 or not sample["tcp_sent"] or not sample["tcp_received"]
                 or (sample["capture_width"], sample["capture_height"]) != (3840, 2160)):
             raise RuntimeError(f"unexpected session telemetry {sample}")
+        if not args.server and args.predictive != "off":
+            if (not sample.get("scheduler_enabled") or not sample.get("scheduler_cpu_us")
+                    or not sample.get("scheduler_graphics_passes")
+                    or sample["scheduler_pressure"] not in range(4)):
+                raise RuntimeError("missing scheduler counters or invalid CPU pressure")
         if args.transport == "udp":
             if (sample["udp_state"] != "ready" or not sample["udp_ready"] or not sample["udp_gfx"]
                     or sample["udp_ready_total"] != 1 or sample["udp_offers"] != 1
@@ -282,6 +302,8 @@ def check(build, work, stack, args):
     if args.telemetry:
         idle = snapshot(receiver, 1, 0)
         check_totals(sample, idle)
+        if "scheduler_pressure" in idle or "scheduler_worker_limit" in idle:
+            raise RuntimeError("stale scheduling gauges after disconnect")
         if args.transport == "blocked" and idle["udp_fallbacks"] != 1:
             raise RuntimeError(f"missing UDP fallback {idle}")
         if "predictive" in initial:

@@ -22,6 +22,7 @@ set(TESTS
     TestFreeRDPCodecInterleaved.c
     TestFreeRDPCodecProgressive.c
     TestFreeRDPCodecRemoteFX.c
+    TestFreeRDPCodecWorkers.c
     TestFreeRDPCodecAudio.c
     TestFreeRDPCodecVideo.c
 )

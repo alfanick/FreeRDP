@@ -177,7 +177,7 @@ The microphone sends at most one outstanding rate request. A client can acknowle
 
 ### Coding with music
 
-In 0.6.3 the scheduler protects both key feedback and sound. A movie or a terminal dashboard can otherwise refill the transport queue the instant you stop typing. On an ordered connection, even a small audio packet must wait behind those bytes.
+In 0.6.4 the scheduler protects both key feedback and sound. A movie or a terminal dashboard can otherwise refill the transport queue the instant you stop typing. On an ordered connection, even a small audio packet must wait behind those bytes.
 
 When predictive scheduling is active and speakers are streaming, the [playback policy](../../server/shadow/shadow_playback.h) reserves the larger of the nominal and recently measured audio payload rate, with 48 kbit/s of allowance for framing and transport overhead. It keeps some capacity available for input feedback. After the last key, discretionary graphics start at about one third of the remaining budget. Following a 350 ms pause, the budget gradually returns to normal over two seconds. Image repairs wait during this recovery.
 

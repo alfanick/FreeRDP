@@ -6,6 +6,8 @@ The [CPU scheduling report](cpu-scheduling.md#measured-results) compares visible
 
 ## Music and typing in 0.6.3
 
+The [0.6.3 candidate](https://github.com/alfanick/FreeRDP/tree/020e18810b5b92965beb035725a6b160ebba9f62) provides the audio baseline for the CPU comparison. These audio improvements ship together with CPU scheduling in 0.6.4.
+
 The [playback scheduler](adaptive-graphics.md#coding-with-music) protects audio while you type and as background activity resumes. To test this, the same 0.6.2 Linux client recorded sound at the receiving end of a real RDP session. It also measured how long each key took to produce a visible character.
 
 ![Muted time and key latency in paired Console RDP sessions](benchmarks/speaker.svg)
@@ -58,7 +60,7 @@ The detector self-test covers clean AAC, isolated clicks and injected 1, 2, 5, 1
 
 ### Reproduce the speaker comparison
 
-Build 0.6.2 and 0.6.3 using the [X11 instructions below](#reproduce), substituting those revisions for old and new. Install PulseAudio, its command-line utilities and FFmpeg as well. Run the 0.6.3 harness for both binaries with a fresh output directory. It creates private displays, sound servers and network namespaces. Keep the captures local. Only the summary CSV and plot belong in the repository.
+Build 0.6.2 and the 0.6.3 candidate linked above using the [X11 instructions below](#reproduce), substituting those revisions for old and new. Install PulseAudio, its command-line utilities and FFmpeg as well. Run the 0.6.3 harness for both binaries with a fresh output directory. It creates private displays, sound servers and network namespaces. Keep the captures local. Only the summary CSV and plot belong in the repository.
 
 ```bash
 set -eu

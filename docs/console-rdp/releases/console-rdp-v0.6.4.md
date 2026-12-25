@@ -4,7 +4,19 @@
 
 The existing `rdpctl predictive auto` setting covers both CPU and network conditions. A busy processor alone leaves your network estimate and bandwidth ceiling intact. Use `rdpctl predictive off` to disable both predictors. The service keeps the desktop user's normal Linux permissions and scheduling policy.
 
-Run `rdpctl status` for CPU pressure, available processors and worker limits. The optional Prometheus exporter adds thread scheduling delays, CPU throttling, worker queues and time spent in the controller.
+## Coding with music
+
+This release includes the audio changes tested in the 0.6.3 candidate. Users can upgrade directly from 0.6.2. During scrolling and large repaints, the server can send speaker audio between graphics fragments. Background updates resume gradually after typing.
+
+Compatible clients can move between 128 and 64 kbps AAC or between 96 and 48 kbps Opus during playback. AAC can fall to a 24 kbps target as a last resort, after video slows and background work yields. The negotiated format and encoder determine which adjustments are available.
+
+The [listening benchmark](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/docs/console-rdp/adaptive-results.md#music-and-typing-in-063) measures decoded audio at the receiver. The [tablet tests](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/docs/console-rdp/adaptive-results.md#switching-windows-with-a-tablet-sized-desktop) also check window changes and scrolling at 2752×2064.
+
+## Diagnostics and platform testing
+
+Run `rdpctl status` for CPU pressure, available processors, worker limits, audio rate and queued sound. The optional Prometheus exporter adds scheduling delays, CPU throttling, worker queues, speaker timing and audio confirmation age.
+
+The Arch Hyprland VM test now verifies the focused consent, clipboard and screen dialogs before sending keys. Desktop users still approve sharing locally.
 
 [Scheduling and benchmark results](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/docs/console-rdp/cpu-scheduling.md) · [Observability](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/telemetry/observability.md) · [Install Console RDP](https://alfanick.github.io/FreeRDP/#install) · [Verify packages](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/docs/console-rdp/repositories.md) · [Distribution notices](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/packaging/console-rdp/NOTICE)
 

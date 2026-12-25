@@ -169,7 +169,7 @@ To graph the additional cost as a percentage of one CPU core, break it down by s
 100 * sum by (host, component) (rate(console_rdp_predictive_component_cpu_seconds_total{job="console-rdp"}[2m]))
 ```
 
-## Speaker continuity in 0.6.3
+## Speaker continuity in 0.6.4
 
 If sound breaks up as the screen catches up after typing, compare the speaker queue, late submissions and missing audio with post-typing recovery. Server measurements stop at the RDP channel and any confirmation the client sends. They cannot tell you whether the listener heard a glitch.
 

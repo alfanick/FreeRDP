@@ -216,7 +216,11 @@ dialog::backdrop { background: #11201edd; }
 body:has(dialog[open]) { overflow: hidden; }
 
 .split { grid-template-columns: 37% minmax(0,1fr); }
-#compare { border-top: 1px solid var(--line); }
+.adaptive, #compare { border-top: 1px solid var(--line); }
+.adaptive { grid-template-columns: 1fr 1fr; align-items: center; }
+.adaptive img { order: -1; width: 100%; max-width: 560px; justify-self: center; }
+.adaptive ol { margin-top: 24px; }
+.adaptive li + li { margin-top: 16px; }
 .comparison p + h3 { margin-top: 30px; }
 #install { border-block: 1px solid var(--line); background: #f4f3eb; }
 .text-link { gap: 5px; width: fit-content; margin-top: 24px; font-weight: 800; }
@@ -307,7 +311,8 @@ footer p { margin-right: auto; font-weight: 550; }
   nav a[href="#compare"] { display: none; }
   .button { font-size: .895rem; gap: 7px; padding-inline: 12px; }
   .actions { gap: 10px; }
-  .how, .split { grid-template-columns: 1fr; gap: 36px; }
+  .adaptive img { order: 0; }
+  .how, .split, .adaptive { grid-template-columns: 1fr; gap: 36px; }
   .section h2 + p:not(.eyebrow) { max-width: 60ch; }
   .preview { max-width: 660px; margin-inline: auto; padding: 7%; }
   .section { max-width: 680px; }

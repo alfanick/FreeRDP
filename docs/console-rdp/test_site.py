@@ -84,6 +84,11 @@ def check_site(folder, source=False):
     for logo, label in (("archlinux", "Arch Linux"), ("omarchy", "Omarchy"), ("nixos", "NixOS")):
         require(f"assets/{logo}.svg" in parser.urls and label in credits, f"Missing logo or credit for {label}")
     require({"security", "desktops", "packages"} <= parser.ids, "Missing FAQ section")
+    require("adaptive" in parser.ids and "priority.svg" in parser.urls,
+            "Missing adaptive graphics illustration")
+    mobile = re.search(r'<h3 id="mobile">.*?</h3>\s*<p>(.*?)</p>', html, re.S)
+    require(mobile and "adaptive-graphics.md#what-changes-on-a-mobile-connection" in mobile[1]
+            and "adaptive-results.md" in mobile[1], "Missing mobile guide or network results")
     require("Raspberry Pi is a trademark of Raspberry Pi Ltd" in credits, "Missing Raspberry Pi credit")
     require(REPO + "blob/x11-console/docs/console-rdp/raspberry-pi.md" in parser.urls
             and "assets/processor.svg" in parser.urls, "Missing Raspberry Pi OS guide or logo")

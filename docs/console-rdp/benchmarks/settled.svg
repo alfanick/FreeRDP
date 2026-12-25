@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 432" width="960" height="432" role="img" aria-labelledby="head desc">
+<title id="head">How video settles</title><desc id="desc">Fresh connections · synthetic video · a 15 fps target during sustained motion</desc>
+<rect width="100%" height="100%" fill="#faf9f3" rx="16"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#21221e">How video settles</text>
+<text x="30" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#565750">Fresh connections · synthetic video · a 15 fps target during sustained motion</text>
+<rect x="645" y="28" width="21" height="12" fill="#777971" rx="2"/>
+<text x="674" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.5.2</text>
+<rect x="752" y="28" width="21" height="12" fill="#df461c" rx="2"/>
+<text x="781" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.6.0 staging</text>
+<text x="30" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Seconds 2–15 (fps)</text>
+<path d="M130 148 V388" stroke="#d9d9cf"/>
+<text x="130" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M257 148 V388" stroke="#d9d9cf"/>
+<text x="257" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">16</text>
+<path d="M384 148 V388" stroke="#d9d9cf"/>
+<text x="384" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">32</text>
+<text x="30" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">30 Mbps</text>
+<rect x="130" y="158" width="238.12" height="14" rx="2" fill="#777971"/>
+<text x="375.12" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">30.0</text>
+<rect x="130" y="181" width="172.96" height="14" rx="2" fill="#df461c"/>
+<text x="309.96000000000004" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">21.8</text>
+<text x="30" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps</text>
+<rect x="130" y="230" width="176.93" height="14" rx="2" fill="#777971"/>
+<text x="313.93" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">22.3</text>
+<rect x="130" y="253" width="132.08" height="14" rx="2" fill="#df461c"/>
+<text x="269.08000000000004" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">16.6</text>
+<text x="30" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2 Mbps</text>
+<rect x="130" y="302" width="81.04" height="14" rx="2" fill="#777971"/>
+<text x="218.04000000000002" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">10.2</text>
+<rect x="130" y="325" width="117.95" height="14" rx="2" fill="#df461c"/>
+<text x="254.95" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">14.9</text>
+<text x="498" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Final five seconds (fps)</text>
+<path d="M598 148 V388" stroke="#d9d9cf"/>
+<text x="598" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M725 148 V388" stroke="#d9d9cf"/>
+<text x="725" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">16</text>
+<path d="M852 148 V388" stroke="#d9d9cf"/>
+<text x="852" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">32</text>
+<text x="498" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">30 Mbps</text>
+<rect x="598" y="158" width="238.12" height="14" rx="2" fill="#777971"/>
+<text x="843.12" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">30.0</text>
+<rect x="598" y="181" width="177.8" height="14" rx="2" fill="#df461c"/>
+<text x="782.8" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">22.4</text>
+<text x="498" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps</text>
+<rect x="598" y="230" width="177.8" height="14" rx="2" fill="#777971"/>
+<text x="782.8" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">22.4</text>
+<rect x="598" y="253" width="130.17" height="14" rx="2" fill="#df461c"/>
+<text x="735.17" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">16.4</text>
+<text x="498" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2 Mbps</text>
+<rect x="598" y="302" width="92.08" height="14" rx="2" fill="#777971"/>
+<text x="697.08" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">11.6</text>
+<rect x="598" y="325" width="131.76" height="14" rx="2" fill="#df461c"/>
+<text x="736.76" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">16.6</text>
+</g></svg>

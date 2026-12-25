@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 432" width="960" height="432" role="img" aria-labelledby="head desc">
+<title id="head">Time to see a keystroke</title><desc id="desc">95th percentile in milliseconds · 32 keys per trial · shorter is faster</desc>
+<rect width="100%" height="100%" fill="#faf9f3" rx="16"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#21221e">Time to see a keystroke</text>
+<text x="30" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#565750">95th percentile in milliseconds · 32 keys per trial · shorter is faster</text>
+<rect x="645" y="28" width="21" height="12" fill="#777971" rx="2"/>
+<text x="674" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.5.2</text>
+<rect x="752" y="28" width="21" height="12" fill="#df461c" rx="2"/>
+<text x="781" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.6.0 staging</text>
+<text x="30" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">8 Mbps  /  150 ms round trip</text>
+<path d="M130 148 V388" stroke="#d9d9cf"/>
+<text x="130" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M257 148 V388" stroke="#d9d9cf"/>
+<text x="257" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">1000</text>
+<path d="M384 148 V388" stroke="#d9d9cf"/>
+<text x="384" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">2000</text>
+<text x="30" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Editor</text>
+<rect x="130" y="158" width="22.24" height="14" rx="2" fill="#777971"/>
+<text x="159.24" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">175</text>
+<rect x="130" y="181" width="20.68" height="14" rx="2" fill="#df461c"/>
+<text x="157.68" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">163</text>
+<text x="30" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Mixed</text>
+<rect x="130" y="230" width="32.27" height="14" rx="2" fill="#777971"/>
+<text x="169.27" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">254</text>
+<rect x="130" y="253" width="20.98" height="14" rx="2" fill="#df461c"/>
+<text x="157.98" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">165</text>
+<text x="30" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Busy</text>
+<rect x="130" y="302" width="76.39" height="14" rx="2" fill="#777971"/>
+<text x="213.39" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">601</text>
+<rect x="130" y="325" width="22.26" height="14" rx="2" fill="#df461c"/>
+<text x="159.26" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">175</text>
+<text x="498" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">2 Mbps  /  300 ms round trip</text>
+<path d="M598 148 V388" stroke="#d9d9cf"/>
+<text x="598" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M725 148 V388" stroke="#d9d9cf"/>
+<text x="725" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">1000</text>
+<path d="M852 148 V388" stroke="#d9d9cf"/>
+<text x="852" y="412" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">2000</text>
+<text x="498" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Editor</text>
+<rect x="598" y="158" width="41.88" height="14" rx="2" fill="#777971"/>
+<text x="646.88" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">330</text>
+<rect x="598" y="181" width="40.09" height="14" rx="2" fill="#df461c"/>
+<text x="645.09" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">316</text>
+<text x="498" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Mixed</text>
+<rect x="598" y="230" width="208.38" height="14" rx="2" fill="#777971"/>
+<text x="813.38" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">1,641</text>
+<rect x="598" y="253" width="46.36" height="14" rx="2" fill="#df461c"/>
+<text x="651.36" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">365</text>
+<text x="498" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Busy</text>
+<rect x="598" y="302" width="236.13" height="14" rx="2" fill="#777971"/>
+<text x="841.13" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">1,859</text>
+<rect x="598" y="325" width="44.97" height="14" rx="2" fill="#df461c"/>
+<text x="649.97" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">354</text>
+</g></svg>

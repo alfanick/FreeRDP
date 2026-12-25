@@ -3,7 +3,7 @@
 
 **Use the Linux desktop you already have, right from your iPad.** Console RDP shares one monitor from your **X11 or Wayland** desktop over native RDP. Play Linux audio on your tablet, use the tablet camera and microphone in a call, edit files on redirected drives and share the clipboard. You and anyone at the computer see and control the same windows.
 
-[Website](https://alfanick.github.io/FreeRDP/) · [Setup](docs/console-rdp/install.md) · [Windows App on iPad](docs/console-rdp/ipad.md) · [Compare with FreeRDP and VNC](docs/console-rdp/compare.md) · [Signed packages](docs/console-rdp/repositories.md)
+[Website](https://alfanick.github.io/FreeRDP/) · [Setup](docs/console-rdp/install.md) · [Windows App on iPad](docs/console-rdp/ipad.md) · [Adaptive graphics](docs/console-rdp/adaptive-graphics.md) · [Compare with FreeRDP and VNC](docs/console-rdp/compare.md) · [Signed packages](docs/console-rdp/repositories.md)
 
 <p align="center"><img src="web/desktop.svg" width="490" alt="A monitor and tablet showing the same Linux desktop"></p>
 
@@ -37,6 +37,8 @@ console-rdp reauthorize # Request Wayland access again after disconnecting
 console-rdp password    # Change the separate RDP password
 rdpctl status           # Inspect the active RDP session
 ```
+
+**Type over a slower connection.** In automatic mode, Console RDP watches for congestion. On compatible clients it sends changes around your typing ahead of background animation, then sharpens stable text before spending spare bandwidth on photos. [See how it works on mobile networks](docs/console-rdp/adaptive-graphics.md#what-changes-on-a-mobile-connection).
 
 **Fit your desktop to the iPad.** Run `rdpctl dynamic yes` to enable [Dynamic Desktop](docs/console-rdp/dynamic.md) on a second port, usually 3390. Floating windows scale with the client and return to their original positions when you disconnect. With Muffin on X11, [snapped windows](docs/console-rdp/dynamic.md#tiling-with-muffin-on-x11) keep their layout, including custom splits. Wayland asks for additional local approval. The regular connection keeps its existing display settings.
 
@@ -133,7 +135,7 @@ In Windows App, add the selected address as a PC. Enable the desired devices and
 
 Adaptive mode keeps the monitor geometry fixed. The server respects the selected [RDP graphics capability set](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/487e57cc-cd16-44c4-add8-60b84bf6d9e4). A client can send H.264 camera frames while explicitly disabling AVC desktop graphics. On a capable client, sustained scrolling can switch from video to surface copies and tile corrections. The server restarts AVC with a keyframe when the scrolling stops and other motion resumes.
 
-The controller samples local send queues, frame acknowledgements and client queue depth, UDP delivery statistics and negotiated RDP network measurements. It combines negotiated network measurements with traffic from the session. It coalesces pending changes when the peer falls behind. Normal mode starts restoring detail after 350 ms of stillness. Fresh damage takes priority. A 30 fps target allows faster delivery up to 60 fps when motion, encoding time and available bandwidth permit. Large repaints can briefly exceed the configured budget.
+The controller combines local send queues, frame acknowledgements, client queue depth, UDP statistics and RDP network measurements. It coalesces pending updates when the client falls behind. With predictive scheduling inactive, automatic quality starts restoring detail after 350 ms of stillness. With scheduling active, compatible tile codecs can restore stable parts of the screen independently. A 30 fps target allows faster delivery up to 60 fps when motion, encoding time and available bandwidth permit. Large repaints can briefly exceed the configured budget.
 
 The [sample configuration](server/shadow/tools/console-rdp-performance.conf) illustrates environment settings for manual builds. The packaged launcher reads its own validated configuration. Set environment options before launching the source build. With adaptive mode and control enabled, an authenticated session provides a mode-0600 local socket in the user's private `XDG_RUNTIME_DIR`. It accepts no network connections. Quality, bandwidth and frame rate overrides last until reset or disconnect.
 
@@ -141,12 +143,15 @@ The [sample configuration](server/shadow/tools/console-rdp-performance.conf) ill
 rdpctl status
 rdpctl watch
 rdpctl status --json
+rdpctl predictive auto
 rdpctl quality responsive
 rdpctl bandwidth 12000
 rdpctl fps 30
 rdpctl fps auto
 rdpctl reset
 ```
+
+[`rdpctl predictive`](docs/console-rdp/adaptive-graphics.md#controls-and-cpu-budget) accepts `auto` (default), `off`, `low`, `medium` or `high`. The packaged service remembers the setting across connections. Automatic scheduling follows `quality auto` and leaves healthy connections on the usual rendering path. Use `off` to compare with the 0.5.2 scheduling policy. See [how we measured responsiveness and image quality](docs/console-rdp/adaptive-results.md).
 
 `quality` accepts `auto`, `responsive` or `sharp`. The last mode adds lossless detail for text-like areas. `bandwidth` takes 500 to 100000 kbit/s. A numeric `fps` sets a fixed pacing target from 1 to 60. Use `fps auto` to restore the configured range. The reported fps counts server motion frames, excluding idle repairs. It cannot measure the final display rate on a remote tablet. JSON statistics include separate TCP and UDP counters, frame ACK timing, the current graphics codec, hardware use, cache hits, upgrades and redirected media bytes. Audio format IDs are WAVE format tags.
 
@@ -171,6 +176,7 @@ Setup allows one connected client. Unsupported clients, an unavailable UDP socke
 | `FREERDP_SHADOW_ADAPTIVE=1` | Enable automatic quality and frame pacing. |
 | `FREERDP_SHADOW_FPS=30` and `FREERDP_SHADOW_MAX_FPS=60` | Set the normal and maximum motion targets from 1 to 60. |
 | `FREERDP_SHADOW_QUALITY=auto` | Set the initial quality preference. |
+| `FREERDP_SHADOW_PREDICTIVE=auto` | Set the initial predictive scheduling level in an adaptive source build. The packaged service reads `~/.config/console-rdp/predictive.conf` when present. |
 | `FREERDP_SHADOW_CONTROL=1` | Enable the local `rdpctl` interface for a single authenticated viewer. |
 | `FREERDP_SHADOW_UDP=1` | Prefer reliable RDP-UDP if offered. Set to `0` for TCP only. |
 | `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420, supported HEVC420 and compatible camera streams, including on supported AMD GPUs. Set to `0` for software processing. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |

@@ -1,6 +1,6 @@
 # Console RDP observability
 
-Console RDP 0.4.0 adds an optional Prometheus exporter. **Telemetry is off by default.** Setup never asks about it. Prometheus pulls metrics from your desktop. Console RDP sends nothing to a hosted monitoring service.
+Console RDP includes an optional Prometheus exporter. **Telemetry is off by default.** Setup never asks about it. Prometheus pulls metrics from your desktop. Console RDP sends nothing to a hosted monitoring service.
 
 ## Enable it for your desktop user
 
@@ -73,7 +73,7 @@ scrape_configs:
           service: console-rdp
 ```
 
-Budget roughly **140 samples per scrape** for a connected session with all features built in, or about 800,000 samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
+Budget roughly **300 samples per scrape** for a connected 0.6.0 session with both transports and all features built in, or about 1.7 million samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
 
 ### Example metrics
 
@@ -123,6 +123,52 @@ For the 95th percentile of frame acknowledgement delay in milliseconds, keep the
 1000 * histogram_quantile(0.95, sum by (host, le) (rate(console_rdp_frame_ack_seconds_bucket{job="console-rdp"}[5m])))
 ```
 
+## Predictive scheduling in 0.6.0
+
+Compare the extra CPU time with the change in interactive delay. In `auto`, the estimator can keep sampling a healthy connection while the scheduler remains inactive. The exporter reports the configured level and the effective level separately. A CPU backoff can also lower the effective level. Use `rdpctl predictive off` for a comparison with both the estimator and the scheduler disabled.
+
+A sample from a constrained connection might look like this.
+
+```text
+console_rdp_predictive_info{configured="auto",effective="medium"} 1
+console_rdp_predictive_active 1
+console_rdp_predictive_activity{activity="typing"} 1
+console_rdp_predictive_safe_bandwidth_bytes_per_second{transport="tcp"} 1437500
+console_rdp_predictive_forecast_delay_seconds{transport="tcp"} 0.071
+console_rdp_predictive_filter_gain{transport="tcp",filter="delay"} 0.32
+console_rdp_predictive_cpu_budget_ratio 0.2
+console_rdp_predictive_cpu_seconds_total 42.718000
+console_rdp_predictive_pending_tiles{component="text"} 4
+console_rdp_predictive_throttled{component="drive"} 1
+```
+
+The following names omit `console_rdp_predictive_`. Live gauges describe a single snapshot. At a 15-second scrape interval, a short typing burst can occur entirely between scrapes. Use counters and histograms to capture those bursts. No series identifies a window, a user or a key.
+
+| Signal | How to read it |
+| --- | --- |
+| Path | `bandwidth_bytes_per_second` estimates delivery. `safe_bandwidth_bytes_per_second` includes headroom and the configured ceiling. The estimator tracks TCP and UDP separately. An absent estimate means the transport has no usable sample yet. `pressure` ranges from 0 (clear) to 2 (severe). |
+| Delay | Compare `base_rtt_seconds` and `rtt_seconds` with `queue_delay_seconds` and `forecast_delay_seconds`. The forecast projects the trend over `horizon_seconds`. A positive `delay_trend` means RTT is rising, in seconds per second. `jitter_seconds` tracks the typical prediction error. |
+| Filter health | `filter_info` identifies the algorithm. `filter_gain` is the weight of a new observation. `filter_samples_total` and `filter_sample_age_seconds` distinguish fresh updates from old data for `filter="delay"` and `filter="bandwidth"`. `confidence_ratio` discounts uncertain or old rate observations. `interval_seconds` is the target sampling period. |
+| Model diagnostics | `filter_residual_seconds` is measured RTT minus predicted RTT. `filter_uncertainty_seconds` is the estimated standard deviation. `filter_variance_seconds_squared`, `filter_process_noise_seconds_squared` and `filter_measurement_noise_seconds_squared` give the variance after the update, the process noise per step and the observation noise. Corresponding `log_rate_*` metrics use natural log rates. A residual of 0.69 indicates about twice the estimated rate. |
+| Changes | `filter_rejected_total{reason="outlier"}` counts isolated delay spikes. `filter_resets_total{reason="path_change"}` includes gaps, baseline changes and switching graphics transports. `backoffs_total` separates CPU and congestion events. |
+| Cost | `cpu_seconds_total` covers measured optional work and estimator ticks. `component_cpu_seconds_total` splits this by filter, classification, motion, resampling and refinement. `cpu_budget_ratio` is the optional-work budget relative to one CPU core, up to 0.50 at high. `budget_exhaustions_total` counts batches skipped when credit runs out. Compare with `console_rdp_process_cpu_seconds_total`, which includes the entire server. |
+| Work | `analysis_tiles_total`, `scroll_pixels_total`, `interactive_frames_total`, `interactive_bytes_total` and `media_frames_total` count analyzed tiles, copied pixels, prioritized frames, their encoded payload and media frames. `pending_tiles` separates text and images. `video_target_fps` and `video_detail_ratio` describe the video target and linear detail scale. Compare with actual motion in `console_rdp_frames_per_second`. |
+| Device policy | `throttled` marks an applied limit on the drive, camera, speaker or microphone. Each component has a fixed label. A missing series can indicate a build without that device. |
+
+The `input_to_frame_seconds` histogram starts when the server receives input and ends when it sends an associated interactive frame. `interactive_ack_seconds` continues through the client's acknowledgement when available. Neither captures the original trip from the keyboard to the server or proves when pixels appeared on the display. `analysis_seconds` measures wall time for tile analysis, and `refinement_seconds` measures cleanup delay.
+
+For the 95th percentile of interactive acknowledgements in milliseconds, use a window with recent typing.
+
+```promql
+1000 * histogram_quantile(0.95, sum by (host, le) (rate(console_rdp_predictive_interactive_ack_seconds_bucket{job="console-rdp"}[5m])))
+```
+
+To graph the additional cost as a percentage of one CPU core, break it down by stage.
+
+```promql
+100 * sum by (host, component) (rate(console_rdp_predictive_component_cpu_seconds_total{job="console-rdp"}[2m]))
+```
+
 ## Monitoring Hub
 
 Save this service definition as `config/services/console-rdp-workstation.json` in Monitoring Hub. It queries Prometheus using the job and host above. Change both selectors throughout the file for a different desktop.
@@ -137,6 +183,8 @@ Save this service definition as `config/services/console-rdp-workstation.json` i
     "fps": "max(console_rdp_frames_per_second{job=\"console-rdp\",host=\"workstation\"})",
     "tx_mbps": "sum(rate(console_rdp_transmitted_bytes_total{job=\"console-rdp\",host=\"workstation\"}[2m])) * 8 / 1e6",
     "rx_mbps": "sum(rate(console_rdp_received_bytes_total{job=\"console-rdp\",host=\"workstation\"}[2m])) * 8 / 1e6",
+    "predictive_cpu_pct": "100 * sum(rate(console_rdp_predictive_cpu_seconds_total{job=\"console-rdp\",host=\"workstation\"}[2m]))",
+    "predictive_pressure": "max(console_rdp_predictive_pressure{job=\"console-rdp\",host=\"workstation\"})",
     "ack_ms": "1000 * max(console_rdp_frame_ack_smoothed_seconds{job=\"console-rdp\",host=\"workstation\"})",
     "drive_errors": "sum(increase(console_rdp_drive_errors_total{job=\"console-rdp\",host=\"workstation\"}[5m]))"
   },

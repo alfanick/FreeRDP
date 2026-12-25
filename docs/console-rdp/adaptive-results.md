@@ -1,0 +1,224 @@
+# Measuring adaptive graphics
+
+These are synthetic X11 tests of the 0.6.0 staging server and
+[Console RDP 0.5.2](https://github.com/alfanick/FreeRDP/commit/2be144d5bca56418f02bad3e08aac83915b7db4d).
+The client is the same 0.5.2 `xfreerdp` executable in both cases.
+The measurements include RDP input, capture, encoding, delivery, decoding
+and painting the viewer. They exclude the physical display, tablet input
+stack and cellular operator. The link names are test fixtures.
+Real 5G results can differ substantially.
+
+## Before and after
+
+Every pair reads **0.5.2 → 0.6.0 staging**. Values for lan, wifi,
+typical and weak are the median of three runs per build, including
+the median of the three p95 measurements. Good and unstable are
+single-run checks. Both builds use automatic settings in these tables.
+
+On the weak link, typing alongside the busiest pane took **354 ms at p95**
+with the staging build, against **1,859 ms** on 0.5.2. The remote line
+was pixel-exact 400 ms after the final echo. Background motion slowed
+to make room for the keystrokes.
+
+### Key to visible glyph
+
+![P95 time from a keystroke to a visible glyph in three workloads](benchmarks/typing.svg)
+
+| Link | Typing p95 (ms) | Mixed p95 (ms) | Busy p95 (ms) | Busy exact cells (%) | Busy down (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| lan | 26 → 28 | 31 → 39 | 31 → 35 | 53.1 → 53.1 | 9.02 → 9.03 |
+| wifi | 39 → 40 | 51 → 53 | 53 → 54 | 43.8 → 56.2 | 8.99 → 8.99 |
+| good | 95 → 81 | 113 → 88 | 139 → 101 | 62.5 → 100.0 | 6.00 → 0.23 |
+| typical | 175 → 163 | 254 → 165 | 601 → 175 | 0.0 → 100.0 | 4.60 → 0.26 |
+| weak | 330 → 316 | 1641 → 365 | 1859 → 354 | 9.4 → 100.0 | 1.35 → 0.22 |
+| unstable | 106 → 97 | 1249 → 518 | 142 → 105 | 75.0 → 100.0 | 6.01 → 0.20 |
+
+![Pixel-exact cells and data received in the busy scene](benchmarks/traffic.svg)
+
+One additional unstable-link run used the simpler exponentially weighted
+moving average (EWMA) filter with the same scheduler. Its mixed p95 was
+440 ms with 296 kB sent, compared with 518 ms and 230 kB in automatic
+mode. Both produced 100% exact cells. A single handoff cannot establish
+which filter is better. The before-and-after tables measure the effect
+of the complete scheduler.
+
+### Movement and detail
+
+![Five-second video runs showing frame rates and frame age](benchmarks/motion.svg)
+
+| Link | Scroll fps | Scroll age p95 (ms) | Video fps | Video age p95 (ms) | Image after 5 s (dB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| lan | 30.0 → 30.0 | 24 → 26 | 30.0 → 30.0 | 32 → 40 | 38.9 → 38.9 |
+| wifi | 30.0 → 30.0 | 33 → 38 | 30.0 → 30.0 | 46 → 63 | 38.9 → 38.9 |
+| good | 30.0 → 29.8 | 63 → 68 | 30.0 → 21.8 | 83 → 114 | 36.0 → 38.9 |
+| typical | 30.0 → 29.0 | 134 → 136 | 23.8 → 16.8 | 469 → 211 | 36.0 → 38.9 |
+| weak | 11.8 → 11.8 | 831 → 465 | 9.0 → 13.8 | 1483 → 500 | 36.0 → 38.9 |
+| unstable | 30.2 → 28.8 | 74 → 79 | 30.2 → 20.0 | 169 → 139 | 36.0 → 38.9 |
+
+All scroll runs passed the final line-position check. No run recorded
+a marker split lasting longer than one refresh interval. On the weak
+link, the staging build delivered more video frames with less delay.
+On the 70 and 150 ms fixtures, it sent fewer frames. The server can miss its
+15 fps target, especially in the first seconds of motion. We repeated
+the good, typical and weak video scenes after the final frame pacing
+adjustment. The CPU pairs and other scenes used the preceding staging build.
+
+We also started a fresh session with just the animation for 15 seconds.
+The final column measures the rate of matching frames from 10 to 15 s. The weak link reached 16.6 fps over that interval by reducing detail
+in moving tiles. That rate varies within the sample.
+
+| Link | Video fps | Frame age p95 (ms) | Down (MB) | Final 5 s fps |
+| --- | ---: | ---: | ---: | ---: |
+| good | 30.0 → 21.8 | 95 → 117 | 28.39 → 19.98 | 30.0 → 22.4 |
+| typical | 22.3 → 16.6 | 470 → 158 | 14.09 → 3.01 | 22.4 → 16.4 |
+| weak | 10.2 → 14.9 | 1586 → 446 | 3.46 → 1.51 | 11.6 → 16.6 |
+
+![Playback after the first second and in the last five seconds of each longer run](benchmarks/settled.svg)
+
+The short video comparisons include runs at different times with
+other benchmark jobs sharing the host. Frame age can therefore vary even
+on the fastest links. We also ran simultaneous pairs to check this effect.
+In that check, p95 video age went from 45 to 40 ms on LAN and 90 to 79 ms
+on Wi-Fi. Both fixtures kept the existing scheduling path with zero
+prioritized frames across all three staging trials.
+
+### CPU use in simultaneous paired runs
+
+![Busy and video scenes measured as a percentage of one core](benchmarks/cpu.svg)
+
+Extra concurrent tests affect process time, especially during video. For
+this table each pair ran at the same time in separate namespaces. Values
+are percentages of a single core from one complete run per pair. The last
+two columns use the server’s internal timer for the new work.
+
+| Link | Idle | Busy | Video | Metered busy | Metered video |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| lan | 4.0 → 5.4 | 26.5 → 25.6 | 92.7 → 93.4 | 0.00 | 0.00 |
+| wifi | 8.2 → 9.2 | 24.5 → 26.0 | 116.5 → 115.6 | 0.00 | 0.00 |
+| typical | 5.2 → 4.6 | 29.5 → 14.6 | 73.3 → 49.8 | 0.09 | 1.59 |
+| weak | 5.2 → 3.8 | 13.4 → 14.2 | 33.4 → 41.0 | 0.10 | 1.25 |
+
+No staging trial exhausted the extra CPU budget. The highest per-scene
+average attributed to predictive work was 1.99% of one core. In the weak
+video pair the entire server used more CPU as it delivered more frames.
+
+### Static editor and streaming output
+
+A separate run started with a stationary editor next to the updating pane.
+A second scene added 22 lines one by one after a simulated Return key.
+After the last line was visible, the unrelated animation continued for
+five seconds. The table reports the percentage of exact pixels at that
+point. Stream p95 starts when the application draws each new line.
+
+| Link | Static editor exact (%) | Stream exact (%) | Stream p95 (ms) |
+| --- | ---: | ---: | ---: |
+| typical | 5.0 → 100.0 | 5.3 → 100.0 | 154 → 132 |
+| weak | 5.0 → 100.0 | 3.5 → 100.0 | 1199 → 346 |
+
+## Test conditions
+
+The [test harness](../../server/shadow/test/TestShadowPredictive.py) creates
+two private Xvfb displays and a fresh server and client per profile. Separate
+Linux network namespaces exchange traffic over one virtual Ethernet pair with
+an MTU of 1280. Both directions use `tc netem`. The tests ran on a Ryzen 7
+9700X in Ubuntu 26.04.1 user space with the portable X11 release builds.
+The default desktop is 1920×1080 at 30-bit depth. The viewer is 24-bit.
+The server uses automatic quality and a 100 Mbit/s ceiling. The viewer
+requests Progressive graphics, with TCP unless otherwise indicated.
+
+| Fixture | RTT | Server → client | Client → server |
+| --- | ---: | ---: | ---: |
+| lan | 2 ms | 1 Gbit/s | 1 Gbit/s |
+| wifi | 15 ms | 100 Mbit/s | 50 Mbit/s |
+| good | 70 ms | 30 Mbit/s | 10 Mbit/s |
+| typical | 150 ms | 8 Mbit/s | 3 Mbit/s |
+| weak | 300 ms | 2 Mbit/s | 0.5 Mbit/s |
+| unstable | 80 → 400 → 80 ms | 20 → 2 → 20 Mbit/s | 5 → 0.5 → 5 Mbit/s |
+
+The last profile adds 4 ms of jitter and 0.1% loss in each direction,
+increasing to 12 ms and 0.4% during the slowdown. It changes the queue
+at background frames 13 and 32 of the mixed typing scene. Other profiles
+have no injected jitter or random loss. Network queues are finite and can
+still drop packets.
+
+### What the numbers mean
+
+* **Typing** sends 32 synthetic XTEST keystrokes to the client 120 ms apart.
+  A test window draws a glyph only on receipt of each corresponding RDP
+  key event. We sample visible glyphs on the viewer with a shared monotonic
+  clock. A glyph counts when it and all prior characters are visible.
+  The reported p95 includes early keystrokes during congestion.
+  A cell is exact only when every RGB sample matches 400 ms after the last
+  echo. Small antialiasing differences can fail this strict test.
+* **Mixed** adds a 512×320 text pane at 12 Hz inside the same focused
+  window. **Busy** increases that pane to 768×448 at 18 Hz. The default
+  puts input above and left of the animation. `--right` reverses that order.
+  **Stable** draws an entire pane and **stream** adds one line at a
+  time after Return. They time line drawing to first visible text and report the
+  fraction of exact pixels across the whole pane.
+* **Scroll** moves text in both directions at 11 pixels per step and checks
+  the final text against the source. **Video** draws a synthetic 1280×720
+  animation with moving objects and gradients. Each source runs at 30 Hz.
+  Matching frame identifiers at two edges of the viewer count a delivered
+  frame. FPS excludes the first second. A frame that straddles this boundary
+  can move a five-second result by 0.25 fps. Frame age includes time since
+  the scheduled draw. The markers can detect split frames but cannot rule
+  out every visual artifact.
+* **Image** measures the RGB peak signal-to-noise ratio of a seeded
+  512×384 texture while a cursor blinks elsewhere. Higher dB means a closer
+  match to the source. This repeatable texture test does not model
+  perceptual image quality.
+* **CPU** counts the entire server process with 100% representing one core.
+  The predictive counter times only work metered by the server. A lower
+  whole-process number can reflect sending fewer frames. Wire bytes include
+  all traffic measured on the virtual link. No VPN is in the test path.
+
+## Measurements and plots
+
+Each row is one scene from one run. The CSV files contain measurements from generated test screens. The `run` column identifies repeats. An empty value means the measurement was unavailable or did not apply. An infinite PSNR means every compared pixel matched.
+
+| Measurements | 0.5.2 | 0.6.0 staging |
+| --- | --- | --- |
+| Main comparisons, 98 rows per build | [CSV](benchmarks/matrix_base.csv) | [CSV](benchmarks/matrix_new.csv) |
+| Paired CPU, editor and longer video runs, 35 rows per build | [CSV](benchmarks/extra_base.csv) | [CSV](benchmarks/extra_new.csv) |
+
+Run `python3 docs/console-rdp/benchmarks/plot.py` from the project root to regenerate all five charts. The [plot script](benchmarks/plot.py) uses Python's standard library and the checked-in CSVs. The line-by-line timing data can be collected with `--samples` when repeating the experiment.
+
+## Reproduce
+
+Use a disposable Linux environment with the baseline source at `/old`
+and the staging checkout at `/new`. The kernel must support nested user and
+network namespaces, veth and netem. On Ubuntu 26.04, install the build and
+test dependencies inside that environment. These builds produce local test
+binaries and leave the running desktop and its services alone.
+
+```sh
+cd /new
+packaging/console-rdp/dependencies
+apt-get install -y iproute2 ethtool util-linux xvfb xauth python3-xlib \
+    python3-numpy python3-pil fonts-dejavu-core
+(cd /old && packaging/console-rdp/build.sh /tmp/old baseline x11)
+packaging/console-rdp/build.sh /tmp/new baseline x11
+cmake --build /tmp/old/baseline --target winpr-hash
+
+test_script=server/shadow/test/TestShadowPredictive.py
+for build in old new; do
+    for link in lan wifi good typical weak unstable; do
+        python3 -B "$test_script" "/tmp/$build/baseline" \
+            --client-build /tmp/old/baseline --link "$link" --seconds 5 \
+            --samples "$build-$link-samples.csv" > "$build-$link.csv"
+    done
+done
+```
+
+To reproduce the longer video run, use `--scenes video --seconds 15`.
+For each sample, add `latency_ms / 1000` to `time_s` to get display time,
+count the frames from 10 s up to 15 s, then divide by five.
+
+Use separate output names for each repeat. For a focused run, pass
+`--scenes stable stream`, `--scenes video image --seconds 12`, or
+`--size 2752x1976 --scenes typing mixed busy scroll`. The `--udp` option
+requires negotiated UDP graphics. On the staging build, `--mode ewma` selects
+the comparison filter. `--mode off`, `--mode low`, `--mode medium` and
+`--mode high` exercise the manual settings. The harness creates temporary
+credentials and settings for each run.

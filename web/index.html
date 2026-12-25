@@ -113,6 +113,20 @@
       </figure>
     </section>
 
+    <section class="wrap section adaptive" id="adaptive" aria-labelledby="adaptive-title">
+      <div>
+        <p class="eyebrow">Adaptive graphics</p>
+        <h2 id="adaptive-title">Your typing comes first.</h2>
+        <ol>
+          <li><p>On a slow link, Console RDP looks for changes near your typing and sends those pixels ahead of background animation.</p></li>
+          <li><p>Once you stop scrolling, text and controls sharpen even while a graph keeps moving.</p></li>
+          <li><p>With bandwidth to spare, photos regain detail. During video, the server balances motion and picture quality.</p></li>
+        </ol>
+        <a class="text-link" href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/adaptive-graphics.md">How priorities work <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+      <img src="priority.svg" width="560" height="354" alt="Priority example with a terminal input line first, dashboard labels second and a landscape photo third">
+    </section>
+
     <section class="wrap section split" id="compare" aria-labelledby="compare-title">
       <div>
         <p class="eyebrow">Why Console RDP?</p>
@@ -121,11 +135,11 @@
       </div>
       <div class="comparison">
         <h3>What does the fork add to FreeRDP?</h3>
-        <p>Console RDP adds Wayland sharing, 10-bit X11 capture, tablet pointer correction and live quality controls to FreeRDP’s Shadow server. It adjusts compression during motion and sharpens text when you stop scrolling.</p>
+        <p>Console RDP adds Wayland sharing, 10-bit X11 capture, tablet pointer correction and live quality controls to FreeRDP’s Shadow server. It can adjust graphics and device traffic as your connection changes.</p>
         <h3>Why choose RDP over VNC?</h3>
         <p>VNC works well for sharing a screen, keyboard and pointer. RDP also lets a compatible client send files, sound, camera and microphone data through the same session. On Linux, you can select a forwarded camera in a PipeWire app just as you would a local one.</p>
-        <h3>What happens on a mobile connection?</h3>
-        <p>When we switched an iPad from Wi-Fi to 5G, Windows App paused briefly, then resumed on the same desktop. Your experience will depend on network conditions and what’s on screen.</p>
+        <h3 id="mobile">What happens on a mobile connection?</h3>
+        <p>When we switched an iPad from Wi-Fi to 5G, Windows App paused briefly, then resumed on the same desktop. If the link gets busy, Console RDP can slow camera frames and file transfers to keep typing responsive. <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/adaptive-graphics.md#what-changes-on-a-mobile-connection">Read the mobile guide</a> or <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/adaptive-results.md">compare simulated network tests</a>.</p>
       </div>
     </section>
 

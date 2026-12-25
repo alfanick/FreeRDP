@@ -93,55 +93,23 @@ UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder)
 	return frameId;
 }
 
-WINPR_ATTR_NODISCARD
-static int shadow_encoder_init_grid(rdpShadowEncoder* encoder)
+BOOL shadow_encoder_reserve_grid(rdpShadowEncoder* encoder, UINT32 count)
 {
-	UINT32 tileSize = 0;
-	UINT32 tileCount = 0;
-	encoder->gridWidth = ((encoder->width + (encoder->maxTileWidth - 1)) / encoder->maxTileWidth);
-	encoder->gridHeight =
-	    ((encoder->height + (encoder->maxTileHeight - 1)) / encoder->maxTileHeight);
-	tileSize = encoder->maxTileWidth * encoder->maxTileHeight * 4;
-	tileCount = encoder->gridWidth * encoder->gridHeight;
-	encoder->gridBuffer = (BYTE*)calloc(tileSize, tileCount);
+	if (!count)
+		return FALSE;
+	if (count <= encoder->gridCapacity)
+		return TRUE;
 
-	if (!encoder->gridBuffer)
-		return -1;
+	/* Reserve once before encoding. Tile data must remain valid until the
+	 * last fragment of this bitmap update has been sent. */
+	void* grid = calloc(count, sizeof(*encoder->grid));
+	if (!grid)
+		return FALSE;
 
-	encoder->grid = (BYTE**)calloc(tileCount, sizeof(BYTE*));
-
-	if (!encoder->grid)
-		return -1;
-
-	for (UINT32 i = 0; i < encoder->gridHeight; i++)
-	{
-		for (UINT32 j = 0; j < encoder->gridWidth; j++)
-		{
-			const size_t k = (1ULL * i * encoder->gridWidth) + j;
-			encoder->grid[k] = &(encoder->gridBuffer[k * tileSize]);
-		}
-	}
-
-	return 0;
-}
-
-static int shadow_encoder_uninit_grid(rdpShadowEncoder* encoder)
-{
-	if (encoder->gridBuffer)
-	{
-		free(encoder->gridBuffer);
-		encoder->gridBuffer = nullptr;
-	}
-
-	if (encoder->grid)
-	{
-		free((void*)encoder->grid);
-		encoder->grid = nullptr;
-	}
-
-	encoder->gridWidth = 0;
-	encoder->gridHeight = 0;
-	return 0;
+	free(encoder->grid);
+	encoder->grid = grid;
+	encoder->gridCapacity = count;
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -458,8 +426,6 @@ static int shadow_encoder_init(rdpShadowEncoder* encoder)
 	encoder->height = encoder->server->screen->height;
 	encoder->maxTileWidth = 64;
 	encoder->maxTileHeight = 64;
-	if (shadow_encoder_init_grid(encoder) < 0)
-		return -1;
 
 	if (!encoder->bs)
 		encoder->bs = Stream_New(nullptr, 4ULL * encoder->maxTileWidth * encoder->maxTileHeight);
@@ -584,7 +550,9 @@ static int shadow_encoder_uninit_progressive(rdpShadowEncoder* encoder)
 
 static int shadow_encoder_uninit(rdpShadowEncoder* encoder)
 {
-	shadow_encoder_uninit_grid(encoder);
+	free(encoder->grid);
+	encoder->grid = nullptr;
+	encoder->gridCapacity = 0;
 
 	if (encoder->bs)
 	{

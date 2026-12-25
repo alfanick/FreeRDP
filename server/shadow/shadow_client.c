@@ -2906,6 +2906,11 @@ static BOOL shadow_client_send_bitmap_update(rdpShadowClient* client, BYTE* pSrc
 	totalBitmapSize = 0;
 	bitmapUpdate.number = rows * cols;
 
+	/* A fitted desktop can be larger than the capture surface. Size the
+	 * legacy codec scratch space from the aligned outgoing rectangle. */
+	if (!shadow_encoder_reserve_grid(encoder, bitmapUpdate.number))
+		return FALSE;
+
 	if (!(bitmapData = (BITMAP_DATA*)calloc(bitmapUpdate.number, sizeof(BITMAP_DATA))))
 		return FALSE;
 
@@ -2984,6 +2989,11 @@ static BOOL shadow_client_send_bitmap_update(rdpShadowClient* client, BYTE* pSrc
 				buffer =
 				    freerdp_bitmap_compress_planar(encoder->planar, data, SrcFormat, bitmap->width,
 				                                   bitmap->height, nTileStep, buffer, &dstSize);
+				if (!buffer)
+				{
+					ret = FALSE;
+					goto out;
+				}
 				bitmap->bitmapDataStream = buffer;
 				bitmap->bitmapLength = dstSize;
 				bitmap->bitsPerPixel = 32;

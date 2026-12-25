@@ -42,10 +42,10 @@ struct rdp_shadow_encoder
 	UINT32 height;
 	UINT32 codecs;
 
-	BYTE** grid;
-	UINT32 gridWidth;
-	UINT32 gridHeight;
-	BYTE* gridBuffer;
+	/* Legacy bitmap updates use one slot per output tile. Leave room for the
+	 * planar format byte and padding while keeping successive slots aligned. */
+	BYTE (*grid)[64 * 64 * 4 + 16];
+	UINT32 gridCapacity;
 	UINT32 maxTileWidth;
 	UINT32 maxTileHeight;
 
@@ -111,6 +111,7 @@ extern "C"
 {
 #endif
 
+	WINPR_ATTR_NODISCARD BOOL shadow_encoder_reserve_grid(rdpShadowEncoder* encoder, UINT32 count);
 	WINPR_ATTR_NODISCARD int shadow_encoder_reset(rdpShadowEncoder* encoder);
 	WINPR_ATTR_NODISCARD int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs);
 	WINPR_ATTR_NODISCARD UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder);

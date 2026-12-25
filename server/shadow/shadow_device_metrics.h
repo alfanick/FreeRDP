@@ -51,6 +51,11 @@ typedef enum
 	SD_DRIVE_WRITABLE,
 	SD_DRIVE_MOUNTED,
 	SD_CLIPBOARD_AVAILABLE,
+	SD_PRESSURE, /* Peer policy, 0 = unrestricted, 1 = moderate, 2 = heavy. */
+	SD_DRIVE_LIMITED,
+	SD_CAMERA_LIMITED,
+	SD_SPEAKER_LIMITED,
+	SD_MIC_LIMITED,
 	SHADOW_DEVICE_GAUGE_COUNT
 } ShadowDeviceGauge;
 
@@ -91,7 +96,12 @@ static inline const char* shadow_device_gauge_name(size_t index)
 		                                 "drives",
 		                                 "drive_writable",
 		                                 "drive_mounted",
-		                                 "clipboard_available" };
+		                                 "clipboard_available",
+		                                 "pressure",
+		                                 "drive_limited",
+		                                 "camera_limited",
+		                                 "speaker_limited",
+		                                 "mic_limited" };
 	WINPR_STATIC_ASSERT(sizeof(names) / sizeof(names[0]) == SHADOW_DEVICE_GAUGE_COUNT);
 	return names[index];
 }
@@ -135,6 +145,14 @@ static inline BOOL shadow_device_gauge_supported(size_t index)
 		return shadow_device_counter_supported(SD_CAMERA_FRONT_BYTES);
 	if (index <= SD_DRIVE_MOUNTED)
 		return shadow_device_counter_supported(SD_DRIVE_READ_BYTES);
+	if (index == SD_DRIVE_LIMITED)
+		return shadow_device_counter_supported(SD_DRIVE_READ_BYTES);
+	if (index == SD_CAMERA_LIMITED)
+		return shadow_device_counter_supported(SD_CAMERA_FRONT_BYTES);
+	if (index == SD_SPEAKER_LIMITED)
+		return shadow_device_counter_supported(SD_SPEAKER_BYTES);
+	if (index == SD_MIC_LIMITED)
+		return shadow_device_counter_supported(SD_MIC_BYTES);
 	return index == SD_CLIPBOARD_AVAILABLE &&
 	       shadow_device_counter_supported(SD_CLIPBOARD_TO_CLIENT);
 }
@@ -173,7 +191,8 @@ static inline UINT64 shadow_device_gauge(ShadowDeviceMetrics* devices, size_t in
 {
 	const LONG64 value = InterlockedCompareExchange64(&devices->gauges[index], 0, 0);
 	/* A negotiated audio format alone is not evidence of data flow. */
-	if (index == SD_SPEAKER_ACTIVE || index == SD_MIC_ACTIVE)
+	if (index == SD_SPEAKER_ACTIVE || index == SD_MIC_ACTIVE || index == SD_DRIVE_LIMITED ||
+	    index == SD_CAMERA_LIMITED)
 		return value && (GetTickCount64() - (UINT64)value < 2000);
 	return (value > 0) ? (UINT64)value : 0;
 }

@@ -15,9 +15,21 @@ struct field
 };
 
 static const struct field counters[] = {
+	{ "process_us", "process_cpu_seconds_total", "Server CPU time across all threads", 1e-6 },
+	{ "predictive_us", "predictive_cpu_seconds_total", "Additional scheduler and filter CPU time",
+	  1e-6 },
+	{ "exhaustions", "predictive_budget_exhaustions_total",
+	  "Optional work batches denied by CPU budget", 1 },
+	{ "analysis_tiles", "predictive_analysis_tiles_total", "Tiles inspected for scheduling", 1 },
+	{ "interactive_bytes", "predictive_interactive_bytes_total",
+	  "Encoded interactive payload bytes", 1 },
+	{ "interactive_frames", "predictive_interactive_frames_total", "Interactive frames sent", 1 },
+	{ "copied_pixels", "predictive_scroll_pixels_total", "Pixels reused during scrolling", 1 },
+	{ "media_frames", "predictive_media_frames_total", "Frames scheduled as media", 1 },
 	{ "dynamic_resizes", "dynamic_resizes_total", "Exact desktop sizes applied", 1 },
 	{ "dynamic_fallbacks", "dynamic_fallbacks_total", "Rejected dynamic layouts", 1 },
-	{ "dynamic_restore_failures", "dynamic_restore_failures_total", "Incomplete desktop restores", 1 },
+	{ "dynamic_restore_failures", "dynamic_restore_failures_total", "Incomplete desktop restores",
+	  1 },
 	{ "sessions", "sessions_total", "Authenticated desktop sessions started", 1 },
 	{ "disconnects", "disconnects_total", "Authenticated desktop sessions ended", 1 },
 	{ "frames", "frames_total", "Graphics frames sent including refinements", 1 },
@@ -33,6 +45,13 @@ static const struct field counters[] = {
 	{ "udp_fallbacks", "udp_fallbacks_total", "UDP fallbacks including incompatible clients", 1 },
 };
 static const struct field gauges[] = {
+	{ "predictive_active", "predictive_active", "Adaptive scheduler enabled on this path", 1 },
+	{ "predictive_pressure", "predictive_pressure", "Link pressure level from zero to two", 1 },
+	{ "predictive_budget_us", "predictive_cpu_budget_ratio",
+	  "Optional CPU budget relative to one core", 1e-6 },
+	{ "predictive_interval_ms", "predictive_interval_seconds", "Target estimator sampling interval",
+	  0.001 },
+	{ "video_fps", "predictive_video_target_fps", "Video frame rate goal", 1 },
 	{ "session_ms", "session_duration_seconds", "Current authenticated session duration", 0.001 },
 	{ "fps", "frames_per_second", "Motion frame rate excluding refinements", 1 },
 	{ "target_fps", "target_frames_per_second", "Current adaptive frame rate target", 1 },
@@ -99,13 +118,51 @@ static bool valid_hist(json_object* s, const char* key, const char* sum)
 	return true;
 }
 
+static const struct
+{
+	const char *buckets, *sum, *name, *help;
+} histograms[] = {
+	{ "ack_hist", "ack_sum_ms", "frame_ack_seconds", "Frame acknowledgement delay" },
+	{ "encode_hist", "encode_sum_ms", "frame_processing_seconds",
+	  "Graphics processing and send time" },
+	{ "input_hist", "input_sum_ms", "predictive_input_to_frame_seconds",
+	  "Server input to interactive frame time" },
+	{ "response_hist", "response_sum_ms", "predictive_interactive_ack_seconds",
+	  "Server input to interactive frame acknowledgement" },
+	{ "detail_hist", "detail_sum_ms", "predictive_refinement_seconds", "Delay before refinement" },
+	{ "analysis_hist", "analysis_sum_ms", "predictive_analysis_seconds",
+	  "Wall time for a batch of tile analysis" },
+};
+
+static bool valid_link(json_object* obj)
+{
+	if (!json_object_is_type(obj, json_type_object))
+		return false;
+	json_object_object_foreach(obj, key, value)
+	{
+		if (!json_object_is_type(value, json_type_int))
+			return false;
+		if (json_object_get_int64(value) < 0 && strcmp(key, "residual") &&
+		    strcmp(key, "rate_residual") && strcmp(key, "trend"))
+			return false;
+	}
+	return true;
+}
+
 static bool valid(json_object* s)
 {
 	if (!json_object_is_type(s, json_type_object) || num(s, "v") != 1 ||
 	    !unsigned_value(field(s, "uptime_ms")) || !unsigned_value(field(s, "sample_ms")) ||
-	    !unsigned_value(field(s, "sessions")) || !field(s, "active") || num(s, "active") > 1 ||
-	    !valid_hist(s, "ack_hist", "ack_sum_ms") || !valid_hist(s, "encode_hist", "encode_sum_ms"))
+	    !unsigned_value(field(s, "sessions")) || !field(s, "active") || num(s, "active") > 1)
 		return false;
+	/* v1 requires frame timing. New histograms are optional but atomic. */
+	for (size_t i = 0; i < LEN(histograms); i++)
+	{
+		if (i >= 2 && !field(s, histograms[i].buckets) && !field(s, histograms[i].sum))
+			continue;
+		if (!valid_hist(s, histograms[i].buckets, histograms[i].sum))
+			return false;
+	}
 	json_object* d = field(s, "devices");
 	if (!json_object_is_type(d, json_type_object))
 		return false;
@@ -115,14 +172,39 @@ static bool valid(json_object* s)
 		if (!unsigned_value(value) && !json_object_is_type(value, json_type_boolean))
 			return false;
 	}
-	static const char* const enums[] = { "desktop",  "input",           "transport",
-		                                 "codec",    "requested_codec", "negotiated_codec",
-		                                 "encoder",  "quality",         "fallback_reason",
-		                                 "udp_state" };
+	static const char* const enums[] = { "desktop",
+		                                 "input",
+		                                 "transport",
+		                                 "codec",
+		                                 "requested_codec",
+		                                 "negotiated_codec",
+		                                 "encoder",
+		                                 "quality",
+		                                 "fallback_reason",
+		                                 "udp_state",
+		                                 "predictive_mode",
+		                                 "predictive_effective",
+		                                 "predictive_activity",
+		                                 "predictive_filter" };
 	json_object_object_foreach(s, key, item)
 	{
-		if (item == d || !strcmp(key, "ack_hist") || !strcmp(key, "encode_hist"))
+		if (item == d)
 			continue;
+		if (!strcmp(key, "predictive_tcp") || !strcmp(key, "predictive_udp"))
+		{
+			if (!valid_link(item))
+				return false;
+			continue;
+		}
+		if (json_object_is_type(item, json_type_array))
+		{
+			size_t i = 0;
+			while (i < LEN(histograms) && strcmp(key, histograms[i].buckets))
+				i++;
+			if (i == LEN(histograms))
+				return false;
+			continue;
+		}
 		if (unsigned_value(item) || json_object_is_type(item, json_type_boolean))
 			continue;
 		if (!json_object_is_type(item, json_type_string) || json_object_get_string_len(item) > 64)
@@ -322,6 +404,165 @@ static void group(FILE* f, json_object* s, const char* metric, const char* type,
 	}
 }
 
+/* The link objects share a schema. Only these fixed keys and labels reach Prometheus. */
+static void predictive_links(FILE* f, json_object* s, bool active)
+{
+	static const struct field fields[] = {
+		{ "bandwidth_kbps", "bandwidth_bytes_per_second", "Delivery rate estimate", 125 },
+		{ "safe_kbps", "safe_bandwidth_bytes_per_second", "Delivery budget after headroom", 125 },
+		{ "base_ms", "base_rtt_seconds", "Baseline round trip time", 0.001 },
+		{ "delay", "rtt_seconds", "Filtered round trip time", 1e-9 },
+		{ "queue_ms", "queue_delay_seconds", "Estimated queue delay", 0.001 },
+		{ "forecast_ms", "forecast_delay_seconds", "Predicted queue delay", 0.001 },
+		{ "trend", "delay_trend", "Round trip delay change in seconds per second", 1e-9 },
+		{ "jitter", "jitter_seconds", "Smoothed delay residual magnitude", 1e-9 },
+		{ "confidence", "confidence_ratio", "Delivery confidence discounted for sample age", 1e-6 },
+		{ "horizon_ms", "horizon_seconds", "Delay prediction horizon", 0.001 },
+		{ "residual", "filter_residual_seconds", "Delay measurement minus prediction", 1e-9 },
+		{ "uncertainty", "filter_uncertainty_seconds", "Posterior delay standard deviation", 1e-9 },
+		{ "variance", "filter_variance_seconds_squared", "Posterior delay variance", 1e-12 },
+		{ "process", "filter_process_noise_seconds_squared", "Delay process noise per step",
+		  1e-12 },
+		{ "noise", "filter_measurement_noise_seconds_squared", "Delay measurement noise", 1e-12 },
+		{ "rate_residual", "log_rate_residual", "Log delivery rate measurement minus prediction",
+		  1e-6 },
+		{ "rate_uncertainty", "log_rate_uncertainty", "Posterior log rate standard deviation",
+		  1e-6 },
+		{ "rate_variance", "log_rate_variance", "Posterior log rate variance", 1e-6 },
+		{ "rate_process", "log_rate_process_noise", "Log rate process noise per step", 1e-6 },
+		{ "rate_noise", "log_rate_measurement_noise", "Log rate measurement noise", 1e-6 },
+	};
+	json_object* links[] = { field(s, "predictive_tcp"), field(s, "predictive_udp") };
+	const char* const transports[] = { "tcp", "udp" };
+	for (size_t i = 0; active && i < LEN(fields); i++)
+	{
+		const struct field* g = &fields[i];
+		bool first = true;
+		for (size_t k = 0; k < LEN(links); k++)
+		{
+			if (!links[k] || !field(links[k], g->key))
+				continue;
+			char name[96];
+			snprintf(name, sizeof(name), "predictive_%s", g->name);
+			if (first)
+				header(f, name, "gauge", g->help);
+			first = false;
+			fprintf(f, PREFIX "%s{transport=\"%s\"} %.12g\n", name, transports[k],
+			        json_object_get_int64(field(links[k], g->key)) * g->scale);
+		}
+	}
+
+	static const struct
+	{
+		const char *name, *help, *keys[2], *reason;
+		double scale;
+	} multi[] = {
+		{ "predictive_filter_samples_total",
+		  "Accepted filter updates",
+		  { "samples", "rate_samples" },
+		  NULL,
+		  0 },
+		{ "predictive_filter_rejected_total",
+		  "Rejected isolated delay samples",
+		  { "rejected" },
+		  "outlier",
+		  0 },
+		{ "predictive_filter_resets_total",
+		  "Delay or rate model resets",
+		  { "resets" },
+		  "path_change",
+		  0 },
+		{ "predictive_filter_gain",
+		  "Weight of the latest observation",
+		  { "gain", "rate_gain" },
+		  NULL,
+		  1e-6 },
+		{ "predictive_filter_sample_age_seconds",
+		  "Time since the latest observation",
+		  { "age_ms", "rate_age_ms" },
+		  NULL,
+		  0.001 },
+	};
+	for (size_t i = 0; i < LEN(multi); i++)
+	{
+		const double scale = multi[i].scale;
+		if (scale && !active)
+			continue;
+		bool first = true;
+		for (size_t k = 0; k < LEN(links); k++)
+		{
+			for (size_t j = 0; j < LEN(multi[i].keys); j++)
+			{
+				const char* key = multi[i].keys[j];
+				if (!key || !links[k] || !field(links[k], key))
+					continue;
+				if (first)
+					header(f, multi[i].name, scale ? "gauge" : "counter", multi[i].help);
+				first = false;
+				const char* reason = multi[i].reason;
+				fprintf(f, PREFIX "%s{transport=\"%s\",%s=\"%s\"} ", multi[i].name, transports[k],
+				        reason ? "reason" : "filter",
+				        reason ? reason : (j ? "bandwidth" : "delay"));
+				const uint64_t value = num(links[k], key);
+				if (scale)
+					fprintf(f, "%.12g\n", value * scale);
+				else
+					fprintf(f, "%" PRIu64 "\n", value);
+			}
+		}
+	}
+}
+
+static void predictive(FILE* f, json_object* s, bool active)
+{
+	predictive_links(f, s, active);
+	static const struct series costs[] = { { "filter_us", "filter" },
+		                                   { "motion_us", "motion" },
+		                                   { "analysis_us", "classification" },
+		                                   { "resample_us", "resampling" },
+		                                   { "refine_us", "refinement" } };
+	bool first = true;
+	for (size_t i = 0; i < LEN(costs); i++)
+	{
+		if (!field(s, costs[i].key))
+			continue;
+		if (first)
+			header(f, "predictive_component_cpu_seconds_total", "counter",
+			       "Additional CPU time per stage");
+		first = false;
+		fprintf(f, PREFIX "predictive_component_cpu_seconds_total{component=\"%s\"} %.6f\n",
+		        costs[i].value, num(s, costs[i].key) / 1e6);
+	}
+	group(f, s, "predictive_backoffs_total", "counter", "CPU or network pressure transitions",
+	      "reason",
+	      (struct series[]){
+	          { "cpu_backoffs", "cpu" }, { "congestion_backoffs", "congestion" }, { 0 } });
+	if (!active || !field(s, "predictive_mode"))
+		return;
+	header(f, "predictive_info", "gauge", "Configured and effective optimization levels");
+	fprintf(f, PREFIX "predictive_info{configured=\"%s\",effective=\"%s\"} 1\n",
+	        ENUM("predictive_mode", "off", "auto", "low", "medium", "high"),
+	        ENUM("predictive_effective", "off", "low", "medium", "high"));
+	header(f, "predictive_filter_info", "gauge", "Network estimator algorithm");
+	fprintf(f, PREFIX "predictive_filter_info{algorithm=\"%s\"} 1\n",
+	        ENUM("predictive_filter", "kalman", "ewma"));
+	header(f, "predictive_activity", "gauge", "Current scheduler activity");
+	fprintf(f, PREFIX "predictive_activity{activity=\"%s\"} 1\n",
+	        ENUM("predictive_activity", "idle", "typing", "scroll", "stream", "video"));
+	if (num(s, "video_scale"))
+		gauge(f, "predictive_video_detail_ratio", "Linear video detail relative to native size",
+		      1.0 / num(s, "video_scale"));
+	group(f, s, "predictive_pending_tiles", "gauge", "Tiles awaiting cleanup", "component",
+	      (struct series[]){ { "pending_text", "text" }, { "pending_image", "image" }, { 0 } });
+	group(f, field(s, "devices"), "predictive_throttled", "gauge", "Active device throttling",
+	      "component",
+	      (struct series[]){ { "drive_limited", "drive" },
+	                         { "camera_limited", "camera" },
+	                         { "speaker_limited", "speaker" },
+	                         { "mic_limited", "microphone" },
+	                         { 0 } });
+}
+
 static void devices(FILE* f, json_object* d, bool active)
 {
 	bool first = true;
@@ -441,8 +682,15 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 	for (size_t i = 0; i < LEN(counters); i++)
 	{
 		const struct field* c = &counters[i];
-		if (field(s, c->key))
+		if (!field(s, c->key))
+			continue;
+		if (c->scale == 1)
 			counter(f, c->name, c->help, num(s, c->key));
+		else
+		{
+			header(f, c->name, "counter", c->help);
+			fprintf(f, PREFIX "%s %.6f\n", c->name, num(s, c->key) * c->scale);
+		}
 	}
 	group(f, s, "transmitted_bytes_total", "counter",
 	      "RDP stream or UDP datagram bytes transmitted", "transport",
@@ -456,9 +704,13 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 	                         { "udp_speaker", "speaker" },
 	                         { "udp_mic", "microphone" },
 	                         { 0 } });
-	histogram(f, s, "frame_ack_seconds", "Frame acknowledgement delay", "ack_hist", "ack_sum_ms");
-	histogram(f, s, "frame_processing_seconds", "Graphics processing and send time", "encode_hist",
-	          "encode_sum_ms");
+	for (size_t i = 0; i < LEN(histograms); i++)
+	{
+		if (field(s, histograms[i].buckets))
+			histogram(f, s, histograms[i].name, histograms[i].help, histograms[i].buckets,
+			          histograms[i].sum);
+	}
+	predictive(f, s, active);
 	if (active)
 		session(f, s);
 	devices(f, field(s, "devices"), active);

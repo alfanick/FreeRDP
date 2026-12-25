@@ -742,8 +742,15 @@ BOOL portal_video_dispatch(PortalShadow* p, BOOL active, BOOL refresh)
 		v->pending = region16_union_rect(&surface->invalidRegion, &surface->invalidRegion, &bounds);
 		LeaveCriticalSection(&surface->lock);
 	}
+	const UINT64 captured = GetTickCount64();
 	if (!iterate(v, 0))
 		return FALSE;
+	if (v->pending && active)
+	{
+		EnterCriticalSection(&surface->lock);
+		surface->capturedAt = captured;
+		LeaveCriticalSection(&surface->lock);
+	}
 	if (active && p->mirror && !portal_mirror_present(p->mirror, surface, v->pending))
 		return FALSE;
 	if (v->pending && active)

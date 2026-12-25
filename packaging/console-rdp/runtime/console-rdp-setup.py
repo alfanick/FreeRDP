@@ -1583,6 +1583,7 @@ def serve():
         recover_drive_mount(os.environ.get("XDG_RUNTIME_DIR"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(FEATURE)}
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
+    env[FEATURE + "PREDICTIVE_FILE"] = str(CONFIG / "predictive.conf")
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
     env[FEATURE + "DYNAMIC_CONTROL"] = "1"
     if os.environ.get(FEATURE + "ROTATION_TRACE") == "1":

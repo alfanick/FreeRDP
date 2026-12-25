@@ -34,6 +34,28 @@ static void count_input(const rdpShadowClient* client, ShadowDeviceCounter kind)
 		shadow_device_add(&client->encoder->perf.devices, kind, 1);
 }
 
+/* Record only timing. A single wake is enough for a burst. The display
+ * worker will schedule a new capture rather than reposting old pixels. */
+static void shadow_input_hint(rdpShadowClient* client, UINT16 flags)
+{
+	if (!client->encoder || !client->activated || !client->mayView || client->inLobby ||
+	    client->suppressOutput || (flags & KBD_FLAGS_RELEASE) ||
+	    InterlockedCompareExchange(&client->resizing, 0, 0) ||
+	    !client->encoder->perf.predictive.active)
+		return;
+	ShadowActivity* a = &client->encoder->perf.activity;
+	const UINT64 now = GetTickCount64();
+	if (!a->key || now - a->key > 250)
+		a->key = now;
+	a->lastKey = now;
+	a->bypass = FALSE;
+	rdpShadowSubsystem* sub = client->server->subsystem;
+	if (now >= a->wake && sub->captureBackend && !strcmp(sub->captureBackend, "X11") &&
+	    sub->MsgPipe &&
+	    MessageQueue_Post(sub->MsgPipe->In, nullptr, SHADOW_MSG_IN_KEY_WAKE_ID, nullptr, nullptr))
+		a->wake = now + 12;
+}
+
 /* A key in rdpShadowClient::keysDown: the scan code with its extended flags */
 #define KEY_INDEX_EXTENDED 0x100
 #define KEY_INDEX_EXTENDED1 0x200
@@ -281,7 +303,10 @@ static BOOL shadow_input_keyboard_event(rdpInput* input, UINT16 flags, UINT8 cod
 
 	const BOOL rc = IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code);
 	if (rc && subsystem->KeyboardEvent)
+	{
 		count_input(client, SD_INPUT_KEYBOARD);
+		shadow_input_hint(client, flags);
+	}
 	if (rc)
 		shadow_input_key_mark(client, shadow_input_key_index(flags, code),
 		                      (flags & KBD_FLAGS_RELEASE) == 0);
@@ -305,7 +330,10 @@ static BOOL shadow_input_unicode_keyboard_event(rdpInput* input, UINT16 flags, U
 	const BOOL rc =
 	    IFCALLRESULT(TRUE, subsystem->UnicodeKeyboardEvent, subsystem, client, flags, code);
 	if (rc && subsystem->UnicodeKeyboardEvent)
+	{
 		count_input(client, SD_INPUT_KEYBOARD);
+		shadow_input_hint(client, flags);
+	}
 	return rc;
 }
 
@@ -392,7 +420,23 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 
 	const BOOL rc = IFCALLRESULT(TRUE, subsystem->MouseEvent, subsystem, client, flags, x, y);
 	if (rc && subsystem->MouseEvent)
+	{
 		count_input(client, SD_INPUT_POINTER);
+		if (client->encoder && client->encoder->perf.predictive.active)
+		{
+			ShadowActivity* a = &client->encoder->perf.activity;
+			if (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL))
+			{
+				a->scrollUntil = GetTickCount64() + 220;
+				a->streamUntil = 0;
+			}
+			if (flags & PTR_FLAGS_DOWN)
+			{
+				a->anchor = (RECTANGLE_16){ 0 };
+				a->key = a->lastKey = a->streamUntil = 0;
+			}
+		}
+	}
 	if (rc)
 		shadow_input_button_mark(client, shadow_input_button_index(flags),
 		                         (flags & PTR_FLAGS_DOWN) != 0);

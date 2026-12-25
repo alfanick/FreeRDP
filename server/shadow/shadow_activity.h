@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef FREERDP_SHADOW_ACTIVITY_H
+#define FREERDP_SHADOW_ACTIVITY_H
+
+#include "shadow_telemetry.h"
+#include <freerdp/codec/rfx.h>
+
+typedef struct
+{
+	UINT64 changed;
+	BYTE motion, ui, exact;
+} ShadowRegion;
+
+typedef struct
+{
+	ShadowRegion* regions;
+	size_t count, cursor;
+	UINT32 columns;
+	BYTE* filtered;
+	size_t capacity;
+	RECTANGLE_16 focus, anchor;
+	UINT64 captured, key, lastKey, wake, scrollUntil, streamUntil, nextBulk, videoUntil;
+	UINT64 lastHeavy, nextDetail, nextImage, lastStep;
+	UINT32 heavy, scale, videoFps, stable, pendingText, pendingImage;
+	UINT32 bulkIndex;
+	BOOL urgent, remaining, bypass;
+	UINT64 ackStart[64];
+	UINT32 ackId[64];
+	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames;
+	ShadowLatency inputLatency, responseLatency, detailLatency, analysisLatency;
+} ShadowActivity;
+
+const char* shadow_activity_name(const ShadowActivity* a, UINT64 now);
+void shadow_activity_clear(ShadowActivity* a);
+BOOL shadow_activity_grid(ShadowActivity* a, UINT32 width, UINT32 height);
+void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
+                             const RFX_RECT* tiles, UINT16 count, BOOL moved);
+const BYTE* shadow_activity_filter(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
+                                   const RFX_RECT* tiles, UINT16 count);
+UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count, BOOL moved);
+void shadow_activity_feedback(rdpShadowEncoder* e, UINT64 bytes, UINT64 now);
+#endif

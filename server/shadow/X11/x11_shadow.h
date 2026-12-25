@@ -70,6 +70,7 @@ struct x11_shadow_subsystem
 	UINT32 scaleDen;
 	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
 	BOOL refreshSurface;
+	BOOL queryFocus;
 	BOOL exact;
 	volatile LONG changing;
 #ifdef WITH_SHADOW_XRANDR

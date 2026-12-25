@@ -1660,6 +1660,29 @@ static BOOL x11_shadow_surface_update_contents(rdpShadowSurface* surface, UINT32
 }
 
 WINPR_ATTR_NODISCARD
+static RECTANGLE_16 x11_focus_bounds(x11ShadowSubsystem* s, rdpShadowSurface* surface)
+{
+	/* Run in the capture thread under the existing X error trap. Windows
+	 * can disappear between the queries. Never fetch titles or text. */
+	Window focus = None, child = None;
+	int revert = 0, x = 0, y = 0;
+	XWindowAttributes attr = { 0 };
+	RECTANGLE_16 empty = { 0 };
+	if (!XGetInputFocus(s->display, &focus, &revert) || focus == None || focus == PointerRoot ||
+	    !XGetWindowAttributes(s->display, focus, &attr) || attr.width < 64 || attr.height < 32 ||
+	    !XTranslateCoordinates(s->display, focus, s->root_window, 0, 0, &x, &y, &child))
+		return empty;
+	const int num = (int)s->scaleNum, den = (int)s->scaleDen;
+	const int left = s->content.left + (x - surface->x) * num / den;
+	const int top = s->content.top + (y - surface->y) * num / den;
+	const int right = MIN((int)s->content.right, left + attr.width * num / den);
+	const int bottom = MIN((int)s->content.bottom, top + attr.height * num / den);
+	if (right <= MAX(left, 0) || bottom <= MAX(top, 0))
+		return empty;
+	return (RECTANGLE_16){ (UINT16)MAX(0, left), (UINT16)MAX(0, top), (UINT16)right,
+		                   (UINT16)bottom };
+}
+
 static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 {
 	int rc = 0;
@@ -1713,6 +1736,11 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 */
 		XErrorHandler previous = XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
+		const UINT64 captured = GetTickCount64();
+		const BOOL query = subsystem->queryFocus;
+		const RECTANGLE_16 focus =
+		    query ? x11_focus_bounds(subsystem, surface) : (RECTANGLE_16){ 0 };
+		subsystem->queryFocus = FALSE;
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
 		/* Restore the default error handler even on a failed capture. */
 		XSync(subsystem->display, False);
@@ -1720,6 +1748,15 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		XUnlockDisplay(subsystem->display);
 		if (status < 0)
 			goto fail_capture;
+		if (status || query)
+		{
+			EnterCriticalSection(&surface->lock);
+			if (status)
+				surface->capturedAt = captured;
+			if (query)
+				surface->focusBounds = focus;
+			LeaveCriticalSection(&surface->lock);
+		}
 	}
 
 	if (status)
@@ -1835,6 +1872,12 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 				if (message.id == WMQ_QUIT)
 					break;
 
+				if (message.id == SHADOW_MSG_IN_KEY_WAKE_ID)
+				{
+					frameTime = MIN(frameTime, GetTickCount64() + 6);
+					subsystem->queryFocus = TRUE;
+					continue;
+				}
 				const int rc = x11_shadow_subsystem_process_message(subsystem, &message);
 				if (rc < 0)
 					break;

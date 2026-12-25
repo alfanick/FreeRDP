@@ -295,6 +295,9 @@ extern "C"
 
 		CRITICAL_SECTION lock;
 		REGION16 invalidRegion;
+		/* Advisory metadata, protected by lock. No text or window identities. */
+		UINT64 capturedAt;
+		RECTANGLE_16 focusBounds;
 	};
 
 	struct S_RDP_SHADOW_ENTRY_POINTS
@@ -384,6 +387,7 @@ extern "C"
 
 /* Definition of message between subsystem and clients */
 #define SHADOW_MSG_IN_REFRESH_REQUEST_ID 1001
+#define SHADOW_MSG_IN_KEY_WAKE_ID 1002
 
 	typedef struct S_SHADOW_MSG_OUT SHADOW_MSG_OUT;
 	typedef void (*MSG_OUT_FREE_FN)(UINT32 id,

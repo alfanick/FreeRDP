@@ -4,6 +4,7 @@
 #ifdef WITH_SHADOW_MICROPHONE
 #include "x11_microphone.h"
 #include "../shadow_encoder.h"
+#include "../shadow_media.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,11 @@ static const AUDIO_FORMAT offered[] = { { WAVE_FORMAT_OPUS, 1, 48000, 4000, 1, 1
 	                                    { WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0, nullptr },
 	                                    { WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0, nullptr },
 	                                    { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0, nullptr },
-	                                    { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0, nullptr } };
+	                                    { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_OPUS, 1, 48000, 2000, 1, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 1, 48000, 4000, 2, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 2, 48000, 8000, 4, 16, 0, nullptr },
+	                                    { WAVE_FORMAT_AAC_MS, 2, 44100, 6000, 4, 16, 0, nullptr } };
 
 typedef struct
 {
@@ -47,7 +52,7 @@ typedef struct
 	FREERDP_DSP_CONTEXT* decoder;
 	wStream* decoded;
 	BYTE packet[MAX_COMPRESSED_PACKET + PACKET_PADDING];
-	UINT32 index;
+	ShadowMicRate rate; /* Only the AUDIN callback thread accesses this. */
 	struct pw_thread_loop* loop;
 	struct pw_stream* stream;
 	BOOL capturing;
@@ -217,7 +222,9 @@ static UINT microphone_data(audin_server_context* context, const SNDIN_DATA* pdu
 	if (size % mic->pcm.nBlockAlign)
 		return ERROR_INVALID_DATA;
 	pw_thread_loop_lock(mic->loop);
-	if (!mic->mustClose && pw_stream_get_state(mic->stream, nullptr) == PW_STREAM_STATE_STREAMING)
+	const BOOL active =
+	    !mic->mustClose && pw_stream_get_state(mic->stream, nullptr) == PW_STREAM_STATE_STREAMING;
+	if (active)
 	{
 		const size_t capacity = mic->pcm.nAvgBytesPerSec / 5;
 		const size_t count = MIN(size, capacity);
@@ -229,6 +236,24 @@ static UINT microphone_data(audin_server_context* context, const SNDIN_DATA* pdu
 	else
 		mic->queued = 0;
 	pw_thread_loop_unlock(mic->loop);
+	/* Never open a source or renegotiate capture for rate control. Send
+	 * only a bitrate change for an already active, compatible stream. */
+	if (active && client->encoder && mic->rate.reduced != UINT32_MAX && !mic->rate.pending)
+	{
+		const UINT64 pressure = shadow_device_gauge(&client->encoder->perf.devices, SD_PRESSURE);
+		const UINT32 next = shadow_mic_request(&mic->rate, pressure, GetTickCount64());
+		if (next != UINT32_MAX)
+		{
+			const SNDIN_FORMATCHANGE request = { .NewFormat = next };
+			/* Pin the current rate if sending failed. An ignored request
+			 * likewise stays pending until the source is closed. */
+			if (context->SendFormatChange(context, &request) != CHANNEL_RC_OK)
+			{
+				mic->rate.pending = FALSE;
+				mic->rate.disabled = TRUE;
+			}
+		}
+	}
 	return CHANNEL_RC_OK;
 }
 
@@ -317,11 +342,22 @@ static UINT microphone_formats(audin_server_context* context, const SNDIN_FORMAT
 				return CHANNEL_RC_OK;
 			mic->format = format;
 			mic->capturing = TRUE;
-			mic->index = j;
+			/* Preserve compatibility with clients suggesting a custom
+			 * bitrate, but prefer the full rate where both are supported. */
+			const UINT32 bytes = format->nAvgBytesPerSec;
+			const UINT32 exact =
+			    shadow_audio_find(format, pdu->SoundFormats, pdu->NumFormats, bytes);
+			mic->rate =
+			    (ShadowMicRate){ .normal = exact == UINT32_MAX ? j : exact, .reduced = UINT32_MAX };
+			const UINT32 lower = shadow_audio_find(format, offered, ARRAYSIZE(offered), bytes / 2);
+			if (exact != UINT32_MAX && format->wFormatTag != WAVE_FORMAT_PCM &&
+			    lower != UINT32_MAX && microphone_supported(&offered[lower], mic->pcmOnly))
+				mic->rate.reduced =
+				    shadow_audio_find(format, pdu->SoundFormats, pdu->NumFormats, bytes / 2);
 			WLog_INFO(TAG, "Microphone capture requested (%s, %" PRIu32 " Hz, %u channels)",
 			          audio_format_get_tag_string(format->wFormatTag), format->nSamplesPerSec,
 			          format->nChannels);
-			const SNDIN_OPEN request = { .initialFormat = j,
+			const SNDIN_OPEN request = { .initialFormat = mic->rate.normal,
 				                         .captureFormat = mic->pcm,
 				                         .FramesPerPacket = frames };
 			return context->SendOpen(context, &request);
@@ -334,8 +370,12 @@ static UINT microphone_formats(audin_server_context* context, const SNDIN_FORMAT
 
 static UINT microphone_change(audin_server_context* context, const SNDIN_FORMATCHANGE* pdu)
 {
-	const ShadowMicrophone* mic = context->userdata;
-	return mic->capturing && pdu->NewFormat == mic->index ? CHANNEL_RC_OK : ERROR_INVALID_DATA;
+	ShadowMicrophone* mic = context->userdata;
+	if (!mic->capturing || !shadow_mic_confirm(&mic->rate, pdu->NewFormat))
+		return ERROR_INVALID_DATA;
+	if (mic->client->encoder)
+		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_LIMITED, mic->rate.limited);
+	return CHANNEL_RC_OK;
 }
 
 /* WTS only sends DVC Close after the client accepts Create. Do not race
@@ -364,6 +404,7 @@ static BOOL microphone_disconnect(audin_server_context* context)
 	{
 		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_FORMAT, 0);
 		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_ACTIVE, 0);
+		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_LIMITED, 0);
 	}
 	microphone_decoder_free(mic);
 	mic->capturing = FALSE;

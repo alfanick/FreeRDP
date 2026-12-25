@@ -33,7 +33,7 @@ def snapshot(receiver, sessions, active, minimum_frames=0):
     sample = None
     while time.monotonic() < deadline:
         try:
-            sample = json.loads(receiver.recv(8192))
+            sample = json.loads(receiver.recv(16384))
         except socket.timeout:
             continue
         if (sample["v"] != 1 or not 0 < sample["sample_ms"] <= time.monotonic_ns() // 1000000
@@ -125,6 +125,7 @@ def check(build, work, stack, args):
     mode = args.prefer or (args.codec if video else "off")
     env = dict(os.environ, DISPLAY=displays[0], FREERDP_SHADOW_ADAPTIVE="1",
                FREERDP_SHADOW_EXPERIMENTAL_CODEC=mode,
+               FREERDP_SHADOW_PREDICTIVE_FILE=str(work / ".config/console-rdp/predictive.conf"),
                FREERDP_SHADOW_CONTROL="1", FREERDP_SHADOW_KBPS=str(args.kbps),
                FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_UDP=str(int(udp)),
                FREERDP_SHADOW_HWACCEL="auto" if args.vaapi else "0",
@@ -224,12 +225,21 @@ def check(build, work, stack, args):
     if video and (initial["wire_codec_id"] != (1 if args.codec == "av1" else 16)
                   or initial["requested_codec"] != mode or initial["fallback_reason"]):
         raise RuntimeError(f"incorrect wire codec {initial}")
+    if "predictive" in initial:
+        pref = work / ".config/console-rdp/predictive.conf"
+        for name, budget in (("off", 0), ("low", 50000), ("medium", 200000), ("high", 500000), ("auto", 0)):
+            tuned = control("predictive", name)
+            if (tuned["predictive"] != name or tuned["budget_us"] != budget or
+                    pref.stat().st_mode & 0o077 or pref.read_text().strip() != name):
+                raise RuntimeError(f"predictive command failed: {tuned}")
     if (control("quality", "responsive")["quality"] != "responsive" or
             control("fps", "25")["target_fps"] != 25 or
             control("bandwidth", "8000")["limit_kbps"] != 8000 or
             control("reset")["limit_kbps"] != args.kbps):
         raise RuntimeError("live settings did not apply")
-    for command in (["fps", "0"], ["bandwidth", "100001"]):
+    if args.predictive:
+        assert control("predictive", args.predictive)["predictive"] == args.predictive
+    for command in (["fps", "0"], ["bandwidth", "100001"], ["predictive", "turbo"]):
         rc = subprocess.call([sys.executable, ctl, *command], stderr=subprocess.DEVNULL)
         if rc == 0:
             raise RuntimeError("invalid control command accepted")
@@ -281,9 +291,14 @@ def check(build, work, stack, args):
         check_totals(sample, idle)
         if args.transport == "blocked" and idle["udp_fallbacks"] != 1:
             raise RuntimeError(f"missing UDP fallback {idle}")
+        if "predictive" in initial:
+            saved = control("predictive", "low")
+            assert saved == {"predictive": "low", "applied_live": False}
         client = connect()
         second = snapshot(receiver, 2, 1, idle["frames"] + 1)
         check_totals(idle, second)
+        if "predictive" in initial and control()["predictive"] != "low":
+            raise RuntimeError("lost predictive preference across reconnect")
         if second["tcp_sent"] == idle["tcp_sent"]:
             raise RuntimeError("missing traffic from second session")
         stop(client)
@@ -294,6 +309,7 @@ def check(build, work, stack, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--predictive", choices=("auto", "off", "low", "medium", "high"))
     parser.add_argument("--prefer", choices=("hevc", "av1", "auto"), help="Set a next-connection codec with rdpctl")
     parser.add_argument("--server", type=Path, help="Benchmark a separate installed Shadow executable")
     parser.add_argument("--transport", choices=("tcp", "udp", "blocked"), default="tcp")

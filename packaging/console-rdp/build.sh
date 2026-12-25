@@ -70,6 +70,9 @@ if [[ $variant == baseline ]]; then
   if [[ ! -f /etc/fedora-release ]]; then tests+='|TestRdgUdp'; fi
   ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^($tests)$"
   server/shadow/test/TestShadowDisplayControl.sh "$build"
+  server/shadow/test/shadow_predictive_test.sh "$build"
+  server/shadow/test/TestShadowMediaPressure.sh "$build"
+  server/shadow/test/TestShadowActivity.sh "$build"
   if [[ $portal = ON ]]; then
     server/shadow/Portal/test/run.sh "$build"
     server/shadow/test/TestPortalInput.sh "$build"

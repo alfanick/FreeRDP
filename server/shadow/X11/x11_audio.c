@@ -55,7 +55,14 @@ static const AUDIO_FORMAT offered[] = {
 	{ WAVE_FORMAT_AAC_MS, 2, 44100, 16000, 4, 16, 0, nullptr },
 #endif
 	{ WAVE_FORMAT_OPUS, 2, AUDIO_RATE, 12000, 1, 16, 0, nullptr },
-	{ WAVE_FORMAT_PCM, 2, AUDIO_RATE, AUDIO_RATE* FRAME_BYTES, FRAME_BYTES, 16, 0, nullptr }
+	{ WAVE_FORMAT_PCM, 2, AUDIO_RATE, AUDIO_RATE* FRAME_BYTES, FRAME_BYTES, 16, 0, nullptr },
+	/* Preserve the original preference order. Only select cheaper variants
+	 * of the same stream when the client negotiates dynamic quality. */
+	{ WAVE_FORMAT_AAC_MS, 2, AUDIO_RATE, 8000, 4, 16, 0, nullptr },
+#ifdef WITH_DSP_FFMPEG
+	{ WAVE_FORMAT_AAC_MS, 2, 44100, 8000, 4, 16, 0, nullptr },
+#endif
+	{ WAVE_FORMAT_OPUS, 2, AUDIO_RATE, 6000, 1, 16, 0, nullptr }
 };
 
 /* rdpsnd retains this pointer beyond the lifetime of each message. */
@@ -113,7 +120,7 @@ static void audio_post(x11ShadowAudio* audio, const BYTE* data, size_t bytes)
 		audio->silence = 0;
 
 	/* Drop stale audio rather than growing the client queue on slow connections. */
-	if (MessageQueue_Size(audio->client->MsgQueue) >= MAX_PENDING)
+	if (MessageQueue_Size(audio->client->SoundQueue) >= MAX_PENDING)
 		return;
 
 	SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES* msg = calloc(1, sizeof(*msg) + bytes);

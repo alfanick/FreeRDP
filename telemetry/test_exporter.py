@@ -123,7 +123,7 @@ class Telemetry(unittest.TestCase):
             self.assertEqual(fetch(self.port, "/control")[0], 404)
             self.assertEqual(fetch(self.port, "/metrics", "POST")[0], 405)
             self.assertEqual(fetch(self.port, "/metrics", "HEAD")[2], "")
-            for data in (b"broken", b"x"*8193, dict(sample(), ack_hist=[]), dict(sample(), v=2)):
+            for data in (b"broken", b"x"*16385, dict(sample(), ack_hist=[]), dict(sample(), v=2)):
                 self.send(data)
             self.metrics("console_rdp_exporter_collection_errors_total 4")
             self.send(sample())
@@ -158,6 +158,65 @@ class Telemetry(unittest.TestCase):
             time.sleep(10.1)
             self.assertNotIn("console_rdp_sessions_active", self.metrics("console_rdp_server_up 0"))
         self.assertFalse(self.sock.exists())
+
+    def test_predictive(self):
+        tcp = dict(samples=300, rate_samples=26, resets=1, rejected=2, base_ms=24,
+                   queue_ms=40, safe_kbps=8000, bandwidth_kbps=12000, forecast_ms=50,
+                   horizon_ms=125, gain=250000, rate_gain=410000, confidence=710000,
+                   delay=40000000, jitter=6000000, residual=-12000000, trend=-73000000,
+                   uncertainty=23000000, variance=529000000, process=10000000,
+                   noise=76000000, age_ms=70, rate_age_ms=300, rate_residual=-75000,
+                   rate_variance=10000, rate_uncertainty=100000, rate_process=100,
+                   rate_noise=25000)
+        snap = dict(sample(), predictive_mode="auto", predictive_effective="high",
+                    predictive_filter="kalman", predictive_activity="typing",
+                    predictive_tcp=tcp, predictive_udp=dict(tcp, base_ms=32),
+                    predictive_pressure=1, predictive_active=1, predictive_budget_us=500000,
+                    predictive_interval_ms=50, video_fps=15, video_scale=2,
+                    analysis_us=7300, filter_us=700, predictive_us=8000, process_us=5000000,
+                    pending_text=7, pending_image=37, interactive_bytes=4500, analysis_tiles=40,
+                    exhaustions=2, cpu_backoffs=1, congestion_backoffs=3)
+        snap["devices"].update(drive_limited=1, camera_limited=1)
+        for event in ("input", "analysis", "detail", "response"):
+            snap[event + "_hist"] = list(range(14))
+            snap[event + "_sum_ms"] = 2345
+        with self.start():
+            wait_for(self.sock.exists)
+            for obj in (dict(snap, predictive_tcp=dict(tcp, variance=-1)),
+                        dict(snap, predictive_udp=[]), dict(snap, response_hist=[4, 1] * 7),
+                        dict(snap, analysis_hist=None), dict(snap, input_sum_ms=None),
+                        dict(snap, predictive_udp=dict(tcp, samples="secret"))):
+                self.send(obj)
+            self.metrics("console_rdp_exporter_collection_errors_total 6")
+            self.send(snap)
+            body = self.metrics("console_rdp_predictive_active 1")
+            for line in ('info{configured="auto",effective="high"} 1',
+                         'filter_info{algorithm="kalman"} 1', 'activity{activity="typing"} 1',
+                         'cpu_budget_ratio 0.5', 'cpu_seconds_total 0.008000',
+                         'component_cpu_seconds_total{component="filter"} 0.000700',
+                         'backoffs_total{reason="congestion"} 3',
+                         'base_rtt_seconds{transport="udp"} 0.032',
+                         'safe_bandwidth_bytes_per_second{transport="tcp"} 1000000',
+                         'filter_gain{transport="tcp",filter="bandwidth"} 0.41',
+                         'filter_sample_age_seconds{transport="udp",filter="delay"} 0.07',
+                         'filter_residual_seconds{transport="tcp"} -0.012',
+                         'filter_variance_seconds_squared{transport="tcp"} 0.000529',
+                         'delay_trend{transport="tcp"} -0.073',
+                         'log_rate_residual{transport="tcp"} -0.075',
+                         'throttled{component="drive"} 1', 'pending_tiles{component="text"} 7',
+                         'video_detail_ratio 0.5', 'interactive_ack_seconds_sum 2.345',
+                         'input_to_frame_seconds_count 13', 'refinement_seconds_count 13',
+                         'analysis_seconds_bucket{le="+Inf"} 13'):
+                self.assertIn("console_rdp_predictive_" + line + "\n", body)
+            subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)
+            self.send(dict(snap, active=0))
+            idle = self.metrics("console_rdp_sessions_active 0")
+            self.assertNotIn("console_rdp_predictive_info", idle)
+            self.assertNotIn("console_rdp_predictive_queue_delay_seconds", idle)
+            self.assertIn('console_rdp_predictive_filter_samples_total{transport="tcp",filter="delay"} 300', idle)
+            self.assertIn("console_rdp_predictive_input_to_frame_seconds_count 13", idle)
+            self.send(dict(snap, sessions=4, predictive_mode="secret", predictive_activity="secret"))
+            self.assertNotIn("secret", self.metrics("console_rdp_sessions_total 4"))
 
     def test_address_change_and_port_conflict(self):
         with self.start() as child:

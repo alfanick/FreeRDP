@@ -33,6 +33,21 @@ def codec(value):
             candidate.replace(path)
 
 
+def predictive(value):
+    # Keep this separate from the installer-managed settings. The service
+    # reads it on each authenticated connection, even after a restart.
+    base = Path.home() / ".config" / "console-rdp"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = base.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise SystemExit("Refusing unsafe Console RDP configuration directory")
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        candidate = Path(tmp) / "level"
+        candidate.write_text(value + "\n", encoding="ascii")
+        candidate.chmod(0o600)
+        candidate.replace(base / "predictive.conf")
+
+
 def request(command):
     base = runtime_dir()
     path = base / "freerdp-shadow-control.sock"
@@ -65,6 +80,10 @@ def show(d):
           f'{d["quality"]}   {d["sent_kbps"]:,} kbps sent   {d["target_kbps"]:,}/{d["limit_kbps"]:,} kbps target/limit')
     print(f'RTT {d["rtt_ms"]} ms   frame ACK {d["ack_ms"]} ms   {d["pending_frames"]} in flight   '
           f'{d["queued_bytes"]:,} bytes queued   {d["pending_tiles"]} tiles to refine')
+    if "predictive" in d:
+        print(f'Predictive {d["predictive"]}   effective {d["effective"]}   {d["activity"]}   '
+              f'forecast queue {d["forecast_ms"]} ms   safe {d["safe_kbps"]:,} kbps   '
+              f'budget {d["budget_us"] / 10000:g}% of one core')
     if "requested_codec" in d:
         print(f'Video preference {d["requested_codec"]}   GFX 0x{d["gfx_version"]:08x}   '
               f'wire codec 0x{d["wire_codec_id"]:04x}   {d["encoder"]}')
@@ -85,6 +104,9 @@ def main():
     sub.add_parser("codec", help="Set the codec for new connections until logout").add_argument(
         "value", choices=["auto", "hevc", "av1", "off", "default"],
         help="default clears the override and restores performance.conf")
+    sub.add_parser("predictive", help="Save a predictive mode and apply it to the current session").add_argument(
+        "value", choices=["auto", "off", "low", "medium", "high"],
+        help="auto follows connection conditions in auto quality. Low, medium and high budget 5, 20 and 50%% of one core")
     sub.add_parser("quality").add_argument("value", choices=["auto", "responsive", "sharp"])
     sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 100000")
     sub.add_parser("fps").add_argument("value", metavar="FPS", help="auto or a fixed target of 1 to 60")
@@ -127,12 +149,21 @@ def main():
         print(json.dumps({"next_codec": args.value}) if args.json else
               f"Codec preference for new connections set to {args.value}. Reconnect to renegotiate.")
         return
+    if action == "predictive":
+        try:
+            predictive(args.value)
+        except OSError as error:
+            raise SystemExit(str(error)) from None
     if hasattr(args, "value"):
         action += f" {args.value}"
     while True:
         try:
             data = request("status" if action == "watch" else action)
         except (FileNotFoundError, ConnectionRefusedError):
+            if args.action == "predictive":
+                print(json.dumps({"predictive": args.value, "applied_live": False}) if args.json else
+                      f"Saved predictive {args.value} for the next connection.")
+                return
             if action != "watch":
                 raise SystemExit("No active local RDP connection with control enabled") from None
         except OSError as error:

@@ -39,9 +39,14 @@ set(SRCS
     shadow_detail.h
     shadow_performance.c
     shadow_performance.h
+    shadow_predictive.c
+    shadow_predictive.h
+    shadow_activity.c
+    shadow_activity.h
     shadow_telemetry.c
     shadow_telemetry.h
     shadow_device_metrics.h
+    shadow_media.h
     shadow_encoder.c
     shadow_encoder.h
     shadow_bind.c
@@ -100,6 +105,10 @@ if(WITH_WINPR_TOOLS)
 endif()
 
 option(WITH_SHADOW_SUBSYSTEM "Build actual shadow platform subsystem implementation" ON)
+if(UNIX)
+  list(APPEND LIBS m)
+endif()
+
 if(UNIX AND NOT APPLE)
   option(WITH_SHADOW_X11 "Share an X11 display" ${WITH_X11})
   option(WITH_SHADOW_PORTAL "Share a Wayland monitor using the desktop portals" OFF)

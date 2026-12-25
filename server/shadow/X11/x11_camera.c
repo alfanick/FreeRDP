@@ -42,6 +42,7 @@
 
 #include "x11_camera.h"
 #include "../shadow_encoder.h"
+#include "../shadow_media.h"
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 #include "x11_pipewire_camera.h"
 #endif
@@ -82,6 +83,7 @@ typedef struct
 	enum camera_state timedState;
 	UINT64 since;
 	UINT64 retryAt;
+	UINT64 requestedAt;
 	UINT64 publishAt;
 	BOOL removed;
 	BOOL fullHD;
@@ -463,6 +465,7 @@ out:
 static UINT camera_request(ShadowCameraDevice* camera)
 {
 	const CAM_SAMPLE_REQUEST request = { .StreamIndex = camera->stream };
+	camera->requestedAt = GetTickCount64();
 	return camera->device->SampleRequest(camera->device, &request);
 }
 
@@ -504,7 +507,11 @@ static UINT camera_sample(CameraDeviceServerContext* ctx, const CAM_SAMPLE_RESPO
 	}
 	else
 		camera->drops = 0;
-	return camera_request(camera);
+	/* Pace the next pull on the existing camera worker timer. Preserve every
+	 * H.264 reference and let reader close / device removal interrupt the wait. */
+	camera->retryAt =
+	    shadow_camera_deadline(&camera->perf->devices, camera->requestedAt, GetTickCount64());
+	return camera->retryAt ? CHANNEL_RC_OK : camera_request(camera);
 }
 
 static UINT camera_success(CameraDeviceServerContext* ctx,

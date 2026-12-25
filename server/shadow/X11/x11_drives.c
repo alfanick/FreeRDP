@@ -28,6 +28,7 @@
 #include <freerdp/server/rdpdr.h>
 #include "x11_drives.h"
 #include "../shadow_encoder.h"
+#include "../shadow_media.h"
 
 #define TAG SERVER_TAG("shadow.x11.drives")
 #define MAX_DIRECTORY_ENTRIES 16384
@@ -557,7 +558,7 @@ static int fs_read(const char* path, char* buf, size_t len, off_t offset, struct
 	size_t total = 0;
 	while (drive && total < len)
 	{
-		d->ioLimit = (UINT32)MIN(len - total, sizeof(d->data));
+		d->ioLimit = shadow_drive_chunk(d->metrics, len - total, sizeof(d->data));
 		rc = wait_reply(d,
 		                d->channel->DriveReadFileEx(d->channel, d, drive->id, (UINT32)fi->fh,
 		                                            d->ioLimit, (UINT64)offset + total),
@@ -586,7 +587,7 @@ static int fs_write(const char* path, const char* buf, size_t len, off_t offset,
 	size_t total = 0;
 	while (drive && total < len)
 	{
-		d->ioLimit = (UINT32)MIN(len - total, MAX_IO_SIZE);
+		d->ioLimit = shadow_drive_chunk(d->metrics, len - total, MAX_IO_SIZE);
 		rc = wait_reply(d,
 		                d->channel->DriveWriteFileEx(d->channel, d, drive->id, (UINT32)fi->fh,
 		                                             buf + total, d->ioLimit,

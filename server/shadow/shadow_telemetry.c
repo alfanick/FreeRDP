@@ -22,6 +22,7 @@ void shadow_latency_observe(ShadowLatency* h, UINT64 elapsed)
 }
 
 #ifdef __linux__
+#include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -49,7 +50,7 @@ static BOOL destination(struct sockaddr_un* addr)
 
 typedef struct
 {
-	char data[8192];
+	char data[16384];
 	size_t used;
 } Snapshot;
 
@@ -139,6 +140,14 @@ static Negotiation negotiation(const rdpShadowEncoder* e)
 	return udp;
 }
 
+static void merge_filter(ShadowFilterTotals* totals, const ShadowPredictiveLink* link)
+{
+	totals->samples += link->samples;
+	totals->rateSamples += link->rateSamples;
+	totals->rejected += link->rejected;
+	totals->resets += link->resets;
+}
+
 /* Called once at teardown to fold a completed session into the process
  * totals. While connected we only add this session to a disposable copy. */
 static void collect(ShadowTotals* total, rdpShadowEncoder* e, const Negotiation* mt, BOOL ending)
@@ -179,8 +188,120 @@ static void collect(ShadowTotals* total, rdpShadowEncoder* e, const Negotiation*
 	total->planar += p->planar;
 	merge(&total->ack, &p->ackLatency);
 	merge(&total->encode, &p->encodeLatency);
+	const ShadowPredictive* q = &p->predictive;
+	merge_filter(&total->tcp, &q->tcp);
+	merge_filter(&total->udp, &q->udp);
+	for (size_t i = 0; i < ARRAYSIZE(total->costs); i++)
+		total->costs[i] += q->costs[i];
+	total->cpuUs += q->cpuUs;
+	total->exhaustions += q->exhaustions;
+	total->backoffs += q->backoffs;
+	total->reductions += q->reductions;
+	const ShadowActivity* a = &p->activity;
+	total->interactiveBytes += a->interactiveBytes;
+	total->interactiveFrames += a->interactiveFrames;
+	total->analyzed += a->analyzed;
+	total->copiedPixels += a->copiedPixels;
+	total->mediaFrames += a->mediaFrames;
+	merge(&total->input, &a->inputLatency);
+	merge(&total->response, &a->responseLatency);
+	merge(&total->detail, &a->detailLatency);
+	merge(&total->analysis, &a->analysisLatency);
 	for (size_t i = 0; i < ARRAYSIZE(total->devices); i++)
 		total->devices[i] += shadow_device_counter(&p->devices, i);
+}
+
+/* Encode fixed-point values as integers so LC_NUMERIC cannot alter the wire format. */
+static void fixed(Snapshot* out, const char* key, double value)
+{
+	append(out, ",\"%s\":%" PRId64, key, (INT64)llround(value * 1000000.0));
+}
+
+static void predictive_link(Snapshot* out, const char* name, const ShadowFilterTotals* totals,
+                            const ShadowPredictiveLink* link, UINT64 now)
+{
+	append(out, ",\"%s\":{\"samples\":%" PRIu64, name, totals->samples);
+	number(out, "rate_samples", totals->rateSamples);
+	number(out, "rejected", totals->rejected);
+	number(out, "resets", totals->resets);
+	if (link && link->sampled)
+	{
+		number(out, "safe_kbps", link->safeKbps);
+		number(out, "queue_ms", link->queueMs);
+		number(out, "forecast_ms", link->forecastMs);
+		number(out, "horizon_ms", link->horizonMs);
+		if (link->updated)
+		{
+			number(out, "base_ms", link->baseMs);
+			number(out, "age_ms", now - link->updated);
+			fixed(out, "delay", link->delay);
+			fixed(out, "trend", link->trend);
+			fixed(out, "jitter", link->jitter);
+			fixed(out, "gain", link->gain);
+			fixed(out, "residual", link->residual);
+			fixed(out, "uncertainty", sqrt(link->p00));
+			fixed(out, "variance", link->p00);
+			fixed(out, "process", link->delayProcess);
+			fixed(out, "noise", link->delayNoise);
+		}
+		if (link->rateUpdated)
+		{
+			number(out, "bandwidth_kbps", link->bandwidthKbps);
+			number(out, "rate_age_ms", now - link->rateUpdated);
+			fixed(out, "confidence", link->confidence);
+			fixed(out, "rate_gain", link->rateGain);
+			fixed(out, "rate_residual", link->rateResidual);
+			fixed(out, "rate_uncertainty", sqrt(link->rateVariance));
+			fixed(out, "rate_variance", link->rateVariance);
+			fixed(out, "rate_process", link->rateProcess);
+			fixed(out, "rate_noise", link->rateNoise);
+		}
+	}
+	append(out, "}");
+}
+
+static void predictive(Snapshot* out, const ShadowTotals* t, const rdpShadowEncoder* e, UINT64 now)
+{
+	static const char* const costs[] = { "filter_us", "analysis_us", "motion_us", "resample_us",
+		                                 "refine_us" };
+	WINPR_STATIC_ASSERT(ARRAYSIZE(costs) == SHADOW_COST_COUNT);
+	for (size_t i = 0; i < ARRAYSIZE(costs); i++)
+		number(out, costs[i], t->costs[i]);
+	number(out, "predictive_us", t->cpuUs);
+	number(out, "exhaustions", t->exhaustions);
+	number(out, "cpu_backoffs", t->backoffs);
+	number(out, "congestion_backoffs", t->reductions);
+	number(out, "interactive_bytes", t->interactiveBytes);
+	number(out, "interactive_frames", t->interactiveFrames);
+	number(out, "analysis_tiles", t->analyzed);
+	number(out, "copied_pixels", t->copiedPixels);
+	number(out, "media_frames", t->mediaFrames);
+	histogram(out, "input", &t->input);
+	histogram(out, "response", &t->response);
+	histogram(out, "detail", &t->detail);
+	histogram(out, "analysis", &t->analysis);
+
+	const ShadowPredictive* q = e ? &e->perf.predictive : nullptr;
+	const BOOL sampling = q && q->mode != SHADOW_PREDICT_OFF;
+	predictive_link(out, "predictive_tcp", &t->tcp, sampling ? &q->tcp : nullptr, now);
+	predictive_link(out, "predictive_udp", &t->udp,
+	                sampling && e->perf.udp.ready ? &q->udp : nullptr, now);
+	if (q)
+	{
+		const ShadowActivity* a = &e->perf.activity;
+		token(out, "predictive_mode", shadow_predictive_name(q->mode));
+		token(out, "predictive_effective", shadow_predictive_name(q->effective));
+		token(out, "predictive_filter", q->ewma ? "ewma" : "kalman");
+		token(out, "predictive_activity", q->active ? shadow_activity_name(a, now) : "idle");
+		number(out, "predictive_active", q->active ? 1u : 0u);
+		number(out, "predictive_pressure", q->pressure);
+		number(out, "predictive_budget_us", q->budgetUs);
+		number(out, "predictive_interval_ms", sampling ? q->intervalMs : 0);
+		number(out, "pending_text", a->pendingText);
+		number(out, "pending_image", a->pendingImage);
+		number(out, "video_fps", a->videoFps);
+		number(out, "video_scale", a->scale ? a->scale : 1u);
+	}
 }
 
 static void counters(Snapshot* out, const ShadowTotals* t, rdpShadowEncoder* e)
@@ -311,6 +432,9 @@ static void publish(const rdpShadowServer* server, const ShadowTelemetry* state,
 	append(&out, "{\"v\":1");
 	number(&out, "sample_ms", (UINT64)sample.tv_sec * 1000 + (UINT64)sample.tv_nsec / 1000000);
 	number(&out, "active", e ? 1u : 0u);
+	struct timespec cpu = { 0 };
+	if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0)
+		number(&out, "process_us", (UINT64)cpu.tv_sec * 1000000 + (UINT64)cpu.tv_nsec / 1000);
 	const ShadowDynamicStats dyn = shadow_dynamic_stats(server);
 	number(&out, "dynamic_listening", dyn.listening ? 1u : 0u);
 	number(&out, "dynamic_session", e && e->client->dynamicPeer ? 1u : 0u);
@@ -333,6 +457,7 @@ static void publish(const rdpShadowServer* server, const ShadowTelemetry* state,
 		session(&out, e, &mt);
 	}
 	counters(&out, &totals, e);
+	predictive(&out, &totals, e, now);
 	append(&out, "}");
 	if (out.used >= sizeof(out.data))
 		return;

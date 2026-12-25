@@ -4,6 +4,7 @@
 
 #include <freerdp/server/shadow.h>
 #include "shadow_device_metrics.h"
+#include "shadow_predictive.h"
 
 /* Internally each observation increments exactly one bin. Convert to cumulative
  * buckets at publication time, so frame processing never formats or allocates. */
@@ -15,12 +16,20 @@ typedef struct
 
 typedef struct
 {
+	UINT64 samples, rateSamples, rejected, resets;
+} ShadowFilterTotals;
+
+typedef struct
+{
 	UINT64 frames, fills, moves, cacheHits, refined, upgrades, planar;
 	UINT64 sent, received, udpSent, udpReceived, retransmits;
 	UINT64 udpGfx, udpCamera, udpSpeaker, udpMic;
 	UINT64 udpOffers, udpReady, udpFallbacks;
 	UINT64 devices[SHADOW_DEVICE_COUNTER_COUNT];
-	ShadowLatency ack, encode;
+	ShadowFilterTotals tcp, udp;
+	UINT64 costs[SHADOW_COST_COUNT], cpuUs, exhaustions, backoffs, reductions;
+	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames;
+	ShadowLatency ack, encode, input, response, detail, analysis;
 } ShadowTotals;
 
 typedef struct

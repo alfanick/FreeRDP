@@ -8,5 +8,6 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
                           BOOL progressive, BOOL moved);
 void shadow_detail_avc(rdpShadowEncoder* e, const BYTE* src, UINT32 stride,
                        const RDPGFX_SURFACE_COMMAND* cmd, const RECTANGLE_16* damage);
+void shadow_detail_copy(rdpShadowEncoder* e, const RDPGFX_SURFACE_TO_SURFACE_PDU* move);
 BOOL shadow_detail_idle(rdpShadowEncoder* e);
 #endif

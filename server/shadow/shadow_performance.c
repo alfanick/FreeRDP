@@ -168,11 +168,36 @@ void shadow_performance_init(rdpShadowEncoder* e)
 		e->perf.requested = (hevc && av1) ? "auto" : hevc ? "hevc" : av1 ? "av1" : "off";
 	}
 	defaults(e);
+	const char* mode = getenv("FREERDP_SHADOW_PREDICTIVE");
+#ifdef __linux__
+	/* Read the private preference per connection. Changes made while idle
+	 * take effect even when the user service has not been restarted. */
+	const char* path = getenv("FREERDP_SHADOW_PREDICTIVE_FILE");
+	char saved[16] = { 0 };
+	if (path && *path == '/')
+	{
+		const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd >= 0)
+		{
+			struct stat st = { 0 };
+			if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+			    !(st.st_mode & 077) && st.st_size > 0 && st.st_size < (off_t)sizeof(saved) &&
+			    read(fd, saved, (size_t)st.st_size) == st.st_size)
+			{
+				saved[strcspn(saved, "\r\n")] = 0;
+				mode = saved;
+			}
+			close(fd);
+		}
+	}
+#endif
+	shadow_predictive_init(&e->perf.predictive, e->adaptive ? mode : "off", GetTickCount64());
 }
 
 void shadow_performance_clear(rdpShadowEncoder* e)
 {
 	ShadowPerformance* p = &e->perf;
+	shadow_activity_clear(&p->activity);
 	free(p->dirty);
 	p->dirty = nullptr;
 	p->dirtyCount = p->pending = 0;
@@ -265,6 +290,23 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 		return TRUE;
 	if (!strcmp(cmd, "reset"))
 		defaults(e);
+	else if (!strncmp(cmd, "predictive ", 11))
+	{
+		if (!e->adaptive || !shadow_predictive_mode(&p->predictive, cmd + 11, GetTickCount64()))
+			return FALSE;
+		/* Retain outstanding damage on live switches. */
+		p->activity.key = p->activity.lastKey = p->activity.nextBulk = 0;
+		p->activity.videoUntil = p->activity.streamUntil = p->activity.scrollUntil = 0;
+		p->activity.bypass = FALSE;
+		if (!p->predictive.active)
+		{
+			if (p->activity.remaining)
+				e->gfxHeld = TRUE;
+			shadow_activity_clear(&p->activity);
+		}
+		p->activity.nextDetail = 0;
+		shadow_device_set(&p->devices, SD_PRESSURE, 0);
+	}
 	else if (!strncmp(cmd, "quality ", 8))
 	{
 		size_t i = 0;
@@ -374,7 +416,7 @@ static void control(rdpShadowEncoder* e)
 		const rdpShadowSubsystem* desktop = e->client->subsystem;
 		const ShadowDimensions dims = shadow_performance_dimensions(e);
 		const char* backend = shadow_performance_backend(e, &hw);
-		const int count =
+		int count =
 		    !command(e, cmd)
 		        ? snprintf(out, sizeof(out), "{\"error\":\"invalid command\"}")
 		        : snprintf(
@@ -435,6 +477,31 @@ static void control(rdpShadowEncoder* e)
 		              e->client->dynamicPeer ? "true" : "false", dyn.exact ? "true" : "false",
 		              dyn.reason, dyn.width, dyn.height, dyn.elapsed, dyn.changes, dyn.fallbacks,
 		              dyn.failures);
+		if (count > 0 && (size_t)count < sizeof(out) && !strstr(out, "\"error\""))
+		{
+			const ShadowPredictive* model = &p->predictive;
+			const ShadowPredictiveLink* link = model->udpGfx ? &model->udp : &model->tcp;
+			const ShadowActivity* a = &p->activity;
+			const UINT64 now = GetTickCount64();
+			const size_t left = sizeof(out) - (size_t)count + 1;
+			const int n = snprintf(
+			    out + count - 1, left,
+			    ",\"predictive\":\"%s\",\"effective\":\"%s\",\"activity\":\"%s\","
+			    "\"pressure\":%u,\"safe_kbps\":%u,\"baseline_rtt_ms\":%u,"
+			    "\"queue_delay_ms\":%u,\"forecast_ms\":%u,\"confidence_pct\":%u,"
+			    "\"predictive_cpu_us\":%" PRIu64 ",\"budget_us\":%u,\"budget_exhaustions\":%" PRIu64
+			    ","
+			    "\"interactive_frames\":%" PRIu64 ",\"interactive_bytes\":%" PRIu64 ","
+			    "\"pending_text\":%u,\"pending_image\":%u,\"video_target_fps\":%u,\"video_"
+			    "divisor\":%u}",
+			    shadow_predictive_name(model->mode), shadow_predictive_name(model->effective),
+			    shadow_activity_name(a, now), model->pressure, model->safeKbps, link->baseMs,
+			    link->queueMs, link->forecastMs, (UINT32)(100 * link->confidence), model->cpuUs,
+			    model->budgetUs, model->exhaustions, a->interactiveFrames, a->interactiveBytes,
+			    a->pendingText, a->pendingImage, now < a->videoUntil ? a->videoFps : 0,
+			    now < a->videoUntil ? a->scale : 1);
+			count = (n > 0 && (size_t)n < left) ? count + n - 1 : 0;
+		}
 		if (count > 0 && (size_t)count < sizeof(out))
 			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
 	}
@@ -482,6 +549,39 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 #ifdef __linux__
 	control(e);
 #endif
+	if (e->adaptive)
+	{
+		const ShadowPredictiveInput sample = { .now = now,
+			                                   .limit = p->ceiling / 1000,
+			                                   .rtt = p->rtt,
+			                                   .queued = p->queued,
+			                                   .ack = p->ackMs,
+			                                   .depth = e->queueDepth,
+			                                   .inflight = shadow_encoder_inflight_frames(e),
+			                                   .lastAck = e->lastAckTick,
+			                                   .estimate = p->estimated,
+			                                   .measured = p->lastMeasurement,
+			                                   .tcpBytes = p->tcpBytes,
+			                                   .udp = &p->udp,
+			                                   .manualQuality = p->quality != 0,
+			                                   .transportSample = p->lastSample,
+			                                   .encode = p->encodeMs,
+			                                   .fps = p->fps,
+			                                   .frames = p->frames };
+		const BOOL enabled = p->predictive.active;
+		shadow_predictive_tick(&p->predictive, p->tcpFd, &sample);
+		if (enabled && !p->predictive.active)
+		{
+			if (p->activity.remaining)
+				e->gfxHeld = TRUE;
+			shadow_activity_clear(&p->activity);
+		}
+		const UINT32 level = p->predictive.pressure;
+		const BOOL interactive = now - p->activity.lastKey < 600 || now < p->activity.scrollUntil;
+		shadow_device_set(&p->devices, SD_PRESSURE, level && interactive ? 2 : level);
+		if (p->activity.key && now - p->activity.key > 250)
+			p->activity.key = 0;
+	}
 	const UINT64 elapsed = now - p->lastSample;
 	if (elapsed < 250)
 		return;
@@ -588,6 +688,13 @@ void shadow_performance_ack(rdpShadowEncoder* e, UINT32 id, UINT32 depth)
 		{
 			p->ackMs = (UINT32)((p->ackMs * 3ULL + MIN(now - sent, 10000ULL) + 2) / 4);
 			shadow_latency_observe(&p->ackLatency, now - sent);
+			const size_t slot = id % ARRAYSIZE(p->activity.ackId);
+			if (p->activity.ackStart[slot] && p->activity.ackId[slot] == id)
+			{
+				shadow_latency_observe(&p->activity.responseLatency,
+				                       now - p->activity.ackStart[slot]);
+				p->activity.ackStart[slot] = 0;
+			}
 			p->ackTimes[id % ARRAYSIZE(p->ackTimes)] = 0;
 		}
 	}
@@ -615,12 +722,37 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 		p->motionFrames++;
 		p->lastMotion = now;
 	}
-	/* Pace bursts against elapsed wall time. Cap debt at 120 ms so an
-	 * isolated full repaint never incurs a multi-second input delay. */
-	const UINT64 drained = (now - p->debtTime) * e->targetBitrate / 8000;
+	ShadowActivity* a = &p->activity;
+	if (!p->refining && p->predictive.active)
+	{
+		if (a->urgent)
+		{
+			a->interactiveFrames++;
+			a->interactiveBytes += p->frameBytes;
+			if (a->key && a->captured >= a->key)
+			{
+				shadow_latency_observe(&a->inputLatency, now - a->key);
+				const size_t slot = e->frameId % ARRAYSIZE(a->ackId);
+				a->ackId[slot] = e->frameId;
+				a->ackStart[slot] = a->key;
+				a->key = 0;
+			}
+		}
+		shadow_activity_feedback(e, p->frameBytes, now);
+	}
+	/* The adaptive scheduler can hold a large background update for
+	 * longer. An eligible key bypasses this debt, never transport limits. */
+	const UINT32 pace = p->predictive.active && p->predictive.safeKbps
+	                        ? MIN(e->targetBitrate, p->predictive.safeKbps * 1000)
+	                        : e->targetBitrate;
+	const UINT64 drained = (now - p->debtTime) * pace / 8000;
 	p->debtTime = now;
 	p->byteDebt -= MIN(drained, p->byteDebt);
-	p->byteDebt = MIN(p->byteDebt + p->frameBytes, (UINT64)e->targetBitrate * 120 / 8000);
+	p->byteDebt = MIN(
+	    p->byteDebt + p->frameBytes,
+	    (UINT64)pace *
+	        (p->predictive.active && now >= a->videoUntil && now >= a->scrollUntil ? 320u : 120u) /
+	        8000);
 	p->frameBytes = 0;
 	p->lastFrame = now;
 	/* Accumulate deadlines in fps*ms to avoid rounding 30fps to 25fps. */
@@ -638,6 +770,31 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 	if (!e->adaptive)
 		return FALSE;
 	const UINT64 now = GetTickCount64();
+	if (p->predictive.active)
+	{
+		const ShadowActivity* a = &p->activity;
+		const ShadowPredictiveLink* link =
+		    p->predictive.udpGfx ? &p->predictive.udp : &p->predictive.tcp;
+		const UINT32 safe = MAX(500u, MIN(e->targetBitrate / 1000u, p->predictive.safeKbps));
+		const UINT64 age = now - p->lastFrame;
+		const BOOL key = a->key && now - a->key < 250 && !a->bypass;
+		if (link->queued * 8ULL > safe * 40ULL && age < 120)
+			return TRUE;
+		if (key && age >= 5)
+			return FALSE;
+		if (now < a->streamUntil && age >= 28 && shadow_encoder_inflight_frames(e) < 5)
+			return FALSE;
+		if (now < a->videoUntil && now >= a->scrollUntil && a->videoFps &&
+		    (now - p->lastMotion + MIN(14u, p->encodeMs + 5)) * MIN(a->videoFps, p->fps) < 915)
+			return TRUE;
+		const UINT32 pending = shadow_encoder_inflight_frames(e);
+		if (e->maxInFlight > 1 && pending + 1 >= e->maxInFlight && age < 180)
+			return TRUE;
+		if (p->predictive.pressure >= 2 && pending >= 3 && age < MIN(100u, MAX(30u, p->rtt / 4)))
+			return TRUE;
+		const UINT64 grace = now < a->videoUntil ? 85u : now < a->scrollUntil ? 60u : 15u;
+		return p->byteDebt > (age + grace) * safe / 8 || (now + 1) * p->fps < p->nextFrame;
+	}
 	const UINT32 grace = p->quality == 2 ? 180 : 100;
 	const UINT64 credit = (now - p->debtTime + 50) * e->targetBitrate / 8000;
 	return p->byteDebt > credit || (now + 1) * p->fps < p->nextFrame ||
@@ -646,8 +803,24 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 
 UINT32 shadow_performance_level(rdpShadowEncoder* e, UINT32 count)
 {
-	if (count <= 16)
+	if (count <= 16 && (!e->perf.predictive.active || !e->perf.activity.remaining))
 		return 0;
+	const ShadowPerformance* p = &e->perf;
+	if (p->predictive.active)
+	{
+		const UINT64 now = GetTickCount64();
+		if (now < p->activity.streamUntil && !p->activity.urgent)
+			return MAX(2u, e->tileLevel);
+		if (now < p->activity.scrollUntil)
+			return p->predictive.safeKbps < 4000 ? (count > 40 ? 4 : 2) : MIN(1u, e->tileLevel);
+		if (now < p->activity.videoUntil)
+			return MIN(4u, MAX(e->tileLevel, p->activity.scale > 1 ? 4u : 1u));
+		if (count > 24 && p->rtt >= 200 &&
+		    (p->predictive.pressure || p->predictive.safeKbps < 4000))
+			return 4;
+		if (p->predictive.pressure)
+			return MIN(4u, MAX(e->tileLevel, p->predictive.pressure + 1));
+	}
 	if (e->perf.quality == 2)
 		return MIN(e->tileLevel, 2u);
 	if (e->perf.quality == 1)

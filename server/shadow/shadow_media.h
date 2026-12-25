@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Decisions shared by the desktop backends. A peer publishes only an atomic
+ * pressure value. Each channel owns the state of its in-flight requests. */
+#ifndef FREERDP_SHADOW_MEDIA_H
+#define FREERDP_SHADOW_MEDIA_H
+
+#include "shadow_device_metrics.h"
+#include <freerdp/codec/audio.h>
+
+/* Exactly one drive request is outstanding. Shorten a bulk request before
+ * issuing it, without touching its timeout, completion or error handling. */
+static inline UINT32 shadow_drive_chunk(ShadowDeviceMetrics* devices, size_t bytes, UINT32 maximum)
+{
+	const UINT64 pressure = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT32 limit = pressure >= 2 ? 8192u : pressure ? 16384u : maximum;
+	const UINT32 full = (UINT32)MIN(bytes, maximum);
+	if (full > limit)
+		shadow_device_set(devices, SD_DRIVE_LIMITED, GetTickCount64());
+	return MIN(full, limit);
+}
+
+/* Count transit and decode towards the frame period. A slow camera must
+ * never incur an extra full interval after the response arrives. */
+static inline UINT64 shadow_camera_deadline(ShadowDeviceMetrics* devices, UINT64 sent, UINT64 now)
+{
+	const UINT64 pressure = shadow_device_gauge(devices, SD_PRESSURE);
+	const UINT64 interval = pressure >= 2 ? 200 : pressure ? 100 : 0;
+	if (!interval || now - sent >= interval)
+		return 0;
+	shadow_device_set(devices, SD_CAMERA_LIMITED, now);
+	return sent + interval;
+}
+
+typedef struct
+{
+	UINT64 since;
+	BOOL congested;
+} ShadowAudioPressure;
+
+/* Never swap formats on every keystroke. Exhaust cheaper options first.
+ * Wait for sustained heavy pressure to downshift and a longer recovery. */
+static inline BOOL shadow_audio_reduce(ShadowAudioPressure* state, UINT64 pressure, BOOL reduced,
+                                       UINT64 now)
+{
+	if (state->congested != (pressure >= 2))
+	{
+		state->congested = pressure >= 2;
+		state->since = now;
+	}
+	if (state->congested == reduced || now - state->since < (reduced ? 8000U : 3000U))
+		return reduced;
+	return state->congested;
+}
+
+/* A change of codec, rate or channel count could restart local audio. Only
+ * accept an exact bitrate variant in the negotiated client list. */
+static inline BOOL shadow_audio_match(const AUDIO_FORMAT* format, const AUDIO_FORMAT* candidate,
+                                      UINT32 bytes)
+{
+	return candidate->wFormatTag == format->wFormatTag &&
+	       candidate->nSamplesPerSec == format->nSamplesPerSec &&
+	       candidate->nChannels == format->nChannels &&
+	       candidate->nBlockAlign == format->nBlockAlign &&
+	       candidate->wBitsPerSample == format->wBitsPerSample && !candidate->cbSize &&
+	       !format->cbSize && candidate->nAvgBytesPerSec == bytes;
+}
+
+static inline UINT32 shadow_audio_find(const AUDIO_FORMAT* format, const AUDIO_FORMAT* formats,
+                                       UINT32 count, UINT32 bytes)
+{
+	for (UINT32 i = 0; i < count; i++)
+		if (shadow_audio_match(format, &formats[i], bytes))
+			return i;
+	return UINT32_MAX;
+}
+
+/* AUDIN format replies are asynchronous. Keep decoding the same stream,
+ * never send a second request while one is pending, and never assume a
+ * lower rate until the client explicitly acknowledges it. */
+typedef struct
+{
+	ShadowAudioPressure pressure;
+	UINT32 normal;
+	UINT32 reduced;
+	BOOL pending;
+	BOOL limited;
+	BOOL disabled;
+} ShadowMicRate;
+
+static inline UINT32 shadow_mic_request(ShadowMicRate* rate, UINT64 pressure, UINT64 now)
+{
+	if (rate->pending || rate->disabled || rate->reduced == UINT32_MAX)
+		return UINT32_MAX;
+	const BOOL desired = shadow_audio_reduce(&rate->pressure, pressure, rate->limited, now);
+	if (desired == rate->limited)
+		return UINT32_MAX;
+	rate->pending = TRUE;
+	return desired ? rate->reduced : rate->normal;
+}
+
+static inline BOOL shadow_mic_confirm(ShadowMicRate* rate, UINT32 format)
+{
+	if (format == (rate->limited ? rate->reduced : rate->normal))
+		return TRUE;
+	if (!rate->pending || format != (rate->limited ? rate->normal : rate->reduced))
+		return FALSE;
+	rate->pending = FALSE;
+	rate->limited = !rate->limited;
+	return TRUE;
+}
+#endif

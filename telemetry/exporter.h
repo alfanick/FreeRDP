@@ -8,7 +8,7 @@
 #include <netinet/in.h>
 #include <json-c/json.h>
 
-#define SAMPLE_MAX 8192
+#define SAMPLE_MAX 16384
 #define STALE_MS 10000
 #define DEFAULT_PORT 9339
 

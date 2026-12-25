@@ -1989,7 +1989,17 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	RDPGFX_SURFACE_COMMAND bounds = *cmd;
 	const BOOL valid = enc->gfxSnapshotValid && enc->gfxSnapshotWidth == width &&
 	                   enc->gfxSnapshotHeight == height && enc->gfxSnapshotStep == stride;
-	const BOOL moved = valid && gfx->SurfaceToSurface && !getenv("FREERDP_SHADOW_NO_MOVE") &&
+	ShadowActivity* a = &enc->perf.activity;
+	const BOOL keyPending =
+	    enc->perf.predictive.active && a->key && !a->bypass && GetTickCount64() - a->key < 250;
+	/* A copy mutates the reference before encoding its corrections. Keep
+	 * that transaction atomic. Try the interactive pass before a new copy. */
+	const BOOL tracking = enc->perf.predictive.active && GetTickCount64() < a->streamUntil &&
+	                      (GetTickCount64() - a->lastKey < 250 || damage->left > a->anchor.right ||
+	                       damage->right < a->anchor.left || damage->top > a->anchor.bottom ||
+	                       damage->bottom < a->anchor.top);
+	const BOOL moved = !keyPending && !tracking && valid && gfx->SurfaceToSurface &&
+	                   !getenv("FREERDP_SHADOW_NO_MOVE") &&
 	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
 	if (valid)
 	{
@@ -2002,11 +2012,31 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 		goto out;
 	if (!count && !moved)
 	{
+		a->remaining = FALSE;
 		ok = TRUE;
 		goto out;
 	}
 
 	enc->perf.codec = progressive ? "Progressive" : "RemoteFX";
+	shadow_activity_observe(enc, data, stride, tiles, count, moved);
+	if (valid && enc->perf.predictive.active && enc->gfxSnapshotValid &&
+	    freerdp_settings_get_bool(client->context.settings, FreeRDP_GfxPlanar))
+	{
+		const UINT16 chosen = shadow_activity_select(enc, tiles, count, moved);
+		if (chosen && keyPending && a->captured >= a->key)
+			a->bypass = TRUE;
+		a->remaining = chosen < count;
+		if (a->remaining)
+			shadow_client_mark_invalid(client, 1, damage);
+		if (!chosen && !moved)
+		{
+			ok = TRUE;
+			goto out;
+		}
+		count = chosen;
+	}
+	else
+		a->remaining = FALSE;
 	const UINT32 level = shadow_performance_level(enc, count);
 	RDPGFX_START_FRAME_PDU first = *start;
 	RDPGFX_END_FRAME_PDU last = *end;
@@ -2027,8 +2057,11 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 			goto out;
 		memcpy(all, tiles, count * sizeof(RFX_RECT));
 	}
+	if (moved && enc->perf.predictive.active)
+		shadow_detail_copy(enc, &move);
 	if (!shadow_detail_filter(enc, cmd, data, stride, tiles, &count, level, progressive, moved))
 		goto out;
+	const BYTE* encoded = shadow_activity_filter(enc, data, stride, tiles, count);
 	if (count && progressive)
 	{
 		if (!progressive_context_set_refinement(enc->progressive, TRUE, TRUE) ||
@@ -2049,7 +2082,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 			}
 		}
 		const int rc =
-		    ready ? progressive_compress(enc->progressive, data, stride * height, format, width,
+		    ready ? progressive_compress(enc->progressive, encoded, stride * height, format, width,
 		                                 height, stride, &region, &cmd->data, &cmd->length)
 		          : -1;
 		region16_uninit(&region);
@@ -2061,7 +2094,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	{
 		stream = Stream_New(nullptr, 4096);
 		if (!stream || !rfx_context_set_compression(enc->rfx, level) ||
-		    !rfx_compose_message(enc->rfx, stream, tiles, count, data, width, height, stride) ||
+		    !rfx_compose_message(enc->rfx, stream, tiles, count, encoded, width, height, stride) ||
 		    Stream_GetPosition(stream) > UINT32_MAX)
 			goto out;
 		cmd->codecId = RDPGFX_CODECID_CAVIDEO;
@@ -3246,6 +3279,9 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			 * buffer also used for idle detail. Once consumed, never access
 			 * the live surface again during this round. */
 			ShadowPerformance* perf = &client->encoder->perf;
+			perf->activity.urgent = FALSE;
+			perf->activity.captured = surface->capturedAt;
+			perf->activity.focus = (output == surface) ? surface->focusBounds : (RECTANGLE_16){ 0 };
 			const UINT16 sw = (UINT16)(surfaceRect.right - surfaceRect.left);
 			const UINT16 sh = (UINT16)(surfaceRect.bottom - surfaceRect.top);
 			if (client->encoder->adaptive && !server->shareSubRect && fullframegfx &&
@@ -4104,12 +4140,17 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		/* a frame that waits for an acknowledgement also goes out after a stall */
 		rdpShadowEncoder* enc = client->encoder;
 		shadow_performance_tick(enc);
-		DWORD timeout = enc->gfxHeld || enc->perf.deferred ||
-		                        (enc->perf.pending && GetTickCount64() >= enc->perf.deadline &&
-		                         !client->suppressOutput)
-		                    ? 4
-		                : enc->adaptive && client->activated ? 80
-		                                                     : INFINITE;
+		const UINT64 due = enc->perf.predictive.active && enc->perf.activity.regions
+		                       ? enc->perf.activity.nextDetail
+		                       : enc->perf.deadline;
+		DWORD timeout =
+		    enc->gfxHeld || enc->perf.deferred ||
+		            (enc->perf.activity.remaining &&
+		             GetTickCount64() >= enc->perf.activity.nextBulk) ||
+		            (enc->perf.pending && GetTickCount64() >= due && !client->suppressOutput)
+		        ? 4
+		    : enc->adaptive && client->activated ? 80
+		                                         : INFINITE;
 		if (client->rdpsnd)
 			timeout = MIN(timeout, 100u);
 		if (activeSubscription)
@@ -4163,6 +4204,23 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				goto fail;
 		}
 
+		const BOOL earlyInput = enc->perf.predictive.active && client->activated;
+		WINPR_ASSERT(peer->CheckFileDescriptor);
+		if (earlyInput && !peer->CheckFileDescriptor(peer))
+			goto fail;
+		/* A continually animated pane can claim every eligible frame.
+		 * Let a small, due detail batch compete before background damage.
+		 * Never overtake input, transport backpressure or a layout change. */
+		if (earlyInput && enc->perf.pending && !enc->perf.activity.remaining &&
+		    enc->perf.activity.regions && !enc->perf.deferred &&
+		    GetTickCount64() >= enc->perf.activity.nextDetail &&
+		    GetTickCount64() - enc->perf.activity.lastKey >= 400 &&
+		    InterlockedCompareExchange(&client->resizing, 0, 0) == SHADOW_LAYOUT_STABLE &&
+		    !client->inLobby && client->mayView && !client->suppressOutput &&
+		    gfxstatus.gfxSurfaceCreated && client->areGfxCapsReady &&
+		    !shadow_client_output_blocked(client) &&
+		    !shadow_client_gfx_must_wait(client, &gfxstatus) && !shadow_detail_idle(enc))
+			goto fail;
 		if (UpdateEvent && (WaitForSingleObject(UpdateEvent, 0) == WAIT_OBJECT_0))
 		{
 			void* round = UpdateSubscriber;
@@ -4244,8 +4302,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				(void)shadow_multiclient_consume(round);
 		}
 
-		WINPR_ASSERT(peer->CheckFileDescriptor);
-		if (!peer->CheckFileDescriptor(peer))
+		if (!earlyInput && !peer->CheckFileDescriptor(peer))
 		{
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			goto fail;
@@ -4384,8 +4441,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		 * go: one frame of the surface as it is now, not the frames that were skipped */
 		const LONG layoutPhase = InterlockedCompareExchange(&client->resizing, 0, 0);
 		if (layoutPhase != SHADOW_LAYOUT_APPLYING &&
-		    (client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
-		    !client->suppressOutput && !shadow_client_output_blocked(client) &&
+		    (client->encoder->gfxHeld || enc->perf.deferred ||
+		     (enc->perf.activity.remaining && GetTickCount64() >= enc->perf.activity.nextBulk)) &&
+		    client->activated && !client->suppressOutput && !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
 			if (!shadow_client_send_surface_update(client, &gfxstatus, nullptr))
@@ -4397,8 +4455,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 		if (client->activated)
 			shadow_client_gfx_stats(client);
-		if (layoutPhase == SHADOW_LAYOUT_STABLE && enc->perf.pending && client->activated &&
-		    !client->inLobby && client->mayView && !client->suppressOutput && !enc->gfxHeld &&
+		if (layoutPhase == SHADOW_LAYOUT_STABLE && enc->perf.pending &&
+		    !enc->perf.activity.remaining && client->activated && !client->inLobby &&
+		    client->mayView && !client->suppressOutput && !enc->gfxHeld &&
 		    gfxstatus.gfxSurfaceCreated && client->areGfxCapsReady && !enc->perf.deferred &&
 		    !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus) && !shadow_detail_idle(enc))

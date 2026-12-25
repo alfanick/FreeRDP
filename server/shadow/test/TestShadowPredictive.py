@@ -48,7 +48,7 @@ from PIL import Image, ImageDraw, ImageFont
 from Xlib import X, XK, display
 from Xlib.ext import xtest
 
-from TestShadowMicrophone import await_ready, run, stop
+from TestShadowCommon import await_ready, run, stop, xvfb
 from TestShadowMotion import upload
 
 # RTT (ms), server->client, client->server (Mbit/s), jitter (ms), loss (%).
@@ -161,7 +161,6 @@ class Lab:
             PIPEWIRE_RUNTIME_DIR=str(work),
             PULSE_SERVER="unix:/nonexistent",
         )
-        (work / "xauth").touch()
         self.network()
         srcname, self.source = self.xserver(args.depth)
         viewername, self.viewer = self.xserver(24)
@@ -236,25 +235,7 @@ class Lab:
             run(*cmd, "rate", f"{rate}mbit")
 
     def xserver(self, depth):
-        n = 200 + secrets.randbelow(3000)
-        while Path(f"/tmp/.X11-unix/X{n}").exists():
-            n += 1
-        name = f":{n}"
-        run("xauth", "add", name, ".", secrets.token_hex(16))
-        proc = self.start(
-            "Xvfb",
-            name,
-            "-screen",
-            "0",
-            f"{self.args.size}x{depth}",
-            "-extension",
-            "GLX",
-            "-nolisten",
-            "tcp",
-            "-auth",
-            os.environ["XAUTHORITY"],
-        )
-        await_ready(proc, lambda: Path(f"/tmp/.X11-unix/X{n}").is_socket(), "open X display")
+        name, proc = xvfb(self.start, f"{self.args.size}x{depth}")
         conn = isolated_display(name, proc)
         self.stack.callback(conn.close)
         return name, conn

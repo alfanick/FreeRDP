@@ -66,6 +66,7 @@ def check(lib, root, stack):
             "-screen",
             "0",
             "1024x768x24",
+            "-noreset",
             "-extension",
             "GLX",
             "-nolisten",

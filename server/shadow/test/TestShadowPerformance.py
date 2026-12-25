@@ -24,7 +24,7 @@ import time
 
 sys.dont_write_bytecode = True
 from TestShadowDrives import prepare, verify
-from TestShadowMicrophone import await_ready, run, stop
+from TestShadowCommon import await_ready, run, stop, xvfb
 
 
 def snapshot(receiver, sessions, active, minimum_frames=0):
@@ -96,18 +96,8 @@ def check(build, work, stack, args):
         stack.callback(stop, process)
         return process
 
-    (work / "authority").touch()
-    displays = []
-    for depth, height in ((args.depth, 2160), (24, 2756)):
-        number = 200 + secrets.randbelow(3000)
-        while Path(f"/tmp/.X11-unix/X{number}").exists():
-            number = 200 + secrets.randbelow(3000)
-        display = f":{number}"
-        run("xauth", "add", display, ".", secrets.token_hex(16))
-        xserver = start("Xvfb", display, "-screen", "0", f"3840x{height}x{depth}",
-                        "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
-        await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
-        displays.append(display)
+    displays = [xvfb(start, f"3840x{height}x{depth}")[0]
+                for depth, height in ((args.depth, 2160), (24, 2756))]
 
     if args.delay or args.rate:
         netem = ["tc", "qdisc", "add", "dev", interface, "root", "netem"]

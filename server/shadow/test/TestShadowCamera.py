@@ -27,33 +27,13 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+from TestShadowCommon import await_ready, run, stop, xvfb
+
 
 START = b"Camera stream requested"
 STOP = b"Camera stream stopping"
 STALL = b"Camera stream stalled"
-
-
-def run(*args):
-    return subprocess.check_output(args, timeout=15)
-
-
-def stop(process):
-    process.terminate()
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
-def await_ready(process, probe, description="become ready"):
-    for _ in range(80):
-        if process.poll() is not None:
-            raise RuntimeError(f"{process.args[0]} exited early")
-        if probe():
-            return
-        time.sleep(0.1)
-    raise TimeoutError(f"{process.args[0]} did not {description}")
 
 
 def check_motion(frames, frame_size):
@@ -101,18 +81,7 @@ def check_camera(build, work, stack, front_hd, vaapi=False):
     daemon = start("pipewire")
     await_ready(daemon, lambda: (work / "pipewire-0").is_socket())
     start("wireplumber", "--profile=policy")  # No hardware discovery.
-    (work / "authority").touch()
-    displays = []
-    for depth in (30, 24):
-        number = 200 + secrets.randbelow(3000)
-        while Path(f"/tmp/.X11-unix/X{number}").exists():
-            number = 200 + secrets.randbelow(3000)
-        display = f":{number}"
-        run("xauth", "add", display, ".", secrets.token_hex(16))
-        xserver = start("Xvfb", display, "-screen", "0", f"1280x720x{depth}",
-                        "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
-        await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
-        displays.append(display)
+    displays = [xvfb(start, f"1280x720x{depth}")[0] for depth in (30, 24)]
 
     log = work / "shadow.log"
     output = stack.enter_context(log.open("wb"))
@@ -126,7 +95,13 @@ def check_camera(build, work, stack, front_hd, vaapi=False):
                    f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
                    "/log-level:INFO", stdout=output, stderr=subprocess.STDOUT,
                    env=env)
-    await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"))
+    try:
+        await_ready(shadow, lambda: b":39382" in run("ss", "-lnt"), "listen for RDP")
+    except (RuntimeError, TimeoutError):
+        # The private log disappears at cleanup. Retain startup diagnostics
+        # before launching the synthetic client, without dumping its arguments.
+        print(log.read_text(errors="replace")[-4096:].replace(password, "[redacted]"), file=sys.stderr)
+        raise
     client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
                    "/from-stdin", "/cert:ignore", "/sec:nla", "/size:1280x720", "-clipboard",
                    f"/dvc:rdpecam,sys:movie,file:{movie},name:Front Camera", stdin=subprocess.PIPE,

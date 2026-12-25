@@ -21,28 +21,8 @@ import sys
 import tempfile
 import time
 
-
-def run(*args):
-    return subprocess.check_output(args, timeout=15)
-
-
-def stop(process):
-    process.terminate()
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
-def await_ready(process, probe, description="become ready"):
-    for _ in range(80):
-        if process.poll() is not None:
-            raise RuntimeError(f"{process.args[0]} exited early")
-        if probe():
-            return
-        time.sleep(0.1)
-    raise TimeoutError(f"{process.args[0]} did not {description}")
+sys.dont_write_bytecode = True
+from TestShadowCommon import await_ready, run, stop, xvfb
 
 
 def check_microphone(build, work, stack, codec):
@@ -83,18 +63,7 @@ def check_microphone(build, work, stack, codec):
     daemon = start("pipewire")
     await_ready(daemon, lambda: (work / "pipewire-0").is_socket())
     start("wireplumber", "--profile=policy")  # No hardware discovery.
-    (work / "authority").touch()
-    displays = []
-    for depth in (30, 24):
-        number = 200 + secrets.randbelow(3000)
-        while Path(f"/tmp/.X11-unix/X{number}").exists():
-            number = 200 + secrets.randbelow(3000)
-        display = f":{number}"
-        run("xauth", "add", display, ".", secrets.token_hex(16))
-        xserver = start("Xvfb", display, "-screen", "0", f"1280x720x{depth}",
-                        "-extension", "GLX", "-nolisten", "tcp", "-auth", os.environ["XAUTHORITY"])
-        await_ready(xserver, lambda: Path(f"/tmp/.X11-unix/X{number}").is_socket())
-        displays.append(display)
+    displays = [xvfb(start, f"1280x720x{depth}")[0] for depth in (30, 24)]
 
     audio = start("pulseaudio", "-n", "--daemonize=no", "--disable-shm", "--use-pid-file=no",
                   "--exit-idle-time=-1", f"--load=module-native-protocol-unix socket={pulse}",

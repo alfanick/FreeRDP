@@ -4,6 +4,34 @@
 
 The [CPU scheduling report](cpu-scheduling.md#measured-results) compares visible key delay, decoded music, movie cadence and local responsiveness with and without competing CPU work. It also covers the effect of Linux CPU weights, nice values and quotas in a separate VM.
 
+## Network recovery in 0.6.4
+
+**Does a soft editor sharpen on its own when the connection improves?** In the [earlier 0.6.4 candidate](https://github.com/alfanick/FreeRDP/tree/8a5e4b3f5578df032da7ab4df33f1f6869439543), the busy pane kept postponing idle cleanup. A scroll copy could also trigger a repaint across the whole desktop, including text that was already sharp. The [fix](https://github.com/alfanick/FreeRDP/commit/70107367e228a483d2a70eaa3d59bdbd7384e423) finishes pending work independently and limits copy damage to the destination.
+
+![Sampled editor pixels matching the source after a network switch, before and after the fix](benchmarks/handoff.svg)
+
+The server and Linux client shared a 3840 × 2160, 30-bit X11 desktop over Progressive RDP. We painted a 3072 × 1792 editor once, 300 ms before the switch. Two isolated network namespaces changed from 8 Mbps down, 3 Mbps up and 150 ms RTT to 100 Mbps down, 50 Mbps up and 15 ms RTT. The connection stayed open. A separate pane kept scrolling at 10 Hz for 30 seconds after the switch, or 44 seconds in the 8 Mbps run. The server ceiling varied independently of the link speed.
+
+| Build and ceiling | First sharp sample | Exact during scroll | Exact after idle | Key p95 |
+|---|---:|---:|---:|---:|
+| Earlier candidate · 100 Mbps | Never | 22.02% | 3.59% | 54.5 ms |
+| With fix · 100 Mbps | 12.1 s | 100% | 100% | 55.5 ms |
+| With fix · 250 Mbps | 11.8 s | 100% | 100% | 56.0 ms |
+| With fix · 8 Mbps | 21.5 s | 100% | 100% | 61.9 ms |
+
+The chart and first sharp time use [samples](benchmarks/handoff.csv) taken from every other row and column roughly four times a second. The two exact percentages compare **all 5,505,024 editor pixels** against the source just before scrolling stops and again after five seconds of quiet. Each run delivered all 12 key echoes on a separate line and the [audio detector](#what-counts-as-a-break) found no AAC interruptions. These are single runs with synthetic content. The key timings are a check for stalls and the recovery times include the controller's delay in recognizing a healthy link. Actual tablet rendering and radio conditions can differ.
+
+Run the [handoff test](../../server/shadow/test/TestShadowHandoff.py) using the [speaker test environment](#reproduce-the-speaker-comparison) and fresh output directories. Use the same client for both builds. The earlier candidate is expected to fail the pixel check.
+
+```bash
+lab=server/shadow/test/TestShadowHandoff.py
+python3 -B "$lab" "$before" --client-build "$client" --out before-switch
+python3 -B "$lab" "$after" --client-build "$client" --out after-switch
+python3 -B docs/console-rdp/benchmarks/handoff_plot.py before-switch after-switch
+```
+
+Use `--ceiling 8000` or `--ceiling 250000` to repeat the other profiles. To regenerate the chart from the included samples, run the plot script without arguments.
+
 ## Music and typing in 0.6.3
 
 The [0.6.3 candidate](https://github.com/alfanick/FreeRDP/tree/020e18810b5b92965beb035725a6b160ebba9f62) provides the audio baseline for the CPU comparison. These audio improvements ship together with CPU scheduling in 0.6.4.

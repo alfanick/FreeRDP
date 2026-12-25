@@ -4,6 +4,10 @@
 
 The existing `rdpctl predictive auto` setting covers both CPU and network conditions. A busy processor alone leaves your network estimate and bandwidth ceiling intact. Use `rdpctl predictive off` to disable both predictors. The service keeps the desktop user's normal Linux permissions and scheduling policy.
 
+## Sharper text after a network switch
+
+When a connection improves, automatic mode finishes sharpening stationary text even if another window keeps moving. You can leave the editor alone while a dashboard scrolls beside it. The [network recovery test](https://github.com/alfanick/FreeRDP/blob/console-rdp-v0.6.4/docs/console-rdp/adaptive-results.md#network-recovery-in-064) checks the received pixels during motion and again after the desktop settles.
+
 ## Coding with music
 
 This release includes the audio changes tested in the 0.6.3 candidate. Users can upgrade directly from 0.6.2. During scrolling and large repaints, the server can send speaker audio between graphics fragments. Background updates resume gradually after typing.

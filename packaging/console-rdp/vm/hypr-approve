@@ -63,7 +63,8 @@ def words(psm="11"):
     return list(csv.DictReader(io.StringIO(data), delimiter="\t", quoting=csv.QUOTE_NONE))
 
 
-if b"console-032-" not in command("info name"):
+distro = os.environ.get("VM_DISTRO", "arch")
+if distro not in ("arch", "omarchy") or f"console-032-{distro}".encode() not in command("info name"):
     raise SystemExit("Unexpected QEMU guest")
 if sys.argv[1:] == ["--wait-luks"]:
     # The graphical boot prompt has no text for OCR. Match the pinned ISO's
@@ -118,17 +119,67 @@ def center(row):
     return (int(row["left"]) + int(row["width"]) / 2, int(row["top"]) + int(row["height"]) / 2)
 
 
+def arch_dialog(prompt):
+    # The Arch software GPU can leave the button labels unreadable to OCR.
+    # Require the actual foreground Zenity prompt, as in the NixOS VM.
+    result = subprocess.run(
+        [guest, "ssh", "python3", "-B", "check-hyprland-dialog.py", prompt, "--arch"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode == 1:
+        return None
+    if result.returncode or not re.fullmatch(r"[1-9]\d* 0x[0-9a-fA-F]+", result.stdout.strip()):
+        raise SystemExit(f"Could not verify Arch guest prompt {prompt}")
+    return result.stdout.strip()
+
+
+def approve_arch(prompt, deadline):
+    while time.monotonic() < deadline:
+        time.sleep(0.4)
+        identity = arch_dialog(prompt)
+        if not identity:
+            continue
+        time.sleep(0.3)
+        if arch_dialog(prompt) != identity:
+            continue
+        # --default-cancel focuses Deny/Cancel. Never send Return if the
+        # exact PID and Hyprland window address no longer have focus.
+        command("sendkey tab 45")
+        time.sleep(0.2)
+        if arch_dialog(prompt) != identity:
+            raise SystemExit(f"Focus changed during Arch guest prompt {prompt}")
+        command("sendkey ret 45")
+        pid = identity.split()[0]
+        # Wait for that Zenity process to exit, even if another window takes
+        # focus. Do not repeat keystrokes on a dialog that stayed open.
+        closed = subprocess.run(
+            [guest, "ssh", f"for i in {{1..40}}; do test -d /proc/{pid} || exit 0; sleep 0.2; done; exit 1"],
+            stdin=subprocess.DEVNULL, timeout=12,
+        )
+        if closed.returncode:
+            raise SystemExit(f"Arch guest prompt {prompt} did not close")
+        print(f"Confirmed {prompt} in disposable Arch Hyprland VM", flush=True)
+        return
+    raise SystemExit(f"Timed out waiting for Arch guest prompt {prompt}")
+
+
 if sys.argv[1:]:
     raise SystemExit("Unexpected arguments")
 # Every approval must match a known prompt, in order, on this test display.
+deadline = time.monotonic() + 360
+if distro == "arch":
+    for prompt in ("consent", "clipboard", "approval"):
+        approve_arch(prompt, deadline)
+    raise SystemExit(0)
+
+# Stock Omarchy has a graphical output picker instead of the VM's Zenity picker.
 tablet = re.search(rb"Mouse #(\d+): QEMU HID Tablet", command("info mice"))
 if tablet:
     command("mouse_set " + tablet.group(1).decode())
 steps = ["keyboard", "clipboard", "monitor", "share"]
-deadline = time.monotonic() + 360
 while steps and time.monotonic() < deadline:
     time.sleep(0.6)
-    rows = words("6" if os.getenv("VM_DISTRO", "arch") == "arch" else "11")
+    rows = words()
     width, height = int(rows[0]["width"]), int(rows[0]["height"])
     labels = [row for row in rows if row["text"]]
     text = " ".join(row["text"].lower() for row in labels)
@@ -149,19 +200,6 @@ while steps and time.monotonic() < deadline:
         command("sendkey ret 45")
         time.sleep(0.8)
     else:
-        if (
-            step == "monitor"
-            and os.getenv("VM_DISTRO", "arch") == "arch"
-            and "share screen" in text
-            and "virtual-1" in text
-            and "no share" in text
-        ):
-            command("sendkey tab 45")
-            time.sleep(0.2)
-            command("sendkey ret 45")
-            steps.clear()
-            print("Approved Virtual-1 in the Arch VM", flush=True)
-            continue
         if step == "monitor" and re.search(r"windows\s+outputs\s+region", text):
             # Omarchy's picker defaults to its sole output thumbnail.
             click(width / 2, height / 2, width, height)

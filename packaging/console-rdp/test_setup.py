@@ -632,6 +632,64 @@ class SetupTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.SetupError, "does not match"):
                 installer.portal_environment(dict(desktop, CONNECTOR="DP-2"), sharing)
 
+    def test_hyprland_vm_dialog_identity(self):
+        root = Path(__file__).resolve().parents[2]
+        matches = runpy.run_path(str(root / "nix/check-hyprland-dialog.py"))["matches"]
+        window = {"mapped": True, "hidden": False}
+        # Exercise the actual prompts produced by setup, including the selected output.
+        with patch("shutil.which", return_value="/usr/bin/zenity"), patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            installer.hyprland_grant({"CONNECTOR": "Virtual-1"}, {"CLIPBOARD": "1"})
+        consent, clipboard = [call.args[0] for call in run.call_args_list]
+        picker = ["zenity", "--question", "--default-cancel", "--title=Share screen",
+                  "--cancel-label=Cancel", "--ok-label=Share", "--text=Share Virtual-1?"]
+        dialogs = dict(consent=consent, clipboard=clipboard, approval=picker)
+        for prompt, args in dialogs.items():
+            for expected in dialogs:
+                self.assertEqual(matches(window, "zenity", args, expected), prompt == expected)
+            self.assertFalse(matches(dict(window, hidden=True), "zenity", args, prompt))
+            self.assertFalse(matches(dict(window, mapped=False), "zenity", args, prompt))
+            self.assertFalse(matches(window, "other", args, prompt))
+            self.assertFalse(matches(window, "zenity", [x for x in args if x != "--default-cancel"], prompt))
+            if prompt != "clipboard":
+                wrong = [x.replace("Virtual-1", "Virtual-2") for x in args]
+                self.assertFalse(matches(window, "zenity", wrong, prompt))
+
+    def test_arch_vm_keys_require_stable_focus_and_dialog_exit(self):
+        cwd = Path.cwd()
+        script = Path(__file__).resolve().with_name("vm") / "hypr-approve"
+        (self.config / "vm.pid").touch()
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(self.config / "monitor.sock"))
+        same = Mock(returncode=0, stdout="123 0x1234\n")
+        other = Mock(returncode=0, stdout="123 0x5678\n")
+        missing = Mock(returncode=1)
+        closed = Mock(returncode=0)
+        keys = [b"sendkey tab 45\n", b"sendkey ret 45\n"]
+        for replies, result, expected in (
+            ([missing, same, other] + [same, same, same, closed] * 3, 0, keys * 3),
+            ([same, same, other], "Focus changed", keys[:1]),
+            ([same, same, same, missing], "did not close", keys),
+            ([Mock(returncode=0, stdout="unknown")], "Could not verify", []),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.dict(os.environ, VM_DIR=str(self.config), VM_DISTRO="arch"),
+                patch.object(sys, "argv", [str(script)]),
+                patch("socket.socket") as monitor,
+                patch("subprocess.run", side_effect=replies),
+                patch("time.sleep"),
+                self.assertRaises(SystemExit) as outcome,
+            ):
+                monitor.return_value.recv.return_value = b"console-032-arch\n(qemu)"
+                try:
+                    runpy.run_path(str(script))
+                finally:
+                    os.chdir(cwd)
+            self.assertIn(str(result), str(outcome.exception.code))
+            commands = [call.args[0] for call in monitor.return_value.sendall.call_args_list]
+            self.assertEqual(commands, [b"info name\n", *expected])
+
     def test_session_login_hook_is_reversible(self):
         for desktop, name, marker in [("i3", "i3/config", "#"), ("Hyprland", "hypr/hyprland.lua", "--")]:
             path = self.config / ".config" / name

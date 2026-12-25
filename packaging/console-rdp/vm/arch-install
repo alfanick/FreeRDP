@@ -22,7 +22,7 @@ fi
 "$vm/guest" boot
 ready() { "$vm/guest" wait "$1"; }
 ready '[[ $(uname -n) = arch-console-vm && $(systemd-detect-virt) = kvm ]]'
-"$vm/guest" copy "$vm/arch-session" "${packages[@]}"
+"$vm/guest" copy "$vm/arch-session" "$vm/../../../nix/check-hyprland-dialog.py" "${packages[@]}"
 "$vm/guest" ssh bash -es <<'GUEST'
 sudo systemctl mask systemd-time-wait-sync.service
 sudo sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
@@ -30,6 +30,8 @@ sudo pacman -Syu --noconfirm --needed xorg-server xorg-xinit xorg-xrandr xorg-xa
 sudo pacman -U --noconfirm console-rdp-*.pkg.tar.zst
 mkdir -p ~/.config/i3 ~/.config/hypr
 cp /etc/i3/config ~/.config/i3/config
+# Avoid first-login onboarding stealing focus in the disposable VM.
+echo '-- VM defaults' > ~/.config/hypr/hyprland.lua
 # XDPH's default thumbnailer requires GPU buffers absent on software virtio.
 # Keep an actual local confirmation for this VM's one physical output.
 cat > ~/.config/hypr/xdph.conf <<'CONF'
@@ -40,8 +42,11 @@ screencopy {
 CONF
 cat > ~/.config/hypr/vm-picker <<'PICKER'
 #!/bin/bash
-zenity --question --title="Share screen" --default-cancel --ok-label=Share --text="Share Virtual-1?" &&
-    echo '[SELECTION]r/screen:Virtual-1'
+echo opened > "$XDG_RUNTIME_DIR/console-rdp-vm-picker"
+GSK_RENDERER=cairo zenity --question --title="Share screen" --default-cancel \
+    --cancel-label=Cancel --ok-label=Share --text="Share Virtual-1?" || exit 1
+echo approved > "$XDG_RUNTIME_DIR/console-rdp-vm-picker"
+echo '[SELECTION]r/screen:Virtual-1'
 PICKER
 chmod +x ~/.config/hypr/vm-picker
 GUEST
@@ -105,7 +110,15 @@ run_desktop() {
     esac
     python3 -B "$vm/configure.py"
     if [[ -n $approval ]]; then
-        wait "$approval"
+        if ! wait "$approval"; then
+            if [[ $desktop == hyprland ]]; then
+                timeout 12 "$vm/guest" ssh 'pacman -Q hyprland xdg-desktop-portal-hyprland zenity
+                    cd "$XDG_RUNTIME_DIR" || exit 1
+                    grep -E "^state=[a-z_-]+$" console-rdp-portal.status || true
+                    grep -E "^(opened|approved)$" console-rdp-vm-picker || echo "VM picker not observed"' || true
+            fi
+            return 1
+        fi
         ready 'grep -qx state=ready "$XDG_RUNTIME_DIR/console-rdp-portal.status" && grep -qx clipboard=1 "$XDG_RUNTIME_DIR/console-rdp-portal.status"'
     fi
     VM_LOCK="$lock" "$vm/client"

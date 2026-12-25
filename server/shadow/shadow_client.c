@@ -2057,7 +2057,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 			goto out;
 		memcpy(all, tiles, count * sizeof(RFX_RECT));
 	}
-	if (moved && enc->perf.predictive.active)
+	if (moved)
 		shadow_detail_copy(enc, &move);
 	if (!shadow_detail_filter(enc, cmd, data, stride, tiles, &count, level, progressive, moved))
 		goto out;
@@ -3349,6 +3349,7 @@ static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATU
 							perf->scrollUntil = now + 500;
 							if (perf->dirty)
 							{
+								shadow_detail_cancel(perf);
 								memset(perf->dirty, 1, perf->dirtyCount);
 								perf->pending = (UINT32)perf->dirtyCount;
 							}
@@ -4253,7 +4254,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			        : 0;
 			WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, perf->playback.preview);
 		}
-		const UINT64 due = enc->perf.predictive.active && enc->perf.activity.regions
+		const UINT64 due = perf->handoff.tiles ? perf->handoff.due
+		                   : enc->perf.predictive.active && enc->perf.activity.regions
 		                       ? enc->perf.activity.nextDetail
 		                       : enc->perf.deadline;
 		DWORD timeout =
@@ -4320,7 +4322,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 
 		const BOOL cpuBusy = perf->scheduler.pressure >= SS_BUSY;
-		const BOOL earlyInput = (enc->perf.predictive.active || cpuBusy) && client->activated;
+		const BOOL resuming = perf->handoff.tiles != nullptr;
+		const BOOL earlyInput =
+		    (perf->predictive.active || cpuBusy || resuming) && client->activated;
 		const UINT64 passStart = cpuBusy ? GetTickCount64() : 0;
 		WINPR_ASSERT(peer->CheckFileDescriptor);
 		if (earlyInput && !peer->CheckFileDescriptor(peer))
@@ -4332,8 +4336,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		 * bounded opportunity for repair as soon as input and sound allow. */
 		const BOOL detailDue = !cpuBusy || passStart - perf->scheduler.detailTick >= 400;
 		if (earlyInput && detailDue && enc->perf.pending && !enc->perf.activity.remaining &&
-		    enc->perf.activity.regions && !enc->perf.deferred &&
-		    GetTickCount64() >= enc->perf.activity.nextDetail &&
+		    (resuming ? !enc->gfxHeld : enc->perf.activity.regions != nullptr) &&
+		    !enc->perf.deferred &&
+		    GetTickCount64() >= (resuming ? perf->handoff.due : enc->perf.activity.nextDetail) &&
 		    GetTickCount64() - enc->perf.activity.lastKey >= 400 &&
 		    InterlockedCompareExchange(&client->resizing, 0, 0) == SHADOW_LAYOUT_STABLE &&
 		    !client->inLobby && client->mayView && !client->suppressOutput &&

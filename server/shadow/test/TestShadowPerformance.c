@@ -3,9 +3,105 @@
 #include "../shadow.h"
 #include "../shadow_bandwidth.h"
 #include "../shadow_encoder.h"
+#include "../shadow_detail.h"
+
+/* Simulate a recovery using the same peer state that a live resize clears.
+ * No timer sleeps or live server are needed. */
+static BOOL test_handoff(void)
+{
+	rdpShadowClient client = { 0 };
+	rdpShadowEncoder enc = { .client = &client,
+		                     .gfxSnapshotWidth = 1024,
+		                     .targetBitrate = 8000000 };
+	ShadowPerformance* p = &enc.perf;
+	BOOL ok = FALSE;
+	RDPGFX_POINT16 destination = { 64, 0 };
+	const RDPGFX_SURFACE_TO_SURFACE_PDU move = { .rectSrc = { 0, 0, 64, 64 },
+		                                         .destPtsCount = 1,
+		                                         .destPts = &destination };
+	client.context.settings = freerdp_settings_new(FREERDP_SETTINGS_SERVER_MODE);
+	p->dirtyCount = 80;
+	p->dirty = calloc(p->dirtyCount, 1);
+	p->fps = 30;
+	p->codec = "AVC420";
+	p->width = 1024;
+	p->height = 320;
+	p->stride = p->width * 4;
+	p->video = calloc(p->height, p->stride);
+	if (!client.context.settings || !p->video || !p->dirty ||
+	    !freerdp_settings_set_bool(client.context.settings, FreeRDP_GfxPlanar, TRUE))
+		goto out;
+	p->dirty[1] = 2;
+	p->dirty[2] = 3;
+	p->pending = 2;
+	p->predictive.mode = SHADOW_PREDICT_AUTO;
+	p->predictive.active = p->predictive.cpuOnly = TRUE;
+	shadow_detail_transition(p, 10);
+	p->predictive.active = FALSE;
+	shadow_detail_transition(p, 20);
+	if (p->handoff.tiles)
+		goto out;
+	p->predictive.active = TRUE;
+	p->predictive.cpuOnly = FALSE;
+	shadow_detail_transition(p, 30);
+	p->predictive.cpuOnly = TRUE;
+	shadow_detail_transition(p, 40);
+	p->predictive.active = FALSE;
+	shadow_detail_transition(p, 50);
+	if (!p->handoff.tiles || p->handoff.left != 2 || p->handoff.due <= 50)
+		goto out;
+	shadow_detail_copy(&enc, &move);
+	if (!p->handoff.tiles || p->handoff.left != 1 || p->handoff.tiles[1] || !p->handoff.tiles[2] ||
+	    p->dirty[0] || p->dirty[1] != 1 || p->pending != 2)
+		goto out;
+	/* Renewed CPU pressure defers an outstanding network repair. */
+	p->predictive.active = TRUE;
+	shadow_detail_transition(p, 60);
+	if (p->handoff.tiles)
+		goto out;
+	p->predictive.active = FALSE;
+	shadow_detail_transition(p, 70);
+	if (!p->handoff.tiles || p->handoff.left != 2)
+		goto out;
+	shadow_detail_transition(p, p->handoff.expires);
+	if (p->handoff.tiles || p->pending != 2)
+		goto out;
+
+	/* A whole grid of non-text AVC tiles must not monopolize a peer pass. */
+	memset(p->dirty, 3, p->dirtyCount);
+	p->pending = (UINT32)p->dirtyCount;
+	p->predictive.active = TRUE;
+	p->predictive.cpuOnly = FALSE;
+	shadow_detail_transition(p, 100);
+	p->predictive.active = FALSE;
+	shadow_detail_transition(p, 150);
+	shadow_device_add(&p->devices, SD_INPUT_KEYBOARD, 1);
+	p->handoff.due = 0;
+	if (!shadow_detail_idle(&enc) || p->handoff.cursor || p->handoff.keys != 1)
+		goto out;
+	shadow_device_set(&p->devices, SD_SPEAKER_QUEUE_FRAMES, 960);
+	p->handoff.due = 0;
+	if (!shadow_detail_idle(&enc) || p->handoff.cursor)
+		goto out;
+	shadow_device_set(&p->devices, SD_SPEAKER_QUEUE_FRAMES, 0);
+	p->handoff.due = 0;
+	if (!shadow_detail_idle(&enc) || p->handoff.cursor != 64 || p->pending != 16)
+		goto out;
+	p->handoff.due = 0;
+	if (!shadow_detail_idle(&enc) || p->handoff.tiles || p->pending)
+		goto out;
+	ok = TRUE;
+out:
+	shadow_performance_clear(&enc);
+	free(p->video);
+	freerdp_settings_free(client.context.settings);
+	return ok;
+}
 
 int TestShadowPerformance(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
+	if (!test_handoff())
+		return -1;
 	if (shadow_bandwidth_kbps("500") != 500 || shadow_bandwidth_kbps("100001") != 100001 ||
 	    shadow_bandwidth_kbps("250000") != 250000 ||
 	    shadow_bandwidth_kbps("4294967") != SHADOW_MAX_KBPS || shadow_bandwidth_kbps("4294968") ||

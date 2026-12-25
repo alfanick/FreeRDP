@@ -48,6 +48,15 @@ typedef struct
 	BYTE* video;
 	UINT32 width, height, stride;
 	size_t videoSize;
+	/* One pass over damage inherited from a constrained connection. */
+	struct
+	{
+		BYTE* tiles;
+		UINT32 left;
+		size_t cursor;
+		BOOL network;
+		UINT64 due, expires, keys;
+	} handoff;
 	BYTE* dirty;
 	size_t dirtyCount;
 	UINT32 pending;

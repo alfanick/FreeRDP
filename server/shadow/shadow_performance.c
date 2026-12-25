@@ -22,6 +22,7 @@
 #include "shadow_bandwidth.h"
 #include "shadow_dynamic.h"
 #include "shadow_encoder.h"
+#include "shadow_detail.h"
 
 #define TAG CLIENT_TAG("shadow.performance")
 static const char* const modes[] = { "auto", "responsive", "sharp" };
@@ -199,6 +200,7 @@ void shadow_performance_clear(rdpShadowEncoder* e)
 {
 	ShadowPerformance* p = &e->perf;
 	shadow_activity_clear(&p->activity);
+	shadow_detail_cancel(p);
 	free(p->dirty);
 	p->dirty = nullptr;
 	p->dirtyCount = p->pending = 0;
@@ -352,6 +354,8 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 	}
 	else
 		return FALSE;
+	if (p->quality || p->predictive.mode != SHADOW_PREDICT_AUTO || !strcmp(cmd, "reset"))
+		shadow_detail_cancel(p);
 	/* Apply eligibility before returning status to the controller. Preserve
 	 * pressure history when switching between enabled predictive levels. */
 	if (e->adaptive)
@@ -618,6 +622,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			                                   .frames = p->frames };
 		const BOOL enabled = p->predictive.active;
 		shadow_predictive_tick(&p->predictive, p->tcpFd, &sample);
+		shadow_detail_transition(p, now);
 		if (enabled && !p->predictive.active)
 		{
 			if (p->activity.remaining)
@@ -818,6 +823,10 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 	        8000);
 	p->frameBytes = 0;
 	p->lastFrame = now;
+	/* Recovery frames have their own timer. Account their actual bandwidth
+	 * and ACKs above without reserving a slot on the motion clock. */
+	if (p->refining && p->handoff.tiles)
+		return;
 	/* Accumulate deadlines in fps*ms to avoid rounding 30fps to 25fps. */
 	const UINT64 base = start * p->fps;
 	if (p->nextFrame + 1000 < base || p->nextFrame > base + 1000)

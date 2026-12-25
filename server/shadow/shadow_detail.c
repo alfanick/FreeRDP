@@ -50,11 +50,63 @@ static BOOL ui_tile(const BYTE* src, UINT32 stride, UINT32 w, UINT32 h)
 	return flat * 3 > total * 2;
 }
 
+void shadow_detail_cancel(ShadowPerformance* p)
+{
+	free(p->handoff.tiles);
+	memset(&p->handoff, 0, sizeof(p->handoff));
+}
+
+/* On a network recovery the predictor releases its activity grid. A busy
+ * animation could otherwise reset the normal quiet deadline forever. Keep
+ * just the pending membership, never a second copy of the screen. */
+void shadow_detail_transition(ShadowPerformance* p, UINT64 now)
+{
+	if (p->predictive.active)
+	{
+		const BOOL interrupted = p->handoff.tiles != nullptr;
+		if (interrupted)
+			shadow_detail_cancel(p);
+		/* CPU pressure can outlast the poor link. Keep this armed until
+		 * the activity grid is actually released. */
+		if ((!p->predictive.cpuOnly || interrupted) && !p->quality &&
+		    p->predictive.mode == SHADOW_PREDICT_AUTO)
+			p->handoff.network = TRUE;
+		return;
+	}
+	if (p->handoff.tiles && now >= p->handoff.expires)
+		shadow_detail_cancel(p);
+	if (!p->handoff.network)
+		return;
+	p->handoff.network = FALSE;
+	if (!p->pending || !p->dirty || p->quality || p->predictive.mode != SHADOW_PREDICT_AUTO)
+		return;
+	p->handoff.tiles = malloc(p->dirtyCount);
+	if (!p->handoff.tiles)
+		return;
+	memcpy(p->handoff.tiles, p->dirty, p->dirtyCount);
+	p->handoff.left = p->pending;
+	p->handoff.due = now + 260;
+	p->handoff.expires = now + 12000;
+	p->handoff.keys = shadow_device_counter(&p->devices, SD_INPUT_KEYBOARD);
+}
+
+static void retire(ShadowPerformance* p, size_t i)
+{
+	if (p->handoff.tiles && i < p->dirtyCount && p->handoff.tiles[i])
+	{
+		p->handoff.tiles[i] = 0;
+		if (--p->handoff.left == 0)
+			shadow_detail_cancel(p);
+	}
+}
+
 static BOOL grid(ShadowPerformance* p, UINT32 w, UINT32 h)
 {
 	const size_t n = ((w + 63) / 64) * ((h + 63) / 64);
 	if (p->dirtyCount == n && p->dirty)
 		return TRUE;
+	if (p->handoff.tiles)
+		shadow_detail_cancel(p);
 	free(p->dirty);
 	p->dirtyCount = n;
 	p->pending = 0;
@@ -71,6 +123,7 @@ static void mark(ShadowPerformance* p, size_t index, BYTE state)
 {
 	if (!p->dirty || index >= p->dirtyCount)
 		return;
+	retire(p, index);
 	if (!p->dirty[index] && state)
 		p->pending++;
 	else if (p->dirty[index] && !state)
@@ -103,7 +156,7 @@ static BOOL planar(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, const RFX_R
 	/* At a narrow right screen edge RLE can expand beyond the Planar
 	 * scratch space. Raw planes are bounded even for a one-pixel column. */
 	BITMAP_PLANAR_CONTEXT* raw = nullptr;
-	if (e->perf.predictive.active && t->width < 16)
+	if ((e->perf.predictive.active || e->perf.handoff.tiles) && t->width < 16)
 	{
 		const DWORD flags =
 		    freerdp_settings_get_bool(e->client->context.settings, FreeRDP_DrawAllowSkipAlpha)
@@ -174,18 +227,25 @@ void shadow_detail_copy(rdpShadowEncoder* e, const RDPGFX_SURFACE_TO_SURFACE_PDU
 	const UINT32 w = move->rectSrc.right - move->rectSrc.left,
 	             h = move->rectSrc.bottom - move->rectSrc.top;
 	const UINT32 left = move->destPts[0].x, top = move->destPts[0].y;
-	const UINT64 now = GetTickCount64();
-	a->copiedPixels += (UINT64)w * h;
-	if (!a->regions || a->count != p->dirtyCount)
+	const BOOL adaptive = p->predictive.active && a->regions && a->count == p->dirtyCount;
+	if (p->predictive.active)
+		a->copiedPixels += (UINT64)w * h;
+	if (!adaptive && (!p->pending || p->quality || p->predictive.mode != SHADOW_PREDICT_AUTO))
 		return;
+	const size_t columns = (e->gfxSnapshotWidth + 63u) / 64u;
+	const UINT64 now = GetTickCount64();
+	/* Invalidation discards all upgrade references, but only the
+	 * destination needs fresh pixels. Repainting the entire display at
+	 * level zero can blur lossless text in an unrelated window. */
 	for (size_t i = 0; i < p->dirtyCount; i++)
 		if (p->dirty[i] == 2)
 			p->dirty[i] = 1;
 	for (UINT32 y = top / 64; y < (top + h + 63) / 64; y++)
 		for (UINT32 x = left / 64; x < (left + w + 63) / 64; x++)
 		{
-			const size_t i = y * a->columns + x;
-			a->regions[i] = (ShadowRegion){ .changed = now };
+			const size_t i = y * columns + x;
+			if (adaptive && i < a->count)
+				a->regions[i] = (ShadowRegion){ .changed = now };
 			mark(p, i, 1);
 		}
 }
@@ -250,7 +310,7 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 		p->copies++;
 		if (e->progressive)
 			progressive_invalidate(e->progressive, nullptr);
-		if (p->pending && !adaptive)
+		if (p->pending && !adaptive && (p->quality || p->predictive.mode != SHADOW_PREDICT_AUTO))
 		{
 			/* The source and destination may overlap. Rebuild full quality from the
 			 * committed snapshot when motion settles, never upgrade stale residuals. */
@@ -374,9 +434,28 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	const UINT64 now = GetTickCount64();
 	ShadowActivity* a = &p->activity;
 	const BOOL adaptive = p->predictive.active && a->regions && a->count == p->dirtyCount;
-	if (!p->pending || now < (adaptive ? a->nextDetail : p->deadline) || p->forceRefresh ||
-	    !p->codec)
+	const BOOL resume = p->handoff.tiles != nullptr;
+	if (!p->pending ||
+	    now < (adaptive ? a->nextDetail
+	           : resume ? p->handoff.due
+	                    : p->deadline) ||
+	    p->forceRefresh || !p->codec)
 		return TRUE;
+	if (resume)
+	{
+		const UINT64 keys = shadow_device_counter(&p->devices, SD_INPUT_KEYBOARD);
+		if (keys != p->handoff.keys)
+		{
+			p->handoff.keys = keys;
+			p->handoff.due = now + 200;
+			p->handoff.expires = p->handoff.due + 12000;
+			return TRUE;
+		}
+		p->handoff.due = now + 60;
+		if (p->late || p->queued > MAX(4096u, e->targetBitrate / 400) ||
+		    shadow_device_gauge(&p->devices, SD_SPEAKER_QUEUE_FRAMES) >= 960)
+			return TRUE;
+	}
 	const BOOL avc =
 	    !strncmp(p->codec, "AVC", 3) || !strcmp(p->codec, "AV1") || !strcmp(p->codec, "HEVC420");
 	if (!avc && !e->gfxSnapshotValid)
@@ -395,6 +474,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	RFX_RECT tiles[64];
 	UINT16 n = 0;
 	UINT32 budget = MAX(4096u, e->targetBitrate / (8 * p->fps));
+	if (resume)
+		budget = MIN(budget, 32768u);
 	/* Keep repairing stable text even while the machine is busy. */
 	if (p->scheduler.pressure)
 	{
@@ -461,10 +542,21 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		                           .height = height,
 		                           .right = width,
 		                           .bottom = height };
-	for (size_t j = 0; j < p->dirtyCount && n < ARRAYSIZE(tiles); j++)
+	/* Visit inherited tiles once for text, then use the existing codec
+	 * for the rest. Bound the scan even when every tile is a photo. */
+	const BOOL scan = resume && p->handoff.cursor < p->dirtyCount &&
+	                  freerdp_settings_get_bool(e->client->context.settings, FreeRDP_GfxPlanar);
+	const size_t first = scan ? p->handoff.cursor : 0;
+	const size_t stop = scan ? MIN(first + 64, p->dirtyCount) : p->dirtyCount;
+	for (size_t j = first; j < stop && n < ARRAYSIZE(tiles); j++)
 	{
+		if (resume && !p->handoff.tiles)
+			break;
+		if (scan)
+			p->handoff.cursor = j + 1;
 		const size_t i = adaptive ? (a->cursor + j) % p->dirtyCount : j;
-		if (!p->dirty[i] || (kind && p->dirty[i] != kind))
+		if (!p->dirty[i] || (resume && !p->handoff.tiles[i]) ||
+		    (!scan && kind && p->dirty[i] != kind))
 			continue;
 		if (adaptive)
 		{
@@ -479,7 +571,7 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			               p->playback.recovering)))
 				continue;
 		}
-		kind = p->dirty[i];
+		kind = scan ? 3 : p->dirty[i];
 		const UINT32 x = (UINT32)(i % cols) * 64, y = (UINT32)(i / cols) * 64;
 		tiles[n] = (RFX_RECT){ (UINT16)x, (UINT16)y, (UINT16)MIN(width - x, 64u),
 			                   (UINT16)MIN(height - y, 64u) };
@@ -490,7 +582,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			    (!ui_tile(pixel, stride, tiles[n].width, tiles[n].height) ||
 			     shadow_solid_tile(pixel, stride, tiles[n].width, tiles[n].height)))
 			{
-				mark(p, i, 0);
+				if (!scan || avc || p->dirty[i] == 3)
+					mark(p, i, 0);
 				continue;
 			}
 		}
@@ -498,7 +591,7 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		if (!region16_union_rect(&region, &region, &r))
 			goto out;
 		if ((adaptive && shadow_predictive_expired(&p->predictive, charge)) ||
-		    n >= MAX(1u, budget / (kind == 3 ? (adaptive ? 2200u : 8000u) : 1800u)))
+		    n >= MAX(1u, budget / (kind == 3 ? ((adaptive || resume) ? 2200u : 8000u) : 1800u)))
 			break;
 	}
 	if (!n)
@@ -586,6 +679,20 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		if (kind != 3)
 			a->nextImage = now + MAX(40u, wait);
 	}
+	if (resume)
+	{
+		/* Spend at most a quarter of the adaptive target on background
+		 * repair on average. Motion and input keep their usual budget. */
+		const UINT64 bytes = p->frameBytes + cmd.length;
+		p->handoff.due = now + MAX(60ULL, bytes * 32000 / MAX(1u, e->targetBitrate));
+		/* Allow slow transfers to finish while progress continues. */
+		p->handoff.expires = p->handoff.due + 12000;
+	}
+	p->refinements += n;
+	p->frameBytes += cmd.length;
+	p->refining = TRUE;
+	shadow_performance_sent(e, now);
+	p->refining = FALSE;
 	for (UINT16 i = 0; i < n; i++)
 		mark(p, index_of(width, &tiles[i]),
 		     kind != 3 && p->quality == 2 &&
@@ -594,11 +701,6 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		         : 0);
 	if (!p->pending)
 		a->pendingText = a->pendingImage = 0;
-	p->refinements += n;
-	p->frameBytes += cmd.length;
-	p->refining = TRUE;
-	shadow_performance_sent(e, now);
-	p->refining = FALSE;
 	ok = TRUE;
 out:
 	if (charge)

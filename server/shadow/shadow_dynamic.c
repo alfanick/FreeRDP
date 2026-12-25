@@ -10,6 +10,7 @@
 #include <winpr/synch.h>
 #include "shadow.h"
 #include "shadow_dynamic.h"
+#include "shadow_fit.h"
 #include "shadow_input.h"
 
 #define TAG SERVER_TAG("shadow.dynamic")
@@ -36,7 +37,7 @@ typedef struct shadow_dynamic
 	HANDLE event;
 	char binding[100];
 	char *user, *domain;
-	UINT64 deadline;
+	UINT64 deadline, started;
 	BOOL owned;
 } Dynamic;
 
@@ -205,20 +206,28 @@ static void command(Dynamic* d)
 		disable(d);
 	else if (strcmp(buf, "status"))
 		error = "Unknown dynamic command";
-	char response[768];
+	char response[1024];
 	const ShadowDynamicStats s = shadow_dynamic_stats(d->server);
+	char angle[12] = "null";
+	if (s.orientation != UINT32_MAX)
+		snprintf(angle, sizeof(angle), "%" PRIu32, s.orientation);
 	const int count =
-	    error ? snprintf(response, sizeof(response), "{\"error\":\"%s\"}", error)
-	          : snprintf(response, sizeof(response),
-	                     "{\"binding\":\"%s\",\"listening\":%s,\"exact\":%s,\"pending\":%s,"
-	                     "\"grace\":%s,\"restore_failed\":%s,\"reason\":\"%s\","
-	                     "\"requested_width\":%u,\"requested_height\":%u,\"resize_ms\":%" PRIu64
-	                     ",\"resizes\":%" PRIu64 ",\"fallbacks\":%" PRIu64
-	                     ",\"restore_failures\":%" PRIu64 "}",
-	                     d->binding, s.listening ? "true" : "false", s.exact ? "true" : "false",
-	                     s.pending ? "true" : "false", s.grace ? "true" : "false",
-	                     s.failed ? "true" : "false", s.reason, s.width, s.height, s.elapsed,
-	                     s.changes, s.fallbacks, s.failures);
+	    error
+	        ? snprintf(response, sizeof(response), "{\"error\":\"%s\"}", error)
+	        : snprintf(response, sizeof(response),
+	                   "{\"binding\":\"%s\",\"listening\":%s,\"exact\":%s,\"pending\":%s,"
+	                   "\"grace\":%s,\"restore_failed\":%s,\"reason\":\"%s\","
+	                   "\"requested_width\":%u,\"requested_height\":%u,\"resize_ms\":%" PRIu64
+	                   ",\"resizes\":%" PRIu64 ",\"fallbacks\":%" PRIu64
+	                   ",\"restore_failures\":%" PRIu64
+	                   ",\"orientation\":%s,\"applied_width\":%u,\"applied_height\":%u,"
+	                   "\"graphics_width\":%u,\"graphics_height\":%u,\"layouts\":%" PRIu64
+	                   ",\"duplicates\":%" PRIu64 ",\"first_frame_ms\":%" PRIu64 "}",
+	                   d->binding, s.listening ? "true" : "false", s.exact ? "true" : "false",
+	                   s.pending ? "true" : "false", s.grace ? "true" : "false",
+	                   s.failed ? "true" : "false", s.reason, s.width, s.height, s.elapsed,
+	                   s.changes, s.fallbacks, s.failures, angle, s.appliedWidth, s.appliedHeight,
+	                   s.graphicsWidth, s.graphicsHeight, s.layouts, s.duplicates, s.firstFrameMs);
 	if (count > 0 && (size_t)count < sizeof(response))
 		(void)sendto(d->fd, response, (size_t)count, MSG_DONTWAIT, (struct sockaddr*)&from, len);
 }
@@ -240,6 +249,7 @@ void shadow_dynamic_start(rdpShadowServer* server)
 	d->server = server;
 	d->fd = d->lockFd = -1;
 	d->stats.reason = "none";
+	d->stats.orientation = UINT32_MAX;
 	InitializeCriticalSection(&d->operation);
 	InitializeCriticalSection(&d->statsLock);
 	server->dynamic = d;
@@ -363,7 +373,8 @@ void shadow_dynamic_capture(rdpShadowClient* client)
 	client->requestedMonitors = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
 }
 
-BOOL shadow_dynamic_resize(rdpShadowClient* client, UINT32 width, UINT32 height)
+static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, UINT32 orientation,
+                         BOOL initial)
 {
 	Dynamic* d = client->server->dynamic;
 	if (!d || !client->dynamicPeer || !client->mayInteract || !client->mayView)
@@ -376,31 +387,44 @@ BOOL shadow_dynamic_resize(rdpShadowClient* client, UINT32 width, UINT32 height)
 		LeaveCriticalSection(&d->operation);
 		return FALSE;
 	}
-	if (prev.exact && width == prev.width && height == prev.height)
+	/* DISP width/height are already pixel coordinates in the new orientation.
+	 * Some clients always send orientation zero, including for portrait. */
+	const BOOL reuse = prev.exact && width == prev.width && height == prev.height;
+	EnterCriticalSection(&d->statsLock);
+	if (!initial)
+		d->stats.layouts++;
+	else
+		d->stats.layouts = d->stats.duplicates = 0;
+	if (initial || orientation != UINT32_MAX)
+		d->stats.orientation = orientation;
+	const BOOL repeatFit = width == prev.width && height == prev.height &&
+	                       InterlockedCompareExchange(&client->fitSize, 0, 0) != 0;
+	if (!initial && (reuse || repeatFit))
 	{
-		const LONG previous = InterlockedExchange(&client->dynamicInput, 0);
-		WINPR_UNUSED(previous);
+		d->stats.duplicates++;
+		LeaveCriticalSection(&d->statsLock);
 		LeaveCriticalSection(&d->operation);
 		return TRUE;
 	}
-	LONG prior = InterlockedExchange(&client->resizing, 1);
+	/* A frame queued before this point cannot finish a newer transaction.
+	 * Never acquire the operation lock in the frame/capture path. */
+	LONG prior = InterlockedExchange(&client->resizing, SHADOW_LAYOUT_APPLYING);
 	prior = InterlockedIncrement(&client->layoutGeneration);
-	if (client->activated)
-	{
-		const BOOL released = shadow_input_release_buttons(client);
-		if (!released)
-			WLog_WARN(TAG, "Could not release all pointer buttons before resize");
-	}
-	EnterCriticalSection(&d->statsLock);
+	d->started = start;
 	d->stats.width = width;
 	d->stats.height = height;
+	d->stats.firstFrameMs = 0;
 	d->stats.pending = TRUE;
+	if (initial)
+		d->stats.graphicsWidth = d->stats.graphicsHeight = 0;
 	LeaveCriticalSection(&d->statsLock);
+	if (!initial && !shadow_input_release_buttons(client))
+		WLog_WARN(TAG, "Could not release all pointer buttons before resize");
 	const BOOL valid = width >= 200 && height >= 200 && width <= 8192 && height <= 8192 &&
 	                   !(width & 1) && (UINT64)width * height <= 16777216;
 	rdpShadowSubsystem* sub = client->subsystem;
-	BOOL exact = FALSE;
-	if (valid)
+	BOOL exact = reuse;
+	if (valid && !reuse)
 	{
 		d->owned = TRUE;
 		exact = sub->DynamicResize(sub, width, height);
@@ -413,23 +437,36 @@ BOOL shadow_dynamic_resize(rdpShadowClient* client, UINT32 width, UINT32 height)
 		}
 	}
 	const BOOL ok = exact || restore(d);
+	BOOL fitted = FALSE;
+	if (ok && valid && !exact)
+		fitted = shadow_fit_set(client, width, height);
+	else
+		(void)shadow_fit_set(client, 0, 0);
+	rdpShadowSurface* applied = client->server->surface;
+	EnterCriticalSection(&applied->lock);
+	const UINT32 appliedWidth = applied->width;
+	const UINT32 appliedHeight = applied->height;
+	LeaveCriticalSection(&applied->lock);
 	const UINT64 elapsed = GetTickCount64() - start;
 	EnterCriticalSection(&d->statsLock);
 	d->stats.elapsed = elapsed;
-	d->stats.pending = FALSE;
+	d->stats.pending = ok;
+	d->stats.appliedWidth = appliedWidth;
+	d->stats.appliedHeight = appliedHeight;
 	d->stats.exact = exact;
 	if (ok)
 		d->stats.reason = exact ? "none" : valid ? "provider_rejected" : "unsupported_size";
-	if (exact)
-		d->stats.changes++;
-	else
+	if (!exact)
 		d->stats.fallbacks++;
+	else if (!reuse)
+		d->stats.changes++;
 	LeaveCriticalSection(&d->statsLock);
 	/* Publish both axes together for the pointer and RDPEI workers. Exact
 	 * layouts need no client-side grid correction. */
 	UINT32 input = 0;
 	const char* grid = getenv("FREERDP_SHADOW_INPUT");
-	if (!exact && grid && width > 1 && height > 1 && width <= UINT16_MAX && height <= UINT16_MAX)
+	if (!exact && !fitted && grid && width > 1 && height > 1 && width <= UINT16_MAX &&
+	    height <= UINT16_MAX)
 	{
 		char size[32] = { 0 };
 		snprintf(size, sizeof(size), "%ux%u", width, height);
@@ -437,15 +474,41 @@ BOOL shadow_dynamic_resize(rdpShadowClient* client, UINT32 width, UINT32 height)
 			input = (height << 16) | width;
 	}
 	prior = InterlockedExchange(&client->dynamicInput, (LONG)input);
-	prior = InterlockedExchange(&client->resizing, 0);
+	prior = InterlockedExchange(&client->resizing, SHADOW_LAYOUT_REPAINT);
 	WINPR_UNUSED(prior);
 	WLog_INFO(TAG, "Requested %ux%u: %s after %" PRIu64 " ms", width, height,
-	          exact ? "exact"
-	          : ok  ? "fixed fallback"
-	                : "restoration failed",
+	          exact    ? "exact"
+	          : fitted ? "fitted fallback"
+	          : ok     ? "fixed fallback"
+	                   : "restoration failed",
 	          elapsed);
 	LeaveCriticalSection(&d->operation);
-	return ok;
+	/* Capture may already have consumed the only damage from the layout
+	 * change. Explicitly wake it after publishing both dimensions. */
+	return ok && (initial || shadow_client_refresh_request(client));
+}
+
+BOOL shadow_dynamic_layout(rdpShadowClient* client, UINT32 width, UINT32 height, UINT32 orientation)
+{
+	return apply_layout(client, width, height, orientation, FALSE);
+}
+
+void shadow_dynamic_frame(rdpShadowClient* client, LONG generation, UINT32 width, UINT32 height)
+{
+	Dynamic* d = client->server->dynamic;
+	EnterCriticalSection(&d->statsLock);
+	if (generation == InterlockedCompareExchange(&client->layoutGeneration, 0, 0) &&
+	    InterlockedCompareExchange(&client->resizing, SHADOW_LAYOUT_STABLE,
+	                               SHADOW_LAYOUT_REPAINT) == SHADOW_LAYOUT_REPAINT)
+	{
+		d->stats.graphicsWidth = width;
+		d->stats.graphicsHeight = height;
+		d->stats.firstFrameMs = GetTickCount64() - d->started;
+		d->stats.pending = FALSE;
+		WLog_INFO(TAG, "First frame sent at %ux%u after %" PRIu64 " ms", width, height,
+		          d->stats.firstFrameMs);
+	}
+	LeaveCriticalSection(&d->statsLock);
 }
 
 BOOL shadow_dynamic_connect(rdpShadowClient* client)
@@ -467,9 +530,8 @@ BOOL shadow_dynamic_connect(rdpShadowClient* client)
 	{
 		shadow_dynamic_capture(client);
 		client->dynamicPrepared = TRUE;
-		ok = shadow_dynamic_resize(client,
-		                           client->requestedMonitors > 1 ? 0 : client->requestedWidth,
-		                           client->requestedHeight);
+		ok = apply_layout(client, client->requestedMonitors > 1 ? 0 : client->requestedWidth,
+		                  client->requestedHeight, UINT32_MAX, TRUE);
 	}
 	LeaveCriticalSection(&d->operation);
 	return ok;
@@ -481,6 +543,10 @@ void shadow_dynamic_disconnect(rdpShadowClient* client)
 	if (!d || !client->dynamicPrepared)
 		return;
 	EnterCriticalSection(&d->operation);
+	EnterCriticalSection(&d->statsLock);
+	d->stats.pending = FALSE;
+	LeaveCriticalSection(&d->statsLock);
+	(void)shadow_fit_set(client, 0, 0);
 	if (d->owned && client->transportLost && client->dynamicUser && *client->dynamicUser &&
 	    !client->context.disconnectUltimatum && shadow_dynamic_stats(client->server).listening &&
 	    !InterlockedCompareExchange(&client->dynamicClose, 0, 0) &&
@@ -532,8 +598,16 @@ BOOL shadow_dynamic_connect(rdpShadowClient* client)
 	(void)client;
 	return TRUE;
 }
-BOOL shadow_dynamic_resize(rdpShadowClient* client, UINT32 width, UINT32 height)
+void shadow_dynamic_frame(rdpShadowClient* client, LONG generation, UINT32 width, UINT32 height)
 {
+	(void)client;
+	(void)generation;
+	(void)width;
+	(void)height;
+}
+BOOL shadow_dynamic_layout(rdpShadowClient* client, UINT32 width, UINT32 height, UINT32 orientation)
+{
+	(void)orientation;
 	(void)client;
 	(void)width;
 	(void)height;

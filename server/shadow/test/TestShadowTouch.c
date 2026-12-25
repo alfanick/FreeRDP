@@ -11,6 +11,7 @@
 #include <X11/Xlib.h>
 #include <X11/extensions/XShm.h>
 #include "../X11/x11_shadow.h"
+#include "../shadow_dynamic.h"
 #include "../shadow_input.c"
 #undef TAG
 
@@ -204,6 +205,32 @@ int main(void)
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
 	assert(shadow_device_counter(&encoder.perf.devices, SD_INPUT_PEN) == 3);
 	client.inLobby = FALSE;
+	/* A 320x480 portrait client sees the whole physical monitor centered
+	 * from y=150 to y=329. The regular profile's bars are excluded. */
+	struct shadow_fit fit = { .source = sub.content, .picture = { 0, 150, 320, 330 } };
+	client.dynamicPeer = TRUE;
+	client.fit = &fit;
+	client.fitSize = (480 << 16) | 320;
+	pen.x = 319;
+	pen.y = 329;
+	for (LONG phase = SHADOW_LAYOUT_APPLYING; phase <= SHADOW_LAYOUT_REPAINT; phase++)
+	{
+		client.resizing = phase;
+		const size_t before = count;
+		assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK &&
+		       pen_event(&ctx, &pens) == CHANNEL_RC_OK);
+		assert(count == before);
+	}
+	client.resizing = SHADOW_LAYOUT_STABLE;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && t.penTool);
+	assert(last(PEN_FD, EV_ABS, ABS_X) == AXIS_MAX && last(PEN_FD, EV_ABS, ABS_Y) == AXIS_MAX);
+	pen.y = 330;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	client.dynamicPeer = FALSE;
+	client.fit = nullptr;
+	client.fitSize = 0;
+	pen.x = 110;
+	pen.y = 180;
 	client.mayInteract = FALSE;
 	assert(!allowed(&client));
 	client.mayInteract = TRUE;
@@ -232,6 +259,19 @@ int main(void)
 	       actions[5] == SHADOW_TOUCH_FRAME);
 	close_devices(&t);
 	assert(nActions == 8 && actions[6] == SHADOW_TOUCH_UP && actions[7] == SHADOW_TOUCH_FRAME);
+	client.dynamicPeer = TRUE;
+	client.fit = &fit;
+	client.fitSize = (480 << 16) | 320;
+	contacts[0] = (RDPINPUT_CONTACT_DATA){ .contactId = 3, .contactFlags = down, .x = 0, .y = 150 };
+	contacts[1] =
+	    (RDPINPUT_CONTACT_DATA){ .contactId = 4, .contactFlags = down, .x = 319, .y = 329 };
+	contacts[2] =
+	    (RDPINPUT_CONTACT_DATA){ .contactId = 5, .contactFlags = down, .x = 30, .y = 149 };
+	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(nActions == 11 && actions[8] == SHADOW_TOUCH_DOWN && actions[9] == SHADOW_TOUCH_DOWN &&
+	       actions[10] == SHADOW_TOUCH_FRAME);
+	close_devices(&t);
+	assert(nActions == 14);
 	assert(created == 2 && destroyed == 2);
 	freerdp_settings_free(settings);
 	DeleteCriticalSection(&surface.lock);

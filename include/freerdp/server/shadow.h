@@ -205,6 +205,9 @@ extern "C"
 		volatile LONG dynamicClose;
 		BOOL transportLost;
 		char *dynamicUser, *dynamicDomain;
+		/* Dynamic fallback canvas. Access under the capture surface lock. */
+		struct shadow_fit* fit;
+		volatile LONG fitSize;
 	};
 
 	struct rdp_shadow_server
@@ -375,6 +378,8 @@ extern "C"
 		BOOL (*DynamicResize)(rdpShadowSubsystem*, UINT32 width, UINT32 height);
 		BOOL (*DynamicRestore)(rdpShadowSubsystem*);
 		BOOL (*DynamicApprove)(rdpShadowSubsystem*);
+		/* Visible capture pixels before regular-listener aspect padding. */
+		RECTANGLE_16 captureContent;
 	};
 
 /* Definition of message between subsystem and clients */

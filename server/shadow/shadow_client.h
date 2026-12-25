@@ -26,6 +26,8 @@ extern "C"
 {
 #endif
 
+	WINPR_ATTR_NODISCARD BOOL shadow_client_refresh_request(rdpShadowClient* client);
+
 	WINPR_ATTR_NODISCARD BOOL shadow_client_accepted(freerdp_listener* listener,
 	                                                 freerdp_peer* peer);
 

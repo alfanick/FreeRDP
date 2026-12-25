@@ -77,6 +77,7 @@ struct rdp_shadow_encoder
 	BOOL audioFailed;
 	UINT32 targetBitrate;
 	BOOL frameAck;
+	LONG repaintGeneration;
 	UINT32 frameId;
 	UINT32 lastAckframeId;
 	UINT32 queueDepth;

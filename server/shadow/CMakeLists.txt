@@ -29,6 +29,8 @@ set(SRCS
     shadow_lobby.h
     shadow_input.c
     shadow_input.h
+    shadow_fit.c
+    shadow_fit.h
     shadow_screen.c
     shadow_screen.h
     shadow_surface.c

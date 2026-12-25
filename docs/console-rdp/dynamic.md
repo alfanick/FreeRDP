@@ -11,7 +11,7 @@ rdpctl dynamic yes
 rdpctl dynamic status
 ```
 
-Add another PC in Windows App using the endpoint printed by the command. If the original address is `192.168.1.20:3389`, use `192.168.1.20:3390`. Use the same username, RDP password and verified certificate fingerprint. Choose the desired pixel size in the client. If it supports RDP Display Control, the desktop follows size changes after 250 ms of quiet. Otherwise reconnect to request another size.
+Add another PC in Windows App using the endpoint printed by the command. If the original address is `192.168.1.20:3389`, use `192.168.1.20:3390`. Use the same username, RDP password and verified certificate fingerprint. Choose the desired pixel size in the client. If it supports RDP Display Control, the desktop follows size changes after the requested layout has been stable for 250 ms. Repeating the same request does not restart the timer. Otherwise reconnect to request another size.
 
 The same user process serves both sockets. Both use the same authentication, certificate, sharing preferences and optional UDP policy. There is still **one connection at a time**. The default follows the regular listener's local address and uses its port plus one. Protect the extra port with the same private network and firewall rules. No firewall changes are made for you.
 
@@ -23,6 +23,14 @@ rdpctl dynamic yes '[fd00::20]:4400'
 ```
 
 `rdpctl dynamic no` removes the saved opt-in and closes the extra listener. An active dynamic peer disconnects and the layout is restored. A regular peer can stay connected. Settings live in `~/.config/console-rdp/dynamic.conf` and survive service restarts.
+
+## Rotate a phone or tablet
+
+Use the dynamic port. Console RDP needs the client to send the new pixel dimensions over RDP Display Control. It uses those dimensions directly, even when the client reports the same orientation angle for both sizes. A phone can report a different usable area after a turn because of its system bars.
+
+- **Windows App on Android** — In the [Display settings](https://learn.microsoft.com/en-us/windows-app/display-settings), try **Match this device** and **Orientation → Auto-adjust**. Enable auto-rotate on the device. The app can rotate its own view without sending a new desktop size. Check the counters below to distinguish the two.
+- **FreeRDP on Android** — Select **Fit screen** for the connection. The Android client requests an updated monitor layout when the device configuration changes.
+- **Windows App on iPad** — The [iPad display settings](https://learn.microsoft.com/en-us/windows-app/display-settings) control the initial resolution and **Use Full Display**. During testing, Windows App opened Display Control but sent no new layout when the iPad turned. An updating-display message alone does not mean a resize was requested. If the image stretches, reconnect in the desired orientation.
 
 ## What changes locally
 
@@ -63,9 +71,26 @@ journalctl --user -u console-rdp.service -n 60
 
 `exact` reports whether the requested size is applied. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
 
-The listener accepts a single display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. When a layout cannot be applied safely, the server tries to restore the original desktop and use the regular display fit. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
+The listener accepts one display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. If the desktop refuses a valid size, the staging build restores the original layout and fits the picture inside the requested canvas. Bars can appear in this fallback. Pointer and touch coordinates follow the visible picture. An invalid size or an unavailable fit uses the regular display geometry. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
 
 Private recovery files in `$XDG_RUNTIME_DIR` let the user service retry after a crash. If you see `restore_failed`, reconnect any missing displays, unlock locally if necessary, then restart `console-rdp.service` as your user. Inspect the journal before changing the layout again. Recovery is scoped to the original graphical session.
+
+## Rotation diagnostics on the 0.5.2 staging branch
+
+Run `rdpctl dynamic status --json` before and after rotating. Compare the following fields while connected.
+
+| Field | Meaning |
+| --- | --- |
+| `layouts`, `duplicates` | Live layouts processed after grouping rapid changes, and how many reused the existing size. Both reset at connection. If `layouts` stays at zero, the server has processed no live resize. |
+| `orientation` | Last valid angle from a live layout, or `null` when absent. Zero can accompany portrait coordinates. |
+| `requested_width`, `requested_height` | Initial or last requested size in pixels. |
+| `applied_width`, `applied_height` | Capture surface after the provider finished, including any padding on the restored desktop. |
+| `graphics_width`, `graphics_height` | Size of the first frame sent for the last completed resize. They keep the previous size while output is suspended. |
+| `pending`, `first_frame_ms` | A resize stays pending through the first repaint. The timer starts when the server begins applying the layout and ends when it sends that frame. It excludes the settling interval and client display time. |
+
+For a temporary diagnostic run, set `FREERDP_SHADOW_ROTATION_TRACE=1` in the user service environment. The journal records Display Control setup, layout dimensions, angles and scale factors. Remove the setting after testing.
+
+A Linux RDP client completed two 2752 × 1976 → 1976 × 2752 → 2752 × 1976 cycles on X11 and in Arch Linux VMs running Plasma 6.8.4, GNOME 51.2 and Hyprland 0.57.2. Checks covered asymmetric markers, a circle, clicks, keyboard input and restoration. X11 tests also exercised suspended output, classic RDP reactivation and fallback. A Linux test harness using FreeRDP’s native Android layout sender verified 2400 × 1080 → 1080 × 2400 → 2400 × 1080. Windows App on Android has not been tested on a device.
 
 ## Tested with 0.5.1
 

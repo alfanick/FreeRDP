@@ -69,6 +69,7 @@ if [[ $variant == baseline ]]; then
   # under Fedora's crypto policy. Keep server UDP tests on every distro.
   if [[ ! -f /etc/fedora-release ]]; then tests+='|TestRdgUdp'; fi
   ctest --test-dir "$build" --no-tests=error --output-on-failure -R "^($tests)$"
+  server/shadow/test/TestShadowDisplayControl.sh "$build"
   if [[ $portal = ON ]]; then
     server/shadow/Portal/test/run.sh "$build"
     server/shadow/test/TestPortalInput.sh "$build"

@@ -23,6 +23,7 @@
 
 #include <freerdp/log.h>
 #include "shadow.h"
+#include "shadow_fit.h"
 
 #define TAG SERVER_TAG("shadow.input")
 
@@ -321,6 +322,19 @@ static UINT16 shadow_input_map_axis(UINT16 pos, UINT32 source, UINT32 target)
 
 void shadow_input_map_point(rdpShadowClient* client, UINT16* x, UINT16* y)
 {
+	if (client->dynamicPeer && InterlockedCompareExchange(&client->fitSize, 0, 0))
+	{
+		rdpShadowSurface* surface = client->server->surface;
+		EnterCriticalSection(&surface->lock);
+		const struct shadow_fit* fit = client->fit;
+		UINT32 u = *x, v = *y;
+		const BOOL inside = fit && shadow_fit_map(&fit->picture, &fit->source, &u, &v);
+		LeaveCriticalSection(&surface->lock);
+		/* Let the backend reject a press in a bar but still finish a drag. */
+		*x = inside ? (UINT16)u : UINT16_MAX;
+		*y = inside ? (UINT16)v : UINT16_MAX;
+		return;
+	}
 	const rdpShadowEncoder* encoder = client->encoder;
 	if (!encoder)
 		return;

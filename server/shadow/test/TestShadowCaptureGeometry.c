@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 #include <stdio.h>
 #include <string.h>
 
@@ -6,6 +7,8 @@
 /* The surface implementation is library-internal: compile it into the test. */
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "../shadow_surface.c"
+// NOLINTNEXTLINE(bugprone-suspicious-include)
+#include "../shadow_fit.c"
 
 static BOOL expect_aligned(const RECTANGLE_16* rect, const RECTANGLE_16* clip,
                            const RECTANGLE_16* expected, const char* what)
@@ -121,6 +124,52 @@ static BOOL test_surface_resize(void)
 	return TRUE;
 }
 
+static BOOL test_dynamic_fit(void)
+{
+	rdpShadowSubsystem sub = { 0 };
+	rdpShadowServer server = { .subsystem = &sub };
+	rdpShadowClient client = { .server = &server, .dynamicPeer = TRUE };
+	rdpShadowSurface* src = shadow_surface_new(&server, 0, 0, 640, 460);
+	if (!src)
+		return FALSE;
+	server.surface = src;
+	/* The original 16:9 desktop already has bars for a landscape profile. */
+	sub.captureContent = (RECTANGLE_16){ 0, 50, 640, 410 };
+	memset(src->data + 50 * src->scanline, 0xFF, 360 * src->scanline);
+	UINT32 width = 0, height = 0;
+	BOOL ok = shadow_fit_set(&client, 320, 480) && shadow_fit_size(&client, src, &width, &height) &&
+	          width == 320 && height == 480;
+	EnterCriticalSection(&src->lock);
+	const rdpShadowSurface* dst = shadow_fit_render(&client, src);
+	ok = ok && dst && dst != src && dst->data[149 * dst->scanline] == 0 &&
+	     dst->data[150 * dst->scanline] == 255 && dst->data[329 * dst->scanline + 319 * 4] == 255 &&
+	     dst->data[330 * dst->scanline] == 0;
+	LeaveCriticalSection(&src->lock);
+	UINT32 x = 639, y = 409;
+	ok = ok && shadow_fit_cursor(&client, &x, &y) && x == 319 && y == 329 &&
+	     shadow_fit_map(&client.fit->picture, &client.fit->source, &x, &y) && x == 639 && y == 409;
+	x = 0;
+	y = 149;
+	ok = ok && !shadow_fit_map(&client.fit->picture, &client.fit->source, &x, &y);
+	y = 150;
+	ok = ok && shadow_fit_map(&client.fit->picture, &client.fit->source, &x, &y) && x == 0 &&
+	     y == 50;
+	/* A physical orientation change must also clear the old image under new bars. */
+	EnterCriticalSection(&src->lock);
+	sub.captureContent = (RECTANGLE_16){ 220, 30, 420, 430 };
+	dst = shadow_fit_render(&client, src);
+	ok = ok && dst && dst->data[240 * dst->scanline] == 0 &&
+	     dst->data[240 * dst->scanline + 160 * 4] == 255;
+	LeaveCriticalSection(&src->lock);
+	ok = ok && !shadow_fit_set(&client, 8192, 8192) && !shadow_fit_set(&client, 321, 480) &&
+	     !shadow_fit_size(&client, src, &width, &height) && width == 640 && height == 460;
+	server.shareSubRect = TRUE;
+	ok = ok && !shadow_fit_set(&client, 320, 480);
+	shadow_fit_set(&client, 0, 0);
+	shadow_surface_free(src);
+	return ok;
+}
+
 int TestShadowCaptureGeometry(int argc, char* argv[])
 {
 	WINPR_UNUSED(argc);
@@ -130,5 +179,10 @@ int TestShadowCaptureGeometry(int argc, char* argv[])
 		return -1;
 	if (!test_surface_resize())
 		return -1;
+	if (!test_dynamic_fit())
+	{
+		(void)fprintf(stderr, "dynamic fitted canvas or pointer mapping failed\n");
+		return -1;
+	}
 	return 0;
 }

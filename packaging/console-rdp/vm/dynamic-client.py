@@ -11,11 +11,33 @@ import subprocess as sp
 import time
 
 from Xlib import X, display
+from Xlib.ext import xtest
 from client import vm, remote, wait, guest, here, port, request, stop
 
 
 def status():
     return json.loads(remote("rdpctl dynamic status --json"))
+
+
+def received_pattern(window, width, height):
+    g = window.get_geometry()
+    if (g.width, g.height) != (width, height):
+        return False
+
+    def matches(x, y, color):
+        pixel = window.get_image(x, y, 1, 1, X.ZPixmap, 0xffffffff).data
+        return all(value > 170 if channel in color else value < 85
+                   for value, channel in zip(pixel[:3], "bgr"))
+
+    markers = [(64, 64, "r"), (width - 64, 64, "g"),
+               (64, height - 64, "b"), (width - 64, height - 64, "rg")]
+    cx, cy = width // 2, height // 2
+    # KWin embeds the initial pointer at the exact center of the frame.
+    if not all(matches(*point) for point in markers) or not matches(cx - 48, cy - 48, "rgb"):
+        return False
+    return all(matches(cx + dx * radius, cy + dy * radius, color)
+               for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+               for radius, color in ((96, "rgb"), (128, "")))
 
 
 def main():
@@ -28,7 +50,7 @@ def main():
     sp.run([guest, "copy", here / "receiver.py"], check=True)
     remote("systemctl --user stop console-vm-receiver.service 2>/dev/null || true")
     remote("rm -f ~/console-vm-events && systemd-run --user --collect --quiet "
-           "--unit=console-vm-receiver python3 $HOME/receiver.py")
+           "--unit=console-vm-receiver python3 $HOME/receiver.py --rotation")
     with contextlib.ExitStack() as stack:
         stack.callback(remote, "systemctl --user stop console-vm-receiver.service || true")
         wait(lambda: remote("test -s ~/console-vm-events && echo ready"), "receiver startup")
@@ -51,33 +73,46 @@ def main():
             if s["reason"] != "none" and not s["pending"]:
                 raise RuntimeError(f"Layout error {s}")
             if s["exact"] and not s["pending"] and (s["requested_width"], s["requested_height"]) == (w, h):
+                assert (s["applied_width"], s["applied_height"]) == (w, h), s
+                assert (s["graphics_width"], s["graphics_height"]) == (w, h), s
                 print(f"Exact desktop {w}×{h}, applied in {s['resize_ms']} ms", flush=True)
                 return True
-
-        def green(w, h):
-            for x, y in [(w // 2 - 90, h // 2 - 75), (w // 5, h // 5)]:
-                pixel = root.get_image(x, y, 1, 1, X.ZPixmap, 0xFFFFFFFF)
-                b, g, r = pixel.data[:3]
-                if g <= 110 or g <= r + 40 or g <= b + 25:
-                    return False
-            return True
 
         window = wait(lambda: next((w for w in root.query_tree().children
                                     if w.get_attributes().map_state == X.IsViewable
                                     and w.get_geometry().width > 500), None), "client window", 20)
-        for i, (w, h) in enumerate([(2752, 1976), (1976, 2752), (2752, 1976)]):
+        for i, (w, h) in enumerate([(2752, 1976)] + [(1976, 2752), (2752, 1976)] * 2):
             if i:
                 window.configure(width=w, height=h)
                 d.sync()
             wait(lambda: exact(w, h), "exact dimensions", 16)
-            wait(lambda: green(w, h), "guest pixels", 10)
+            wait(lambda: received_pattern(window, w, h), f"corners and circle at {w}x{h}", 10)
             time.sleep(.35)
-            before = remote("cat ~/console-vm-events")
+            window.set_input_focus(X.RevertToParent, X.CurrentTime)
+            d.sync()
+            before = remote("cat ~/console-vm-events").splitlines()
+            corners = [(64, 64), (w - 64, 64), (64, h - 64), (w - 64, h - 64)]
+            for x, y in corners:
+                for offset in (3, 1, 0):
+                    xtest.fake_input(d, X.MotionNotify, x=x + offset, y=y)
+                    d.sync()
+                    time.sleep(.04)
+                for event in (X.ButtonPress, X.ButtonRelease):
+                    xtest.fake_input(d, event, 1)
+                d.sync()
             request(d, w, h)
 
             def received():
-                text = remote("cat ~/console-vm-events")
-                return all(text.count(e) > before.count(e) for e in ("clicked", "typed"))
+                events = remote("cat ~/console-vm-events").splitlines()[len(before):]
+                if "typed" not in events:
+                    return False
+                clicks = [tuple(map(int, e.split()[1:])) for e in events if e.startswith("clicked ")]
+                expected = corners + [(w // 2 - 90, h // 2 - 75)]
+                # Wayland absolute positions can round to a neighbouring pixel.
+                assert len(clicks) == len(expected) and all(
+                    abs(x - u) <= 2 and abs(y - v) <= 2
+                    for (x, y), (u, v) in zip(clicks, expected)), (clicks, expected)
+                return True
 
             wait(received, "mouse and keyboard", 8)
             print("Pixels, pointer and keyboard verified", flush=True)

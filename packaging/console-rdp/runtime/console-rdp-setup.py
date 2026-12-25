@@ -1585,6 +1585,8 @@ def serve():
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
     env[FEATURE + "DYNAMIC_CONTROL"] = "1"
+    if os.environ.get(FEATURE + "ROTATION_TRACE") == "1":
+        env[FEATURE + "ROTATION_TRACE"] = "1"
     env[FEATURE + "DYNAMIC_HELPER"] = str(LIB / "dynamic/desktop.py")
     try:
         dynamic = dynamic_saved(network)

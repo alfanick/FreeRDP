@@ -1066,6 +1066,7 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	rect->top = (UINT16)((remoteHeight - contentHeight) / 2);
 	rect->right = (UINT16)(rect->left + contentWidth);
 	rect->bottom = (UINT16)(rect->top + contentHeight);
+	subsystem->common.captureContent = *rect;
 	subsystem->scaleNum = num;
 	subsystem->scaleDen = den;
 	subsystem->deltaRemainderX = 0;

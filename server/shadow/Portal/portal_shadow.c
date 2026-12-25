@@ -324,6 +324,7 @@ static int portal_init(rdpShadowSubsystem* sub)
 	sub->inputBackend = hyprland ? "virtual" : p->eis ? "EIS" : "portal";
 	sub->captureWidth = p->width;
 	sub->captureHeight = p->height;
+	sub->captureContent = p->content;
 	sub->logicalWidth = (UINT32)stream->width;
 	sub->logicalHeight = (UINT32)stream->height;
 	sub->captureFrameRate = 60;

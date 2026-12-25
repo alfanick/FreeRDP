@@ -16,11 +16,77 @@ import subprocess as sp
 import tempfile
 import time
 
-from Xlib import X, display
+from Xlib import X, XK, display
 from Xlib.ext import xtest
 
 BASE = 38454
 DYNAMIC = BASE + 1
+LANDSCAPE = (2752, 1976)
+PORTRAIT = LANDSCAPE[::-1]
+PHONE = (2400, 1080)
+NATIVE = (3840, 2160)
+# Valid DISP request. The dummy has no such mode and the rotated width
+# would not be divisible by eight for a temporary RandR modeline.
+FALLBACK = (1920, 2756)
+
+
+def markers(width, height):
+    return [(64, 64, "r"), (width - 64, 64, "g"),
+            (64, height - 64, "b"), (width - 64, height - 64, "rg")]
+
+
+def static_pattern(root, depth):
+    # Paint once, before rotating. No application redraw or input event can
+    # rescue a lost first frame on a static desktop. The pixmap covers both
+    # orientations, including the parts outside the initial screen.
+    size = (NATIVE[0], PORTRAIT[1])
+    pixmap = root.create_pixmap(*size, depth)
+    gc = pixmap.create_gc(foreground=0)
+    pixmap.fill_rectangle(gc, 0, 0, *size)
+    bits = depth // 3
+    white = (1 << depth) - 1
+    for w, h in (LANDSCAPE, PORTRAIT, NATIVE, PHONE, PHONE[::-1]):
+        # A narrow portrait screen must leave space for the wider lower panel.
+        offset = max(0, 1920 - w)
+        for x, y, color in markers(w, h):
+            gc.change(foreground=sum(((1 << bits) - 1) << (bits * "bgr".index(c)) for c in color))
+            pixmap.fill_rectangle(gc, offset + x - 32, y - 32, 64, 64)
+        gc.change(foreground=white)
+        pixmap.fill_arc(gc, offset + w // 2 - 88, h // 2 - 88, 176, 176, 0, 360 * 64)
+    overlay = root.create_window(0, 0, *size, 0, depth, X.InputOutput, X.CopyFromParent,
+                                 background_pixmap=pixmap, override_redirect=True,
+                                 event_mask=X.ButtonPressMask)
+    overlay.map()
+    gc.free()
+    pixmap.free()
+    return overlay
+
+
+def received_pattern(window, width, height):
+    g = window.get_geometry()
+    if (g.width, g.height) != (width, height):
+        return False
+
+    def matches(x, y, color):
+        pixel = window.get_image(x, y, 1, 1, X.ZPixmap, 0xffffffff).data
+        return all(value > 170 if channel in color else value < 85
+                   for value, channel in zip(pixel[:3], "bgr"))
+
+    # A 3840x2160 source fits in a 1920x2756 canvas at exactly half size.
+    factor = 2 if (width, height) == FALLBACK else 1
+    sw, sh = NATIVE if factor == 2 else (width, height)
+    top = (height - sh // factor) // 2
+    if top and not (matches(64, top - 32, "") and matches(64, height - top + 32, "")):
+        return False
+    if not all(matches(x // factor, top + y // factor, color) for x, y, color in markers(sw, sh)):
+        return False
+    cx, cy = width // 2, height // 2
+    if not matches(cx, cy, "rgb"):
+        return False
+    # Sample just inside/outside the circle on both axes to catch stretching.
+    return all(matches(cx + dx * radius // factor, cy + dy * radius // factor, color)
+               for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+               for radius, color in ((74, "rgb"), (104, "")))
 
 
 def wait(check, label, *processes, timeout=12):
@@ -46,7 +112,7 @@ def stop(process):
             process.wait()
 
 
-def main(build, work, stack, depth):
+def main(build, work, stack, depth, classic):
     # Only run on a fresh dummy server in a container without host GPU/input access.
     if not (Path("/run/.containerenv").exists() or Path("/.dockerenv").exists()):
         raise RuntimeError("Run in a disposable container")
@@ -99,6 +165,9 @@ EndSection
     assert "DUMMY0 connected" in run("xrandr", "--current")
     for output, modeline in [
         ("DUMMY0", "3840x2160 533.00 3840 3888 3920 4000 2160 2163 2168 2222 +hsync -vsync"),
+        # The dummy driver may not support rotating the CRTC.
+        ("DUMMY0", "1976x2752 452.50 1976 2152 2368 2760 2752 2755 2765 2847 +hsync -vsync"),
+        ("DUMMY0", "1080x2400 225.00 1080 1152 1264 1448 2400 2403 2413 2484 +hsync -vsync"),
         ("DUMMY1", "1920x480R 61.50 1920 1968 2000 2080 480 483 493 499 +hsync -vsync")]:
         run("xrandr", "--newmode", *modeline.split())
         run("xrandr", "--addmode", output, modeline.split()[0])
@@ -138,7 +207,8 @@ EndSection
     def layout(width, height):
         out = screens()
         return (len(out) == 2 and out[0].startswith(f"{width}/") and f"x{height}/" in out[0]
-                and out[0].endswith("+0+0") and out[1].endswith(f"+{width - 1920}+{height}"))
+                and out[0].endswith(f"+{max(0, 1920 - width)}+0")
+                and out[1].endswith(f"+{max(0, width - 1920)}+{height}"))
 
     assert layout(3840, 2160)
     first = create(2500, 500, 900, 650)
@@ -156,7 +226,7 @@ EndSection
                   FREERDP_SHADOW_DYNAMIC_CONTROL="1", FREERDP_SHADOW_INTERFACE="lo",
                   FREERDP_SHADOW_ASPECT="2752x1976", FREERDP_SHADOW_INPUT="2752x1976",
                   FREERDP_SHADOW_SCALE="2/3")
-    shadow = start(cli, f"/port:{BASE}", "/monitors:0", "/bind-address:127.0.0.1",
+    shadow = start(cli, *(["-gfx"] if classic else []), f"/port:{BASE}", "/monitors:0", "/bind-address:127.0.0.1",
                    "/sec:nla", f"/sam-file:{sam}", "+auth", "+may-view", "+may-interact",
                    "/max-connections:1", environment=config)
     control = work / "console-rdp-dynamic.sock"
@@ -176,7 +246,7 @@ EndSection
     def connect(port, size, dynamic=False):
         proc = start(client, f"/v:127.0.0.1:{port}", "/u:tester", "/d:", "/from-stdin",
                      "/cert:ignore", "/sec:nla", f"/size:{size}", "-clipboard",
-                     "/gfx:AVC420:off,AVC444:off,progressive:on",
+                     "-gfx" if classic else "/gfx:AVC420:off,AVC444:off,progressive:on",
                      *(["/dynamic-resolution"] if dynamic else []), stdin=sp.PIPE, environment=other)
         with proc.stdin:
             proc.stdin.write((password + "\n").encode())
@@ -210,18 +280,51 @@ EndSection
 
     wait(visible, "initial image", proc, shadow)
     time.sleep(.4)
-    for width, height in ((2240, 1440), (1920, 1080), (2752, 1976)):
+
+    def resize(width, height):
         window.configure(width=width, height=height)
         client_x.sync()
-        wait(lambda: layout(width, height) and command()["exact"] and not command()["pending"],
-             f"live resize to {width}x{height}", proc, shadow)
+
+        def committed():
+            state = command()
+            if (state["exact"] and not state["pending"]
+                    and (state["requested_width"], state["requested_height"]) == (width, height)
+                    and layout(width, height)):
+                return state
+
+        state = wait(committed, f"live resize to {width}x{height}", proc, shadow)
+        for stage in ("requested", "applied", "graphics"):
+            assert (state[stage + "_width"], state[stage + "_height"]) == (width, height), state
+        print("Live", width, height, state, flush=True)
+
+    for width, height in ((2240, 1440), (1920, 1080), LANDSCAPE):
+        resize(width, height)
         wait(visible, f"new frame at {width}x{height}", proc, shadow)
-        print("Live", width, height, command(), flush=True)
         time.sleep(.4)
-    window.set_input_focus(X.RevertToParent, X.CurrentTime)
+
+    overlay = static_pattern(root, depth)
+    server_x.sync()
+    wait(lambda: received_pattern(window, *LANDSCAPE), "initial static pattern", proc, shadow)
+
+    # X11 unmaps send Suppress Output. A new provider surface is not yet
+    # a new graphics surface. Remapping must deliver even a static desktop.
+    window.configure(width=PORTRAIT[0], height=PORTRAIT[1])
+    window.unmap()
     client_x.sync()
-    # A single synthetic warp can be coalesced by the native client.
-    for x, y in ((1, 1), (2750, 1974), (1700, 400)):
+    wait(lambda: layout(*PORTRAIT) and command()["applied_width"] == PORTRAIT[0],
+         "resize while hidden", proc, shadow)
+    state = command()
+    assert state["pending"] and (state["graphics_width"], state["graphics_height"]) == LANDSCAPE, state
+    window.map()
+    client_x.sync()
+    wait(lambda: not command()["pending"] and received_pattern(window, *PORTRAIT),
+         "complete portrait repaint after resume", proc, shadow)
+    resize(*LANDSCAPE)
+    wait(lambda: received_pattern(window, *LANDSCAPE), "landscape after resume", proc, shadow)
+    print("Suspended output, resume and static repaint OK", flush=True)
+
+    def send_click(x, y):
+        # A single synthetic warp can be coalesced by the native client.
         for step in range(3, -1, -1):
             xtest.fake_input(client_x, X.MotionNotify,
                              x=x + step * (1 if x < 10 else -1), y=y)
@@ -230,9 +333,68 @@ EndSection
         xtest.fake_input(client_x, X.ButtonPress, 1)
         xtest.fake_input(client_x, X.ButtonRelease, 1)
         client_x.sync()
-        wait(lambda: (root.query_pointer().root_x, root.query_pointer().root_y) == (x, y),
-             "absolute pointer", proc, shadow)
-    print("Live resizing and pointer delivery OK", flush=True)
+
+    def check_click(x, y, expected=None):
+        send_click(x, y)
+        expected = expected or (x, y)
+
+        def received_click():
+            while server_x.pending_events():
+                event = server_x.next_event()
+                if event.type == X.ButtonPress and event.window == overlay:
+                    actual = (event.root_x, event.root_y)
+                    assert actual == expected, (actual, expected)
+                    return True
+            return False
+
+        wait(received_click, f"click at {x},{y}", proc, shadow)
+
+    for width, height in (PORTRAIT, LANDSCAPE) * 2 + (PHONE, PHONE[::-1], PHONE):
+        resize(width, height)
+        wait(lambda: received_pattern(window, width, height),
+             f"static corners and circle at {width}x{height}", proc, shadow)
+        window.set_input_focus(X.RevertToParent, X.CurrentTime)
+        client_x.sync()
+        for x, y in ((1, 1), (width - 2, 1), (1, height - 2),
+                     (width - 2, height - 2), (width // 2, height // 2)):
+            check_click(x, y, (max(0, 1920 - width) + x, y))
+        symbol = XK.string_to_keysym("j")
+        key = server_x.keysym_to_keycode(symbol)
+        for event in (X.KeyPress, X.KeyRelease):
+            xtest.fake_input(client_x, event, client_x.keysym_to_keycode(symbol))
+            client_x.sync()
+            down = event == X.KeyPress
+            wait(lambda: bool(server_x.query_keymap()[key // 8] & (1 << (key % 8))) == down,
+                 "keyboard after rotation", proc, shadow)
+    print("Live rotation, aspect ratio, clicks and keyboard delivery OK", flush=True)
+    window.configure(width=FALLBACK[0], height=FALLBACK[1])
+    client_x.sync()
+
+    def fitted(size):
+        state = command()
+        if (not state["pending"] and state["reason"] == "provider_rejected"
+                and (state["requested_width"], state["requested_height"]) == size and restored()):
+            assert not state["exact"], state
+            assert (state["graphics_width"], state["graphics_height"]) == size, state
+            return state
+
+    state = wait(lambda: fitted(FALLBACK), "portrait fallback", proc, shadow)
+    # The ordinary listener is padded, with 2/3 scaling only at depth 30.
+    assert (state["applied_width"], state["applied_height"]) == (
+        (2560, 1840) if depth == 30 else (3840, 2756)), state
+    wait(lambda: received_pattern(window, *FALLBACK), "centered portrait fit", proc, shadow)
+    top = (FALLBACK[1] - NATIVE[1] // 2) // 2
+    # A stray click in a bar would be seen before the next expected event.
+    send_click(300, top - 32)
+    check_click(0, top, (0, 0))
+    send_click(500, FALLBACK[1] - top + 32)
+    check_click(1919, FALLBACK[1] - top - 1, (3839, 2159))
+    resize(*LANDSCAPE)
+    wait(lambda: received_pattern(window, *LANDSCAPE), "exact after fallback", proc, shadow)
+    check_click(1700, 400)
+    overlay.destroy()
+    server_x.sync()
+    print("Fitted portrait, bars and return to exact dimensions OK", flush=True)
     first.configure(x=600, y=700, width=500, height=320)
     removed.destroy()
     server_x.sync()
@@ -251,8 +413,10 @@ EndSection
     assert proc.poll() is None and restored()
     stop(proc)
     wait(lambda: not (work / "freerdp-shadow-control.sock").exists(), "ordinary disconnect", shadow)
+    fallbacks = command()["fallbacks"]
     proc, window = connect(DYNAMIC, "3000x3000")
-    wait(lambda: command()["fallbacks"] and restored(), "unsupported size fallback", proc, shadow)
+    state = wait(lambda: fitted((3000, 3000)), "unsupported size fallback", proc, shadow)
+    assert state["fallbacks"] > fallbacks, state
     stop(proc)
     wait(lambda: not (work / "freerdp-shadow-control.sock").exists(), "fallback disconnect", shadow)
     print("Fixed listener, hot rebind and unsupported-size fallback OK", flush=True)
@@ -286,6 +450,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--depth", type=int, choices=(24, 30), default=24)
+    parser.add_argument("--classic", action="store_true", help="exercise legacy desktop reactivation")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rdp-x11-") as directory, contextlib.ExitStack() as cleanup:
-        main(args.build.resolve(), Path(directory), cleanup, args.depth)
+        main(args.build.resolve(), Path(directory), cleanup, args.depth, args.classic)

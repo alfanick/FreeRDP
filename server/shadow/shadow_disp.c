@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -45,17 +46,20 @@
 #define SHADOW_DISP_SETTLE_MAX_MS 2000
 #define SHADOW_DISP_GAP_MS 300
 #define SHADOW_DISP_CHECK_MS 20
+#define SHADOW_DISP_QUIET_MS 250
 
 typedef struct
 {
 	rdpShadowClient* client;
 	CRITICAL_SECTION lock;
-	HANDLE event; /* a layout is pending, manual reset */
+	HANDLE event; /* the pending layout changed, manual reset */
 	HANDLE stop;
 	HANDLE thread;
 	BOOL pending;
 	UINT32 width;
 	UINT32 height;
+	UINT32 orientation;
+	UINT64 due;
 	UINT64 received;
 	UINT64 applied;
 } ShadowDisp;
@@ -75,6 +79,9 @@ static void shadow_disp_client_size(const ShadowDisp* sd, UINT32* width, UINT32*
 static BOOL shadow_disp_client_settled(const ShadowDisp* sd, UINT32 width, UINT32 height,
                                        UINT32 oldWidth, UINT32 oldHeight)
 {
+	if (sd->client->dynamicPeer)
+		return !shadow_dynamic_stats(sd->client->server).pending;
+
 	UINT32 w = 0;
 	UINT32 h = 0;
 	shadow_disp_client_size(sd, &w, &h);
@@ -99,26 +106,29 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 	WINPR_ASSERT(subsystem);
 
 	HANDLE events[] = { sd->stop, sd->event };
-	while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+	DWORD wait = INFINITE;
+	for (;;)
 	{
-		if (client->dynamicPeer)
-		{
-			/* Restart the quiet interval on each layout, including repeats. */
-			for (;;)
-			{
-				(void)ResetEvent(sd->event);
-				const DWORD next = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 250);
-				if (next == WAIT_TIMEOUT)
-					break;
-				if (next != WAIT_OBJECT_0 + 1)
-					return 0;
-			}
-		}
+		const DWORD next = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, wait);
+		if (next != WAIT_TIMEOUT && next != WAIT_OBJECT_0 + 1)
+			return 0;
+
+		/* Recheck the deadline under the lock. A new layout may have arrived
+		 * at the timeout, or settled while a previous resize was running. */
 		EnterCriticalSection(&sd->lock);
 		(void)ResetEvent(sd->event);
+		const UINT64 now = GetTickCount64();
+		if (sd->pending && sd->due > now)
+		{
+			wait = (DWORD)(sd->due - now);
+			LeaveCriticalSection(&sd->lock);
+			continue;
+		}
+		wait = INFINITE;
 		const BOOL pending = sd->pending;
 		const UINT32 width = sd->width;
 		const UINT32 height = sd->height;
+		const UINT32 orientation = sd->orientation;
 		sd->pending = FALSE;
 		LeaveCriticalSection(&sd->lock);
 
@@ -127,18 +137,20 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 
 		UINT32 oldWidth = 0;
 		UINT32 oldHeight = 0;
-		shadow_disp_client_size(sd, &oldWidth, &oldHeight);
-
 		if (client->dynamicPeer)
 		{
-			if (!shadow_dynamic_resize(client, width, height))
+			if (!shadow_dynamic_layout(client, width, height, orientation))
 			{
 				(void)MessageQueue_PostQuit(client->MsgQueue, 0);
 				return 0;
 			}
 		}
-		else if (!subsystem->ClientResize(subsystem, client, width, height))
-			WLog_WARN(TAG, "cannot follow the client to %" PRIu32 "x%" PRIu32, width, height);
+		else
+		{
+			shadow_disp_client_size(sd, &oldWidth, &oldHeight);
+			if (!subsystem->ClientResize(subsystem, client, width, height))
+				WLog_WARN(TAG, "cannot follow the client to %" PRIu32 "x%" PRIu32, width, height);
+		}
 
 		const UINT64 start = GetTickCount64();
 		while (!shadow_disp_client_settled(sd, width, height, oldWidth, oldHeight) &&
@@ -157,7 +169,6 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 			         sd->applied);
 		LeaveCriticalSection(&sd->lock);
 	}
-	return 0;
 }
 
 WINPR_ATTR_NODISCARD
@@ -172,7 +183,8 @@ static UINT shadow_disp_monitor_layout(DispServerContext* context,
 	rdpShadowClient* client = sd->client;
 	WINPR_ASSERT(client);
 
-	if (!client->mayInteract || (pdu->NumMonitors == 0) || (client->dynamicPeer && pdu->NumMonitors != 1))
+	if (!client->mayInteract || (pdu->NumMonitors == 0) ||
+	    (client->dynamicPeer && pdu->NumMonitors != 1))
 		return CHANNEL_RC_OK;
 
 	const DISPLAY_CONTROL_MONITOR_LAYOUT* monitor = &pdu->Monitors[0];
@@ -185,13 +197,21 @@ static UINT shadow_disp_monitor_layout(DispServerContext* context,
 		}
 	}
 
-	/* the newest layout replaces one that was not applied yet */
+	/* Only a new request restarts the quiet interval. Repeated notifications
+	 * for a pending layout must not prevent the worker from applying it. */
 	EnterCriticalSection(&sd->lock);
-	sd->pending = TRUE;
-	sd->width = monitor->Width;
-	sd->height = monitor->Height;
 	sd->received++;
-	(void)SetEvent(sd->event);
+	if (!client->dynamicPeer || !sd->pending || sd->width != monitor->Width ||
+	    sd->height != monitor->Height ||
+	    (monitor->Orientation != UINT32_MAX && sd->orientation != monitor->Orientation))
+	{
+		sd->pending = TRUE;
+		sd->width = monitor->Width;
+		sd->height = monitor->Height;
+		sd->orientation = monitor->Orientation;
+		sd->due = client->dynamicPeer ? GetTickCount64() + SHADOW_DISP_QUIET_MS : 0;
+		(void)SetEvent(sd->event);
+	}
 	LeaveCriticalSection(&sd->lock);
 
 	return CHANNEL_RC_OK;
@@ -244,8 +264,10 @@ BOOL shadow_client_disp_init(rdpShadowClient* client)
 	disp->custom = sd;
 	disp->rdpcontext = &client->context;
 	disp->MaxNumMonitors = client->dynamicPeer ? 1 : SHADOW_DISP_MAX_MONITORS;
-	disp->MaxMonitorAreaFactorA = SHADOW_DISP_MAX_SIDE;
-	disp->MaxMonitorAreaFactorB = client->dynamicPeer ? 2048 : SHADOW_DISP_MAX_SIDE;
+	/* MS-RDPEDISP 2.2.2.1 specifies the product. Advertise the same
+	 * 16-MiPixel budget symmetrically so neither rotation has a short axis. */
+	disp->MaxMonitorAreaFactorA = client->dynamicPeer ? 4096 : SHADOW_DISP_MAX_SIDE;
+	disp->MaxMonitorAreaFactorB = disp->MaxMonitorAreaFactorA;
 	disp->DispMonitorLayout = shadow_disp_monitor_layout;
 #endif
 	return TRUE;

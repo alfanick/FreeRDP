@@ -41,6 +41,7 @@
 #include "shadow.h"
 #include "shadow_autodetect.h"
 #include "shadow_dynamic.h"
+#include "shadow_fit.h"
 #include "shadow_disp.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_detail.h"
@@ -530,10 +531,10 @@ static inline BOOL shadow_client_recalc_desktop_size(rdpShadowClient* client)
 	WINPR_ASSERT(server->surface);
 	WINPR_ASSERT(settings);
 
-	WINPR_ASSERT(server->surface->width <= UINT16_MAX);
-	WINPR_ASSERT(server->surface->height <= UINT16_MAX);
-	viewport.right = (UINT16)server->surface->width;
-	viewport.bottom = (UINT16)server->surface->height;
+	UINT32 outWidth = 0, outHeight = 0;
+	shadow_fit_size(client, server->surface, &outWidth, &outHeight);
+	viewport.right = WINPR_ASSERTING_INT_CAST(UINT16, outWidth);
+	viewport.bottom = WINPR_ASSERTING_INT_CAST(UINT16, outHeight);
 
 	if (server->shareSubRect)
 	{
@@ -609,8 +610,8 @@ static BOOL shadow_send_desktop_resize(rdpShadowClient* client)
 	WINPR_ASSERT(client->server);
 	WINPR_ASSERT(client->server->surface);
 
-	const UINT32 resizeWidth = client->server->surface->width;
-	const UINT32 resizeHeight = client->server->surface->height;
+	UINT32 resizeWidth = 0, resizeHeight = 0;
+	shadow_fit_size(client, client->server->surface, &resizeWidth, &resizeHeight);
 
 	if (client->resizeRequested)
 	{
@@ -665,7 +666,9 @@ static BOOL shadow_client_adjust_monitors(freerdp_peer* peer)
 	if (client->dynamicPeer && !client->dynamicPrepared)
 		return TRUE;
 	const rdpShadowSurface* surface = client->server->surface;
-	return shadow_monitor_layout_apply(client->server->settings, surface->width, surface->height,
+	UINT32 width = 0, height = 0;
+	shadow_fit_size(client, surface, &width, &height);
+	return shadow_monitor_layout_apply(client->server->settings, width, height,
 	                                   client->context.settings);
 }
 
@@ -819,7 +822,7 @@ static inline void shadow_client_convert_rects(rdpShadowClient* client, RECTANGL
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL shadow_client_refresh_request(rdpShadowClient* client)
+BOOL shadow_client_refresh_request(rdpShadowClient* client)
 {
 	wMessage message = WINPR_C_ARRAY_INIT;
 	wMessagePipe* MsgPipe = nullptr;
@@ -891,6 +894,9 @@ static BOOL shadow_client_suppress_output(rdpContext* context, BYTE allow, const
 	WINPR_ASSERT(client);
 
 	client->suppressOutput = !(allow);
+	const char* trace = getenv("FREERDP_SHADOW_ROTATION_TRACE");
+	if (client->dynamicPeer && trace && strcmp(trace, "1") == 0)
+		WLog_INFO(TAG, "Dynamic output %s", allow ? "resumed" : "suspended");
 
 	if (allow)
 	{
@@ -3029,6 +3035,7 @@ WINPR_ATTR_NODISCARD
 static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GFX_STATUS* pStatus,
                                               void** subscriber)
 {
+	BOOL sent = FALSE;
 	BOOL ret = TRUE;
 	INT64 nXSrc = 0;
 	INT64 nYSrc = 0;
@@ -3077,13 +3084,20 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	}
 
 	EnterCriticalSection(&surface->lock);
-	/* Deferred GFX damage can run outside the subscriber's frame round. Never
-	 * encode a replacement buffer using dimensions from before Reset Graphics. */
+	/* A layout change can complete between capture and encoding. Transfer
+	 * ownership of the damage to the mandatory first full repaint. */
+	const LONG phase = InterlockedCompareExchange(&client->resizing, 0, 0);
+	const LONG generation = InterlockedCompareExchange(&client->layoutGeneration, 0, 0);
+	UINT32 width = 0, height = 0;
+	const BOOL fitted = shadow_fit_size(client, surface, &width, &height);
 	if (client->dynamicPeer &&
-	    (InterlockedCompareExchange(&client->resizing, 0, 0) ||
-	     surface->width != freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) ||
-	     surface->height != freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)))
+	    (phase == SHADOW_LAYOUT_APPLYING ||
+	     width != freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) ||
+	     height != freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)))
+	{
+		shadow_client_mark_invalid(client, 0, nullptr);
 		goto out;
+	}
 	rects = region16_rects(&(surface->invalidRegion), &numRects);
 
 	for (UINT32 index = 0; index < numRects; index++)
@@ -3094,10 +3108,25 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 
 	surfaceRect.left = 0;
 	surfaceRect.top = 0;
-	WINPR_ASSERT(surface->width <= UINT16_MAX);
-	WINPR_ASSERT(surface->height <= UINT16_MAX);
-	surfaceRect.right = (UINT16)surface->width;
-	surfaceRect.bottom = (UINT16)surface->height;
+	surfaceRect.right = WINPR_ASSERTING_INT_CAST(UINT16, width);
+	surfaceRect.bottom = WINPR_ASSERTING_INT_CAST(UINT16, height);
+	if (phase == SHADOW_LAYOUT_REPAINT || (fitted && !region16_is_empty(&invalidRegion)))
+	{
+		/* A suppressed frame or a static display may have no new damage. */
+		region16_clear(&invalidRegion);
+		if (!region16_union_rect(&invalidRegion, &invalidRegion, &surfaceRect))
+		{
+			ret = FALSE;
+			goto out;
+		}
+		/* Invalidate caches once. A delayed video encoder may need more
+		 * than one call to emit its first frame after a reset. */
+		if (phase == SHADOW_LAYOUT_REPAINT && client->encoder->repaintGeneration != generation)
+		{
+			client->encoder->repaintGeneration = generation;
+			client->encoder->perf.forceRefresh = TRUE;
+		}
+	}
 	if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &surfaceRect))
 		goto out;
 
@@ -3122,9 +3151,15 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	nYSrc = extents->top;
 	nWidth = extents->right - extents->left;
 	nHeight = extents->bottom - extents->top;
-	pSrcData = surface->data;
-	nSrcStep = surface->scanline;
-	SrcFormat = surface->format;
+	const rdpShadowSurface* output = shadow_fit_render(client, surface);
+	if (!output)
+	{
+		ret = FALSE;
+		goto out;
+	}
+	pSrcData = output->data;
+	nSrcStep = output->scanline;
+	SrcFormat = output->format;
 
 	/* Move to new pSrcData / nXSrc / nYSrc according to sub rect */
 	if (server->shareSubRect)
@@ -3289,7 +3324,8 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight, sw, sh, &damage);
-			if (ret && before != client->encoder->frameId)
+			sent = ret && !perf->deferred && before != client->encoder->frameId;
+			if (sent)
 				shadow_performance_sent(client->encoder, start);
 		}
 		else
@@ -3309,6 +3345,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		WINPR_ASSERT(nHeight <= UINT16_MAX);
 		ret = shadow_client_send_surface_bits(client, pSrcData, nSrcStep, (UINT16)nXSrc,
 		                                      (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight);
+		sent = ret;
 	}
 	else
 	{
@@ -3322,12 +3359,15 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 		WINPR_ASSERT(nHeight <= UINT16_MAX);
 		ret = shadow_client_send_bitmap_update(client, pSrcData, nSrcStep, (UINT16)nXSrc,
 		                                       (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight);
+		sent = ret;
 	}
 
 out:
 	if (surface)
 		LeaveCriticalSection(&surface->lock);
 	region16_uninit(&invalidRegion);
+	if (sent && phase == SHADOW_LAYOUT_REPAINT)
+		shadow_dynamic_frame(client, generation, surfaceRect.right, surfaceRect.bottom);
 	return ret;
 }
 
@@ -3364,12 +3404,12 @@ static BOOL shadow_client_gfx_resize(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	rdpSettings* settings = client->context.settings;
 	WINPR_ASSERT(settings);
 
-	RECTANGLE_16 viewport = {
-		.left = 0,
-		.top = 0,
-		.right = WINPR_ASSERTING_INT_CAST(UINT16, client->server->surface->width),
-		.bottom = WINPR_ASSERTING_INT_CAST(UINT16, client->server->surface->height)
-	};
+	UINT32 outWidth = 0, outHeight = 0;
+	shadow_fit_size(client, client->server->surface, &outWidth, &outHeight);
+	RECTANGLE_16 viewport = { .left = 0,
+		                      .top = 0,
+		                      .right = WINPR_ASSERTING_INT_CAST(UINT16, outWidth),
+		                      .bottom = WINPR_ASSERTING_INT_CAST(UINT16, outHeight) };
 	if (client->server->shareSubRect)
 	{
 		if (!rectangles_intersection(&viewport, &(client->server->subRect), &viewport))
@@ -3392,6 +3432,7 @@ static BOOL shadow_client_gfx_resize(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	if (!shadow_client_rdpgfx_new_surface(client))
 		return FALSE;
 	pStatus->gfxSurfaceCreated = TRUE;
+	client->encoder->perf.resetSurface = FALSE;
 
 	/* the codecs are sized for the old surface, the next frame is a whole one */
 	if (shadow_encoder_reset(client->encoder) < 0)
@@ -3522,6 +3563,9 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 			    (const SHADOW_MSG_OUT_POINTER_POSITION_UPDATE*)message->wParam;
 			pointerPosition.xPos = msg->xPos;
 			pointerPosition.yPos = msg->yPos;
+			if (InterlockedCompareExchange(&client->resizing, 0, 0) ||
+			    !shadow_fit_cursor(client, &pointerPosition.xPos, &pointerPosition.yPos))
+				break;
 
 			WINPR_ASSERT(client->server);
 			if (client->server->shareSubRect)
@@ -4127,7 +4171,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			 * (at shadow_multiclient_consume). As best practice, subsystem
 			 * implementation should invoke shadow_subsystem_frame_update which
 			 * triggers the event and then wait for completion */
-			if (client->activated && !client->suppressOutput)
+			if (client->activated && !client->suppressOutput &&
+			    InterlockedCompareExchange(&client->resizing, 0, 0) != SHADOW_LAYOUT_APPLYING)
 			{
 				/* Send screen update or resize to this client */
 
@@ -4200,8 +4245,6 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		WINPR_ASSERT(peer->CheckFileDescriptor);
 		if (!peer->CheckFileDescriptor(peer))
 		{
-			client->transportLost = activeSubscription && !client->context.disconnectUltimatum &&
-			    freerdp_get_last_error(&client->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED;
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			goto fail;
 		}
@@ -4337,8 +4380,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 		/* an acknowledgement (or a stall), or the output that drained, let the waiting damage
 		 * go: one frame of the surface as it is now, not the frames that were skipped */
-		const BOOL changingLayout = InterlockedCompareExchange(&client->resizing, 0, 0) != 0;
-		if (!changingLayout && (client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
+		const LONG layoutPhase = InterlockedCompareExchange(&client->resizing, 0, 0);
+		if (layoutPhase != SHADOW_LAYOUT_APPLYING &&
+		    (client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
 		    !client->suppressOutput && !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
@@ -4351,9 +4395,9 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 		if (client->activated)
 			shadow_client_gfx_stats(client);
-		if (!changingLayout && enc->perf.pending && client->activated && !client->inLobby && client->mayView &&
-		    !client->suppressOutput && !enc->gfxHeld && gfxstatus.gfxSurfaceCreated &&
-		    client->areGfxCapsReady && !enc->perf.deferred &&
+		if (layoutPhase == SHADOW_LAYOUT_STABLE && enc->perf.pending && client->activated &&
+		    !client->inLobby && client->mayView && !client->suppressOutput && !enc->gfxHeld &&
+		    gfxstatus.gfxSurfaceCreated && client->areGfxCapsReady && !enc->perf.deferred &&
 		    !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus) && !shadow_detail_idle(enc))
 			goto fail;
@@ -4435,6 +4479,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 	}
 
 fail:
+	/* A broken link may first surface in a frame write during the repaint,
+	 * before the next read. Preserve the same reconnect grace in both cases. */
+	client->transportLost =
+	    activeSubscription && !client->context.disconnectUltimatum &&
+	    freerdp_get_last_error(&client->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED;
 
 	/* This thread never consumes another frame once it enters teardown. Release
 	 * its subscriber before channel shutdown: shutdown writes may block on a

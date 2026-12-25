@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDPEDISP Virtual Channel Extension
@@ -38,6 +39,12 @@
 
 #define TAG CHANNELS_TAG("rdpedisp.server")
 
+static BOOL disp_rotation_trace(const DispServerContext* context)
+{
+	const char* trace = getenv("FREERDP_SHADOW_ROTATION_TRACE");
+	return (context->MaxNumMonitors == 1) && trace && (strcmp(trace, "1") == 0);
+}
+
 /**
  * Function description
  *
@@ -73,6 +80,21 @@ error:
 
 static void disp_server_sanitize_monitor_layout(DISPLAY_CONTROL_MONITOR_LAYOUT* monitor)
 {
+	/* MS-RDPEDISP 2.2.2.2.1: ignore an invalid Orientation, not the layout.
+	 * In particular, don't fabricate a turn back to landscape (zero). */
+	switch (monitor->Orientation)
+	{
+		case ORIENTATION_LANDSCAPE:
+		case ORIENTATION_PORTRAIT:
+		case ORIENTATION_LANDSCAPE_FLIPPED:
+		case ORIENTATION_PORTRAIT_FLIPPED:
+			break;
+
+		default:
+			monitor->Orientation = UINT32_MAX;
+			break;
+	}
+
 	if (monitor->PhysicalWidth < DISPLAY_CONTROL_MIN_PHYSICAL_MONITOR_WIDTH ||
 	    monitor->PhysicalWidth > DISPLAY_CONTROL_MAX_PHYSICAL_MONITOR_WIDTH ||
 	    monitor->PhysicalHeight < DISPLAY_CONTROL_MIN_PHYSICAL_MONITOR_HEIGHT ||
@@ -105,20 +127,6 @@ static BOOL disp_server_is_monitor_layout_valid(const DISPLAY_CONTROL_MONITOR_LA
 	{
 		WLog_WARN(TAG, "Received invalid value for monitor->Height: %" PRIu32 "", monitor->Height);
 		return FALSE;
-	}
-
-	switch (monitor->Orientation)
-	{
-		case ORIENTATION_LANDSCAPE:
-		case ORIENTATION_PORTRAIT:
-		case ORIENTATION_LANDSCAPE_FLIPPED:
-		case ORIENTATION_PORTRAIT_FLIPPED:
-			break;
-
-		default:
-			WLog_WARN(TAG, "Received incorrect value for monitor->Orientation: %" PRIu32 "",
-			          monitor->Orientation);
-			return FALSE;
 	}
 
 	return TRUE;
@@ -183,6 +191,15 @@ static UINT disp_recv_display_control_monitor_layout_pdu(wStream* s, DispServerC
 		Stream_Read_UINT32(s, monitor->Orientation);        /* Orientation (4 bytes) */
 		Stream_Read_UINT32(s, monitor->DesktopScaleFactor); /* DesktopScaleFactor (4 bytes) */
 		Stream_Read_UINT32(s, monitor->DeviceScaleFactor);  /* DeviceScaleFactor (4 bytes) */
+
+		if (disp_rotation_trace(context))
+			WLog_INFO(TAG,
+			          "DISP layout %" PRIu32 "x%" PRIu32 " orientation=%" PRIu32
+			          " physical=%" PRIu32 "x%" PRIu32 " desktop_scale=%" PRIu32
+			          " device_scale=%" PRIu32 " flags=0x%08" PRIX32,
+			          monitor->Width, monitor->Height, monitor->Orientation, monitor->PhysicalWidth,
+			          monitor->PhysicalHeight, monitor->DesktopScaleFactor,
+			          monitor->DeviceScaleFactor, monitor->Flags);
 
 		disp_server_sanitize_monitor_layout(monitor);
 		WLog_DBG(TAG,
@@ -383,6 +400,11 @@ static DWORD WINAPI disp_server_thread_func(LPVOID arg)
 		WLog_ERR(TAG, "DisplayControlCaps failed with error %" PRIu32 "", error);
 		goto out;
 	}
+	if (disp_rotation_trace(context))
+		WLog_INFO(TAG,
+		          "DISP channel ready, caps sent monitors=%" PRIu32 " area=%" PRIu32 "x%" PRIu32,
+		          context->MaxNumMonitors, context->MaxMonitorAreaFactorA,
+		          context->MaxMonitorAreaFactorB);
 
 	events[nCount++] = priv->stopEvent;
 	events[nCount++] = priv->channelEvent;
@@ -458,6 +480,8 @@ static UINT disp_server_open(DispServerContext* context)
 	}
 
 	channelId = WTSChannelGetIdByHandle(priv->disp_channel);
+	if (disp_rotation_trace(context))
+		WLog_INFO(TAG, "DISP channel requested id=%" PRIu32, channelId);
 
 	IFCALLRET(context->ChannelIdAssigned, status, context, channelId);
 	if (!status)

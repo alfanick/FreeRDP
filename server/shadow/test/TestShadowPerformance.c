@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <winpr/sysinfo.h>
 #include "../shadow.h"
+#include "../shadow_bandwidth.h"
 #include "../shadow_encoder.h"
 
 int TestShadowPerformance(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
+	if (shadow_bandwidth_kbps("500") != 500 || shadow_bandwidth_kbps("100001") != 100001 ||
+	    shadow_bandwidth_kbps("250000") != 250000 ||
+	    shadow_bandwidth_kbps("4294967") != SHADOW_MAX_KBPS || shadow_bandwidth_kbps("4294968") ||
+	    shadow_bandwidth_kbps("499") || shadow_bandwidth_kbps("-4294966796") ||
+	    shadow_bandwidth_kbps("250000k") || shadow_bandwidth_kbps("999999999999999999999") ||
+	    shadow_bandwidth_kbps(""))
+		return -1;
+
 	ShadowLatency latency = { 0 };
 	shadow_latency_observe(&latency, 0);
 	shadow_latency_observe(&latency, 1);

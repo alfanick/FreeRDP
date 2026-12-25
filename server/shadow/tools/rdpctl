@@ -108,7 +108,7 @@ def main():
         "value", choices=["auto", "off", "low", "medium", "high"],
         help="auto follows connection conditions in auto quality. Low, medium and high budget 5, 20 and 50%% of one core")
     sub.add_parser("quality").add_argument("value", choices=["auto", "responsive", "sharp"])
-    sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 100000")
+    sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 4294967 kbit/s for this session (250000 for 250 Mbps)")
     sub.add_parser("fps").add_argument("value", metavar="FPS", help="auto or a fixed target of 1 to 60")
     dynamic = sub.add_parser("dynamic", help="Manage the optional client-sized RDP listener")
     dynamic.add_argument("operation", choices=("yes", "no", "status"))

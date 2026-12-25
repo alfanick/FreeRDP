@@ -252,9 +252,11 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_RATECONTROL,
 	                             encoder->server->h264RateControlMode))
 		goto fail;
+	/* OpenH264 takes a signed bitrate. Keep the full unsigned budget for pacing. */
+	const UINT32 bitrate =
+	    encoder->targetBitrate ? encoder->targetBitrate : encoder->server->h264BitRate;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_BITRATE,
-	                             encoder->targetBitrate ? encoder->targetBitrate
-	                                                    : encoder->server->h264BitRate))
+	                             MIN(bitrate, (UINT32)INT32_MAX)))
 		goto fail;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_FRAMERATE,
 	                             encoder->adaptive ? encoder->perf.fps

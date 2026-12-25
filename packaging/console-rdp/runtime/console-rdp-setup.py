@@ -1037,7 +1037,7 @@ PERFORMANCE = {
     "QUALITY": "auto",
     "FPS": "30",
     "MAX_FPS": "60",
-    "KBPS": "26000",
+    "KBPS": "100000",
     "CONTROL": "1",
     "UDP": "1",
     "HWACCEL": "auto",
@@ -1234,7 +1234,7 @@ def configuration():
         ("MONITOR", network["MONITOR"], 0, 15),
         ("FPS", perf["FPS"], 1, 60),
         ("MAX_FPS", perf["MAX_FPS"], 1, 60),
-        ("KBPS", perf["KBPS"], 500, 100000),
+        ("KBPS", perf["KBPS"], 500, (2**32 - 1) // 1000),
     ]:
         if (
             not value.isascii()

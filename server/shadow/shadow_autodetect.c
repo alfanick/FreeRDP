@@ -28,6 +28,7 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_bandwidth.h"
 #include "shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.autodetect")
@@ -198,7 +199,7 @@ static BOOL shadow_autodetect_bandwidth_results(rdpAutoDetect* autodetect,
 		ShadowPerformance* perf = &ad->client->encoder->perf;
 		if (sequenceNumber == perf->sequence)
 		{
-			perf->estimated = (UINT32)MIN((UINT64)byteCount * 8 / timeDelta, 1000000ULL);
+			perf->estimated = (UINT32)MIN((UINT64)byteCount * 8 / timeDelta, SHADOW_MAX_KBPS);
 			perf->lastMeasurement = GetTickCount64();
 		}
 		return TRUE;

@@ -50,7 +50,7 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.6.0](docs/console-rdp/releases/console-rdp-v0.6.0.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.6.1](docs/console-rdp/releases/console-rdp-v0.6.1.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 
@@ -119,7 +119,7 @@ ip4=192.168.1.20
 export XDG_CONFIG_HOME="$HOME/.config/console-rdp"
 sam="$HOME/.config/console-rdp/SAM"
 test -s "$sam" || exit 1
-export FREERDP_SHADOW_ADAPTIVE=1 FREERDP_SHADOW_KBPS=26000
+export FREERDP_SHADOW_ADAPTIVE=1 FREERDP_SHADOW_KBPS=100000
 export FREERDP_SHADOW_CURSOR=1 FREERDP_SHADOW_CONTROL=1
 export FREERDP_SHADOW_HWACCEL=auto FREERDP_SHADOW_UDP=1
 exec ./build/server/shadow/cli/freerdp-shadow-cli \
@@ -145,7 +145,7 @@ rdpctl watch
 rdpctl status --json
 rdpctl predictive auto
 rdpctl quality responsive
-rdpctl bandwidth 12000
+rdpctl bandwidth 250000
 rdpctl fps 30
 rdpctl fps auto
 rdpctl reset
@@ -153,7 +153,7 @@ rdpctl reset
 
 [`rdpctl predictive`](docs/console-rdp/adaptive-graphics.md#controls-and-cpu-budget) accepts `auto` (default), `off`, `low`, `medium` or `high`. The packaged service remembers the setting across connections. Automatic scheduling follows `quality auto` and leaves healthy connections on the usual rendering path. Use `off` to compare with the 0.5.2 scheduling policy. See [how we measured responsiveness and image quality](docs/console-rdp/adaptive-results.md).
 
-`quality` accepts `auto`, `responsive` or `sharp`. The last mode adds lossless detail for text-like areas. `bandwidth` takes 500 to 100000 kbit/s. A numeric `fps` sets a fixed pacing target from 1 to 60. Use `fps auto` to restore the configured range. The reported fps counts server motion frames, excluding idle repairs. It cannot measure the final display rate on a remote tablet. JSON statistics include separate TCP and UDP counters, frame ACK timing, the current graphics codec, hardware use, cache hits, upgrades and redirected media bytes. Audio format IDs are WAVE format tags.
+`quality` accepts `auto`, `responsive` or `sharp`. The last mode adds lossless detail for text-like areas. `bandwidth` accepts 500 to 4294967 kbit/s. The example allows 250 Mbps until reset or disconnect. For a persistent ceiling, set `FREERDP_SHADOW_KBPS=250000` in `~/.config/console-rdp/performance.conf` and restart the user service. New setups default to 100 Mbps. Upgrades preserve saved settings. A numeric `fps` sets a fixed pacing target from 1 to 60. Use `fps auto` to restore the configured range. The reported fps counts server motion frames, excluding idle repairs. It cannot measure the final display rate on a remote tablet. JSON statistics include separate TCP and UDP counters, frame ACK timing, the current graphics codec, hardware use, cache hits, upgrades and redirected media bytes. Audio format IDs are WAVE format tags.
 
 ### Experimental desktop codecs
 
@@ -182,7 +182,7 @@ Setup allows one connected client. Unsupported clients, an unavailable UDP socke
 | `FREERDP_SHADOW_HWACCEL=auto` | Try VAAPI for desktop AVC420, supported HEVC420 and compatible camera streams, including on supported AMD GPUs. Set to `0` for software processing. Set `FREERDP_VAAPI_DEVICE` to select a render node. Software codecs remain available. |
 | `FREERDP_SHADOW_EXPERIMENTAL_CODEC=off` | Set the desktop codec preference to `off`, `hevc`, `av1` or `auto`. The default keeps experimental codecs disabled. |
 | `FREERDP_SHADOW_AVC444=1` | Allow optional software AVC444 or AVC444v2 on compatible clients. The default adaptive profile prefers AVC420 and lossless detail for text. |
-| `FREERDP_SHADOW_KBPS` | Target budget in kbit/s, from 500 to 100000. The default is 10000. Frame complexity, protocol overhead and redirected data can push traffic above the target. |
+| `FREERDP_SHADOW_KBPS` | Adaptive graphics ceiling in kbit/s, from 500 to 4294967. The default is 100000 (100 Mbps). Frame complexity, protocol overhead and redirected data can push traffic above the target. |
 | `FREERDP_SHADOW_ASPECT=2752x1976` | Center the depth-30 picture with black bars matching the requested aspect. For a 3840×2160 desktop this example sends 3840×2756 with 298 pixels above and below. |
 | `FREERDP_SHADOW_INPUT=2752x1976` | Use when a client keeps sending input in its initial coordinate system. Only applies to that initial size. The value `client` enables it at any initial size. Leave unset if input already tracks the resized desktop. |
 | `FREERDP_SHADOW_CURSOR=1` | Composite the XFixes pointer into the depth-30 stream for clients that hide the remote cursor. |

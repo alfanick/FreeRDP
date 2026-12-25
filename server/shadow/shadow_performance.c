@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #endif
 #include "shadow.h"
+#include "shadow_bandwidth.h"
 #include "shadow_dynamic.h"
 #include "shadow_encoder.h"
 
@@ -242,7 +243,8 @@ static void set_rate(rdpShadowEncoder* e, UINT32 rate)
 #endif
 	e->targetBitrate = rate;
 	e->perf.byteDebt = MIN(e->perf.byteDebt, (UINT64)rate * 120 / 8000);
-	if (e->h264 && !h264_context_set_option(e->h264, H264_CONTEXT_OPTION_BITRATE, rate))
+	if (e->h264 && !h264_context_set_option(e->h264, H264_CONTEXT_OPTION_BITRATE,
+	                                        MIN(rate, (UINT32)INT32_MAX)))
 		WLog_DBG(TAG, "Encoder cannot update bitrate live");
 }
 
@@ -328,7 +330,7 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 	}
 	else if (!strncmp(cmd, "bandwidth ", 10))
 	{
-		const UINT32 kbps = number(cmd + 10, 500, 100000, 0);
+		const UINT32 kbps = shadow_bandwidth_kbps(cmd + 10);
 		if (!kbps)
 			return FALSE;
 		p->ceiling = kbps * 1000;
@@ -665,8 +667,8 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		p->lastReduction = now;
 	}
 	else if (!congested && rate < p->ceiling && p->throughput > rate / 2500)
-		set_rate(e, MIN(p->ceiling, rate + MAX(rate / 16, 125000u)));
-	if (congested || p->throughput * 1000ULL > rate + rate / 12)
+		set_rate(e, rate + MIN(p->ceiling - rate, MAX(rate / 16, 125000u)));
+	if (congested || p->throughput * 1000ULL > (UINT64)rate + rate / 12)
 		e->tileLevel = MIN(e->tileLevel + 1, 4u);
 	else if (e->tileLevel && p->throughput * 1000ULL < rate * 3ULL / 4)
 		e->tileLevel--;

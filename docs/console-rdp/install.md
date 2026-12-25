@@ -80,11 +80,17 @@ Run the following commands from the Linux desktop. The package installs a user u
 | `rdpctl dynamic status` | Check the extra listener, requested size, fallback or restoration |
 | `rdpctl dynamic no` | Disconnect a dynamic session, restore the desktop and remove the extra listener |
 | `rdpctl quality sharp` | Favor detail. Other modes are `responsive` and `auto`. |
-| `rdpctl bandwidth 26000` | Change the target graphics budget in kbit/s |
+| `rdpctl bandwidth 250000` | Allow up to 250 Mbps for graphics until reset or disconnect |
 | `rdpctl fps auto` | Restore adaptive frame pacing after a fixed target |
 | `rdpctl reset` | Reset quality, bandwidth and pacing for this connection |
 | `rdpctl codec auto` | Try HEVC420, then AV1, then standard graphics on the next connection |
 | `rdpctl codec default` | Clear the codec override and use the saved preference next time |
+
+### Graphics bandwidth
+
+New installations use a 100 Mbps graphics ceiling. The server adjusts its target to the connection and screen activity. Existing settings survive upgrades.
+
+For a permanent change, set `FREERDP_SHADOW_KBPS=250000` in `~/.config/console-rdp/performance.conf` and run `systemctl --user restart console-rdp.service`. This disconnects an active client. Both the file and the live command accept 500 through 4294967 kbit/s, the largest whole-kilobit rate that fits the server’s 32-bit bit/s field. Check `rdpctl status` for the actual send rate, adaptive target and configured limit. Device traffic and protocol overhead can exceed the graphics budget.
 
 ### Upgrading
 

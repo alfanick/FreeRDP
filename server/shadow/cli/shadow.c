@@ -31,6 +31,7 @@
 #include <freerdp/settings.h>
 
 #include <freerdp/log.h>
+#include "../shadow_bandwidth.h"
 #define TAG SERVER_TAG("shadow")
 
 WINPR_ATTR_NODISCARD
@@ -366,18 +367,15 @@ int main(int argc, char** argv)
 		    !freerdp_settings_set_bool(server->settings, FreeRDP_GfxAVC444v2, full))
 			goto fail;
 		const char* limit = getenv("FREERDP_SHADOW_KBPS");
-		if (limit)
+		const UINT32 kbps = limit ? shadow_bandwidth_kbps(limit) : SHADOW_DEFAULT_KBPS;
+		if (!kbps)
 		{
-			char* end = nullptr;
-			const unsigned long kbps = strtoul(limit, &end, 10);
-			if (!end || *end || kbps < 500 || kbps > 100000)
-			{
-				WLog_ERR(TAG, "FREERDP_SHADOW_KBPS must be between 500 and 100000");
-				status = -1;
-				goto fail;
-			}
-			server->h264BitRate = (UINT32)kbps * 1000u;
+			WLog_ERR(TAG, "FREERDP_SHADOW_KBPS must be between %u and %u", SHADOW_MIN_KBPS,
+			         SHADOW_MAX_KBPS);
+			status = -1;
+			goto fail;
 		}
+		server->h264BitRate = kbps * 1000u;
 	}
 	if ((status = shadow_server_parse_command_line(server, argc, argv, shadow_args)) < 0)
 	{

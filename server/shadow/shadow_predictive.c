@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Passive per-peer forecasts. Nothing here changes transport congestion control. */
 #include "shadow_predictive.h"
+#include "shadow_bandwidth.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -151,7 +152,8 @@ static Observation tcp_info_sample(int fd, const ShadowPredictiveInput* in)
 			s.bytes = info.tcpi_bytes_acked;
 			s.minRtt = (UINT32)((info.tcpi_min_rtt + 999ULL) / 1000);
 			s.appLimited = info.tcpi_delivery_rate_app_limited;
-			s.deliveredKbps = (UINT32)bound((double)info.tcpi_delivery_rate / 125, 0, 1000000);
+			s.deliveredKbps =
+			    (UINT32)bound((double)info.tcpi_delivery_rate / 125, 0, SHADOW_MAX_KBPS);
 		}
 #endif
 	}
@@ -243,7 +245,7 @@ static void rate_sample(ShadowPredictiveLink* l, double rate, BOOL limited, UINT
 {
 	if (rate <= 0 || (limited && rate <= l->bandwidthKbps))
 		return;
-	const double measurement = log(bound(rate, 1, 1000000));
+	const double measurement = log(bound(rate, 1, SHADOW_MAX_KBPS));
 	if (!l->rateSamples)
 	{
 		l->logRate = measurement;

@@ -834,6 +834,23 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(installer.SetupError):
             installer.configuration()
 
+    def test_graphics_bandwidth_range(self):
+        self.assertEqual(installer.PERFORMANCE["KBPS"], "100000")
+        installer.save_config("network.conf", network)
+        installer.save_config(
+            "sharing.conf", dict(installer.DESKTOP, LOCATION="0", INPUT="", ASPECT=""), installer.FEATURE
+        )
+        for rate in ("500", "26000", "100001", "250000", "4294967", "499", "4294968", "-1"):
+            with self.subTest(rate=rate):
+                installer.save_config(
+                    "performance.conf", dict(installer.PERFORMANCE, KBPS=rate), installer.FEATURE
+                )
+                if 500 <= int(rate) <= 4294967:
+                    self.assertEqual(installer.configuration()[2]["KBPS"], rate)
+                else:
+                    with self.assertRaisesRegex(installer.SetupError, "Invalid KBPS"):
+                        installer.configuration()
+
     def test_repeated_setup_preserves_configuration(self):
         existing = dict(installer.IPAD, LOCATION="1", ASPECT="2048x1536", INPUT="2048x1536")
         tuning = dict(

@@ -232,6 +232,9 @@ def check(build, work, stack, args):
             if (tuned["predictive"] != name or tuned["budget_us"] != budget or
                     pref.stat().st_mode & 0o077 or pref.read_text().strip() != name):
                 raise RuntimeError(f"predictive command failed: {tuned}")
+    for limit in (500, 100001, 250000, 4294967):
+        if control("bandwidth", str(limit))["limit_kbps"] != limit:
+            raise RuntimeError(f"live limit {limit} did not apply")
     if (control("quality", "responsive")["quality"] != "responsive" or
             control("fps", "25")["target_fps"] != 25 or
             control("bandwidth", "8000")["limit_kbps"] != 8000 or
@@ -239,7 +242,7 @@ def check(build, work, stack, args):
         raise RuntimeError("live settings did not apply")
     if args.predictive:
         assert control("predictive", args.predictive)["predictive"] == args.predictive
-    for command in (["fps", "0"], ["bandwidth", "100001"], ["predictive", "turbo"]):
+    for command in (["fps", "0"], ["bandwidth", "499"], ["bandwidth", "4294968"], ["predictive", "turbo"]):
         rc = subprocess.call([sys.executable, ctl, *command], stderr=subprocess.DEVNULL)
         if rc == 0:
             raise RuntimeError("invalid control command accepted")

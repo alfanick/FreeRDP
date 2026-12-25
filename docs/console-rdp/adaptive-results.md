@@ -1,5 +1,9 @@
 # Measuring adaptive graphics
 
+## CPU contention in 0.6.4
+
+The [CPU scheduling report](cpu-scheduling.md#measured-results) compares visible key delay, decoded music, movie cadence and local responsiveness with and without competing CPU work. It also covers the effect of Linux CPU weights, nice values and quotas in a separate VM.
+
 ## Music and typing in 0.6.3
 
 The [playback scheduler](adaptive-graphics.md#coding-with-music) protects audio while you type and as background activity resumes. To test this, the same 0.6.2 Linux client recorded sound at the receiving end of a real RDP session. It also measured how long each key took to produce a visible character.

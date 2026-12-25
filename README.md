@@ -52,7 +52,7 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.6.3](docs/console-rdp/releases/console-rdp-v0.6.3.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.6.4](docs/console-rdp/releases/console-rdp-v0.6.4.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 
@@ -153,7 +153,7 @@ rdpctl fps auto
 rdpctl reset
 ```
 
-[`rdpctl predictive`](docs/console-rdp/adaptive-graphics.md#controls-and-cpu-budget) accepts `auto` (default), `off`, `low`, `medium` or `high`. The packaged service remembers the setting across connections. Automatic scheduling follows `quality auto` and leaves healthy connections on the usual rendering path. Use `off` to compare with the 0.5.2 scheduling policy. See [how we measured responsiveness and image quality](docs/console-rdp/adaptive-results.md).
+[`rdpctl predictive`](docs/console-rdp/adaptive-graphics.md#controls-and-cpu-budget) accepts `auto` (default), `off`, `low`, `medium` or `high`. The packaged service remembers the setting across connections. With `quality auto`, it responds to both network congestion and [CPU contention on Linux](docs/console-rdp/cpu-scheduling.md). When the host gets busy, the server reduces background work to help preserve typing and music. With CPU and network headroom it keeps the usual rendering path. Use `off` to compare with the 0.5.2 scheduling policy. See [how we measured responsiveness and image quality](docs/console-rdp/adaptive-results.md).
 
 `quality` accepts `auto`, `responsive` or `sharp`. The last mode adds lossless detail for text-like areas. `bandwidth` accepts 500 to 4294967 kbit/s. The example allows 250 Mbps until reset or disconnect. For a persistent ceiling, set `FREERDP_SHADOW_KBPS=250000` in `~/.config/console-rdp/performance.conf` and restart the user service. New setups default to 100 Mbps. Upgrades preserve saved settings. A numeric `fps` sets a fixed pacing target from 1 to 60. Use `fps auto` to restore the configured range. The reported fps counts server motion frames, excluding idle repairs. It cannot measure the final display rate on a remote tablet. JSON statistics include separate TCP and UDP counters, frame ACK timing, the current graphics codec, hardware use, cache hits, upgrades and redirected media bytes. Audio format IDs are WAVE format tags.
 

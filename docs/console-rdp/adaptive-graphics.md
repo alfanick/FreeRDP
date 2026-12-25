@@ -1,6 +1,6 @@
 # Adaptive graphics on a changing connection
 
-*Console RDP 0.6.0 · [Controls](#controls-and-cpu-budget) · [How to measure it](#how-to-measure-it) · [Test results](adaptive-results.md)*
+*Console RDP 0.6.4 · [Controls](#controls-and-cpu-budget) · [How to measure it](#how-to-measure-it) · [Test results](adaptive-results.md)*
 
 Imagine typing in one pane of a terminal. A system monitor redraws graphs in the next pane, and a photo is open behind both. For the next few milliseconds, the most useful update may be a dozen pixels of a new letter. Sending an entire graph ahead of that letter can put it behind a long queue, even on a link with plenty of bandwidth on average.
 
@@ -50,7 +50,7 @@ rdpctl watch
 
 | Command | Effect | Budget for additional work |
 | --- | --- | --- |
-| `rdpctl predictive auto` | Follow the link while quality is `auto`. Stay on the normal graphics path on a healthy connection. | Varies from inactive through high |
+| `rdpctl predictive auto` | Follow link and CPU pressure while quality is `auto`. Keep the normal graphics path when both are healthy. | Varies from inactive through high |
 | `rdpctl predictive off` | Bypass the predictor and use the 0.5.2 scheduling policy. The existing adaptive encoder still operates. | None |
 | `rdpctl predictive low` | Keep scheduling active with sparse sampling. | 5% of one CPU core |
 | `rdpctl predictive medium` | Sample more pixels and allow longer batches. | 20% of one core |
@@ -61,6 +61,8 @@ These levels control effort. Selecting `high` does not raise your bandwidth ceil
 The command stores only the selected level in `~/.config/console-rdp/predictive.conf`, a private file separate from setup settings. Set `predictive auto` to restore the saved default. The controls for bandwidth, quality and frame rate apply to the current connection. For a manual build, enable `FREERDP_SHADOW_ADAPTIVE=1`, set `FREERDP_SHADOW_PREDICTIVE` to the desired level and enable `FREERDP_SHADOW_CONTROL=1` for live control.
 
 ### Keeping CPU costs predictable
+
+From 0.6.4, [CPU scheduling on Linux](cpu-scheduling.md) also responds to the time that input, speaker and capture threads spend waiting to run. The same predictive setting controls both features. CPU pressure can activate lightweight input prioritization on a fast LAN without cutting the link budget. The server can reduce the number of simultaneous graphics jobs, split channel work into shorter batches and delay optional detail. These adjustments leave the user's Linux priorities intact.
 
 The [scheduler](../../server/shadow/shadow_predictive.c) measures CPU time on its own thread. One second of medium effort allows about 200 milliseconds of additional work. Credit accrues with elapsed time. The server saves at most 100 ms of unused allowance, or 20 ms of CPU time at medium. An idle session therefore cannot build up a large burst of work to spend on the next keystroke.
 

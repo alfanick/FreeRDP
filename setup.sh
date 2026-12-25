@@ -85,7 +85,7 @@ console_rdp_setup() (
     set -euo pipefail
     umask 077
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.6.3
+    readonly version=0.6.4
     readonly base="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
     if [[ -e /etc/NIXOS ]]; then
         console_rdp_nix "$@"

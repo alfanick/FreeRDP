@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.6.3 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.6.4 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -56,6 +56,9 @@ unshare -Urn python3 -B packaging/console-rdp/test_setup_native.py build/native-
 ```
 
 ## Integration tests
+
+For CPU contention, scheduling policy and audio continuity comparisons, see
+[reproducing the scheduling benchmarks](cpu-scheduling.md#reproduce-the-comparison).
 
 The baseline portal build runs the [isolated session tests](../../server/shadow/Portal/test/run.sh)
 with a private D-Bus, mock portal and mock compositor. To repeat these tests,

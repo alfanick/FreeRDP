@@ -38,13 +38,15 @@ console-rdp password    # Change the separate RDP password
 rdpctl status           # Inspect the active RDP session
 ```
 
+For [Prometheus and Monitoring Hub](telemetry/observability.md), `rdpctl telemetry on` starts a separate user service on the RDP address at port 9339. It’s off by default. Restrict this unauthenticated HTTP endpoint to trusted hosts.
+
 Preferences and credentials live under `~/.config/console-rdp/`. **Finish file transfers before an upgrade.** Starting with [0.2.0](docs/console-rdp/releases/console-rdp-v0.2.0.md), APT and DNF restart running Console RDP user services during the upgrade. Stopped services stay stopped. Reconnect to the same desktop afterward. [Version 0.2.1](docs/console-rdp/releases/console-rdp-v0.2.1.md) restores the drive shortcut when a previous session left a disconnected mount behind. See [updates and troubleshooting](docs/console-rdp/install.md#settings-and-updates).
 
 ## Why RDP on Linux?
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.3.2](docs/console-rdp/releases/console-rdp-v0.3.2.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.4.0](docs/console-rdp/releases/console-rdp-v0.4.0.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 

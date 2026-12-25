@@ -48,9 +48,13 @@ assert ctypes.CDLL(str(app / "lib/libconsole-rdp-winpr3.so.3")).NTOWFv1A
 check_upgrade() (
   work=$(mktemp -d)
   cd "$work"
-  bsdtar -xOf "$core" .INSTALL | sed "s|/run/|$work/|g" > scriptlet
-  sed -e "s|/run/|$work/|g" -e "s|^export PATH=|export PATH=$work:|" \
-      "$app/restart-on-upgrade" > hook
+  bsdtar -xOf "$core" .INSTALL | sed -e "s|/run/|$work/|g" -e "s|$app/stop-telemetry|$work/stop|g" > scriptlet
+  grep -Fq "$work/stop" scriptlet
+  local -a replace=(-e "s|/run/|$work/|g" -e "s|^export PATH=|export PATH=$work:|")
+  sed "${replace[@]}" "$app/restart-on-upgrade" > hook
+  sed "${replace[@]}" "$app/stop-telemetry" > stop
+  grep -Fq "export PATH=$work:" stop
+  chmod 755 stop
   grep -Fxq "export PATH=$work:/usr/bin:/bin" hook
   cat > systemctl <<'STUB'
 #!/bin/sh
@@ -59,7 +63,7 @@ case " $* " in
   *" list-units "*) for user in 0 1000 1001 1002; do echo "user@$user.service loaded active running"; done ;;
   *" --machine=1001@.host"*" is-active "*) exit 3 ;;
   *" --machine=1002@.host"*" show "*) echo /other/console-rdp.service ;;
-  *" show "*) echo /usr/lib/systemd/user/console-rdp.service ;;
+  *" show "*) args=$*; echo "/usr/lib/systemd/user/${args##* }" ;;
 esac
 STUB
   chmod 755 systemctl
@@ -77,8 +81,13 @@ STUB
   sh hook
   sh hook
   test ! -e console-rdp-upgrade
-  [[ $(grep -c ' try-restart ' calls) == 1 ]]
+  [[ $(grep -c ' try-restart ' calls) == 2 ]]
   grep -Fq -- '--machine=1000@.host try-restart console-rdp.service' calls
+  grep -Fq -- '--machine=1000@.host try-restart console-rdp-telemetry.service' calls
+  : > calls
+  pre_remove
+  [[ $(grep -c ' stop ' calls) == 1 ]]
+  grep -Fq -- '--machine=1000@.host stop console-rdp-telemetry.service' calls
 )
 add_backend "$first" "$core"
 if pacman -Q "console-rdp-$second"; then exit 1; fi
@@ -97,9 +106,17 @@ check_upgrade
 grep -Fxq RestartPreventExitStatus=77 /usr/lib/systemd/user/console-rdp.service
 console-rdp --help
 rdpctl --help
+rdpctl telemetry --help
+test -s "$app/telemetry.py"
+test -x "$app/telemetry"
+test -x "$app/stop-telemetry"
+ldd "$app/telemetry" > /tmp/console-telemetry-closure
+if grep -E 'not found|lib(X11|wayland|freerdp|winpr)' /tmp/console-telemetry-closure; then exit 1; fi
+grep -Fxq 'WantedBy=default.target' /usr/lib/systemd/user/console-rdp-telemetry.service
 check x11
 check wayland
 pacman -R --noconfirm console-rdp-x11 console-rdp-wayland console-rdp
 pacman -Q freerdp
 test ! -e "$app"
+test ! -e /usr/lib/systemd/user/console-rdp-telemetry.service
 test ! -e /usr/share/applications/io.github.alfanick.ConsoleRDP.desktop

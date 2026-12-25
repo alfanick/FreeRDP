@@ -1,0 +1,449 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Prometheus text exposition for local Shadow v1 datagrams. */
+#include "exporter.h"
+
+#include <inttypes.h>
+#include <string.h>
+
+#define LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define PREFIX "console_rdp_"
+
+struct field
+{
+	const char *key, *name, *help;
+	double scale;
+};
+
+static const struct field counters[] = {
+	{ "sessions", "sessions_total", "Authenticated desktop sessions started", 1 },
+	{ "disconnects", "disconnects_total", "Authenticated desktop sessions ended", 1 },
+	{ "frames", "frames_total", "Graphics frames sent including refinements", 1 },
+	{ "fills", "fills_total", "Graphics fill operations", 1 },
+	{ "moves", "moves_total", "Graphics copy operations", 1 },
+	{ "cache_hits", "cache_hits_total", "Graphics cache hits", 1 },
+	{ "refined", "refinements_total", "Progressive refinements", 1 },
+	{ "upgrades", "upgrades_total", "Graphics quality upgrades", 1 },
+	{ "planar", "planar_total", "Planar graphics updates", 1 },
+	{ "retransmits", "udp_retransmissions_total", "UDP datagrams retransmitted", 1 },
+	{ "udp_offers", "udp_offers_total", "Reliable UDP tunnel offers", 1 },
+	{ "udp_ready_total", "udp_tunnels_ready_total", "Reliable UDP tunnels established", 1 },
+	{ "udp_fallbacks", "udp_fallbacks_total", "UDP fallbacks including incompatible clients", 1 },
+};
+static const struct field gauges[] = {
+	{ "session_ms", "session_duration_seconds", "Current authenticated session duration", 0.001 },
+	{ "fps", "frames_per_second", "Motion frame rate excluding refinements", 1 },
+	{ "target_fps", "target_frames_per_second", "Current adaptive frame rate target", 1 },
+	{ "base_fps", "base_frames_per_second", "Configured motion frame rate target", 1 },
+	{ "max_fps", "max_frames_per_second", "Maximum frame rate", 1 },
+	{ "sent_kbps", "transmit_bytes_per_second", "Recent combined transmit rate", 125 },
+	{ "target_kbps", "bandwidth_target_bytes_per_second", "Adaptive bitrate target", 125 },
+	{ "limit_kbps", "bandwidth_limit_bytes_per_second", "Configured bitrate ceiling", 125 },
+	{ "measured_kbps", "bandwidth_estimate_bytes_per_second", "Last bandwidth estimate", 125 },
+	{ "rtt_ms", "round_trip_time_seconds", "Smoothed transport round trip time", 0.001 },
+	{ "ack_ms", "frame_ack_smoothed_seconds", "Smoothed frame acknowledgement time", 0.001 },
+	{ "encode_ms", "frame_processing_smoothed_seconds", "Smoothed frame processing time", 0.001 },
+	{ "pending_frames", "frames_in_flight", "Frames awaiting acknowledgement", 1 },
+	{ "queued_bytes", "queued_bytes", "Bytes waiting to be sent", 1 },
+	{ "client_queue", "client_queue", "Client reported queue depth", 1 },
+	{ "pending_tiles", "pending_tiles", "Tiles waiting for refinement", 1 },
+	{ "tile_level", "tile_level", "Adaptive tile compression level", 1 },
+	{ "hardware", "hardware_encoding", "Whether graphics hardware encoding is active", 1 },
+	{ "udp_ready", "udp_ready", "Whether the reliable UDP tunnel is ready", 1 },
+	{ "udp_media", "udp_media", "Whether media has used UDP in this session", 1 },
+	{ "udp_version", "udp_version", "Negotiated RDP UDP protocol version code", 1 },
+	{ "udp_cwnd", "udp_congestion_window_datagrams", "UDP congestion window", 1 },
+	{ "udp_inflight", "udp_in_flight_datagrams", "UDP datagrams awaiting acknowledgement", 1 },
+	{ "gfx_version", "graphics_version", "Negotiated RDPGFX version code", 1 },
+	{ "gfx_flags", "graphics_flags", "Negotiated RDPGFX flags", 1 },
+	{ "wire_codec_id", "graphics_codec_id", "Last graphics wire codec ID", 1 },
+};
+static const char* const bounds[] = { "0.001", "0.002", "0.005", "0.01", "0.016", "0.025", "0.033",
+	                                  "0.05",  "0.1",   "0.2",   "0.5",  "1",     "2.5",   "+Inf" };
+
+static json_object* field(json_object* s, const char* key)
+{
+	json_object* obj = NULL;
+	json_object_object_get_ex(s, key, &obj);
+	return obj;
+}
+
+static bool unsigned_value(json_object* value)
+{
+	return json_object_is_type(value, json_type_int) && json_object_get_int64(value) >= 0;
+}
+
+static uint64_t num(json_object* s, const char* key)
+{
+	json_object* v = field(s, key);
+	return json_object_is_type(v, json_type_boolean) ? (uint64_t)json_object_get_boolean(v)
+	                                                 : json_object_get_uint64(v);
+}
+
+static bool valid_hist(json_object* s, const char* key, const char* sum)
+{
+	json_object* values = field(s, key);
+	if (!json_object_is_type(values, json_type_array) ||
+	    json_object_array_length(values) != LEN(bounds) || !unsigned_value(field(s, sum)))
+		return false;
+	uint64_t last = 0;
+	for (size_t i = 0; i < LEN(bounds); i++)
+	{
+		json_object* v = json_object_array_get_idx(values, i);
+		if (!unsigned_value(v) || json_object_get_uint64(v) < last)
+			return false;
+		last = json_object_get_uint64(v);
+	}
+	return true;
+}
+
+static bool valid(json_object* s)
+{
+	if (!json_object_is_type(s, json_type_object) || num(s, "v") != 1 ||
+	    !unsigned_value(field(s, "uptime_ms")) || !unsigned_value(field(s, "sample_ms")) ||
+	    !unsigned_value(field(s, "sessions")) || !field(s, "active") || num(s, "active") > 1 ||
+	    !valid_hist(s, "ack_hist", "ack_sum_ms") || !valid_hist(s, "encode_hist", "encode_sum_ms"))
+		return false;
+	json_object* d = field(s, "devices");
+	if (!json_object_is_type(d, json_type_object))
+		return false;
+	json_object_object_foreach(d, name, value)
+	{
+		(void)name;
+		if (!unsigned_value(value) && !json_object_is_type(value, json_type_boolean))
+			return false;
+	}
+	static const char* const enums[] = { "desktop",  "input",           "transport",
+		                                 "codec",    "requested_codec", "negotiated_codec",
+		                                 "encoder",  "quality",         "fallback_reason",
+		                                 "udp_state" };
+	json_object_object_foreach(s, key, item)
+	{
+		if (item == d || !strcmp(key, "ack_hist") || !strcmp(key, "encode_hist"))
+			continue;
+		if (unsigned_value(item) || json_object_is_type(item, json_type_boolean))
+			continue;
+		if (!json_object_is_type(item, json_type_string) || json_object_get_string_len(item) > 64)
+			return false;
+		size_t i = 0;
+		while (i < LEN(enums) && strcmp(key, enums[i]))
+			i++;
+		if (i == LEN(enums))
+			return false;
+	}
+	return true;
+}
+
+bool accept_sample(struct exporter* e, const char* data, size_t size, uint64_t now)
+{
+	json_tokener* tok = json_tokener_new_ex(5);
+	if (!tok || size > SAMPLE_MAX)
+	{
+		if (tok)
+			json_tokener_free(tok);
+		e->errors++;
+		return false;
+	}
+	json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
+	json_object* s = json_tokener_parse_ex(tok, data, (int)size);
+	bool ok = json_tokener_get_error(tok) == json_tokener_success &&
+	          json_tokener_get_parse_end(tok) == size && valid(s) && num(s, "sample_ms") <= now &&
+	          num(s, "sample_ms") >= e->last;
+	json_tokener_free(tok);
+	if (!ok)
+	{
+		json_object_put(s);
+		e->errors++;
+		return false;
+	}
+	json_object_put(e->sample);
+	e->sample = s;
+	e->last = num(s, "sample_ms");
+	e->stopped = false;
+	return true;
+}
+
+static void header(FILE* f, const char* name, const char* type, const char* help)
+{
+	fprintf(f, "# HELP " PREFIX "%s %s.\n# TYPE " PREFIX "%s %s\n", name, help, name, type);
+}
+static void gauge(FILE* f, const char* key, const char* help, double value)
+{
+	header(f, key, "gauge", help);
+	fprintf(f, PREFIX "%s %.12g\n", key, value);
+}
+static void counter(FILE* f, const char* key, const char* help, uint64_t value)
+{
+	header(f, key, "counter", help);
+	fprintf(f, PREFIX "%s %" PRIu64 "\n", key, value);
+}
+
+static void histogram(FILE* f, json_object* s, const char* name, const char* help,
+                      const char* buckets, const char* sum)
+{
+	json_object* a = field(s, buckets);
+	header(f, name, "histogram", help);
+	uint64_t n = 0;
+	for (size_t i = 0; i < LEN(bounds); i++)
+	{
+		n = json_object_get_uint64(json_object_array_get_idx(a, i));
+		fprintf(f, PREFIX "%s_bucket{le=\"%s\"} %" PRIu64 "\n", name, bounds[i], n);
+	}
+	fprintf(f, PREFIX "%s_sum %.3f\n" PREFIX "%s_count %" PRIu64 "\n", name, num(s, sum) / 1000.0,
+	        name, n);
+}
+
+/* Never copy client-controlled strings, even when a future producer adds new values. */
+static const char* label(json_object* s, const char* key, const char* const* choices)
+{
+	const char* raw = json_object_get_string(field(s, key));
+	for (size_t i = 0; raw && choices[i]; i++)
+		if (!strcasecmp(raw, choices[i]))
+			return choices[i];
+	return "unknown";
+}
+#define ENUM(key, ...) label(s, key, (const char* const[]){ __VA_ARGS__, NULL })
+
+static void session(FILE* f, json_object* s)
+{
+	for (size_t i = 0; i < LEN(gauges); i++)
+	{
+		const struct field* g = &gauges[i];
+		if (field(s, g->key))
+			gauge(f, g->name, g->help, num(s, g->key) * g->scale);
+	}
+	const char* desktop =
+	    ENUM("desktop", "x11", "Wayland (GNOME)", "Wayland (KDE)", "Wayland (Hyprland)");
+	if (!strcmp(desktop, "Wayland (GNOME)"))
+		desktop = "wayland_gnome";
+	if (!strcmp(desktop, "Wayland (KDE)"))
+		desktop = "wayland_kde";
+	if (!strcmp(desktop, "Wayland (Hyprland)"))
+		desktop = "wayland_hyprland";
+	header(f, "session_info", "gauge", "Desktop, input backend and active graphics transport");
+	fprintf(f, PREFIX "session_info{desktop=\"%s\",input=\"%s\",transport=\"%s\"} 1\n", desktop,
+	        ENUM("input", "xtest", "portal", "eis", "virtual"), ENUM("transport", "udp", "tcp"));
+	const char* encoder =
+	    ENUM("encoder", "hardware", "software", "hevc_vaapi", "FFmpeg HEVC", "libaom");
+	header(f, "graphics_info", "gauge", "Active graphics pipeline");
+	fprintf(f, PREFIX "graphics_info{codec=\"%s\",encoder=\"%s\",quality=\"%s\"} 1\n",
+	        ENUM("codec", "progressive", "remotefx", "avc420", "avc444", "avc444v2", "hevc420",
+	             "av1", "pending"),
+	        !strcmp(encoder, "FFmpeg HEVC") ? "ffmpeg_hevc" : encoder,
+	        ENUM("quality", "auto", "responsive", "sharp"));
+	header(f, "codec_negotiation_info", "gauge", "Codec negotiation and fallback");
+	fprintf(f,
+	        PREFIX "codec_negotiation_info{requested=\"%s\",negotiated=\"%s\",reason=\"%s\"} 1\n",
+	        ENUM("requested_codec", "auto", "off", "hevc", "av1"),
+	        ENUM("negotiated_codec", "avc", "tiles", "hevc420", "av1", "pending"),
+	        ENUM("fallback_reason", "none", "client_unsupported", "encoder_unavailable",
+	             "encoder_error"));
+	header(f, "udp_info", "gauge", "UDP negotiation stage or fallback reason");
+	fprintf(f, PREFIX "udp_info{state=\"%s\"} 1\n",
+	        ENUM("udp_state", "disabled", "cooldown", "unavailable", "client_omitted",
+	             "client_zero_flags", "incompatible", "setup_failed", "offered", "syn_received",
+	             "verified", "ready", "rejected", "timeout", "closed"));
+	const char* sources[] = { "server", "client", "common" };
+	header(f, "udp_flags", "gauge", "Multitransport bit mask");
+	char key[48];
+	for (size_t i = 0; i < LEN(sources); i++)
+	{
+		snprintf(key, sizeof(key), "udp_%s_flags", sources[i]);
+		if (field(s, key))
+			fprintf(f, PREFIX "udp_flags{source=\"%s\"} %" PRIu64 "\n", sources[i], num(s, key));
+	}
+	const char* surfaces[] = { "capture", "logical", "surface" };
+	const char* axes[] = { "width", "height" };
+	for (size_t i = 0; i < LEN(axes); i++)
+	{
+		char metric[48];
+		snprintf(metric, sizeof(metric), "display_%s_pixels", axes[i]);
+		header(f, metric, "gauge", i ? "Desktop height" : "Desktop width");
+		for (size_t j = 0; j < LEN(surfaces); j++)
+		{
+			snprintf(key, sizeof(key), "%s_%s", surfaces[j], axes[i]);
+			if (num(s, key))
+				fprintf(f, PREFIX "%s{surface=\"%s\"} %" PRIu64 "\n", metric, surfaces[j],
+				        num(s, key));
+		}
+	}
+}
+
+/* One sample per stable logical role, never per client-supplied device identifier. */
+struct component
+{
+	const char *component, *name, *active, *bytes, *direction;
+};
+static const struct component components[] = {
+	{ "audio", "speaker", "speaker_active", "speaker_bytes", "to_client" },
+	{ "audio", "microphone", "mic_active", "mic_bytes", "from_client" },
+	{ "camera", "front", "camera_front_active", "camera_front_bytes", "from_client" },
+	{ "camera", "rear", "camera_rear_active", "camera_rear_bytes", "from_client" },
+	{ "camera", "unknown", "camera_unknown_active", "camera_unknown_bytes", "from_client" },
+	{ "drive", "redirected", "drive_mounted", "drive_read_bytes", "from_client" },
+	{ "drive", "redirected", NULL, "drive_write_bytes", "to_client" },
+};
+
+static const char* audio(uint64_t format)
+{
+	switch (format)
+	{
+		case 0:
+			return "idle";
+		case 1:
+			return "pcm";
+		case 0xa106:
+			return "aac";
+		case 0x704f:
+			return "opus";
+		default:
+			return "other";
+	}
+}
+struct series
+{
+	const char *key, *value;
+};
+static void group(FILE* f, json_object* s, const char* metric, const char* type, const char* help,
+                  const char* label_name, const struct series* rows)
+{
+	bool first = true;
+	for (size_t i = 0; rows[i].key; i++)
+	{
+		if (!field(s, rows[i].key))
+			continue;
+		if (first)
+			header(f, metric, type, help);
+		first = false;
+		fprintf(f, PREFIX "%s{%s=\"%s\"} %" PRIu64 "\n", metric, label_name, rows[i].value,
+		        num(s, rows[i].key));
+	}
+}
+
+static void devices(FILE* f, json_object* d, bool active)
+{
+	bool first = true;
+	for (size_t i = 0; i < LEN(components); i++)
+	{
+		const struct component* c = &components[i];
+		if (!field(d, c->bytes))
+			continue;
+		if (first)
+			header(f, "component_bytes_total", "counter",
+			       "Redirected payload bytes included in transport traffic");
+		first = false;
+		fprintf(f,
+		        PREFIX
+		        "component_bytes_total{component=\"%s\",name=\"%s\",direction=\"%s\"} %" PRIu64
+		        "\n",
+		        c->component, c->name, c->direction, num(d, c->bytes));
+	}
+	group(f, d, "camera_frames_total", "counter", "Incoming camera frames", "name",
+	      (struct series[]){ { "camera_front_frames", "front" },
+	                         { "camera_rear_frames", "rear" },
+	                         { "camera_unknown_frames", "unknown" },
+	                         { 0 } });
+	group(f, d, "drive_operations_total", "counter", "Redirected drive operations", "operation",
+	      (struct series[]){ { "drive_read_ops", "read" }, { "drive_write_ops", "write" }, { 0 } });
+	group(f, d, "drive_errors_total", "counter", "Redirected drive I/O errors", "operation",
+	      (struct series[]){
+	          { "drive_read_errors", "read" }, { "drive_write_errors", "write" }, { 0 } });
+	group(f, d, "clipboard_transfers_total", "counter", "Successful clipboard transfers",
+	      "direction",
+	      (struct series[]){ { "clipboard_to_client", "to_client" },
+	                         { "clipboard_from_client", "from_client" },
+	                         { 0 } });
+	group(f, d, "input_events_total", "counter", "Input events by device type", "name",
+	      (struct series[]){ { "input_keyboard", "keyboard" },
+	                         { "input_pointer", "pointer" },
+	                         { "input_touch", "touch" },
+	                         { "input_pen", "pen" },
+	                         { 0 } });
+	if (!active)
+		return;
+	first = true;
+	for (size_t i = 0; i < LEN(components); i++)
+	{
+		const struct component* c = &components[i];
+		if (!c->active || !field(d, c->active))
+			continue;
+		if (first)
+			header(f, "component_active", "gauge", "Active streams or mounts");
+		first = false;
+		fprintf(f, PREFIX "component_active{component=\"%s\",name=\"%s\"} %" PRIu64 "\n",
+		        c->component, c->name, num(d, c->active));
+	}
+	if (field(d, "speaker_format") || field(d, "mic_format"))
+	{
+		header(f, "audio_info", "gauge", "Negotiated audio format");
+		if (field(d, "speaker_format"))
+			fprintf(f, PREFIX "audio_info{name=\"speaker\",format=\"%s\"} 1\n",
+			        audio(num(d, "speaker_format")));
+		if (field(d, "mic_format"))
+			fprintf(f, PREFIX "audio_info{name=\"microphone\",format=\"%s\"} 1\n",
+			        audio(num(d, "mic_format")));
+	}
+	group(f, d, "camera_hardware_streams", "gauge", "Hardware decoded camera streams", "name",
+	      (struct series[]){ { "camera_front_hw", "front" },
+	                         { "camera_rear_hw", "rear" },
+	                         { "camera_unknown_hw", "unknown" },
+	                         { 0 } });
+	if (field(d, "drives"))
+		gauge(f, "drives", "Announced client drives", num(d, "drives"));
+	if (field(d, "drive_writable"))
+		gauge(f, "drive_writable", "Read-write drive mount", num(d, "drive_writable"));
+	if (field(d, "clipboard_available"))
+		gauge(f, "clipboard_available", "Clipboard channel available",
+		      num(d, "clipboard_available"));
+}
+
+void expose(FILE* f, const struct exporter* e, uint64_t now)
+{
+	json_object* s = e->sample;
+	bool fresh = s && now - e->last < STALE_MS;
+	bool active = fresh && num(s, "active");
+	const char* state =
+	    fresh ? (active ? "connected" : "idle") : (e->stopped ? "stopped" : "unhealthy");
+	header(f, "build_info", "gauge", "Console RDP release");
+	fprintf(f, PREFIX "build_info{version=\"%s\"} 1\n", CONSOLE_RDP_VERSION);
+	header(f, "server_state_info", "gauge", "RDP server state");
+	fprintf(f, PREFIX "server_state_info{state=\"%s\"} 1\n", state);
+	gauge(f, "server_up", "Recent heartbeat from the RDP server", fresh);
+	if (fresh || e->stopped)
+		gauge(f, "sessions_active", "Authenticated sessions currently active", active);
+	gauge(f, "exporter_uptime_seconds", "Exporter uptime", (now - e->started) / 1000.0);
+	counter(f, "exporter_collection_errors_total", "Rejected local samples", e->errors);
+	counter(f, "exporter_http_requests_total", "HTTP requests received", e->requests);
+	gauge(f, "exporter_scrape_duration_seconds", "Time to generate the previous metrics response",
+	      e->duration);
+	if (s)
+		gauge(f, "exporter_sample_age_seconds", "Age of last valid server sample",
+		      (now - e->last) / 1000.0);
+	if (!fresh)
+		return;
+	gauge(f, "server_uptime_seconds", "Shadow process uptime at last sample",
+	      num(s, "uptime_ms") / 1000.0);
+	for (size_t i = 0; i < LEN(counters); i++)
+	{
+		const struct field* c = &counters[i];
+		if (field(s, c->key))
+			counter(f, c->name, c->help, num(s, c->key));
+	}
+	group(f, s, "transmitted_bytes_total", "counter",
+	      "RDP stream or UDP datagram bytes transmitted", "transport",
+	      (struct series[]){ { "tcp_sent", "tcp" }, { "udp_sent", "udp" }, { 0 } });
+	group(f, s, "received_bytes_total", "counter", "RDP stream or UDP datagram bytes received",
+	      "transport",
+	      (struct series[]){ { "tcp_received", "tcp" }, { "udp_received", "udp" }, { 0 } });
+	group(f, s, "udp_channel_bytes_total", "counter", "Channel payload bytes over UDP", "name",
+	      (struct series[]){ { "udp_gfx", "graphics" },
+	                         { "udp_camera", "camera" },
+	                         { "udp_speaker", "speaker" },
+	                         { "udp_mic", "microphone" },
+	                         { 0 } });
+	histogram(f, s, "frame_ack_seconds", "Frame acknowledgement delay", "ack_hist", "ack_sum_ms");
+	histogram(f, s, "frame_processing_seconds", "Graphics processing and send time", "encode_hist",
+	          "encode_sum_ms");
+	if (active)
+		session(f, s);
+	devices(f, field(s, "devices"), active);
+}

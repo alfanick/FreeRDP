@@ -6,3 +6,7 @@ post_upgrade() {
     vercmp "$1" "$2" > /run/console-rdp-upgrade
   fi
 }
+
+pre_remove() {
+    /usr/lib/console-rdp/stop-telemetry || :
+}

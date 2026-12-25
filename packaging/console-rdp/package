@@ -17,10 +17,24 @@ grep -Fq "FreeRDP $upstream ($revision)" "$base/NOTICE"
 source /etc/os-release
 mkdir -p "$app" "$root/usr/bin" "$doc" "$dist"
 install -m755 "$base/runtime/console-rdp" server/shadow/tools/{rdpctl,rdp-location} "$root/usr/bin/"
-install -m644 "$base/runtime/"{console-rdp-setup,geoclue}.py server/shadow/tools/rdp-geoclue "$app/"
+install -m644 "$base/runtime/"{console-rdp-setup,geoclue,telemetry}.py server/shadow/tools/rdp-geoclue "$app/"
+"$base/build-telemetry" "$app/telemetry"
+strip --strip-unneeded "$app/telemetry"
 install -Dm644 "$base/runtime/io.github.alfanick.ConsoleRDP.desktop" \
   "$root/usr/share/applications/io.github.alfanick.ConsoleRDP.desktop"
-install -Dm644 "$base/runtime/console-rdp.service" "$root/usr/lib/systemd/user/console-rdp.service"
+install -Dm644 -t "$root/usr/lib/systemd/user" "$base/runtime/"console-rdp{,-telemetry}.service
+# Package removal can skip the per-user uninstall command. Stop a packaged
+# HTTP listener before removing its executable without touching user settings.
+cat > "$app/stop-telemetry" <<'SCRIPT'
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ -d /run/systemd/system ] || exit 0
+units=console-rdp-telemetry.service
+action=stop
+SCRIPT
+sed -n '/^manager()/,$p' "$base/postinst" >> "$app/stop-telemetry"
+chmod 755 "$app/stop-telemetry"
 install -m644 LICENSE "$base/"{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1,UPSTREAM} "$doc/"
 install -m644 "$base/NOTICE" "$doc/copyright"
 install -m644 server/shadow/Portal/protocols/NOTICE "$doc/NOTICE.wayland"
@@ -77,6 +91,7 @@ elif [[ $ID == ubuntu || $ID == debian ]]; then
   version="$version-1.$VERSION_CODENAME"
   mkdir -p "$root/DEBIAN" "$work/debian"
   sed "s/@VERSION@/$version/g" "$base/postinst" > "$root/DEBIAN/postinst"
+  install -m755 "$base/prerm" "$root/DEBIAN/prerm"
   chmod 0755 "$root/DEBIAN/postinst"
   cat > "$work/debian/control" <<CONTROL
 Source: console-rdp
@@ -96,7 +111,7 @@ CONTROL
   for backend in x11 portal; do
     dir=$app/$backend
     (cd "$work" && dpkg-shlibdeps -O "-l$dir/lib" -xconsole-rdp \
-      "$dir/shadow" "$dir"/lib/*.so.3) > "$work/$backend.deps"
+      "$app/telemetry" "$dir/shadow" "$dir"/lib/*.so.3) > "$work/$backend.deps"
   done
   deps=$(python3 "$base/backend-deps.py" deb "$work")
   cat > "$root/DEBIAN/control" <<CONTROL
@@ -128,6 +143,7 @@ else
   rpm -qp --requires "$pkg" > "$work/requires"
   rpm -qp --scripts "$pkg" > "$work/scripts"
   grep -Fq "mark-restart-user-units console-rdp.service" "$work/scripts"
+  grep -Eq 'mark-restart-user-units .*console-rdp-telemetry\.service' "$work/scripts"
   if grep -E 'lib(console-rdp-|freerdp|winpr)' "$work/"{provides,requires}; then exit 1; fi
   cp "$pkg" "$dist/"
 fi

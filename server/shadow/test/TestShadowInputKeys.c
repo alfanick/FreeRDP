@@ -13,7 +13,7 @@
 
 /* The encoder is outside this input state-machine fixture. Redirect the reset
  * hook to a local stub: it is not exported by the Windows import library and a
- * fixture client has no encoder instance to reset. */
+ * fixture clients have no initialized codec state to reset. */
 static int test_shadow_encoder_reset(rdpShadowEncoder* encoder)
 {
 	WINPR_UNUSED(encoder);
@@ -269,6 +269,9 @@ static BOOL test_input_permissions_and_offsets(void)
 		return FALSE;
 
 	BOOL ok = TRUE;
+	rdpShadowEncoder encoder = WINPR_C_ARRAY_INIT;
+	fixture.client1.activated = TRUE;
+	fixture.client1.encoder = &encoder;
 	fixture.server.shareSubRect = TRUE;
 	fixture.server.subRect.left = 100;
 	fixture.server.subRect.top = 50;
@@ -282,12 +285,15 @@ static BOOL test_input_permissions_and_offsets(void)
 		ok = FALSE;
 	}
 
-	/* A viewer without interaction permission is dropped before the subsystem and leaves
-	 * no key state behind. */
+	ok &= press(&fixture.input1, 0, 0x20);
+	ok &= release(&fixture.input1, 0, 0x20);
+	/* A viewer without interaction permission leaves neither state nor telemetry. */
 	fixture.client1.mayInteract = FALSE;
 	log_reset();
 	ok &= fixture.input1.MouseEvent(&fixture.input1, PTR_FLAGS_MOVE, 8, 10);
 	ok &= press(&fixture.input1, 0, 0x20);
+	ok &= shadow_device_counter(&encoder.perf.devices, SD_INPUT_KEYBOARD) == 2;
+	ok &= shadow_device_counter(&encoder.perf.devices, SD_INPUT_POINTER) == 1;
 	if (!ok || (g_log.mouseCalls != 0) || (g_log.keyboardCalls != 0) ||
 	    key_is_down(&fixture.client1, 0, 0x20) || (keys_held(&fixture, 0, 0x20) != 0))
 	{

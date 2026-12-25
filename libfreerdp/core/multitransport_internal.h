@@ -75,6 +75,7 @@ struct rdp_multitransport
 	char device[16];
 	BOOL media;
 	FreeRDP_MultitransportStats stats; /* Protected by lock */
+	FreeRDP_MultitransportNegotiation negotiation; /* Main loop only */
 #endif
 	/* Server-side data */
 	UINT32 reliableReqId;

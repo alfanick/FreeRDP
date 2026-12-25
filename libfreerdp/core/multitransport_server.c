@@ -174,6 +174,7 @@ BOOL freerdp_multitransport_server_enable(rdpContext* context, const char* bindA
 	multi->endpoint.local = local;
 	if (server_cooldown(&multi->endpoint, FALSE))
 	{
+		multi->negotiation.state = "cooldown";
 		WLog_INFO(TAG, "Using TCP during this peer's UDP retry interval");
 		return FALSE;
 	}
@@ -186,6 +187,7 @@ BOOL freerdp_multitransport_server_enable(rdpContext* context, const char* bindA
 	    !freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
 		return FALSE;
 	multi->media = media;
+	multi->negotiation.serverFlags = TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP;
 	memcpy(multi->device, interfaceName, strlen(interfaceName) + 1);
 	return TRUE;
 #else
@@ -286,11 +288,23 @@ BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
 		stats->version = state.counters.version;
 		stats->inFlight = state.counters.inFlight;
 		stats->cwnd = state.counters.cwnd;
-		stats->sentBytes = state.counters.sentBytes;
-		stats->receivedBytes = state.counters.receivedBytes;
-		stats->retransmits = state.counters.retransmits;
+		/* The one tunnel can be torn down before the peer is disconnected.
+		 * Keep its counters monotonic even after the tunnel is gone. */
+		stats->sentBytes = multi->stats.sentBytes = state.counters.sentBytes;
+		stats->receivedBytes = multi->stats.receivedBytes = state.counters.receivedBytes;
+		stats->retransmits = multi->stats.retransmits = state.counters.retransmits;
 	}
 	LeaveCriticalSection(&multi->lock);
+	return TRUE;
+}
+
+BOOL freerdp_multitransport_server_get_negotiation(const rdpContext* context,
+                                                   FreeRDP_MultitransportNegotiation* result)
+{
+	if (!context || !context->ServerMode || !context->rdp || !context->rdp->multitransport ||
+	    !result)
+		return FALSE;
+	*result = context->rdp->multitransport->negotiation;
 	return TRUE;
 }
 
@@ -299,6 +313,28 @@ static void multitransport_server_notify_link_state(rdpMultitransport* multi,
                                                     FreeRDP_UdpLinkState state)
 {
 	WINPR_ASSERT(multi);
+	FreeRDP_MultitransportNegotiation* mt = &multi->negotiation;
+	switch (state)
+	{
+		case FREERDP_UDP_LINK_OFFERED:
+			mt->offered = TRUE;
+			mt->state = "offered";
+			break;
+		case FREERDP_UDP_LINK_SYN_RECEIVED:
+			if (!mt->reachedReady)
+				mt->state = "syn_received";
+			break;
+		case FREERDP_UDP_LINK_VERIFIED:
+			mt->state = "verified";
+			break;
+		case FREERDP_UDP_LINK_READY:
+			mt->reachedReady = TRUE;
+			mt->state = "ready";
+			break;
+		case FREERDP_UDP_LINK_NONE:
+			mt->state = "closed";
+			break;
+	}
 	if (multi->udpCallbacks.LinkChanged)
 		multi->udpCallbacks.LinkChanged(multi->udpCustom, state);
 }
@@ -719,6 +755,7 @@ static state_run_t multitransport_server_process_response(rdpMultitransport* mul
 		WLog_INFO(TAG, "client rejected the UDP tunnel, hrResponse 0x%08" PRIx32, hrResponse);
 		/* Application must stop using the flow before it is freed */
 		multitransport_server_notify_link_state(multi, FREERDP_UDP_LINK_NONE);
+		multi->negotiation.state = "rejected";
 		rdpemt_free(emt);
 		multitransport_server_drop_pending_events(multi);
 	}
@@ -781,6 +818,7 @@ void multitransport_tunnel_check(rdpMultitransport* multi)
 		{
 			WLog_INFO(TAG, "multi-transport response timed out; closing the UDP tunnel");
 			multitransport_server_notify_link_state(multi, FREERDP_UDP_LINK_NONE);
+			multi->negotiation.state = "timeout";
 			rdpemt_free(emt);
 			multitransport_server_drop_pending_events(multi);
 		}

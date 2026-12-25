@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP Core
@@ -2475,10 +2476,19 @@ BOOL freerdp_get_stats(const rdpRdp* rdp, UINT64* inBytes, UINT64* outBytes, UIN
 	if (!rdp)
 		return FALSE;
 
+	/* Server media threads can write concurrently. Never take the network
+	 * writer lock on the desktop event loop just to sample byte counters. */
+#if defined(__linux__) && defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && __GCC_ATOMIC_LLONG_LOCK_FREE == 2
+	if (inBytes)
+		*inBytes = __atomic_load_n(&rdp->inBytes, __ATOMIC_RELAXED);
+	if (outBytes)
+		*outBytes = __atomic_load_n(&rdp->outBytes, __ATOMIC_RELAXED);
+#else
 	if (inBytes)
 		*inBytes = rdp->inBytes;
 	if (outBytes)
 		*outBytes = rdp->outBytes;
+#endif
 	if (inPackets)
 		*inPackets = rdp->inPackets;
 	if (outPackets)

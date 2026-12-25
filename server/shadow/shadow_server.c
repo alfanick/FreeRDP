@@ -967,6 +967,8 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	freerdp_listener* listener = server->listener;
 	if (shadow_subsystem_start(server->subsystem) < 0)
 		running = FALSE;
+	if (running)
+		shadow_telemetry_start(server);
 
 	while (running)
 	{
@@ -981,10 +983,12 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 			break;
 		}
 
-		status = WaitForMultipleObjects(nCount, events, FALSE, INFINITE);
+		status = WaitForMultipleObjects(nCount, events, FALSE, shadow_telemetry_idle(server));
 
 		switch (status)
 		{
+			case WAIT_TIMEOUT:
+				continue;
 			case WAIT_FAILED:
 			case WAIT_OBJECT_0:
 				running = FALSE;

@@ -15,8 +15,9 @@ server locally. Run the new release's installer again to update.
 The installer creates a dedicated profile under
 `~/.local/state/console-rdp/profile`. It leaves your default Nix profile
 alone. It links the launcher and tools in `~/.local/bin`, the application
-entry in `~/.local/share/applications`, and the unit in
-`~/.config/systemd/user`. If your shell omits that bin directory, use
+entry in `~/.local/share/applications`, the desktop unit in
+`~/.config/systemd/user` and the optional telemetry unit in
+`~/.local/share/systemd/user`. If your shell omits that bin directory, use
 `~/.local/bin/console-rdp` or set `environment.localBinInPath = true;` in
 your NixOS configuration.
 
@@ -29,7 +30,7 @@ Add the project to your existing flake inputs and import its module into
 the machine's module list. Replace `alice` with the desktop user.
 
 ```nix
-inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.3.2";
+inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.4.0";
 ```
 
 ```nix
@@ -61,6 +62,15 @@ from the managed unit, take the user out of the list or disable the module
 and rebuild. Use `systemctl --user stop console-rdp` to stop a running session
 immediately.
 
+## Optional telemetry
+
+Both installation methods leave the Prometheus exporter disabled by default.
+Run `rdpctl telemetry on 127.0.0.1:9339` as a desktop user for a local
+scraper. The module limits the exporter to the users listed above. Its
+separate user service keeps running when the desktop service stops. Run
+`rdpctl telemetry off` to stop and disable it. See
+[Observability](../telemetry/observability.md) for remote scrape settings.
+
 ## Desktop integration
 
 KDE Plasma and GNOME use the desktop's RemoteDesktop and ScreenCast portals.
@@ -90,7 +100,8 @@ nix build -L --no-link .#checks.x86_64-linux.plasma
 Replace `plasma` with `gnome`, `hyprland`, `xfce`, `i3`, `sway` or `niri`.
 The first five desktop tests use a second X server in the guest for the RDP
 client, check graphics delivery and typed input, and read and write files
-through FUSE. The i3 test uses the user profile layout. The Hyprland VM uses
+through FUSE. The i3 test uses the user profile layout. Both i3 and Plasma
+exercise telemetry enablement, live scrapes and shutdown. The Hyprland VM uses
 XDPH's custom picker hook with a local Zenity confirmation and shared-memory
 capture because the default picker crashes on its software GPU. This override
 exists only in the VM. Sway and niri check that setup diagnostics block control

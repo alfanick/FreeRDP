@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "${1:-}" = remove ] && [ -z "${DPKG_ROOT:-}" ] || exit 0
+if [ -x /usr/sbin/policy-rc.d ]; then
+    policy=0
+    /usr/sbin/policy-rc.d console-rdp-telemetry.service stop || policy=$?
+    case "$policy" in
+        0|104) ;;
+        *) echo "Console RDP telemetry stop blocked by policy-rc.d." >&2; exit 0 ;;
+    esac
+fi
+/usr/lib/console-rdp/stop-telemetry || :

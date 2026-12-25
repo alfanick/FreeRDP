@@ -85,7 +85,13 @@ typedef struct
 	UINT64 publishAt;
 	BOOL removed;
 	BOOL fullHD;
-	BOOL front;
+	/* Offsets into each of the camera groups in ShadowDeviceMetrics. */
+	enum
+	{
+		LENS_FRONT,
+		LENS_REAR,
+		LENS_UNKNOWN
+	} facing;
 	char node[48];
 	char description[48];
 	BYTE stream;
@@ -162,7 +168,7 @@ static BOOL camera_setup_output(ShadowCameraDevice* camera)
 			    (uint32_t)camera->outputWidth, (uint32_t)camera->outputHeight,
 			    m->FrameRateNumerator ? m->FrameRateNumerator : 30,
 			    m->FrameRateDenominator ? m->FrameRateDenominator : 1, camera->changed,
-			    camera->node, camera->description, camera->front);
+			    camera->node, camera->description, camera->facing == LENS_FRONT);
 		return camera->pipewire != nullptr;
 	}
 #endif
@@ -192,18 +198,21 @@ static enum AVPixelFormat camera_format(AVCodecContext* ctx, const enum AVPixelF
 	return AV_PIX_FMT_NONE;
 }
 
+static void camera_streaming(ShadowCameraDevice* camera, BOOL active)
+{
+	shadow_device_adjust(&camera->perf->devices.gauges[SD_CAMERA_FRONT_ACTIVE + camera->facing],
+	                     active ? 1 : -1);
+}
+
 static void camera_hardware(ShadowCameraDevice* camera, BOOL active)
 {
 	if (camera->hwActive == active)
 		return;
 	camera->hwActive = active;
+	shadow_device_adjust(&camera->perf->devices.gauges[SD_CAMERA_FRONT_HW + camera->facing],
+	                     active ? 1 : -1);
 	if (active)
-	{
-		(void)InterlockedIncrement(&camera->perf->cameraHw);
 		WLog_INFO(TAG, "Using VAAPI for camera decoding");
-	}
-	else
-		(void)InterlockedDecrement(&camera->perf->cameraHw);
 }
 
 static BOOL camera_decoder(ShadowCameraDevice* camera, BOOL hardware)
@@ -324,6 +333,7 @@ static BOOL camera_output(ShadowCameraDevice* camera)
 	if (sws_scale(camera->scaler, (const uint8_t* const*)frame->data, frame->linesize, 0,
 	              frame->height, dst, lines) != h)
 		return FALSE;
+	shadow_device_add(&camera->perf->devices, SD_CAMERA_FRONT_FRAMES + camera->facing, 1);
 #ifdef WITH_SHADOW_PIPEWIRE_CAMERA
 	if (camera->pipewire)
 	{
@@ -344,8 +354,8 @@ static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE*
 		return ERROR_RETRY;
 	if (!sample->Sample || sample->SampleSize > MAX_SAMPLE_SIZE)
 		return ERROR_INVALID_DATA;
-	(void)__atomic_fetch_add(&camera->perf->cameraBytes, (LONG64)sample->SampleSize,
-	                         __ATOMIC_RELAXED);
+	shadow_device_add(&camera->perf->devices, SD_CAMERA_FRONT_BYTES + camera->facing,
+	                  sample->SampleSize);
 	/* FFmpeg needs padded storage independent of the DVC receive buffer. */
 	AVPacket* packet = av_packet_alloc();
 	if (!packet)
@@ -399,6 +409,7 @@ static UINT camera_decode(ShadowCameraDevice* camera, const CAM_SAMPLE_RESPONSE*
 			if (camera->media.Format == CAM_MEDIA_FORMAT_H264)
 			{
 				/* A new decoder needs the client's parameter sets and IDR. */
+				camera_streaming(camera, FALSE);
 				camera->state = STOPPING;
 				status = camera->device->StopStreamsRequest(camera->device, nullptr);
 				goto out;
@@ -512,6 +523,7 @@ static UINT camera_success(CameraDeviceServerContext* ctx,
 			return ctx->StreamListRequest(ctx, nullptr);
 		case STARTING:
 			camera->state = STREAMING;
+			camera_streaming(camera, TRUE);
 			camera->lastFrame = GetTickCount64();
 			return camera_request(camera);
 		case STOPPING:
@@ -651,6 +663,7 @@ static UINT camera_update(ShadowCameraDevice* camera)
 		}
 		camera->retryAt = 0;
 		camera_hardware(camera, FALSE);
+		camera_streaming(camera, FALSE);
 		WLog_INFO(TAG, "Camera stream stopping");
 		if (wanted)
 		{
@@ -782,6 +795,8 @@ static void camera_release(ShadowCameraDevice* camera)
 	if (!device)
 		return;
 	(void)InterlockedExchange(camera->channel, 0);
+	if (camera->state == STREAMING)
+		camera_streaming(camera, FALSE);
 	if ((camera->state == STARTING || camera->state == STREAMING) &&
 	    device->StopStreamsRequest(device, nullptr))
 		WLog_WARN(TAG, "Could not stop camera stream");
@@ -805,10 +820,12 @@ static void camera_release(ShadowCameraDevice* camera)
  * stays private even when it contains a serial number or an OS path. */
 static void camera_label(x11ShadowCamera* session, ShadowCameraDevice* camera, const char* facing)
 {
-	camera->front = !strcmp(facing, "front");
-	const char* label = camera->front             ? "Front Camera"
-	                    : !strcmp(facing, "rear") ? "Rear Camera"
-	                                              : "Camera";
+	camera->facing = !strcmp(facing, "front")  ? LENS_FRONT
+	                 : !strcmp(facing, "rear") ? LENS_REAR
+	                                           : LENS_UNKNOWN;
+	const char* label = camera->facing == LENS_FRONT  ? "Front Camera"
+	                    : camera->facing == LENS_REAR ? "Rear Camera"
+	                                                  : "Camera";
 	for (unsigned i = 1; i <= MAX_CAMERAS; i++)
 	{
 		if (!session->all)
@@ -902,7 +919,8 @@ static UINT camera_added(CamDevEnumServerContext* ctx, const CAM_DEVICE_ADDED_NO
 		/* Firefox may use enumeration order instead of PipeWire priority.
 		 * Give a separately announced front lens a short head start without
 		 * delaying other channel work or losing a rear-only camera. */
-		camera->publishAt = GetTickCount64() + (camera->front ? 0 : CAMERA_FRONT_GRACE_MS);
+		camera->publishAt =
+		    GetTickCount64() + (camera->facing == LENS_FRONT ? 0 : CAMERA_FRONT_GRACE_MS);
 	}
 	return CHANNEL_RC_OK;
 }

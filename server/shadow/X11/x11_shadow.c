@@ -1040,6 +1040,8 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	subsystem->deltaRemainderX = 0;
 	subsystem->deltaRemainderY = 0;
 	subsystem->refreshSurface = TRUE;
+	subsystem->common.captureWidth = subsystem->common.logicalWidth = (UINT32)width;
+	subsystem->common.captureHeight = subsystem->common.logicalHeight = (UINT32)height;
 	monitor->right = monitor->left + (INT32)remoteWidth - 1;
 	monitor->bottom = monitor->top + (INT32)remoteHeight - 1;
 	WLog_INFO(TAG,

@@ -53,7 +53,7 @@ if command -v apt-get >/dev/null; then
   trap 'rm -rf "$control"' EXIT
   dpkg-deb -e "$dir"/*.deb "$control"
   test -x "$control/postinst"
-  "$source_dir/test_upgrade" "$control/postinst" "$(dpkg-deb -f "$dir"/*.deb Version)"
+  test -x "$control/prerm"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   install=(apt-get install -y --no-install-recommends --no-remove)
@@ -70,6 +70,7 @@ else
   manager=dnf
   rpm -qp --scripts "$dir"/*.rpm > /tmp/console-scriptlets
   grep -Fq 'mark-restart-user-units console-rdp.service' /tmp/console-scriptlets
+  grep -Eq 'mark-restart-user-units .*console-rdp-telemetry\.service' /tmp/console-scriptlets
   install=(dnf -y install --setopt=install_weak_deps=False)
   "${install[@]}" python3
   selected=$(packages "$first")
@@ -83,6 +84,16 @@ else
 fi
 console-rdp --help
 rdpctl --help
+rdpctl telemetry --help
+test -s "$app/telemetry.py"
+test -x "$app/telemetry"
+test -x "$app/stop-telemetry"
+if [[ $manager == apt ]]; then
+  "$source_dir/test_upgrade" "$control/postinst" "$(dpkg-deb -f "$dir"/*.deb Version)" "$app/stop-telemetry"
+fi
+ldd "$app/telemetry" > /tmp/console-telemetry-closure
+if grep -E 'not found|lib(X11|wayland|freerdp|winpr)' /tmp/console-telemetry-closure; then exit 1; fi
+grep -Fxq 'WantedBy=default.target' /usr/lib/systemd/user/console-rdp-telemetry.service
 test -f "$desktop"
 grep -Fxq 'RestartPreventExitStatus=77' /usr/lib/systemd/user/console-rdp.service
 check_backend x11
@@ -96,3 +107,4 @@ else
 fi
 test ! -e "$desktop"
 test ! -e "$app"
+test ! -e /usr/lib/systemd/user/console-rdp-telemetry.service

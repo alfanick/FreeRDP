@@ -187,9 +187,10 @@ static UINT microphone_data(audin_server_context* context, const SNDIN_DATA* pdu
 	const BYTE* data = Stream_Pointer(pdu->Data);
 	if (client->encoder)
 	{
-		ShadowPerformance* perf = &client->encoder->perf;
-		(void)InterlockedExchange(&perf->microphone, mic->format->wFormatTag);
-		(void)__atomic_fetch_add(&perf->microphoneBytes, (LONG64)size, __ATOMIC_RELAXED);
+		ShadowDeviceMetrics* devices = &client->encoder->perf.devices;
+		shadow_device_set(devices, SD_MIC_FORMAT, mic->format->wFormatTag);
+		shadow_device_set(devices, SD_MIC_ACTIVE, GetTickCount64());
+		shadow_device_add(devices, SD_MIC_BYTES, size);
 	}
 	if (mic->format->wFormatTag != WAVE_FORMAT_PCM)
 	{
@@ -360,7 +361,10 @@ static BOOL microphone_disconnect(audin_server_context* context)
 	if (mic->capturing)
 		WLog_INFO(TAG, "Microphone capture stopped");
 	if (mic->client->encoder)
-		(void)InterlockedExchange(&mic->client->encoder->perf.microphone, 0);
+	{
+		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_FORMAT, 0);
+		shadow_device_set(&mic->client->encoder->perf.devices, SD_MIC_ACTIVE, 0);
+	}
 	microphone_decoder_free(mic);
 	mic->capturing = FALSE;
 	return TRUE;

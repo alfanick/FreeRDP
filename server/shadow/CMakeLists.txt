@@ -37,6 +37,9 @@ set(SRCS
     shadow_detail.h
     shadow_performance.c
     shadow_performance.h
+    shadow_telemetry.c
+    shadow_telemetry.h
+    shadow_device_metrics.h
     shadow_encoder.c
     shadow_encoder.h
     shadow_bind.c

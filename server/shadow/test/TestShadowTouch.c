@@ -156,6 +156,7 @@ int main(void)
 	assert(touch_event(&ctx, &fingers) == ERROR_INVALID_STATE && count == 0);
 	assert(client_ready(&ctx) == CHANNEL_RC_OK);
 	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK);
+	assert(shadow_device_counter(&encoder.perf.devices, SD_INPUT_TOUCH) == 2);
 	assert(t.slots[0].active && t.slots[1].active && !t.slots[2].active);
 	assert(t.slots[0].x > 32767 && t.slots[0].x < 32800 && t.slots[0].y == 0);
 	assert(t.slots[1].x == AXIS_MAX && t.slots[1].y == AXIS_MAX);
@@ -201,6 +202,7 @@ int main(void)
 	client.inLobby = TRUE;
 	pen.contactFlags = down;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	assert(shadow_device_counter(&encoder.perf.devices, SD_INPUT_PEN) == 3);
 	client.inLobby = FALSE;
 	client.mayInteract = FALSE;
 	assert(!allowed(&client));

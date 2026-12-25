@@ -27,6 +27,7 @@
 #include <freerdp/log.h>
 #include <freerdp/server/rdpdr.h>
 #include "x11_drives.h"
+#include "../shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.x11.drives")
 #define MAX_DIRECTORY_ENTRIES 16384
@@ -54,6 +55,7 @@ typedef struct
 struct x11_drives
 {
 	RdpdrServerContext* channel;
+	ShadowDeviceMetrics* metrics;
 	struct fuse* fs;
 	char mountpath[PATH_MAX];
 	char linkpath[PATH_MAX];
@@ -106,6 +108,7 @@ static UINT drive_created(RdpdrServerContext* channel, const RdpdrDevice* device
 		}
 		drive->id = device->DeviceId;
 		drive->generation = ++d->generation;
+		shadow_device_adjust(&d->metrics->gauges[SD_DRIVES], 1);
 		snprintf(drive->name, sizeof(drive->name), "%s-%" PRIu32, label[0] ? label : "drive",
 		         drive->id);
 		rc = CHANNEL_RC_OK;
@@ -123,7 +126,10 @@ static UINT drive_deleted(RdpdrServerContext* channel, UINT32 id)
 	{
 		Drive* drive = &d->drives[i];
 		if (drive->generation && drive->id == id)
+		{
 			drive->generation = 0;
+			shadow_device_adjust(&d->metrics->gauges[SD_DRIVES], -1);
+		}
 	}
 	pthread_mutex_unlock(&d->lock);
 	return CHANNEL_RC_OK;
@@ -527,12 +533,24 @@ static const Drive* get_drive(x11Drives* d, UINT64 handle)
 	return NULL;
 }
 
+/* Count one FUSE operation, including any bytes transferred before a later
+ * RDPDR chunk failed. Never include paths, handles or drive names. */
+static int drive_io_result(x11Drives* d, BOOL writing, size_t bytes, int rc)
+{
+	shadow_device_add(d->metrics, writing ? SD_DRIVE_WRITE_OPS : SD_DRIVE_READ_OPS, 1);
+	if (bytes)
+		shadow_device_add(d->metrics, writing ? SD_DRIVE_WRITE_BYTES : SD_DRIVE_READ_BYTES, bytes);
+	if (rc < 0)
+		shadow_device_add(d->metrics, writing ? SD_DRIVE_WRITE_ERRORS : SD_DRIVE_READ_ERRORS, 1);
+	return rc < 0 ? rc : (int)bytes;
+}
+
 static int fs_read(const char* path, char* buf, size_t len, off_t offset, struct fuse_file_info* fi)
 {
 	x11Drives* d = fuse_get_context()->private_data;
 	(void)path;
 	if (offset < 0 || len > INT_MAX)
-		return -EINVAL;
+		return drive_io_result(d, FALSE, 0, -EINVAL);
 	pthread_mutex_lock(&d->lock);
 	const Drive* drive = get_drive(d, fi->fh);
 	int rc = drive ? 0 : -ENODEV;
@@ -550,7 +568,7 @@ static int fs_read(const char* path, char* buf, size_t len, off_t offset, struct
 		total += (size_t)rc;
 	}
 	pthread_mutex_unlock(&d->lock);
-	return rc < 0 ? rc : (int)total;
+	return drive_io_result(d, FALSE, total, rc);
 }
 
 static int fs_write(const char* path, const char* buf, size_t len, off_t offset,
@@ -559,9 +577,9 @@ static int fs_write(const char* path, const char* buf, size_t len, off_t offset,
 	x11Drives* d = fuse_get_context()->private_data;
 	(void)path;
 	if (!d->writable)
-		return -EROFS;
+		return drive_io_result(d, TRUE, 0, -EROFS);
 	if (offset < 0 || len > INT_MAX)
-		return -EINVAL;
+		return drive_io_result(d, TRUE, 0, -EINVAL);
 	pthread_mutex_lock(&d->lock);
 	const Drive* drive = get_drive(d, fi->fh);
 	int rc = drive ? 0 : -ENODEV;
@@ -580,7 +598,7 @@ static int fs_write(const char* path, const char* buf, size_t len, off_t offset,
 	}
 	d->cachedDrive = 0;
 	pthread_mutex_unlock(&d->lock);
-	return rc < 0 ? rc : (int)total;
+	return drive_io_result(d, TRUE, total, rc);
 }
 
 /* All path mutations exclude the root and individual drive mount points.
@@ -723,8 +741,12 @@ static const struct fuse_operations drive_operations = {
 static void* drive_loop(void* arg)
 {
 	x11Drives* d = arg;
+	shadow_device_set(d->metrics, SD_DRIVE_WRITABLE, d->writable ? 1 : 0);
+	shadow_device_set(d->metrics, SD_DRIVE_MOUNTED, 1);
 	if (fuse_loop(d->fs) < 0)
 		WLog_WARN(TAG, "FUSE loop stopped");
+	shadow_device_set(d->metrics, SD_DRIVE_MOUNTED, 0);
+	shadow_device_set(d->metrics, SD_DRIVE_WRITABLE, 0);
 	return NULL;
 }
 
@@ -843,11 +865,13 @@ static BOOL create_mount(x11Drives* d)
 
 x11Drives* x11_drives_start(rdpShadowClient* client)
 {
-	if (!WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPDR_SVC_CHANNEL_NAME))
+	if (!client->encoder ||
+	    !WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPDR_SVC_CHANNEL_NAME))
 		return NULL;
 	x11Drives* d = calloc(1, sizeof(*d));
 	if (!d)
 		return NULL;
+	d->metrics = &client->encoder->perf.devices;
 	if (pthread_mutex_init(&d->lock, NULL) != 0)
 		goto fail_mutex;
 	pthread_condattr_t attr;
@@ -919,6 +943,7 @@ void x11_drives_stop(x11Drives* d)
 	}
 	if (d->fs)
 		fuse_destroy(d->fs);
+	shadow_device_set(d->metrics, SD_DRIVES, 0);
 	free(d->entries);
 	pthread_cond_destroy(&d->changed);
 	pthread_mutex_destroy(&d->lock);

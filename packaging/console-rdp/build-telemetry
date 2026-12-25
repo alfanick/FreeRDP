@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build once for the distribution baseline, independent of either graphics backend.
+set -euo pipefail
+version=$(cat packaging/console-rdp/VERSION)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+# shellcheck disable=SC2046
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
+  -Wall -Wextra -Wformat=2 -Werror=format-security -fPIE -pie -Wl,-z,relro,-z,now \
+  -DCONSOLE_RDP_VERSION="\"$version\"" telemetry/{exporter,metrics,bind}.c -o "$1" \
+  $(pkg-config --cflags --libs json-c libsystemd)

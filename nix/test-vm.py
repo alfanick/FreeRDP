@@ -81,6 +81,7 @@ def desktop_ready() -> None:
     variable = "DISPLAY" if desktop in ("xfce", "i3") else "WAYLAND_DISPLAY"
     machine.wait_until_succeeds(user(f"systemctl --user show-environment | grep '^{variable}='"), timeout=WAIT)
     machine.fail(user("systemctl --user is-active --quiet console-rdp.service"))
+    machine.fail(user("systemctl --user is-active --quiet console-rdp-telemetry.service"))
     machine.succeed("test -u /run/wrappers/bin/fusermount3")
     if desktop == "i3":
         # Dismiss the first-login i3 config wizard before testing remote keys.
@@ -178,6 +179,7 @@ if not s.module_managed():
         machine.succeed(user("touch ~/.config/console-rdp/disabled; systemctl --user start console-rdp.service"))
         machine.fail(user("systemctl --user is-active --quiet console-rdp.service"))
         machine.succeed(user("rm ~/.config/console-rdp/disabled"))
+    machine.fail(user("systemctl --user is-enabled --quiet console-rdp-telemetry.service"))
     machine.succeed(user("systemctl --user start console-rdp.service"))
 
 
@@ -210,6 +212,27 @@ exec xfreerdp /v:127.0.0.1:39382 /u:tester /d: /from-stdin /cert:ignore /sec:nla
     machine.screenshot("connected-" + desktop)
 
 
+def telemetry_status(enabled: bool) -> None:
+    status = json.loads(machine.succeed(user(f"{package}/bin/rdpctl telemetry status --json")))
+    assert status["enabled"] == enabled and status["active"] == enabled, status
+    if enabled:
+        assert status["url"] == "http://127.0.0.1:9339/metrics", status
+
+
+def telemetry_sample(up: int, active: int) -> None:
+    script = f"""
+import urllib.request
+with urllib.request.urlopen('http://127.0.0.1:9339/metrics', timeout=3) as response:
+    fields = dict(line.split()[:2] for line in response.read().decode().splitlines()
+                  if line.startswith("console_rdp_") and "{{" not in line)
+assert float(fields['console_rdp_server_up']) == {up}
+if {up}:
+    assert float(fields['console_rdp_sessions_active']) == {active}
+    assert float(fields['console_rdp_sessions_total']) == 1
+"""
+    machine.wait_until_succeeds(user("python3 -c " + shlex.quote(script)), timeout=WAIT)
+
+
 def interaction() -> None:
     machine.succeed(
         user("""
@@ -225,8 +248,32 @@ xdotool key --delay 100 r d p v m Return
     machine.wait_until_succeeds(user(f"grep -Fx client-data {mount}/input"), timeout=WAIT)
     machine.succeed(user(f"echo server-data > {mount}/output"))
     machine.wait_until_succeeds(user("grep -Fx server-data /home/alice/guest-drive/output"), timeout=WAIT)
+    # The standalone i3 profile and managed Plasma module have different
+    # systemd lookup paths. Exercise opt-in on an already connected desktop.
+    check_metrics = desktop in ("i3", "plasma")
+    if check_metrics:
+        telemetry_status(False)
+        machine.succeed(user(f"{package}/bin/rdpctl telemetry on"))
+        telemetry_status(True)
+        machine.succeed(user(
+            "test ! -L ~/.config/systemd/user/console-rdp-telemetry.service && "
+            "test -f ~/.config/systemd/user/default.target.wants/console-rdp-telemetry.service"
+        ))
+        telemetry_sample(1, 1)
+        machine.succeed(user("systemctl --user restart console-rdp-telemetry.service"))
+        telemetry_sample(1, 1)
+        machine.succeed(user("systemctl --user stop rdp-client.service"))
+        telemetry_sample(1, 0)
     machine.succeed(user("systemctl --user stop console-rdp.service"))
     machine.wait_until_fails("ss -Hnlt 'sport = :39382' | grep .", timeout=WAIT)
+    if check_metrics:
+        telemetry_sample(0, 0)
+        machine.succeed(user(f"{package}/bin/rdpctl telemetry off"))
+        telemetry_status(False)
+        machine.wait_until_fails("ss -Hnlt 'sport = :9339' | grep .", timeout=WAIT)
+        machine.succeed(user(f"{package}/bin/rdpctl telemetry on"))
+        telemetry_status(True)
+        machine.succeed(user(f"{package}/bin/rdpctl telemetry off"))
 
 
 # Run the stages separately to make portal negotiation failures diagnosable.

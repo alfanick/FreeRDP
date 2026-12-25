@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Network Transport Layer
@@ -883,6 +884,16 @@ static void transport_bio_error_log(rdpTransport* transport, LPCSTR biofunc,
 	}
 }
 
+/* Paired with the nonblocking reads in freerdp_get_stats. */
+static inline void transport_count_bytes(UINT64* counter, UINT64 count)
+{
+#if defined(__linux__) && defined(__GCC_ATOMIC_LLONG_LOCK_FREE) && __GCC_ATOMIC_LLONG_LOCK_FREE == 2
+	__atomic_fetch_add(counter, count, __ATOMIC_RELAXED);
+#else
+	*counter += count;
+#endif
+}
+
 static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t bytes)
 {
 	SSIZE_T read = 0;
@@ -950,7 +961,7 @@ static SSIZE_T transport_read_layer(rdpTransport* transport, BYTE* data, size_t 
 		VALGRIND_MAKE_MEM_DEFINED(data + read, bytes - read);
 #endif
 		read += status;
-		rdp->inBytes += WINPR_ASSERTING_INT_CAST(uint64_t, status);
+		transport_count_bytes(&rdp->inBytes, WINPR_ASSERTING_INT_CAST(uint64_t, status));
 	}
 
 	return read;
@@ -1299,7 +1310,7 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 
 		if (length > 0)
 		{
-			rdp->outBytes += length;
+			transport_count_bytes(&rdp->outBytes, length);
 			WLog_Packet(transport->log, WLOG_TRACE, Stream_Buffer(s), length, WLOG_PACKET_OUTBOUND);
 		}
 

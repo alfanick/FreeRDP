@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.3.2 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.4.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -23,7 +23,7 @@ Use a native ARM64 or x86-64 host. Mint follows its Ubuntu base. The
 x86-64 package contains a portable build and glibc-selected x86-64-v4
 libraries. Do not pass host-native CPU flags to distribution builds.
 
-A single DEB or RPM contains the tools, user service and two independent
+A single DEB or RPM contains the tools, user services and two independent
 runtime trees under `/usr/lib/console-rdp/{x11,portal}/`. Each tree includes a
 private Shadow executable and six libraries with renamed SONAMEs. The X11
 build disables the portal. The portal build disables X11 and the RDP client.
@@ -37,6 +37,14 @@ package file list and runtime dependencies when adding a new library.
 The release's CycloneDX files record the actual dynamic loader closure
 and distribution source package versions. System codecs and GPU drivers
 come from the host. Test with the distribution's own FFmpeg build.
+
+[build-telemetry](../../packaging/console-rdp/build-telemetry) compiles the
+Prometheus exporter once for the distribution baseline using json-c and
+libsystemd. The exporter and its user unit ship with the common tools on
+every platform. Keep the unit disabled on fresh installs. Check that
+`rdpctl telemetry on 127.0.0.1:9339` works with an active desktop and
+that `rdpctl telemetry off` closes the listener without interrupting RDP.
+For metrics and scrape examples see [Observability](../../telemetry/observability.md).
 
 For a local TLS and authentication check use an extracted package, Xvfb,
 xauth, iproute2, util-linux and a FreeRDP 3 client. The test needs private

@@ -353,8 +353,11 @@ static void shadow_clipboard_respond(CliprdrServerContext* cliprdr, const BYTE* 
 	response.requestedFormatData = data;
 
 	const UINT rc = cliprdr->ServerFormatDataResponse(cliprdr, &response);
+	rdpShadowClient* client = cliprdr->custom;
 	if (rc != CHANNEL_RC_OK)
 		WLog_WARN(TAG, "ServerFormatDataResponse failed with %" PRIu32, rc);
+	else if (data && client && client->encoder)
+		shadow_device_add(&client->encoder->perf.devices, SD_CLIPBOARD_TO_CLIENT, 1);
 }
 
 /* Reads go to the subsystem one at a time, each one's answer starts the next */
@@ -381,14 +384,18 @@ static void shadow_clipboard_read_next(rdpShadowClipboard* clipboard)
 	}
 }
 
-static void shadow_clipboard_provide(rdpShadowClipboard* clipboard, UINT32 request,
+static BOOL shadow_clipboard_provide(rdpShadowClipboard* clipboard, UINT32 request,
                                      const BYTE* data, size_t size)
 {
 	WINPR_ASSERT(clipboard);
 
 	rdpShadowSubsystem* subsystem = shadow_clipboard_subsystem(clipboard);
 	if (!subsystem->ClipboardProvide(subsystem, request, data, size))
+	{
 		WLog_WARN(TAG, "the subsystem did not take the data of request %" PRIu32, request);
+		return FALSE;
+	}
+	return TRUE;
 }
 
 /* Fetches go to the owner one at a time: a Format Data Response names no request */
@@ -783,7 +790,9 @@ static UINT shadow_clipboard_client_data_response(CliprdrServerContext* context,
 			/* a Windows string ends in a NUL, text in a pipe does not */
 			if (data && fetch->text)
 				size = WINPR_ASSERTING_INT_CAST(UINT32, strnlen((const char*)data, size));
-			shadow_clipboard_provide(clipboard, fetch->request, data, size);
+			if (shadow_clipboard_provide(clipboard, fetch->request, data, size) && data &&
+			    client->encoder)
+				shadow_device_add(&client->encoder->perf.devices, SD_CLIPBOARD_FROM_CLIENT, 1);
 			free(data);
 		}
 
@@ -1123,6 +1132,8 @@ int shadow_client_cliprdr_init(rdpShadowClient* client)
 		WLog_ERR(TAG, "cannot start the clipboard channel: %" PRIu32, rc);
 		return -1; /* shadow_client_cliprdr_uninit() cleans up */
 	}
+	if (client->encoder)
+		shadow_device_set(&client->encoder->perf.devices, SD_CLIPBOARD_AVAILABLE, 1);
 	return 1;
 }
 
@@ -1134,6 +1145,8 @@ void shadow_client_cliprdr_uninit(rdpShadowClient* client)
 	CliprdrServerContext* cliprdr = client->cliprdr;
 	if (!cliprdr)
 		return;
+	if (client->encoder)
+		shadow_device_set(&client->encoder->perf.devices, SD_CLIPBOARD_AVAILABLE, 0);
 #ifdef WITH_SHADOW_X11_CLIPBOARD
 	if (x11_clipboard_stop(cliprdr))
 	{

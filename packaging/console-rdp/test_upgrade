@@ -5,10 +5,23 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 version=${2:-$(cat packaging/console-rdp/VERSION)-1.test}
+postinst=${1:-packaging/console-rdp/postinst}
 sed -e "s/@VERSION@/$version/g" -e "s|^export PATH=|export PATH=$tmp:|" \
     -e "s|/usr/sbin/policy-rc.d|$tmp/policy-rc.d|g" \
-    -e "s|/run/systemd/system|$tmp/booted|g" "${1:-packaging/console-rdp/postinst}" > "$tmp/hook"
+    -e "s|/run/systemd/system|$tmp/booted|g" "$postinst" > "$tmp/hook"
 grep -Fq "export PATH=$tmp:" "$tmp/hook"
+sed -e "s|/usr/sbin/policy-rc.d|$tmp/policy-rc.d|g" \
+    -e "s|/usr/lib/console-rdp/stop-telemetry|$tmp/stop|g" "$(dirname "$postinst")/prerm" > "$tmp/prerm"
+grep -Fq "$tmp/stop" "$tmp/prerm"
+if [[ -n ${3:-} ]]; then
+    sed -e "s|^export PATH=|export PATH=$tmp:|" -e "s|/run/systemd/system|$tmp/booted|g" "$3" > "$tmp/stop"
+else
+    sed '/^if /,$d' "$tmp/hook" > "$tmp/stop"
+    printf '%s\n' units=console-rdp-telemetry.service action=stop >> "$tmp/stop"
+    sed -n '/^manager()/,$p' "$tmp/hook" >> "$tmp/stop"
+fi
+grep -Fq "export PATH=$tmp:" "$tmp/stop"
+chmod +x "$tmp/stop"
 cd "$tmp"
 cat > systemctl <<'MANAGER'
 #!/bin/sh
@@ -17,17 +30,23 @@ echo "$*" >> calls
 case " $* " in
     *" list-units "*)
         test "${LIST_FAILURE:-0}" = 0 || exit 1
-        for id in 0 bad 1020 1021 1022 1023 1024 1025; do
+        for id in 0 bad 1020 1021 1022 1023 1024 1025 1026; do
             echo "user@$id.service loaded active running User Manager for UID $id"
         done ;;
     *" --machine=1020@.host "*) exit 1 ;; # logged out
     *" --machine=1021@.host"*" is-active "*) exit 3 ;; # enabled but inactive
     *" --machine=1022@.host"*" show "*) echo /other/console-rdp.service ;;
     *" --machine=1023@.host"*" try-restart "*) exit 1 ;; # failure must not abort the upgrade
-    *" show "*) echo /usr/lib/systemd/user/console-rdp.service ;;
+    *" --machine=1025@.host"*" is-active console-rdp-telemetry.service "*) exit 3 ;;
+    *" --machine=1026@.host"*" is-active console-rdp.service "*) exit 3 ;;
+    *" show "*) args=$*; echo "/usr/lib/systemd/user/${args##* }" ;;
 esac
 MANAGER
-printf '#!/bin/sh\nexit "${POLICY:-0}"\n' > policy-rc.d
+cat > policy-rc.d <<'POLICY'
+#!/bin/sh
+if [ "$1" = "${DENY:-}" ]; then exit 101; fi
+exit "${POLICY:-0}"
+POLICY
 chmod +x systemctl policy-rc.d
 sh hook configure 0.1.0
 mkdir booted
@@ -41,10 +60,29 @@ test ! -e calls
 LIST_FAILURE=1 sh hook configure 0.1.0
 test "$(wc -l < calls)" -eq 1
 POLICY=104 sh hook configure 0.1.0-1.noble
-test "$(grep -c ' daemon-reload$' calls)" -eq 6
+test "$(grep -c ' daemon-reload$' calls)" -eq 7
 test "$(grep -c ' try-restart console-rdp.service$' calls)" -eq 3
+test "$(grep -c ' try-restart console-rdp-telemetry.service$' calls)" -eq 3
 for uid in 1023 1024 1025; do
     grep -Fq -- "--user --machine=$uid@.host try-restart console-rdp.service" calls
 done
+for uid in 1023 1024 1026; do
+    grep -Fq -- "--user --machine=$uid@.host try-restart console-rdp-telemetry.service" calls
+done
 if grep -E ' (enable|start|restart) ' calls; then exit 1; fi
-echo "Upgrade policy and multi-user restart checks passed."
+: > calls
+DENY=console-rdp-telemetry.service sh hook configure 0.1.0
+test "$(grep -c ' try-restart console-rdp.service$' calls)" -eq 3
+if grep -q 'console-rdp-telemetry' calls; then exit 1; fi
+: > calls
+sh prerm upgrade 0.4.0
+DPKG_ROOT=/other sh prerm remove
+POLICY=101 sh prerm remove
+test ! -s calls
+sh prerm remove
+test "$(grep -c ' stop console-rdp-telemetry.service$' calls)" -eq 3
+for uid in 1023 1024 1026; do
+    grep -Fq -- "--user --machine=$uid@.host stop console-rdp-telemetry.service" calls
+done
+if grep -E ' (enable|start|restart|try-restart) | console-rdp\.service$' calls; then exit 1; fi
+echo "Upgrade policy, multi-user restart and telemetry removal checks passed."

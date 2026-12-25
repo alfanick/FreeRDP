@@ -146,7 +146,9 @@ static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec)
 	CHECK(wire.formats == 1 && wire.dynamic == (result == ACCEPT));
 	CHECK(negotiate(&peer, formats));
 	shadow_client_rdpsnd_tick(&client);
-	CHECK(client.rdpsnd && encoder.perf.speaker == codec->wFormatTag);
+	CHECK(client.rdpsnd &&
+	      shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) == codec->wFormatTag);
+	CHECK(!shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_ACTIVE));
 	CHECK(client.rdpsnd->src_format->wFormatTag == WAVE_FORMAT_PCM);
 	INT16 pcm[960 * 2] = WINPR_C_ARRAY_INIT;
 	for (size_t x = 0; x < ARRAYSIZE(pcm); x++)
@@ -155,12 +157,18 @@ static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec)
 		CHECK(client.rdpsnd->SendSamples(client.rdpsnd, pcm, 960, i * 20) == CHANNEL_RC_OK);
 	CHECK(WTSVirtualChannelManagerCheckFileDescriptor(client.vcm));
 	CHECK(wire.packets >= 20 && wire.packets <= 25 &&
-	      wire.bytes == (size_t)encoder.perf.audioBytes);
+	      wire.bytes == shadow_device_counter(&encoder.perf.devices, SD_SPEAKER_BYTES));
+	CHECK(shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_ACTIVE));
+	/* Advancing the last-packet age must clear activity without losing the negotiated format. */
+	shadow_device_set(&encoder.perf.devices, SD_SPEAKER_ACTIVE, GetTickCount64() - 2000);
+	CHECK(!shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_ACTIVE));
+	CHECK(shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) == codec->wFormatTag);
 	if (codec->wFormatTag != WAVE_FORMAT_PCM)
 	{
 		CHECK(wire.bytes < 8 * sizeof(pcm));
 		shadow_client_rdpsnd_failed(&client);
-		CHECK(client.rdpsnd && encoder.perf.speaker == WAVE_FORMAT_PCM);
+		CHECK(client.rdpsnd &&
+		      shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) == WAVE_FORMAT_PCM);
 	}
 	else
 		CHECK(wire.bytes == sizeof(pcm) * 25);
@@ -171,7 +179,8 @@ out:
 	if (client.vcm && client.vcm != INVALID_HANDLE_VALUE)
 		WTSCloseServer(client.vcm);
 	freerdp_peer_context_free(&peer);
-	return ok && encoder.perf.speaker == 0;
+	return ok && !shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) &&
+	       !shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_ACTIVE);
 }
 
 int TestShadowAudio(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])

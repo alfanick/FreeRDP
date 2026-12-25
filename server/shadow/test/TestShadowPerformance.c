@@ -5,6 +5,16 @@
 
 int TestShadowPerformance(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
+	ShadowLatency latency = { 0 };
+	shadow_latency_observe(&latency, 0);
+	shadow_latency_observe(&latency, 1);
+	shadow_latency_observe(&latency, 2);
+	shadow_latency_observe(&latency, 2500);
+	shadow_latency_observe(&latency, 2501);
+	if (latency.sum != 5004 || latency.bins[0] != 2 || latency.bins[1] != 1 ||
+	    latency.bins[12] != 1 || latency.bins[13] != 1)
+		return -1;
+
 	rdpShadowServer server = { .h264BitRate = 26000000 };
 	rdpShadowEncoder enc = { .server = &server, .adaptive = TRUE };
 	shadow_performance_init(&enc);
@@ -32,7 +42,8 @@ int TestShadowPerformance(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* ar
 	    enc.perf.byteDebt > server.h264BitRate * 120ULL / 8000)
 		return -1;
 	shadow_performance_ack(&enc, 2, QUEUE_DEPTH_UNAVAILABLE);
-	if (enc.queueDepth != QUEUE_DEPTH_UNAVAILABLE || enc.lastAckframeId != 2)
+	if (enc.queueDepth != QUEUE_DEPTH_UNAVAILABLE || enc.lastAckframeId != 2 ||
+	    enc.perf.ackTimes[2] != 0)
 		return -1;
 	enc.tileLevel = 4;
 	enc.perf.quality = 2;

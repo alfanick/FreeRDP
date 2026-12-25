@@ -29,6 +29,7 @@ NIX_PACKAGE = False  # set at build time, never from user environment
 LIB = Path("/usr/lib/console-rdp")
 SCRIPT = LIB / "console-rdp-setup.py"
 UNIT = "console-rdp.service"
+TELEMETRY_UNIT = "console-rdp-telemetry.service"
 HOME = Path.home()
 CONFIG = HOME / ".config/console-rdp"
 TLS = CONFIG / "freerdp/shadow"
@@ -1496,8 +1497,8 @@ def shortcut(enabled):
             DRIVES.symlink_to(target)
 
 
-def property_value(name):
-    return run("systemctl", "--user", "show", "--value", "-p", name, UNIT).stdout.strip()
+def property_value(name, unit=UNIT):
+    return run("systemctl", "--user", "show", "--value", "-p", name, unit).stdout.strip()
 
 
 def service_pids():
@@ -1830,12 +1831,49 @@ def stable_command():
     return str(NIX_PROFILE / "bin/console-rdp")
 
 
-def packaged_unit():
+def packaged_unit(unit=UNIT):
     if not NIX_PACKAGE:
-        return Path("/usr/lib/systemd/user") / UNIT
+        return Path("/usr/lib/systemd/user") / unit
     if module_managed():
-        return Path("/etc/systemd/user") / UNIT
-    return NIX_PROFILE / "lib/systemd/user" / UNIT
+        return Path("/etc/systemd/user") / unit
+    return NIX_PROFILE / "lib/systemd/user" / unit
+
+
+def packaged_telemetry():
+    fragment = property_value("FragmentPath", TELEMETRY_UNIT)
+    return bool(fragment) and Path(fragment).resolve() == packaged_unit(TELEMETRY_UNIT).resolve()
+
+
+def enable_nix_telemetry():
+    # systemctl enable follows Nix's symlink into the current store and
+    # creates a user override pinned to that generation. Link the target
+    # to the stable profile or module path so upgrades take effect.
+    source = packaged_unit(TELEMETRY_UNIT)
+    if not NIX_PACKAGE or not source.is_file() or not packaged_telemetry():
+        raise SetupError("Set up the packaged Console RDP user service first.")
+    link = HOME / ".config/systemd/user/default.target.wants" / TELEMETRY_UNIT
+    if link.is_symlink() and link.readlink() == source:
+        return
+    if link.exists() or link.is_symlink():
+        raise SetupError(f"Cannot enable the packaged telemetry service. Review {link}.")
+    link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    link.symlink_to(source)
+
+
+def refresh_profile_telemetry():
+    # An independent Nix profile can advance even when an existing RDP
+    # session stays connected. Only restart the previous profile's exporter.
+    if not NIX_PACKAGE or module_managed() or not packaged_telemetry():
+        return
+    pid = property_value("MainPID", TELEMETRY_UNIT)
+    if not pid.isdecimal() or pid == "0":
+        return
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return
+    if os.fsencode(LIB / "telemetry") not in command:
+        execute("systemctl", "--user", "try-restart", TELEMETRY_UNIT)
 
 
 def profile_links(enabled):
@@ -1844,6 +1882,9 @@ def profile_links(enabled):
     entry = "io.github.alfanick.ConsoleRDP.desktop"
     links = {
         HOME / ".config/systemd/user" / UNIT: packaged_unit(),
+        # systemctl disable removes matching links under ~/.config/systemd.
+        # Keep the unit discoverable after telemetry off for the next on.
+        HOME / ".local/share/systemd/user" / TELEMETRY_UNIT: packaged_unit(TELEMETRY_UNIT),
         HOME / ".local/share/applications" / entry: NIX_PROFILE / "share/applications" / entry,
         **{
             HOME / ".local/bin" / exe: NIX_PROFILE / "bin" / exe
@@ -2013,6 +2054,7 @@ def configure():
     if module_managed():
         (CONFIG / "disabled").unlink(missing_ok=True)
     execute("systemctl", "--user", "daemon-reload")
+    refresh_profile_telemetry()
     if not module_managed():
         execute("systemctl", "--user", "enable", UNIT)
     graphical = run("systemctl", "--user", "is-active", "--quiet", "graphical-session.target")
@@ -2065,6 +2107,8 @@ def uninstall(repo):
         raise SetupError("Disconnect RDP before uninstalling.")
     if not confirm("Disable Console RDP for your user and remove its optional GeoClue integration?"):
         return
+    if packaged_telemetry():
+        execute("systemctl", "--user", "disable", "--now", TELEMETRY_UNIT)
     if module_managed():
         if CONFIG.is_dir():
             private(CONFIG, True)

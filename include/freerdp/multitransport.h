@@ -55,6 +55,19 @@ extern "C"
 	FREERDP_API BOOL freerdp_multitransport_server_get_stats(rdpContext* context,
 	                                                         FreeRDP_MultitransportStats* stats);
 
+	/** Read-only, main-loop view of UDP negotiation. The state is a static token.
+	 * Kept separate from the existing transport stats to preserve their ABI. */
+	typedef struct
+	{
+		UINT32 serverFlags, clientFlags;
+		BOOL clientBlock, offered, reachedReady;
+		const char* state;
+	} FreeRDP_MultitransportNegotiation;
+
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_multitransport_server_get_negotiation(
+	    const rdpContext* context, FreeRDP_MultitransportNegotiation* result);
+
 #endif
 
 	/** @brief State of a client side multitransport tunnel

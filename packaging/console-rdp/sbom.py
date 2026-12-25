@@ -43,6 +43,7 @@ closures = {
     backend: output("ldd", app / backend / "shadow").splitlines()
     for backend in ("x11", "portal")
 }
+closures["telemetry"] = output("ldd", app / "telemetry").splitlines()
 owners = {}
 for backend, rows in closures.items():
     for row in rows:
@@ -53,7 +54,8 @@ for backend, rows in closures.items():
                 owners.setdefault(path, set()).add(backend)
 for path, backends in owners.items():
     name, version, src, license_name = package(path)
-    item = {"type": "library", "name": name, "version": version, "scope": "required" if len(backends) == 2 else "optional",
+    required = "telemetry" in backends or {"x11", "portal"} <= backends
+    item = {"type": "library", "name": name, "version": version, "scope": "required" if required else "optional",
             "properties": [{"name": "console-rdp:distribution-source", "value": src}]}
     if license_name:
         item["licenses"] = [{"license": {"name": license_name}}]

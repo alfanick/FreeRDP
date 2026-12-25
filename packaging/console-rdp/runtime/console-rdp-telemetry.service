@@ -1,0 +1,19 @@
+[Unit]
+Description=Console RDP Prometheus exporter
+Documentation=https://github.com/alfanick/FreeRDP/blob/x11-console/telemetry/observability.md
+ConditionPathExists=%h/.config/console-rdp/telemetry.conf
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=/usr/lib/console-rdp/telemetry
+TimeoutStartSec=15
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -12,7 +12,7 @@ cd "$work"
 # Require package owners for direct ELF dependencies. Where Arch publishes
 # soname provides, makepkg binds these to the exact ABI used at build time.
 dependencies() {
-  local dir=$1 so path
+  local so path
   while read -r so; do
     [[ $so != libconsole-rdp-* ]] || continue
     [[ $so =~ ^[A-Za-z0-9_+.-]+\.so(\.[0-9.]+)?$ ]]
@@ -21,14 +21,17 @@ dependencies() {
     if [[ $so == *.so.* ]] && pacman -T "${so%%.so.*}.so=${so##*.so.}-64" >/dev/null; then
       echo "${so%%.so.*}.so"
     fi
-  done < <(readelf -d "$dir/shadow" "$dir"/lib/*.so.3 |
+  done < <(readelf -d "$@" |
             sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' | sort -u)
 }
+dependencies "$core/usr/lib/console-rdp/telemetry" | sort -u > core.deps
+grep -Fxq json-c core.deps
+grep -Fxq systemd-libs core.deps
 for variant in x11 wayland; do
   backend=$variant
   if [[ $variant == wayland ]]; then backend=portal; fi
   dir=$core/usr/lib/console-rdp/$backend
-  dependencies "$dir" | sort -u > "$variant.deps"
+  dependencies "$dir/shadow" "$dir"/lib/*.so.3 | sort -u > "$variant.deps"
   grep -Fxq 'libavcodec.so' "$variant.deps"
   grep -Fxq 'libaom.so' "$variant.deps"
   if grep -Eq '^(freerdp|winpr|console-rdp)' "$variant.deps"; then exit 1; fi
@@ -47,7 +50,8 @@ cat > "$restart" <<'SCRIPT'
 #!/bin/sh
 set -eu
 export PATH=/usr/bin:/bin
-unit=console-rdp.service
+units="console-rdp.service console-rdp-telemetry.service"
+action=try-restart
 marker=/run/console-rdp-upgrade
 [ -d /run/systemd/system ] && [ -f "$marker" ] || exit 0
 read -r comparison < "$marker"
@@ -62,6 +66,7 @@ chmod 755 "$restart"
 mv "$core" core
 cp "$base/arch/console-rdp.install" .
 sed -e "s/@VERSION@/$version/" -e "s/@REVISION@/$PACMAN_REVISION/" \
+    -e "s/@CORE_DEPS@/$(paste -sd' ' core.deps)/" \
     -e "s/@X11_DEPS@/$(paste -sd' ' x11.deps)/" \
     -e "s/@WAYLAND_DEPS@/$(paste -sd' ' wayland.deps)/" \
     "$base/arch/PKGBUILD" > PKGBUILD

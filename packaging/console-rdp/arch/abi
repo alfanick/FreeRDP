@@ -30,18 +30,22 @@ else
   echo "$PACMAN_LANE requires an ABI rebuild (missing soname provider)"
   exit 42
 fi
+targets=()
+# Releases before 0.4.0 have no exporter in the core package.
+if [[ -f usr/lib/console-rdp/telemetry ]]; then targets+=(usr/lib/console-rdp/telemetry); fi
 for backend in x11 portal; do
   dir=usr/lib/console-rdp/$backend
   # ldd may automatically select a v4 library on this runner. Test each
   # baseline library explicitly as well, including nonzero loader exits.
-  for executable in "$dir/shadow" "$dir"/lib/*.so.3 "$dir"/lib/glibc-hwcaps/x86-64-v4/*.so.3; do
-    status=0
-    ldd -r "$executable" > closure 2>&1 || status=$?
-    if grep -E 'not found|undefined symbol|cannot open shared object file' closure; then
-      echo "$PACMAN_LANE requires an ABI rebuild (unresolved symbols)"
-      exit 42
-    fi
-    if (( status )); then cat closure >&2; exit 1; fi
-  done
+  targets+=("$dir/shadow" "$dir"/lib/*.so.3 "$dir"/lib/glibc-hwcaps/x86-64-v4/*.so.3)
 done
-echo "$PACMAN_LANE: both published backends remain compatible"
+for executable in "${targets[@]}"; do
+  status=0
+  ldd -r "$executable" > closure 2>&1 || status=$?
+  if grep -E 'not found|undefined symbol|cannot open shared object file' closure; then
+    echo "$PACMAN_LANE requires an ABI rebuild (unresolved symbols)"
+    exit 42
+  fi
+  if (( status )); then cat closure >&2; exit 1; fi
+done
+echo "$PACMAN_LANE: published packages remain compatible"

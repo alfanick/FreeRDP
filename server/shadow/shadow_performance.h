@@ -5,6 +5,8 @@
 #include <freerdp/server/shadow.h>
 #include <freerdp/multitransport.h>
 #include <winpr/interlocked.h>
+#include "shadow_device_metrics.h"
+#include "shadow_telemetry.h"
 
 typedef struct
 {
@@ -17,6 +19,9 @@ typedef struct
 	UINT64 lastSample, lastProbe, nextFrame, lastFrame, deadline, lastBytes;
 	UINT64 lastFps, frames, counted, totalBytes, tcpBytes, previousLoss;
 	UINT64 ackTimes[64];
+	ShadowLatency ackLatency, encodeLatency;
+	UINT64 sessionStarted, nextPublish;
+	BOOL udpRequested;
 	UINT64 fills, copies, hits, upgrades, refinements, planar;
 
 	UINT32 encodeMs;
@@ -31,8 +36,7 @@ typedef struct
 	UINT32 preferredCaps;
 	UINT32 sentCodecId;
 	FreeRDP_MultitransportStats udp;
-	DECLSPEC_ALIGN(8) volatile LONG64 audioBytes, cameraBytes, microphoneBytes;
-	volatile LONG cameraHw, speaker, microphone;
+	ShadowDeviceMetrics devices;
 	BYTE* video;
 	UINT32 width, height, stride;
 	size_t videoSize;
@@ -42,11 +46,19 @@ typedef struct
 	void* cache;
 } ShadowPerformance;
 
+typedef struct
+{
+	UINT32 captureWidth, captureHeight, logicalWidth, logicalHeight;
+} ShadowDimensions;
+
 void shadow_performance_init(rdpShadowEncoder* enc);
 void shadow_performance_clear(rdpShadowEncoder* enc);
 void shadow_performance_close(rdpShadowEncoder* enc);
 BOOL shadow_performance_transport(rdpShadowClient* client);
 void shadow_performance_tick(rdpShadowEncoder* enc);
+const char* shadow_performance_backend(const rdpShadowEncoder* enc, BOOL* hardware);
+const char* shadow_performance_quality(const rdpShadowEncoder* enc);
+ShadowDimensions shadow_performance_dimensions(const rdpShadowEncoder* enc);
 void shadow_performance_sent(rdpShadowEncoder* enc, UINT64 start);
 void shadow_performance_ack(rdpShadowEncoder* enc, UINT32 id, UINT32 depth);
 BOOL shadow_performance_wait(rdpShadowEncoder* enc);

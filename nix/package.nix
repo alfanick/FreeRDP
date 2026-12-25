@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 {
-  lib, callPackage, runCommand, python3, bash, systemd, coreutils, iproute2, openssl, libx11, zenity,
+  lib, callPackage, runCommandCC, pkg-config, json_c, python3, bash, systemd,
+  coreutils, iproute2, openssl, libx11, zenity,
 }:
 let
   engine = callPackage ./server.nix { };
@@ -8,8 +9,10 @@ let
   legal = ../packaging/console-rdp;
   tools = ../server/shadow/tools;
   path = "/run/wrappers/bin:" + lib.makeBinPath [ coreutils systemd iproute2 openssl zenity ];
-in runCommand "console-rdp-${engine.version}" {
+in runCommandCC "console-rdp-${engine.version}" {
   inherit (engine) version;
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ json_c systemd ];
   pname = "console-rdp";
   meta = {
     description = "Share an existing Linux desktop over RDP using FreeRDP";
@@ -36,8 +39,16 @@ in runCommand "console-rdp-${engine.version}" {
     --replace-fail '/usr/bin/python3' '${python3}/bin/python3' \
     --replace-fail '/usr/lib/console-rdp' "$app"
   for tool in rdpctl rdp-location; do
-    sed '1c #!${python3}/bin/python3 -I' "${tools}/$tool" > "$out/bin/$tool"
+    sed -e '1c #!${python3}/bin/python3 -I' -e "s|/usr/lib/console-rdp|$app|g" \
+      "${tools}/$tool" > "$out/bin/$tool"
   done
+  cp ${runtime}/telemetry.py "$app/"
+  mkdir -p packaging/console-rdp telemetry
+  cp ${legal}/{build-telemetry,VERSION} packaging/console-rdp/
+  cp ${../telemetry}/*.{c,h} telemetry/
+  bash packaging/console-rdp/build-telemetry "$app/telemetry"
+  substitute ${runtime}/console-rdp-telemetry.service "$out/lib/systemd/user/console-rdp-telemetry.service" \
+    --replace-fail '/usr/lib/console-rdp' "$app"
   chmod 755 "$out"/bin/*
   for file in lib/systemd/user/console-rdp.service share/applications/io.github.alfanick.ConsoleRDP.desktop; do
     substitute "${runtime}/$(basename "$file")" "$out/$file" \
@@ -47,4 +58,6 @@ in runCommand "console-rdp-${engine.version}" {
   cp ${legal}/{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1,UPSTREAM} "$doc/"
   cp ${../server/shadow/Portal/protocols/NOTICE} "$doc/NOTICE.protocols"
   "$out/bin/console-rdp" --help > /dev/null
+  "$out/bin/rdpctl" telemetry --help > /dev/null
+  grep -Fq "$app" "$out/bin/rdpctl"
 ''

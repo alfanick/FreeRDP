@@ -15,6 +15,7 @@
 #include <winpr/sysinfo.h>
 #include <winpr/thread.h>
 #include "x11_touch.h"
+#include "../shadow_encoder.h"
 #include "../shadow_input.h"
 
 #define TAG SERVER_TAG("shadow.x11.touch")
@@ -160,6 +161,7 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 		if (active < 0)
 			return TRUE;
 		touch->slots[active].active = FALSE;
+		shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_TOUCH, 1);
 		if (touch->backend->contact)
 			return touch->backend->contact(touch->client->server->subsystem, SHADOW_TOUCH_UP,
 			                               (UINT32)active, 0, 0);
@@ -171,6 +173,7 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 		return TRUE;
 	const int index = active < 0 ? empty : active;
 	touch->slots[index] = (TouchSlot){ TRUE, c->contactId, x, y };
+	shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_TOUCH, 1);
 	if (touch->backend->contact)
 		return touch->backend->contact(touch->client->server->subsystem,
 		                               active < 0 ? SHADOW_TOUCH_DOWN : SHADOW_TOUCH_MOVE,
@@ -252,8 +255,13 @@ static BOOL pen_contact(x11ShadowTouch* touch, const RDPINPUT_PEN_CONTACT* c)
 	const UINT32 flags = c->contactFlags;
 	if (!(flags & RDPINPUT_CONTACT_FLAG_INRANGE) || (flags & RDPINPUT_CONTACT_FLAG_CANCELED) ||
 	    !point(touch, c->x, c->y, &x, &y))
+	{
+		if (touch->penTool)
+			shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_PEN, 1);
 		return pen_out(touch);
+	}
 
+	shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_PEN, 1);
 	const UINT32 buttons =
 	    (c->fieldsPresent & RDPINPUT_PEN_CONTACT_PENFLAGS_PRESENT) ? c->penFlags : 0;
 	const UINT16 tool = buttons & (RDPINPUT_PEN_FLAG_INVERTED | RDPINPUT_PEN_FLAG_ERASER_PRESSED)
@@ -427,8 +435,9 @@ out:
 x11ShadowTouch* x11_touch_start(rdpShadowClient* client)
 {
 	const char* enabled = getenv("FREERDP_SHADOW_TOUCH");
-	if (!enabled || strcmp(enabled, "1") != 0 || !allowed(client) || !client->vcm ||
-	    !client->server->subsystem || !client->server->surface || client->server->shareSubRect)
+	if (!enabled || strcmp(enabled, "1") != 0 || !allowed(client) || !client->encoder ||
+	    !client->vcm || !client->server->subsystem || !client->server->surface ||
+	    client->server->shareSubRect)
 		return nullptr;
 	const ShadowTouchBackend* backend = client->server->subsystem->touchBackend;
 	if (!backend || !backend->geometry)

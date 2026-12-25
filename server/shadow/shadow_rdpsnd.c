@@ -55,12 +55,10 @@ typedef struct
 static void rdpsnd_audio_sent(RdpsndServerContext* context, UINT32 bytes)
 {
 	const ShadowPlayback* playback = context->data;
-	volatile LONG64* count = &playback->client->encoder->perf.audioBytes;
-	LONG64 previous = 0;
-	do
-	{
-		previous = InterlockedCompareExchange64(count, 0, 0);
-	} while (InterlockedCompareExchange64(count, previous + bytes, previous) != previous);
+	ShadowDeviceMetrics* devices = &playback->client->encoder->perf.devices;
+	shadow_device_add(devices, SD_SPEAKER_BYTES, bytes);
+	if (bytes)
+		shadow_device_set(devices, SD_SPEAKER_ACTIVE, GetTickCount64());
 }
 
 static BOOL rdpsnd_select_next(RdpsndServerContext* context)
@@ -80,7 +78,8 @@ static BOOL rdpsnd_select_next(RdpsndServerContext* context)
 				continue;
 
 			rdpShadowClient* client = playback->client;
-			(void)InterlockedExchange(&client->encoder->perf.speaker, format->wFormatTag);
+			shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_FORMAT,
+			                  format->wFormatTag);
 #ifdef WITH_SHADOW_PULSE
 			/* Subscribe only after the authenticated, viewable desktop has
 			 * negotiated a usable audio channel and a supported codec. */
@@ -186,7 +185,8 @@ void shadow_client_rdpsnd_uninit(rdpShadowClient* client)
 			x11_audio_stop(playback->audio);
 #endif
 		client->rdpsnd = nullptr;
-		(void)InterlockedExchange(&client->encoder->perf.speaker, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_FORMAT, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_ACTIVE, 0);
 		free(context->data);
 		audio_formats_free(context->server_formats, context->num_server_formats);
 		context->server_formats = nullptr;

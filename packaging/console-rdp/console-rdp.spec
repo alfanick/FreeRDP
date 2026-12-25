@@ -27,7 +27,10 @@ cp -a %{stage}/usr %{buildroot}/
 # On upgrade it is the incoming package that knows to request a restart.
 # Do not preset the service for all users. Setup is opt-in per desktop.
 %posttrans
-%systemd_user_posttrans_with_restart console-rdp.service
+%systemd_user_posttrans_with_restart console-rdp.service console-rdp-telemetry.service
+
+%preun
+if [ "$1" -eq 0 ]; then /usr/lib/console-rdp/stop-telemetry || :; fi
 
 %files
 /usr/bin/console-rdp
@@ -36,4 +39,5 @@ cp -a %{stage}/usr %{buildroot}/
 /usr/share/applications/io.github.alfanick.ConsoleRDP.desktop
 /usr/lib/console-rdp
 /usr/lib/systemd/user/console-rdp.service
+/usr/lib/systemd/user/console-rdp-telemetry.service
 /usr/share/doc/console-rdp

@@ -364,6 +364,77 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(installer.stable_command(), "/run/current-system/sw/bin/console-rdp")
             self.assertIsNone(installer.repository(dict(info, VERSION_ID="26.05"), "x86_64"))
 
+    def test_nix_telemetry_unit_is_discoverable_without_enabling_it(self):
+        profile = self.config / "profile"
+        unit = installer.TELEMETRY_UNIT
+        for filename in (
+            "bin/console-rdp",
+            "bin/rdpctl",
+            "bin/rdp-location",
+            "share/applications/io.github.alfanick.ConsoleRDP.desktop",
+            "lib/systemd/user/console-rdp.service",
+            f"lib/systemd/user/{unit}",
+        ):
+            source = profile / filename
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.touch()
+        with patch.multiple(
+            installer,
+            NIX_PACKAGE=True,
+            NIX_PROFILE=profile,
+            NIX_MODULE=self.config / "module",
+            HOME=self.config,
+        ):
+            installer.profile_links(True)
+            link = self.config / ".local/share/systemd/user" / unit
+            self.assertEqual(link.readlink(), installer.packaged_unit(unit))
+            enabled = self.config / ".config/systemd/user/default.target.wants" / unit
+            self.assertFalse(enabled.is_symlink())
+            with patch.object(installer, "property_value", return_value=str(link)):
+                installer.enable_nix_telemetry()
+                installer.enable_nix_telemetry()
+                self.assertEqual(enabled.readlink(), installer.packaged_unit(unit))
+                self.assertFalse((self.config / ".config/systemd/user" / unit).exists())
+            enabled.unlink()
+            with (
+                patch.object(
+                    installer, "property_value", side_effect=[str(link), "0", str(link), str(os.getpid())]
+                ),
+                patch.object(installer, "execute") as execute,
+            ):
+                installer.refresh_profile_telemetry()
+                execute.assert_not_called()
+                installer.refresh_profile_telemetry()
+                execute.assert_called_once_with("systemctl", "--user", "try-restart", unit)
+            installer.profile_links(False)
+            self.assertFalse(link.is_symlink())
+
+    def test_uninstall_only_disables_packaged_telemetry(self):
+        unit = installer.TELEMETRY_UNIT
+        with patch.multiple(
+            installer,
+            NIX_PACKAGE=False,
+            active_peer=Mock(return_value=False),
+            confirm=Mock(return_value=True),
+            geoclue=Mock(),
+            session_hook=Mock(),
+            desktop_fallback=Mock(),
+            shortcut=Mock(),
+        ):
+            for managed in (True, False):
+                path = installer.packaged_unit(unit) if managed else self.config / unit
+                with (
+                    self.subTest(managed=managed),
+                    patch.object(installer, "property_value", return_value=str(path)),
+                    patch.object(installer, "execute") as execute,
+                ):
+                    installer.uninstall(None)
+                    execute.assert_any_call("systemctl", "--user", "disable", "--now", installer.UNIT)
+                    if managed:
+                        execute.assert_any_call("systemctl", "--user", "disable", "--now", unit)
+                    else:
+                        self.assertEqual(execute.call_count, 1)
+
     def test_ssh_session_selection(self):
         uid = os.getuid()
         local = dict(

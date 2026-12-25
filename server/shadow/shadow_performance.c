@@ -71,11 +71,13 @@ BOOL shadow_performance_transport(rdpShadowClient* client)
 	if (client->encoder->adaptive &&
 	    !freerdp_settings_set_bool(ctx->settings, FreeRDP_NetworkAutoDetect, TRUE))
 		return FALSE;
-#if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
-	if (client->server->authentication &&
+	client->encoder->perf.udpRequested =
+	    client->server->authentication &&
 	    (enabled("FREERDP_SHADOW_UDP") ||
 	     (freerdp_settings_get_uint32(client->server->settings, FreeRDP_MultitransportFlags) &
-	      SOFTSYNC_TCP_TO_UDP)))
+	      SOFTSYNC_TCP_TO_UDP));
+#if defined(__linux__) && defined(WITH_RDPEUDP) && defined(FREERDP_HAS_SERVER_MULTITRANSPORT)
+	if (client->encoder->perf.udpRequested)
 	{
 		if (shadow_enable_udp(ctx, client->encoder->perf.tcpFd))
 		{
@@ -309,6 +311,47 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 	return TRUE;
 }
 
+const char* shadow_performance_quality(const rdpShadowEncoder* e)
+{
+	return modes[e->perf.quality];
+}
+
+ShadowDimensions shadow_performance_dimensions(const rdpShadowEncoder* e)
+{
+	const rdpShadowSubsystem* desktop = e->client->subsystem;
+	rdpShadowSurface* surface = e->server->surface;
+	ShadowDimensions dimensions = { 0 };
+	if (desktop && surface)
+	{
+		/* RandR refreshes all four values under the surface lock. */
+		EnterCriticalSection(&surface->lock);
+		dimensions.captureWidth = desktop->captureWidth;
+		dimensions.captureHeight = desktop->captureHeight;
+		dimensions.logicalWidth = desktop->logicalWidth;
+		dimensions.logicalHeight = desktop->logicalHeight;
+		LeaveCriticalSection(&surface->lock);
+	}
+	return dimensions;
+}
+
+const char* shadow_performance_backend(const rdpShadowEncoder* e, BOOL* hardware)
+{
+	const char* codec = e->perf.codec;
+	*hardware = e->h264 && codec && !strncmp(codec, "AVC", 3) &&
+	            h264_context_get_option(e->h264, H264_CONTEXT_OPTION_HW_ACCEL);
+	if (codec && !strcmp(codec, "HEVC420"))
+	{
+#if defined(WITH_GFX_AZURE)
+		*hardware = e->hevc && freerdp_hevc_context_get_option(
+		                           e->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL) != 0;
+#endif
+		return *hardware ? "hevc_vaapi" : "FFmpeg HEVC";
+	}
+	if (codec && !strcmp(codec, "AV1"))
+		return "libaom";
+	return *hardware ? "hardware" : "software";
+}
+
 static void control(rdpShadowEncoder* e)
 {
 	ShadowPerformance* p = &e->perf;
@@ -325,19 +368,10 @@ static void control(rdpShadowEncoder* e)
 			continue;
 		cmd[n] = 0;
 		const FreeRDP_MultitransportStats* u = &p->udp;
-		BOOL hw = e->h264 && p->codec && !strncmp(p->codec, "AVC", 3) &&
-		          h264_context_get_option(e->h264, H264_CONTEXT_OPTION_HW_ACCEL);
-#if defined(WITH_GFX_AZURE)
-		if (e->hevc && p->codec && !strcmp(p->codec, "HEVC420"))
-			hw =
-			    freerdp_hevc_context_get_option(e->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL) != 0;
-#endif
+		BOOL hw = FALSE;
 		const rdpShadowSubsystem* desktop = e->client->subsystem;
-		const char* backend = hw ? "hardware" : "software";
-		if (p->codec && !strcmp(p->codec, "HEVC420"))
-			backend = hw ? "hevc_vaapi" : "FFmpeg HEVC";
-		if (p->codec && !strcmp(p->codec, "AV1"))
-			backend = "libaom";
+		const ShadowDimensions dims = shadow_performance_dimensions(e);
+		const char* backend = shadow_performance_backend(e, &hw);
 		const int count =
 		    !command(e, cmd)
 		        ? snprintf(out, sizeof(out), "{\"error\":\"invalid command\"}")
@@ -378,17 +412,20 @@ static void control(rdpShadowEncoder* e)
 		              u->media ? "true" : "false", u->sentBytes, u->receivedBytes, u->retransmits,
 		              u->cwnd, u->inFlight, p->tcpBytes, p->frames, p->fills, p->copies, p->hits,
 		              p->refinements, p->upgrades, p->planar, p->encodeMs,
-		              (int)InterlockedCompareExchange(&p->cameraHw, 0, 0),
-		              (int)InterlockedCompareExchange(&p->speaker, 0, 0),
-		              (int)InterlockedCompareExchange(&p->microphone, 0, 0),
-		              (INT64)InterlockedCompareExchange64(&p->audioBytes, 0, 0),
-		              (INT64)InterlockedCompareExchange64(&p->microphoneBytes, 0, 0),
-		              (INT64)InterlockedCompareExchange64(&p->cameraBytes, 0, 0), u->gfxBytes,
-		              u->cameraBytes, u->audioBytes, u->microphoneBytes,
+		              (int)(shadow_device_gauge(&p->devices, SD_CAMERA_FRONT_HW) +
+		                    shadow_device_gauge(&p->devices, SD_CAMERA_REAR_HW) +
+		                    shadow_device_gauge(&p->devices, SD_CAMERA_UNKNOWN_HW)),
+		              (int)shadow_device_gauge(&p->devices, SD_SPEAKER_FORMAT),
+		              (int)shadow_device_gauge(&p->devices, SD_MIC_FORMAT),
+		              (INT64)shadow_device_counter(&p->devices, SD_SPEAKER_BYTES),
+		              (INT64)shadow_device_counter(&p->devices, SD_MIC_BYTES),
+		              (INT64)(shadow_device_counter(&p->devices, SD_CAMERA_FRONT_BYTES) +
+		                      shadow_device_counter(&p->devices, SD_CAMERA_REAR_BYTES) +
+		                      shadow_device_counter(&p->devices, SD_CAMERA_UNKNOWN_BYTES)),
+		              u->gfxBytes, u->cameraBytes, u->audioBytes, u->microphoneBytes,
 		              desktop && desktop->captureBackend ? desktop->captureBackend : "unknown",
 		              desktop && desktop->inputBackend ? desktop->inputBackend : "unknown",
-		              desktop ? desktop->captureWidth : 0, desktop ? desktop->captureHeight : 0,
-		              desktop ? desktop->logicalWidth : 0, desktop ? desktop->logicalHeight : 0);
+		              dims.captureWidth, dims.captureHeight, dims.logicalWidth, dims.logicalHeight);
 		if (count > 0 && (size_t)count < sizeof(out))
 			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
 	}
@@ -419,7 +456,7 @@ static void probe(rdpContext* ctx, ShadowPerformance* p, UINT64 now)
 
 void shadow_performance_tick(rdpShadowEncoder* e)
 {
-	if (!e->adaptive || !e->client->activated)
+	if ((!e->adaptive && !e->perf.sessionStarted) || !e->client->activated)
 		return;
 	ShadowPerformance* p = &e->perf;
 	rdpContext* ctx = &e->client->context;
@@ -429,7 +466,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		p->initialized = TRUE;
 		p->lastFps = p->lastSample = p->lastProbe = now;
 #ifdef __linux__
-		if (e->server->authentication && e->client->mayView && !e->client->inLobby)
+		if (e->adaptive && e->server->authentication && e->client->mayView && !e->client->inLobby)
 			p->fd = control_open(p);
 #endif
 	}
@@ -460,7 +497,8 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			p->rtt = p->udp.rttMs;
 	}
 #endif
-	probe(ctx, p, now);
+	if (e->adaptive)
+		probe(ctx, p, now);
 	p->totalBytes = p->tcpBytes + p->udp.sentBytes;
 	const UINT64 bytes = p->totalBytes - MIN(p->totalBytes, p->lastBytes);
 	p->lastBytes = p->totalBytes;
@@ -471,6 +509,8 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		p->actualFps = (UINT32)((1000 * (p->motionFrames - p->counted) + 500) / (now - p->lastFps));
 		p->lastFps = now;
 		p->counted = p->motionFrames;
+		if (!e->adaptive)
+			return;
 		/* Raise the pacing ceiling only under sustained motion with spare capacity.
 		 * Reduce excess frames before sacrificing detail at the target rate. */
 		const BOOL busy = p->throughput * 1000ULL > e->targetBitrate * 9ULL / 10 || p->late ||
@@ -489,6 +529,8 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		if (p->fps != oldFps)
 			p->nextFrame = 0;
 	}
+	if (!e->adaptive)
+		return;
 	const UINT32 inFlight = shadow_encoder_inflight_frames(e);
 	const UINT32 depth =
 	    (e->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT || !inFlight) ? 0 : e->queueDepth;
@@ -533,8 +575,12 @@ void shadow_performance_ack(rdpShadowEncoder* e, UINT32 id, UINT32 depth)
 	if (depth != SUSPEND_FRAME_ACKNOWLEDGEMENT && e->frameId - id < ARRAYSIZE(p->ackTimes))
 	{
 		const UINT64 sent = p->ackTimes[id % ARRAYSIZE(p->ackTimes)];
-		if (sent)
+		if (sent && now >= sent)
+		{
 			p->ackMs = (UINT32)((p->ackMs * 3ULL + MIN(now - sent, 10000ULL) + 2) / 4);
+			shadow_latency_observe(&p->ackLatency, now - sent);
+			p->ackTimes[id % ARRAYSIZE(p->ackTimes)] = 0;
+		}
 	}
 	e->lastAckframeId = depth == SUSPEND_FRAME_ACKNOWLEDGEMENT ? e->frameId : id;
 	e->lastAckTick = now;
@@ -553,6 +599,7 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 	if (e->frameId - e->lastAckframeId == 1)
 		e->lastAckTick = now;
 	p->encodeMs = (UINT32)((p->encodeMs * 3ULL + now - start) / 4);
+	shadow_latency_observe(&p->encodeLatency, now - start);
 	p->frames++;
 	if (!p->refining)
 	{

@@ -10,7 +10,7 @@ url='https://alfanick.github.io/FreeRDP/'
 arch=(x86_64)
 license=('Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND GPL-3.0-or-later')
 options=(!debug !strip !lto)
-depends=(python openssl systemd iproute2 coreutils fuse3)
+depends=(python openssl systemd iproute2 coreutils fuse3 @CORE_DEPS@)
 optdepends=('console-rdp-x11: existing X11 desktops' 'console-rdp-wayland: existing Wayland desktops')
 
 package_console-rdp() {

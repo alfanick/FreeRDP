@@ -7,6 +7,8 @@ and network namespaces, and a shared build of Shadow, winpr-hash and xfreerdp.
 The blocked UDP scenario also needs nft in the disposable network namespace.
 --drives ro/rw tests FUSE redirection using a private mount namespace and
 a temporary sparse-file fixture. It requires /dev/fuse and fusermount3.
+--telemetry checks the private publisher across idle, active and reconnected
+sessions, including the selected transport. No HTTP service is started.
 """
 import argparse
 import contextlib
@@ -14,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,44 @@ import time
 sys.dont_write_bytecode = True
 from TestShadowDrives import prepare, verify
 from TestShadowMicrophone import await_ready, run, stop
+
+
+def snapshot(receiver, sessions, active, minimum_frames=0):
+    """Drain any earlier heartbeats and wait for the selected state."""
+    deadline = time.monotonic() + 12
+    sample = None
+    while time.monotonic() < deadline:
+        try:
+            sample = json.loads(receiver.recv(8192))
+        except socket.timeout:
+            continue
+        if (sample["v"] != 1 or not 0 < sample["sample_ms"] <= time.monotonic_ns() // 1000000
+                or sample["sessions"] - sample["disconnects"] != sample["active"]
+                or "gfx_offers" in sample or "input_pointer" not in sample["devices"]):
+            raise RuntimeError(f"unexpected telemetry schema {sample}")
+        for name in ("ack", "encode"):
+            hist = sample[name + "_hist"]
+            if len(hist) != 14 or sorted(hist) != hist or sample[name + "_sum_ms"] < 0:
+                raise RuntimeError(f"invalid {name} histogram {sample}")
+        if sample["encode_hist"][-1] != sample["frames"]:
+            raise RuntimeError(f"missing frame timings {sample}")
+        if not sample["active"] and (sample["session_ms"] or "codec" in sample):
+            raise RuntimeError(f"stale session info {sample}")
+        if (sample["sessions"] == sessions and sample["active"] == active
+                and sample["frames"] >= minimum_frames):
+            return sample
+    raise TimeoutError(f"missing telemetry sessions={sessions} active={active}, latest {sample}")
+
+
+def check_totals(before, after):
+    for key in ("frames", "tcp_sent", "tcp_received", "udp_sent", "udp_received",
+                "udp_gfx", "udp_offers", "udp_ready_total", "udp_fallbacks", "retransmits",
+                "ack_sum_ms", "encode_sum_ms"):
+        if after[key] < before[key]:
+            raise RuntimeError(f"decreasing {key} over disconnect/reconnect")
+    for key in ("ack_hist", "encode_hist"):
+        if any(b < a for a, b in zip(before[key], after[key])):
+            raise RuntimeError(f"decreasing {key} over disconnect/reconnect")
 
 
 def check(build, work, stack, args):
@@ -122,20 +163,33 @@ def check(build, work, stack, args):
         drive = [f"/drive:rdptest,{fixture}"]
     shadow = start(*server, f"/bind-address:{ip}", env=dict(env, FREERDP_SHADOW_INTERFACE=interface))
     await_ready(shadow, lambda: f"%{interface}".encode() in run("ss", "-lnt", "sport = :39382"))
+    if args.telemetry:
+        # Attach to an already-running server, just like enabling the exporter.
+        path = work / "console-rdp-telemetry.sock"
+        receiver = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        receiver.bind(str(path))
+        path.chmod(0o600)
+        receiver.settimeout(0.5)
+        snapshot(receiver, 0, 0)
     gfx = {"progressive": "AVC420:off,AVC444:off,progressive:on" + (",HEVC:off,AV1:off" if args.prefer else ""),
            "420": "AVC420:on,AVC444:off,progressive:on",
            "hevc": "HEVC:i420,AV1:off,AVC420:off,AVC444:off,progressive:on",
            "av1": "AV1:i420,HEVC:off,AVC420:off,AVC444:off,progressive:on",
            "auto": "AV1:i420,HEVC:i420,AVC420:on,AVC444:off,progressive:on",
            "444": "AVC420:on,AVC444:on,progressive:on"}[args.codec]
-    client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
-                   "/from-stdin", "/cert:ignore", "/sec:nla", "/size:3840x2160", "-clipboard",
-                   f"/gfx:{gfx}", "/multitransport:udp", *drive, stdin=subprocess.PIPE,
-                   env=dict(os.environ, DISPLAY=displays[1]))
-    with client.stdin:
-        client.stdin.write((password + "\n").encode())
     endpoint = work / "freerdp-shadow-control.sock"
-    await_ready(client, endpoint.is_socket)
+
+    def connect():
+        client = start(build / "client/X11/xfreerdp", f"/v:{ip}:39382", "/u:tester", "/d:",
+                       "/from-stdin", "/cert:ignore", "/sec:nla", "/size:3840x2160", "-clipboard",
+                       f"/gfx:{gfx}", "/multitransport:udp", *drive, stdin=subprocess.PIPE,
+                       env=dict(os.environ, DISPLAY=displays[1]))
+        with client.stdin:
+            client.stdin.write((password + "\n").encode())
+        await_ready(client, endpoint.is_socket)
+        return client
+
+    client = connect()
     if endpoint.stat().st_mode & 0o777 != 0o600:
         raise RuntimeError("insecure control socket")
     ctl = Path(__file__).resolve().parents[1] / "tools" / "rdpctl"
@@ -200,11 +254,41 @@ def check(build, work, stack, args):
         raise RuntimeError("TCP fallback failed")
     if active["pending_tiles"] and final["refined"] <= active["refined"]:
         raise RuntimeError("missing idle refinements")
+    if args.telemetry:
+        sample = snapshot(receiver, 1, 1, final["frames"])
+        if (sample["transport"] != final["transport"] or sample["desktop"] != "X11"
+                or sample["codec"] != final["codec"] or not sample["ack_hist"][-1]
+                or not sample["tcp_sent"] or not sample["tcp_received"]
+                or (sample["capture_width"], sample["capture_height"]) != (3840, 2160)):
+            raise RuntimeError(f"unexpected session telemetry {sample}")
+        if args.transport == "udp":
+            if (sample["udp_state"] != "ready" or not sample["udp_ready"] or not sample["udp_gfx"]
+                    or sample["udp_ready_total"] != 1 or sample["udp_offers"] != 1
+                    or not sample["udp_common_flags"] or sample["udp_fallbacks"]):
+                raise RuntimeError(f"unexpected UDP telemetry {sample}")
+        elif args.transport == "tcp" and (sample["udp_state"] != "disabled" or
+                                          sample["udp_offers"] or sample["udp_fallbacks"]):
+            raise RuntimeError(f"unexpected TCP telemetry {sample}")
+        if args.drives and not sample["devices"]["drive_read_bytes"]:
+            raise RuntimeError("missing drive activity")
     print("PASS", args.transport, initial["codec"], json.dumps(final), flush=True)
     stop(client)
     await_ready(shadow, lambda: not endpoint.exists(), "remove control socket")
     if args.drives:
         await_ready(shadow, lambda: not mount.is_symlink(), "remove drive link")
+    if args.telemetry:
+        idle = snapshot(receiver, 1, 0)
+        check_totals(sample, idle)
+        if args.transport == "blocked" and idle["udp_fallbacks"] != 1:
+            raise RuntimeError(f"missing UDP fallback {idle}")
+        client = connect()
+        second = snapshot(receiver, 2, 1, idle["frames"] + 1)
+        check_totals(idle, second)
+        if second["tcp_sent"] == idle["tcp_sent"]:
+            raise RuntimeError("missing traffic from second session")
+        stop(client)
+        check_totals(second, snapshot(receiver, 2, 0))
+        print("PASS telemetry", args.transport, "including reconnect", flush=True)
 
 
 if __name__ == "__main__":
@@ -214,6 +298,7 @@ if __name__ == "__main__":
     parser.add_argument("--server", type=Path, help="Benchmark a separate installed Shadow executable")
     parser.add_argument("--transport", choices=("tcp", "udp", "blocked"), default="tcp")
     parser.add_argument("--drives", choices=("ro", "rw"))
+    parser.add_argument("--telemetry", action="store_true")
     parser.add_argument("--network", choices=("lan", "vpn", "ipv6"), default="lan")
     parser.add_argument("--depth", type=int, choices=(24, 30), default=30)
     parser.add_argument("--codec", choices=("progressive", "420", "444", "hevc", "av1", "auto"), default="progressive")

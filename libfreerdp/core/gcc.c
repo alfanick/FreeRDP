@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * T.124 Generic Conference Control (GCC)
@@ -38,6 +39,9 @@
 #include "gcc.h"
 #include "rdp.h"
 #include "nego.h"
+#if defined(WITH_RDPEUDP_SERVER)
+#include "multitransport_internal.h"
+#endif
 
 #include "../crypto/certificate.h"
 
@@ -2465,6 +2469,17 @@ BOOL gcc_read_client_multitransport_channel_data(wStream* s, rdpMcs* mcs)
 
 	UINT32 remoteFlags = 0;
 	Stream_Read_UINT32(s, remoteFlags);
+#if defined(WITH_RDPEUDP_SERVER)
+	/* A zero offer is different from an absent block. Preserve the client's
+	 * capabilities before intersecting them with the server's policy. */
+	rdpRdp* rdp = mcs->context->rdp;
+	if (rdp && rdp->multitransport)
+	{
+		FreeRDP_MultitransportNegotiation* mt = &rdp->multitransport->negotiation;
+		mt->clientFlags = mt->clientBlock ? mt->clientFlags & remoteFlags : remoteFlags;
+		mt->clientBlock = TRUE;
+	}
+#endif
 	settings->MultitransportFlags &= remoteFlags; /* merge local and remote flags */
 	return TRUE;
 }

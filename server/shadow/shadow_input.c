@@ -25,6 +25,13 @@
 
 #define TAG SERVER_TAG("shadow.input")
 
+/* Count admitted RDP events only. Never retain a key, button or coordinate. */
+static void count_input(const rdpShadowClient* client, ShadowDeviceCounter kind)
+{
+	if (client->encoder && client->activated && client->mayView && !client->inLobby)
+		shadow_device_add(&client->encoder->perf.devices, kind, 1);
+}
+
 /* A key in rdpShadowClient::keysDown: the scan code with its extended flags */
 #define KEY_INDEX_EXTENDED 0x100
 #define KEY_INDEX_EXTENDED1 0x200
@@ -271,6 +278,8 @@ static BOOL shadow_input_keyboard_event(rdpInput* input, UINT16 flags, UINT8 cod
 		return TRUE;
 
 	const BOOL rc = IFCALLRESULT(TRUE, subsystem->KeyboardEvent, subsystem, client, flags, code);
+	if (rc && subsystem->KeyboardEvent)
+		count_input(client, SD_INPUT_KEYBOARD);
 	if (rc)
 		shadow_input_key_mark(client, shadow_input_key_index(flags, code),
 		                      (flags & KBD_FLAGS_RELEASE) == 0);
@@ -291,7 +300,11 @@ static BOOL shadow_input_unicode_keyboard_event(rdpInput* input, UINT16 flags, U
 	if (!client->mayInteract)
 		return TRUE;
 
-	return IFCALLRESULT(TRUE, subsystem->UnicodeKeyboardEvent, subsystem, client, flags, code);
+	const BOOL rc =
+	    IFCALLRESULT(TRUE, subsystem->UnicodeKeyboardEvent, subsystem, client, flags, code);
+	if (rc && subsystem->UnicodeKeyboardEvent)
+		count_input(client, SD_INPUT_KEYBOARD);
+	return rc;
 }
 
 static UINT16 shadow_input_map_axis(UINT16 pos, UINT32 source, UINT32 target)
@@ -356,6 +369,8 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 		return TRUE;
 
 	const BOOL rc = IFCALLRESULT(TRUE, subsystem->MouseEvent, subsystem, client, flags, x, y);
+	if (rc && subsystem->MouseEvent)
+		count_input(client, SD_INPUT_POINTER);
 	if (rc)
 		shadow_input_button_mark(client, shadow_input_button_index(flags),
 		                         (flags & PTR_FLAGS_DOWN) != 0);
@@ -387,6 +402,8 @@ static BOOL shadow_input_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xD
 
 	const BOOL rc =
 	    IFCALLRESULT(TRUE, subsystem->RelMouseEvent, subsystem, client, flags, xDelta, yDelta);
+	if (rc && subsystem->RelMouseEvent)
+		count_input(client, SD_INPUT_POINTER);
 	if (rc)
 	{
 		/* a relative event has both kinds of buttons, and one bit for down */
@@ -425,6 +442,8 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 
 	const BOOL rc =
 	    IFCALLRESULT(TRUE, subsystem->ExtendedMouseEvent, subsystem, client, flags, x, y);
+	if (rc && subsystem->ExtendedMouseEvent)
+		count_input(client, SD_INPUT_POINTER);
 	if (rc)
 		shadow_input_button_mark(client, shadow_input_xbutton_index(flags),
 		                         (flags & PTR_XFLAGS_DOWN) != 0);

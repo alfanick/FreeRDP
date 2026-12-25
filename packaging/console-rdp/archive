@@ -27,7 +27,11 @@ if actual != expected:
 for name in ("setup.sh", "packaging/console-rdp/package", "server/shadow/shadow_server.c",
              "docs/console-rdp/install.md", "web/index.html", "flake.nix", "flake.lock",
              "nix/package.nix", "nix/module.nix", "nix/server.nix", "nix/tests.nix",
-             "packaging/console-rdp/arch/PKGBUILD", "server/shadow/Portal/protocols/NOTICE"):
+             "packaging/console-rdp/arch/PKGBUILD", "server/shadow/Portal/protocols/NOTICE",
+             "packaging/console-rdp/runtime/console-rdp-telemetry.service",
+             "packaging/console-rdp/runtime/telemetry.py", "packaging/console-rdp/build-telemetry",
+             "telemetry/exporter.c", "telemetry/metrics.c", "telemetry/bind.c", "telemetry/exporter.h",
+             "telemetry/observability.md"):
     if prefix + name not in actual:
         raise SystemExit(f"Source archive missing {name}")
 PY

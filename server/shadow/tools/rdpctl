@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Inspect or tune the active local shadow connection."""
 import argparse
 import json
@@ -84,12 +85,26 @@ def main():
     sub.add_parser("quality").add_argument("value", choices=["auto", "responsive", "sharp"])
     sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 100000")
     sub.add_parser("fps").add_argument("value", metavar="FPS", help="auto or a fixed target of 1 to 60")
+    telemetry = sub.add_parser("telemetry", help="Manage the optional Prometheus exporter")
+    telemetry.add_argument("operation", choices=("on", "off", "status"))
+    telemetry.add_argument("bind", nargs="?", metavar="IP:PORT",
+                           help="For on only. Defaults to the RDP address on port 9339")
     argv = sys.argv[1:]
     if "--json" in argv:
         argv.remove("--json")
         argv.insert(0, "--json")
     args = parser.parse_args(argv)
     action = args.action or "status"
+    if action == "telemetry":
+        if args.operation != "on" and args.bind is not None:
+            parser.error("Only telemetry on accepts an address")
+        helper = "/usr/lib/console-rdp/telemetry.py"
+        command = [sys.executable, "-I", helper, args.operation]
+        if args.bind is not None:
+            command.append(args.bind)
+        if args.json:
+            command.append("--json")
+        os.execv(sys.executable, command)
     if action == "codec":
         try:
             codec(args.value)

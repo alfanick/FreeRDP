@@ -41,6 +41,17 @@ jobs:
           for script in setup.sh packaging/console-rdp/*; do
             if [[ -f $script ]] && head -1 "$script" | grep -q '^#!.*bash'; then bash -n "$script"; fi
           done
+      - name: Test the native telemetry endpoint with Prometheus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsystemd-dev libjson-c-dev
+          work="$RUNNER_TEMP/metrics"
+          mkdir "$work"
+          # Extract just the tools without starting a system Prometheus service.
+          (cd "$work" && apt-get download prometheus && dpkg-deb -x prometheus_*.deb .)
+          packaging/console-rdp/build-telemetry "$work/telemetry"
+          python3 -B telemetry/test_exporter.py "$work/telemetry" \
+            --promtool "$work/usr/bin/promtool" --prometheus "$work/usr/bin/prometheus"
       - name: Compare security review with upstream
         env:
           GH_TOKEN: ${{ github.token }}

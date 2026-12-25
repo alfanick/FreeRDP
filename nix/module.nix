@@ -3,6 +3,7 @@
 let
   cfg = config.services.console-rdp;
   program = "${cfg.package}/bin/console-rdp";
+  telemetryUnit = builtins.readFile ../packaging/console-rdp/runtime/console-rdp-telemetry.service;
 in {
   options.services.console-rdp = {
     enable = lib.mkEnableOption "Console RDP for existing graphical sessions";
@@ -57,17 +58,32 @@ in {
         TimeoutStopSec = 5;
       };
     };
+    # Keep the [Install] section for per-user enablement. NixOS wantedBy
+    # would instead install a global default.target dependency for everyone.
+    systemd.user.units."console-rdp-telemetry.service".text = builtins.replaceStrings
+      [ "[Unit]" "/usr/lib/console-rdp" ]
+      [
+        ("[Unit]\n" + lib.concatMapStringsSep "\n" (name: "ConditionUser=|${name}") cfg.users)
+        "${cfg.package}/lib/console-rdp"
+      ]
+      telemetryUnit;
     # System switches also run in already active user managers. A version
     # change should release old mounts and pick up the new process promptly.
     system.userActivationScripts.consoleRdp = ''
-      if ${pkgs.systemd}/bin/systemctl --user is-active --quiet console-rdp.service; then
-        pid=$(${pkgs.systemd}/bin/systemctl --user show console-rdp.service -p MainPID --value)
-        if [ -n "$pid" ] && [ "$pid" != 0 ] &&
-           ! ${pkgs.gnugrep}/bin/grep -zFqx '${cfg.package}/lib/console-rdp/console-rdp-setup.py' "/proc/$pid/cmdline"; then
-          ${pkgs.systemd}/bin/systemctl --user daemon-reload
-          ${pkgs.systemd}/bin/systemctl --user --no-block try-restart console-rdp.service
+      for unit in console-rdp.service console-rdp-telemetry.service; do
+        if ${pkgs.systemd}/bin/systemctl --user is-active --quiet "$unit"; then
+          script=console-rdp-setup.py
+          [ "$unit" != console-rdp-telemetry.service ] || script=telemetry
+          pid=$(${pkgs.systemd}/bin/systemctl --user show "$unit" -p MainPID --value)
+          if [ -n "$pid" ] && [ "$pid" != 0 ] &&
+             ! ${pkgs.gnugrep}/bin/grep -zFqx "${cfg.package}/lib/console-rdp/$script" "/proc/$pid/cmdline"; then
+            ${pkgs.systemd}/bin/systemctl --user daemon-reload
+            fragment=$(${pkgs.systemd}/bin/systemctl --user show "$unit" -p FragmentPath --value)
+            [ "$fragment" -ef "/etc/systemd/user/$unit" ] || continue
+            ${pkgs.systemd}/bin/systemctl --user --no-block try-restart "$unit"
+          fi
         fi
-      fi
+      done
     '';
   };
 }

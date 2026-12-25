@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  *
@@ -24,6 +25,7 @@
 #include <winpr/crt.h>
 #include <winpr/winpr.h>
 #include <winpr/synch.h>
+#include "shadow_telemetry.h"
 
 struct rdp_shadow_capture
 {
@@ -33,6 +35,8 @@ struct rdp_shadow_capture
 	int height;
 
 	CRITICAL_SECTION lock;
+	/* Private to this one server. The capture context outlives every client. */
+	ShadowTelemetry telemetry;
 };
 
 #ifdef __cplusplus

@@ -21,6 +21,7 @@
 #include <winpr/user.h>
 #include <freerdp/server/cliprdr.h>
 #include <freerdp/log.h>
+#include "../shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.x11.clipboard")
 #define REQUEST_TIMEOUT_MS 5000
@@ -64,6 +65,7 @@ static const struct
 typedef struct x11_shadow_clipboard
 {
 	CliprdrServerContext* channel;
+	ShadowDeviceMetrics* metrics;
 	HANDLE stop;
 	HANDLE thread;
 	xcb_connection_t* x;
@@ -160,7 +162,10 @@ static UINT send_data(x11ShadowClipboard* clip, const BYTE* data, UINT32 length)
 		                                                                         : CB_RESPONSE_FAIL,
 		                                                        .dataLen = length },
 		                                            .requestedFormatData = data };
-	return clip->channel->ServerFormatDataResponse(clip->channel, &response);
+	const UINT rc = clip->channel->ServerFormatDataResponse(clip->channel, &response);
+	if (rc == CHANNEL_RC_OK && data)
+		shadow_device_add(clip->metrics, SD_CLIPBOARD_TO_CLIENT, 1);
+	return rc;
 }
 
 static UINT finish_fetch(x11ShadowClipboard* clip, const BYTE* data, UINT32 size)
@@ -284,7 +289,10 @@ static void write_chunk(x11ShadowClipboard* clip)
 	clip->sent += n;
 	clip->remoteDeadline = GetTickCount64() + REQUEST_TIMEOUT_MS;
 	if (!n)
+	{
+		shadow_device_add(clip->metrics, SD_CLIPBOARD_FROM_CLIENT, 1);
 		clear_output(clip);
+	}
 }
 
 static UINT owner_changed(x11ShadowClipboard* clip)
@@ -424,6 +432,8 @@ static UINT remote_data(CliprdrServerContext* channel, const CLIPRDR_FORMAT_DATA
 	{
 		notify(clip, &clip->pending, clip->pending.target, 8, size,
 		       size <= clip->chunkSize ? out : nullptr);
+		if (out && size <= clip->chunkSize)
+			shadow_device_add(clip->metrics, SD_CLIPBOARD_FROM_CLIENT, 1);
 		clip->remoteDeadline = 0;
 		free(out);
 	}
@@ -536,6 +546,8 @@ static DWORD WINAPI clipboard_worker(LPVOID arg)
 	UINT rc = channel->ServerCapabilities(channel, &caps);
 	if (!rc)
 		rc = channel->MonitorReady(channel, &ready);
+	if (!rc)
+		shadow_device_set(clip->metrics, SD_CLIPBOARD_AVAILABLE, 1);
 	while (!rc && !xcb_connection_has_error(clip->x))
 	{
 		xcb_generic_event_t* event = nullptr;
@@ -564,6 +576,7 @@ static DWORD WINAPI clipboard_worker(LPVOID arg)
 		if (wait == WAIT_OBJECT_0 + 1)
 			rc = channel->CheckEventHandle(channel);
 	}
+	shadow_device_set(clip->metrics, SD_CLIPBOARD_AVAILABLE, 0);
 	(void)CloseHandle(xevent);
 	if (rc)
 		WLog_WARN(TAG, "CLIPRDR stopped with error %" PRIu32, rc);
@@ -615,9 +628,13 @@ static BOOL open_selection(x11ShadowClipboard* clip)
 
 BOOL x11_clipboard_start(CliprdrServerContext* channel, BOOL rich)
 {
+	rdpShadowClient* client = (rdpShadowClient*)channel->rdpcontext;
+	if (!client || !client->encoder)
+		return FALSE;
 	x11ShadowClipboard* clip = calloc(1, sizeof(*clip));
 	if (!clip)
 		return FALSE;
+	clip->metrics = &client->encoder->perf.devices;
 	clip->rich = rich;
 	clip->channel = channel;
 	channel->custom = clip;

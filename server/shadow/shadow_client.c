@@ -3982,6 +3982,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				if (subsystem->ClientActivated && !subsystem->ClientActivated(subsystem, client))
 					goto fail;
 				activeSubscription = TRUE;
+				shadow_telemetry_connected(client->encoder);
 				if (client->mayInteract && shadow_client_cliprdr_init(client) < 0)
 					WLog_WARN(TAG, "Clipboard redirection unavailable");
 #ifdef WITH_SHADOW_X11_DRIVES
@@ -4034,6 +4035,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		                                                     : INFINITE;
 		if (client->rdpsnd)
 			timeout = MIN(timeout, 100u);
+		if (activeSubscription)
+		{
+			const DWORD telemetryTimeout = shadow_telemetry_tick(enc);
+			timeout = MIN(timeout, telemetryTimeout);
+		}
 		timeout = MIN(timeout, shadow_client_autodetect_timeout(client));
 		/* With a UDP tunnel on offer the channel manager is checked every second: it moves
 		 * the channels to the tunnel once it has waited long enough for the client's answers
@@ -4449,6 +4455,9 @@ fail:
 	}
 
 	shadow_client_channels_free(client);
+
+	if (activeSubscription)
+		shadow_telemetry_disconnected(client->encoder);
 
 	if (peer->connected && subsystem->ClientDisconnect)
 	{

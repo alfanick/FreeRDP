@@ -106,6 +106,21 @@ class MusicLab(Lab):
         speaker = {k: v for k, v in self.status().items() if k.startswith("speaker_")}
         self.scenes.append(dict(scene=scene, start=self.before[0], end=CLOCK(), speaker=speaker, **values))
 
+    def workload(self, started):
+        cfg = self.args
+        for scene in ["mixed", "busy", "typing", "video", "busy", "mixed",
+                      "video-panel", "typing", "busy", "mixed", "busy"]:
+            remaining = started + cfg.duration - CLOCK()
+            if remaining < 6:
+                break
+            if scene.startswith("video"):
+                self.args.seconds = min(10, int(remaining - 2))
+                self.motion(scene, allow_stalls=True)
+            else:
+                self.typing(scene)
+            if scene in ("busy", "video"):
+                time.sleep(1.0)
+
     def record(self):
         cfg = self.args
         self.scenes = []
@@ -130,18 +145,7 @@ class MusicLab(Lab):
         started = CLOCK()
         player = self.start("pacat", "--device=desktop", *options, "--latency-msec=100", stdin=song)
         time.sleep(2.0)
-        for scene in ["mixed", "busy", "typing", "video", "busy", "mixed",
-                      "video-panel", "typing", "busy", "mixed", "busy"]:
-            remaining = started + cfg.duration - CLOCK()
-            if remaining < 6:
-                break
-            if scene.startswith("video"):
-                self.args.seconds = min(10, int(remaining - 2))
-                self.motion(scene, allow_stalls=True)
-            else:
-                self.typing(scene)
-            if scene in ("busy", "video"):
-                time.sleep(1.0)
+        self.workload(started)
         if player.wait(timeout=max(6, cfg.duration + 6 - (CLOCK() - started))):
             raise RuntimeError("Playback failed")
         time.sleep(2)
@@ -287,7 +291,8 @@ def analyze(out):
     result["stalls"] = [
         dict(scene=s["scene"], start_s=round(s["start"] - metadata["started"], 2))
         for s in metadata["scenes"]
-        if s.get("fps") == 0 or (s["scene"] in ("busy", "mixed", "typing") and s["p95_ms"] > 1000)
+        if s.get("fps") == 0 or s.get("stale") or s.get("incomplete")
+        or (s["scene"] in ("busy", "mixed", "typing") and s["p95_ms"] > 1000)
     ]
     result["speaker_faults"] = {}
     for key in ("speaker_dropped_frames", "speaker_hole_frames", "speaker_errors"):

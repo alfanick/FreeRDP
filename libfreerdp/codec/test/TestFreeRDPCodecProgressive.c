@@ -1705,7 +1705,9 @@ static BOOL test_refinement(void)
 		}
 	}
 
-	const UINT32 levels[] = { 2, 3, 1, 4, 2, 0, 1 };
+	if (progressive_context_set_compression(enc, 6))
+		goto fail;
+	const UINT32 levels[] = { 5, 3, 1, 4, 5, 2, 0, 1 };
 	for (size_t i = 0; i < ARRAYSIZE(levels); i++)
 	{
 		const UINT32 level = levels[i];

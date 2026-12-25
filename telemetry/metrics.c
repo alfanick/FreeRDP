@@ -678,6 +678,8 @@ static void speaker(FILE* f, json_object* d, bool active)
 		  "Selected speaker target in bytes per second", 0.125 },
 		{ "speaker_queue_frames", "speaker_queue_seconds", "Duration of audio awaiting submission",
 		  1.0 / 48000 },
+		{ "speaker_confirmation_age_ms", "speaker_confirmation_age_seconds",
+		  "Time since last confirmed block during playback, zero until the first reply", 0.001 },
 		{ "speaker_protected", "speaker_protected", "Speaker protection currently active", 1 },
 		{ "speaker_recovery", "speaker_recovery", "Speaker recovery currently active", 1 },
 	};

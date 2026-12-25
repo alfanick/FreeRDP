@@ -508,6 +508,7 @@ static UINT rdpsnd_server_select_format(RdpsndServerContext* context, UINT16 cli
 	}
 
 	context->priv->out_pending_frames = 0;
+	context->priv->aac_rate = 0;
 	if (!context->priv->src_bytes_per_frame ||
 	    context->priv->out_frames > UINT32_MAX / context->priv->src_bytes_per_frame)
 		goto out;
@@ -796,6 +797,9 @@ static UINT rdpsnd_server_send_wave2_pdu(RdpsndServerContext* context, UINT16 fo
 		goto out;
 	}
 
+	if (!encoded && context->priv->aac_rate)
+		audioTimeStamp = (UINT32)(context->priv->aac_position / context->priv->aac_rate);
+
 	/* Wave2 PDU */
 	Stream_Write_UINT8(s, SNDC_WAVE2);        /* msgType */
 	Stream_Write_UINT8(s, 0);                 /* bPad */
@@ -868,6 +872,10 @@ static UINT rdpsnd_server_send_wave2_pdu(RdpsndServerContext* context, UINT16 fo
 			error = ERROR_INTERNAL_ERROR;
 			goto out;
 		}
+		/* Advance only for an emitted AAC-LC access unit. Keep the
+		 * fractional milliseconds, including across dwAudioTimeStamp wrap. */
+		if (!encoded && context->priv->aac_rate)
+			context->priv->aac_position += 1024u * 1000u;
 		IFCALL(context->AudioSent, context, (UINT32)(end - 16));
 	}
 
@@ -900,11 +908,34 @@ static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wT
 		return rdpsnd_server_send_wave_pdu(context, wTimestamp);
 }
 
-/**
- * Function description
- *
- * @return 0 on success, otherwise a Win32 error code
- */
+/* The monitor supplies 20 ms of 48 kHz PCM per encoder input. AAC-LC
+ * emits at most one 1024-sample unit per input, sometimes none. Timestamp
+ * these units by their sample positions, independent of callback batching. */
+static void rdpsnd_monitor_clock(RdpsndServerContext* context, UINT32 sourceTime,
+                                 BOOL separateClock)
+{
+	const AUDIO_FORMAT* format = &context->client_formats[context->selected_client_format];
+	if (!separateClock || context->clientVersion < CHANNEL_VERSION_WIN_8 ||
+	    format->wFormatTag != WAVE_FORMAT_AAC_MS || context->priv->out_frames != 960 ||
+	    context->src_format->nSamplesPerSec != 48000 ||
+	    (format->nSamplesPerSec != 48000 && format->nSamplesPerSec != 44100))
+	{
+		context->priv->aac_rate = 0;
+		return;
+	}
+
+	/* The monitor can batch up to 150 ms of PCM. A larger forward gap
+	 * starts a new run after suppressed silence, even if the last quiet
+	 * fragment left a partial input packet. Subtract modulo 2^32. */
+	const UINT32 gap = sourceTime - context->priv->aac_last_source;
+	if (!context->priv->aac_rate || (gap > 150 && gap <= INT32_MAX))
+	{
+		context->priv->aac_rate = format->nSamplesPerSec;
+		context->priv->aac_position = (UINT64)sourceTime * format->nSamplesPerSec;
+	}
+	context->priv->aac_last_source = sourceTime;
+}
+
 static UINT rdpsnd_server_send_samples_int(RdpsndServerContext* context, const void* buf,
                                            size_t nframes, UINT32 sourceTime, BOOL separateClock)
 {
@@ -923,6 +954,8 @@ static UINT rdpsnd_server_send_samples_int(RdpsndServerContext* context, const v
 		goto out;
 	}
 
+	if (nframes)
+		rdpsnd_monitor_clock(context, sourceTime, separateClock);
 	while (nframes > 0)
 	{
 		if (!context->priv->out_pending_frames)
@@ -990,6 +1023,7 @@ static UINT rdpsnd_server_send_samples2(RdpsndServerContext* context, UINT16 for
 
 	EnterCriticalSection(&context->priv->lock);
 
+	context->priv->aac_rate = 0;
 	error =
 	    rdpsnd_server_send_wave2_pdu(context, formatNo, buf, size, TRUE, timestamp, audioTimeStamp);
 

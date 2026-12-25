@@ -53,6 +53,9 @@ struct s_rdpsnd_server_private
 	size_t out_pending_frames;
 	UINT32 out_source_time;
 	BOOL out_separate_clock;
+	UINT32 aac_rate;
+	UINT32 aac_last_source;
+	UINT64 aac_position; /* source milliseconds multiplied by the AAC sample rate */
 	UINT32 src_bytes_per_sample;
 	UINT32 src_bytes_per_frame;
 	FREERDP_DSP_CONTEXT* dsp_context;

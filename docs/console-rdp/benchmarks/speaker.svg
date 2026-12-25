@@ -55,31 +55,31 @@
 <text x="498" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">LAN</text>
 <rect x="598" y="158" width="18.81" height="14" rx="2" fill="#777971"/>
 <text x="623.81" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">37</text>
-<rect x="598" y="181" width="17.79" height="14" rx="2" fill="#df461c"/>
-<text x="622.79" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">35</text>
+<rect x="598" y="181" width="18.2" height="14" rx="2" fill="#df461c"/>
+<text x="623.2" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">36</text>
 <text x="498" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Wi-Fi</text>
 <rect x="598" y="230" width="28.91" height="14" rx="2" fill="#777971"/>
 <text x="633.91" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">57</text>
-<rect x="598" y="253" width="26.37" height="14" rx="2" fill="#df461c"/>
-<text x="631.37" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">52</text>
+<rect x="598" y="253" width="28.59" height="14" rx="2" fill="#df461c"/>
+<text x="633.59" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">56</text>
 <text x="498" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps</text>
 <rect x="598" y="302" width="86.28" height="14" rx="2" fill="#777971"/>
 <text x="691.28" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">170</text>
-<rect x="598" y="325" width="83.58" height="14" rx="2" fill="#df461c"/>
-<text x="688.58" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">165</text>
+<rect x="598" y="325" width="87.87" height="14" rx="2" fill="#df461c"/>
+<text x="692.87" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">173</text>
 <text x="498" y="397" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2 Mbps</text>
 <rect x="598" y="374" width="185.22" height="14" rx="2" fill="#777971"/>
 <text x="790.22" y="387" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">365</text>
-<rect x="598" y="397" width="167.67" height="14" rx="2" fill="#df461c"/>
-<text x="772.67" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">330</text>
+<rect x="598" y="397" width="179.21" height="14" rx="2" fill="#df461c"/>
+<text x="784.21" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">353</text>
 <text x="498" y="469" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Variable</text>
 <rect x="598" y="446" width="138.73" height="14" rx="2" fill="#777971"/>
 <text x="743.73" y="459" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">273</text>
-<rect x="598" y="469" width="130.88" height="14" rx="2" fill="#df461c"/>
-<text x="735.88" y="482" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">258</text>
+<rect x="598" y="469" width="132.36" height="14" rx="2" fill="#df461c"/>
+<text x="737.36" y="482" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">261</text>
 <text x="498" y="541" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps UDP</text>
 <rect x="598" y="518" width="84.16" height="14" rx="2" fill="#777971"/>
 <text x="689.16" y="531" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">166</text>
-<rect x="598" y="541" width="83.05" height="14" rx="2" fill="#df461c"/>
-<text x="688.05" y="554" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">163</text>
+<rect x="598" y="541" width="86.82" height="14" rx="2" fill="#df461c"/>
+<text x="691.8199999999999" y="554" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">171</text>
 </g></svg>

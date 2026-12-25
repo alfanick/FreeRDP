@@ -51,7 +51,8 @@ def speaker_sample():
     snap = sample()
     d = snap["devices"]
     d.update(speaker_bps=128000, speaker_queue_frames=1440, speaker_protected=1,
-             speaker_recovery=0, speaker_drop_frames=480, speaker_hole_frames=48,
+             speaker_recovery=0, speaker_confirmation_age_ms=1625,
+             speaker_drop_frames=480, speaker_hole_frames=48,
              speaker_errors=3, speaker_protected_ms=1500, speaker_recoveries=5,
              speaker_throttle_ms=200, speaker_late=4, speaker_changes=2,
              speaker_normal_ms=1300, speaker_reduced_ms=920, speaker_emergency_ms=0)
@@ -257,6 +258,7 @@ class Telemetry(unittest.TestCase):
             self.send(snap)
             body = self.metrics("console_rdp_speaker_protected 1")
             for line in ("queue_seconds 0.03", "target_bytes_per_second 16000", "recovery 0",
+                         "confirmation_age_seconds 1.625",
                          "dropped_seconds_total 0.010000", "capture_hole_seconds_total 0.001000",
                          "errors_total 3", "protected_seconds_total 1.500000", "recoveries_total 5",
                          "video_throttle_seconds_total 0.200000", "late_total 4", "bitrate_changes_total 2",
@@ -272,7 +274,8 @@ class Telemetry(unittest.TestCase):
             subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)
             self.send(dict(snap, active=0, disconnects=3))
             idle = self.metrics("console_rdp_sessions_active 0")
-            for name in ("queue_seconds", "target_bytes_per_second", "protected", "recovery"):
+            for name in ("queue_seconds", "target_bytes_per_second", "protected", "recovery",
+                         "confirmation_age_seconds"):
                 self.assertNotIn(f"console_rdp_speaker_{name} ", idle)
             self.assertIn("console_rdp_speaker_late_total 4", idle)
             self.assertIn("console_rdp_speaker_submission_gap_seconds_count 5", idle)

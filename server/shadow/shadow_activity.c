@@ -81,7 +81,6 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 	ShadowActivity* a = &p->activity;
 	const UINT64 now = GetTickCount64();
 	a->urgent = FALSE;
-	a->movingVideo = FALSE;
 	a->pointerOnly = FALSE;
 	a->pointerTiles = 0;
 	if (!p->predictive.active)
@@ -100,8 +99,7 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 		return;
 	if (moved)
 	{
-		if (!p->playback.graphics)
-			a->scrollUntil = now + 220;
+		a->scrollUntil = now + 220;
 		a->heavy = 0;
 		a->videoUntil = 0;
 	}
@@ -158,8 +156,7 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 			break;
 		}
 	}
-	a->movingVideo = !moved && moving >= MIN((a->count + 4) / 5, 120u);
-	if (a->movingVideo && now >= a->scrollUntil)
+	if (!moved && moving >= MIN((a->count + 4) / 5, 120u) && now >= a->scrollUntil)
 	{
 		if (now - a->lastHeavy > 800)
 			a->heavy = 0;
@@ -330,7 +327,7 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 	}
 	a->pointerTiles = prefix;
 	/* A movie closing can leave hundreds of blank tiles. They fit in one
-	 * SolidFill (8 bytes per rectangle). Drain them before the tile budget
+	 * SolidFill (8 bytes per rectangle). Group them ahead of typing updates
 	 * so stale damage cannot hide the first line of a new typing burst. */
 	if (music->graphics && !prefix)
 	{
@@ -356,29 +353,6 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 		{
 			selected = prefix;
 			a->nextBulk = MIN(now + 55, a->lastScene + gap);
-		}
-	}
-	if (music->graphics && !a->urgent && now >= a->scrollUntil &&
-	    (!a->movingVideo || now >= a->videoUntil) && selected > prefix)
-	{
-		/* Cap the prefix before committing any differential references. The
-		 * unselected damage is re-read from the newest source next pass. */
-		const UINT64 bytes = music->graphics * (UINT64)music->burstMs / 8;
-		const UINT32 cost = MAX(1000u, music->tileBytes);
-		const UINT16 limit = (UINT16)MIN(selected - prefix, MAX(1ULL, bytes / cost));
-		if (selected - prefix > limit)
-		{
-			const UINT32 len = selected - prefix;
-			const UINT32 offset = a->bulkIndex % len;
-			for (UINT32 i = 0; i < limit; i++)
-			{
-				const UINT32 j = prefix + (offset + i) % len;
-				const RFX_RECT tmp = tiles[j];
-				tiles[j] = tiles[prefix + i];
-				tiles[prefix + i] = tmp;
-			}
-			a->bulkIndex = (offset + limit) % len;
-			selected = prefix + limit;
 		}
 	}
 	a->pointerOnly = a->pointerTiles && a->pointerTiles == selected;

@@ -208,7 +208,6 @@ static void movie_to_editor(rdpShadowEncoder* e)
 	memcpy(tiles, all, sizeof(tiles));
 	e->client = &client;
 	e->perf.playback.graphics = 1200;
-	e->perf.playback.burstMs = 10;
 	memset(pixels, 0, sizeof(pixels));
 	pixels[68][140] = 0xffffff;
 	a->key = a->lastKey = tick;
@@ -219,11 +218,11 @@ static void movie_to_editor(rdpShadowEncoder* e)
 	assert(!a->pointerOnly && !a->pointerTiles);
 	assert(tiles[COUNT - 1].x == 128 && tiles[COUNT - 1].y == 64);
 
-	/* Without the solid fill command, respect the single-tile budget. */
+	/* Without solid fills, still deliver one complete frame. */
 	gfx.SolidFill = NULL;
 	a->key = a->streamUntil = 0;
 	frame(e, FALSE);
-	assert(shadow_activity_select(e, tiles, COUNT, FALSE) == 1);
+	assert(shadow_activity_select(e, tiles, COUNT, FALSE) == COUNT);
 	e->client = NULL;
 	shadow_activity_clear(a);
 }

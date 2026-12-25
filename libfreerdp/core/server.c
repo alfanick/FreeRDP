@@ -160,8 +160,18 @@ static BOOL wts_queue_receive_data(rdpPeerChannel* channel, const void* Buffer1,
 	return TRUE;
 }
 
+#define WTS_INDEPENDENT_DATA 0x40000000U
+#define WTS_ROUTE_MASK 3U
+
+UINT32 wts_graphics_tag(const rdpPeerChannel* channel)
+{
+	if (!strcmp(channel->channelName, RDPGFX_DVC_CHANNEL_NAME))
+		return (UINT32)InterlockedCompareExchange(&channel->vcm->graphicsKbps, 0, 0) << 2;
+	return !strcmp(channel->channelName, DRDYNVC_SVC_CHANNEL_NAME) ? 0 : WTS_INDEPENDENT_DATA;
+}
+
 WINPR_ATTR_NODISCARD
-static BOOL wts_queue_send_item(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Length)
+static BOOL wts_queue_send_item(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Length, UINT32 tag)
 {
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(channel->vcm);
@@ -170,7 +180,7 @@ static BOOL wts_queue_send_item(rdpPeerChannel* channel, BYTE* Buffer, UINT32 Le
 
 	WINPR_ASSERT(channel->channelId <= UINT16_MAX);
 	const UINT16 channelId = (UINT16)channel->channelId;
-	return MessageQueue_Post(channel->vcm->queue, (void*)(UINT_PTR)channelId, 0, (void*)buffer,
+	return MessageQueue_Post(channel->vcm->queue, (void*)(UINT_PTR)channelId, tag, (void*)buffer,
 	                         (void*)(UINT_PTR)length);
 }
 
@@ -774,6 +784,41 @@ BOOL WTSVirtualChannelManagerOpen(HANDLE hServer)
 	return TRUE;
 }
 
+/* Only the serialized drain owns the clock. Never sleep in a channel
+ * write lock or the input thread. A client that opts in pumps every few
+ * ms while data remains and defers the next frame. */
+static BOOL wts_send_fragment(WTSVirtualChannelManager* vcm, const wMessage* msg)
+{
+	const UINT16 channelId = (UINT16)(UINT_PTR)msg->context;
+	BYTE* buffer = msg->wParam;
+	const UINT32 length = (UINT32)(UINT_PTR)msg->lParam;
+	BOOL status = TRUE;
+	if (!wts_tunnel_send_message(vcm, msg->id & WTS_ROUTE_MASK, buffer, length, &status))
+		status = vcm->client->SendChannelData(vcm->client, channelId, buffer, length);
+	free(buffer);
+	return status;
+}
+
+static BOOL wts_send_graphics(WTSVirtualChannelManager* vcm, BOOL flush)
+{
+	wMessage msg = WINPR_C_ARRAY_INIT;
+	const UINT64 now = GetTickCount64() * 1000;
+	const UINT32 live = (UINT32)InterlockedCompareExchange(&vcm->graphicsKbps, 0, 0);
+	if (vcm->graphicsDue + 8000 < now)
+		vcm->graphicsDue = now - MIN(now, 8000ULL);
+	while ((flush || vcm->graphicsDue <= now) && MessageQueue_Peek(vcm->graphicsQueue, &msg, TRUE))
+	{
+		const UINT32 rate = live ? live : msg.id >> 2;
+		const UINT32 length = (UINT32)(UINT_PTR)msg.lParam;
+		if (!wts_send_fragment(vcm, &msg))
+			return FALSE;
+		vcm->graphicsDue += (length * 8000ULL + rate - 1) / rate;
+	}
+	if (flush)
+		vcm->graphicsDue = 0;
+	return TRUE;
+}
+
 BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen)
 {
 	wMessage message = WINPR_C_ARRAY_INIT;
@@ -795,27 +840,38 @@ BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen
 
 	while (MessageQueue_Peek(vcm->queue, &message, TRUE))
 	{
-		const UINT16 channelId = (UINT16)(UINT_PTR)message.context;
-		BYTE* buffer = (BYTE*)message.wParam;
-		const UINT32 length = (UINT32)(UINT_PTR)message.lParam;
-
-		/* wake up message, nothing to send */
-		if (!buffer)
+		if (!message.wParam)
 			continue;
 
-		WINPR_ASSERT(vcm->client);
-		WINPR_ASSERT(vcm->client->SendChannelData);
-		if (!wts_tunnel_send_message(vcm, message.id, buffer, length, &status) &&
-		    !vcm->client->SendChannelData(vcm->client, channelId, buffer, length))
+		/* Audio and other independent channel data can pass queued
+		 * graphics. A drive reply must not flush an entire frame in
+		 * front of the next sound packet. Preserve per-channel order,
+		 * route and barriers for DVC control, Close and Soft-Sync. */
+		const UINT32 tag = message.id & ~WTS_ROUTE_MASK;
+		if (tag && tag != WTS_INDEPENDENT_DATA)
+		{
+			if (!MessageQueue_Dispatch(vcm->graphicsQueue, &message))
+			{
+				free(message.wParam);
+				status = FALSE;
+				break;
+			}
+			continue;
+		}
+		if (!tag && WTSVirtualChannelManagerGraphicsPending(vcm) && !wts_send_graphics(vcm, TRUE))
+		{
+			free(message.wParam);
+			status = FALSE;
+			break;
+		}
+		if (!wts_send_fragment(vcm, &message))
 		{
 			status = FALSE;
-		}
-
-		free(buffer);
-
-		if (!status)
 			break;
+		}
 	}
+	if (status && WTSVirtualChannelManagerGraphicsPending(vcm))
+		status = wts_send_graphics(vcm, FALSE);
 
 	return wts_tunnel_after_drain(vcm, status);
 }
@@ -1238,6 +1294,7 @@ static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 			vcm->drdynvc_channel = nullptr;
 		}
 
+		MessageQueue_Free(vcm->graphicsQueue);
 		MessageQueue_Free(vcm->queue);
 		free(vcm);
 		HashTable_Unlock(g_ServerHandles);
@@ -1271,8 +1328,9 @@ HANDLE WINAPI FreeRDP_WTSOpenServerA(LPSTR pServerName)
 
 	queueCallbacks.fnObjectFree = wts_virtual_channel_manager_free_message;
 	vcm->queue = MessageQueue_New(&queueCallbacks);
+	vcm->graphicsQueue = MessageQueue_New(&queueCallbacks);
 
-	if (!vcm->queue)
+	if (!vcm->queue || !vcm->graphicsQueue)
 		goto fail;
 
 	vcm->dvc_channel_id_seq = 0;
@@ -1903,14 +1961,16 @@ void WTSVirtualChannelManagerSetGraphicsPacing(HANDLE hServer, UINT32 kbps)
 	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
 	if (vcm && hServer != INVALID_HANDLE_VALUE)
 	{
-		if (kbps)
-		{
-			const LONG waited = InterlockedExchange(&vcm->graphicsWaited, 0);
-			(void)waited;
-		}
-		const LONG old = InterlockedExchange(&vcm->graphicsKbps, (LONG)MIN(kbps, 5000000u));
-		(void)old;
+		const LONG prior = InterlockedExchange(&vcm->graphicsKbps, (LONG)MIN(kbps, 5000000u));
+		(void)prior;
 	}
+}
+
+BOOL WTSVirtualChannelManagerGraphicsPending(HANDLE hServer)
+{
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	return vcm && hServer != INVALID_HANDLE_VALUE && vcm->graphicsQueue &&
+	       MessageQueue_Size(vcm->graphicsQueue) > 0;
 }
 
 BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, ULONG uLength,
@@ -1942,7 +2002,7 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 
 		CopyMemory(buffer, Buffer, uLength);
 		totalWritten = uLength;
-		if (!wts_queue_send_item(channel, buffer, uLength))
+		if (!wts_queue_send_item(channel, buffer, uLength, wts_graphics_tag(channel)))
 		{
 			free(buffer);
 			goto fail;
@@ -1958,35 +2018,9 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 		first = TRUE;
 
 		size_t Length = uLength;
-		/* Only the GFX producer yields. The sound thread can enqueue and
-		 * drain complete channel fragments between graphics chunks. Never
-		 * reorder a posted PDU, wait on a consumer or delay short writes.
-		 * Share a single sleep allowance across all commands in the frame,
-		 * including large Planar patches on the same GFX channel. */
-		const UINT32 rate =
-		    uLength > 6400 && !strcmp(channel->channelName, RDPGFX_DVC_CHANNEL_NAME)
-		        ? (UINT32)InterlockedCompareExchange(&channel->vcm->graphicsKbps, 0, 0)
-		        : 0;
-		const UINT64 start = rate ? GetTickCount64() : 0;
-		const UINT32 allowance = rate < 1850 ? 75 : 35;
-		const UINT32 waited =
-		    rate ? (UINT32)InterlockedCompareExchange(&channel->vcm->graphicsWaited, 0, 0) : 0;
-		const UINT32 limit = allowance - MIN(allowance, waited);
-		UINT64 next = 15;
+		const UINT32 tag = wts_graphics_tag(channel);
 		while (Length > 0)
 		{
-			if (rate && next <= limit && totalWritten * 8ULL >= next * rate)
-			{
-				const UINT64 elapsed = GetTickCount64() - start;
-				if (elapsed < next)
-				{
-					const LONG delay = (LONG)(next - elapsed);
-					const LONG prior = InterlockedExchangeAdd(&channel->vcm->graphicsWaited, delay);
-					(void)prior;
-					Sleep((DWORD)delay);
-				}
-				next += 10;
-			}
 			s = Stream_New(nullptr, DVC_MAX_DATA_PDU_SIZE);
 
 			if (!s)
@@ -2026,7 +2060,8 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 			totalWritten += written;
 			BOOL queued = FALSE;
 			if (!wts_tunnel_queue_send_item(channel, buffer, (UINT32)length, &queued))
-				queued = wts_queue_send_item(channel->vcm->drdynvc_channel, buffer, (UINT32)length);
+				queued =
+				    wts_queue_send_item(channel->vcm->drdynvc_channel, buffer, (UINT32)length, tag);
 			if (!queued)
 			{
 				free(buffer);

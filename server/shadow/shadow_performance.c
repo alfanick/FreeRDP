@@ -501,6 +501,7 @@ static void control(rdpShadowEncoder* e)
 			    "\"speaker_queue_frames\":%" PRIu64 ",\"speaker_dropped_frames\":%" PRIu64 ","
 			    "\"speaker_hole_frames\":%" PRIu64 ",\"speaker_errors\":%" PRIu64 ","
 			    "\"speaker_gap_ms\":%" PRIu64 ",\"speaker_confirmation_ms\":%" PRIu64 ","
+			    "\"speaker_confirmation_age_ms\":%" PRIu64 ","
 			    "\"speaker_late\":%" PRIu64 ",\"speaker_changes\":%" PRIu64 ","
 			    "\"speaker_normal_ms\":%" PRIu64 ",\"speaker_reduced_ms\":%" PRIu64 ","
 			    "\"speaker_emergency_ms\":%" PRIu64 ",\"speaker_throttle_ms\":%" PRIu64 ","
@@ -520,6 +521,7 @@ static void control(rdpShadowEncoder* e)
 			    shadow_device_counter(&p->devices, SD_SPEAKER_ERRORS),
 			    shadow_device_gauge(&p->devices, SD_SPEAKER_GAP_MS),
 			    shadow_device_gauge(&p->devices, SD_SPEAKER_CONFIRM_MS),
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_CONFIRM_AGE),
 			    shadow_device_counter(&p->devices, SD_SPEAKER_LATE),
 			    shadow_device_counter(&p->devices, SD_SPEAKER_CHANGES),
 			    shadow_device_counter(&p->devices, SD_SPEAKER_NORMAL_MS),
@@ -614,6 +616,8 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		shadow_playback_update(&p->playback, &p->devices, now, p->activity.lastKey,
 		                       MIN(e->targetBitrate / 1000, p->predictive.safeKbps), level,
 		                       link->queued, p->predictive.active, now < p->activity.videoUntil);
+		if (!p->predictive.udpGfx)
+			shadow_playback_feedback(&p->playback, &p->devices, now, link->baseMs);
 		if (p->playback.fps && p->activity.videoFps > p->playback.fps)
 			p->activity.videoFps = p->playback.fps;
 		shadow_device_set(&p->devices, SD_PRESSURE,
@@ -873,6 +877,8 @@ UINT32 shadow_performance_level(rdpShadowEncoder* e, UINT32 count)
 	if (p->predictive.active)
 	{
 		const UINT64 now = GetTickCount64();
+		if (p->playback.graphics && count > 32)
+			return count >= 90 || p->predictive.safeKbps < 4000 ? 4u : 3u;
 		if (now < p->activity.streamUntil && !p->activity.urgent)
 			return MAX(2u, e->tileLevel);
 		if (now < p->activity.scrollUntil)

@@ -28,7 +28,11 @@
 
 #include <freerdp/codec/rfx.h>
 
-#define PROGRESSIVE_ENCODE_BUFFER_SIZE (3 * (12288 + 2048))
+/* Five RAW bits per coefficient. Allow 40 SRL bits per coefficient
+ * for a zero run, sign, unary magnitude, padding and terminator. */
+#define PROGRESSIVE_SRL_BYTES 20480
+#define PROGRESSIVE_RAW_BYTES 2560
+#define PROGRESSIVE_ENCODE_BUFFER_SIZE (3 * (PROGRESSIVE_SRL_BYTES + PROGRESSIVE_RAW_BYTES))
 #define RFX_SUBBAND_DIFFING 0x01
 
 #define RFX_TILE_DIFFERENCE 0x01

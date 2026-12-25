@@ -31,7 +31,7 @@ typedef struct
 	UINT64 lastHeavy, nextDetail, nextImage, lastStep;
 	UINT32 heavy, scale, videoFps, stable, pendingText, pendingImage;
 	UINT32 bulkIndex;
-	BOOL urgent, remaining, bypass, movingVideo;
+	BOOL urgent, remaining, bypass;
 	UINT64 ackStart[64];
 	UINT32 ackId[64];
 	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames, pointerFrames;

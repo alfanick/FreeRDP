@@ -32,6 +32,7 @@ int TestShadowPlayback(int argc, char** argv)
 		const UINT32 prior = b.graphics;
 		shadow_playback_update(&b, &d, now + i, now, 8000, 2, 0, TRUE, TRUE);
 		CHECK(b.graphics >= prior && b.graphics <= 7824);
+		CHECK(b.pace == 7824);
 		CHECK(!shadow_device_gauge(&d, SD_SPEAKER_PRESSURE));
 	}
 	CHECK(b.graphics == 7824);
@@ -79,5 +80,40 @@ int TestShadowPlayback(int argc, char** argv)
 	shadow_playback_update(&b, &d, now + 2500, 0, 8000, 2, 800000, TRUE, TRUE);
 	CHECK(!b.protectedAudio && !b.graphics && !b.riskSince);
 	CHECK(shadow_device_counter(&d, SD_SPEAKER_THROTTLE_MS) > 0);
+	/* An ACK returning after a stall changes graphics only. On a long,
+	 * stable route the margin is smaller. Silence clears stale age. */
+	shadow_device_set(&d, SD_SPEAKER_SILENCE, 0);
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_AT, now + 3000);
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_MS, 380);
+	shadow_playback_update(&b, &d, now + 3010, 0, 8000, 0, 0, TRUE, TRUE);
+	shadow_playback_feedback(&b, &d, now + 3010, 90);
+	CHECK(b.graphics == 3912 && b.pace == 3912 && !b.riskSince && !b.fps);
+	CHECK(shadow_device_gauge(&d, SD_SPEAKER_CONFIRM_AGE) == 10);
+	shadow_playback_update(&b, &d, now + 4010, 0, 8000, 0, 0, TRUE, TRUE);
+	shadow_playback_feedback(&b, &d, now + 4010, 90);
+	CHECK(b.graphics == 5868 && shadow_device_gauge(&d, SD_SPEAKER_CONFIRM_AGE) == 1010);
+	shadow_playback_update(&b, &d, now + 5010, 0, 8000, 0, 0, TRUE, TRUE);
+	shadow_playback_feedback(&b, &d, now + 5010, 300);
+	CHECK(b.graphics == 4694 && !shadow_device_gauge(&d, SD_SPEAKER_PRESSURE));
+	shadow_device_set(&d, SD_SPEAKER_SILENCE, 1);
+	shadow_playback_update(&b, &d, now + 5020, 0, 8000, 0, 0, TRUE, TRUE);
+	CHECK(!shadow_device_gauge(&d, SD_SPEAKER_CONFIRM_AGE));
+	/* The large-screen preview probes at most once per baseline RTT.
+	 * No probe can spend the speaker reservation or continue on stale feedback. */
+	shadow_device_set(&d, SD_SPEAKER_SILENCE, 0);
+	now += 6000;
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_AT, now);
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_MS, 310);
+	shadow_playback_update(&b, &d, now, 0, 800, 0, 0, TRUE, TRUE);
+	shadow_playback_feedback(&b, &d, now, 300);
+	b.preview = shadow_playback_preview(&b, &d, now, 300, 2000, 0);
+	CHECK(b.preview == 624 + 65536 / 300);
+	CHECK(shadow_playback_preview(&b, &d, now + 10, 300, 2000, 0) == b.preview);
+	CHECK(shadow_playback_preview(&b, &d, now + 121, 300, 2000, 0) == b.pace);
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_AT, now + 500);
+	CHECK(shadow_playback_preview(&b, &d, now + 500, 300, 1000, 0) == 824);
+	CHECK(shadow_playback_preview(&b, &d, now + 501, 300, 2000, 4096) == b.pace);
+	shadow_device_set(&d, SD_SPEAKER_CONFIRM_MS, 410);
+	CHECK(shadow_playback_preview(&b, &d, now + 502, 300, 2000, 0) == b.pace);
 	return 0;
 }

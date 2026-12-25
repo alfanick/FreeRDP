@@ -223,10 +223,19 @@ static BOOL use_difference(const REFERENCE* ref, const INT16* const planes[])
 	return TRUE;
 }
 
-/* Pack the residual magnitude (0..15), sign and whether an earlier pass
+/* Pack the residual magnitude (0..31), sign and whether an earlier pass
  * sent the sign. The latter selects RAW instead of SRL during refinement.
  * Never use the cumulative reference to infer the sign of a difference. */
 #define RAW_MARKER 32
+
+/* The preview defers five detail bits and four low-frequency bits.
+ * FIRST, UPGRADE and the wire quantizer must use the same mapping. */
+static UINT32 progressive_bits(UINT32 level, BOOL ll)
+{
+	if (level == 5 && ll)
+		return 4;
+	return ll ? level / 2 : level;
+}
 
 static BOOL quantize(INT16* values, INT16* ref, INT8* residual, UINT32 level, BOOL diff)
 {
@@ -236,7 +245,7 @@ static BOOL quantize(INT16* values, INT16* ref, INT8* residual, UINT32 level, BO
 		const int base = diff ? ref[i] : 0;
 		const int value = values[i] - base;
 		const BOOL ll = i >= LL3_OFFSET;
-		const UINT32 bits = ll ? level / 2 : level;
+		const UINT32 bits = progressive_bits(level, ll);
 		const int scale = 1 << bits;
 		const int q = ll ? (value >> bits) : (value / scale);
 		values[i] = (INT16)q;
@@ -335,10 +344,10 @@ static BOOL encode_upgrade(TILE_JOB* job)
 	const UINT32 level = pending->level;
 	for (size_t c = 0; c < TILE_COMPONENTS; c++)
 	{
-		BYTE raw[TILE_PIXELS / 2] = WINPR_C_ARRAY_INIT;
+		BYTE raw[PROGRESSIVE_RAW_BYTES] = WINPR_C_ARRAY_INIT;
 		RFX_BITSTREAM srlStream = WINPR_C_ARRAY_INIT;
 		RFX_BITSTREAM rawStream = WINPR_C_ARRAY_INIT;
-		rfx_bitstream_attach(&srlStream, job->payload + job->size, 12288);
+		rfx_bitstream_attach(&srlStream, job->payload + job->size, PROGRESSIVE_SRL_BYTES);
 		rfx_bitstream_attach(&rawStream, raw, sizeof(raw));
 		UINT32 kp = 8;
 		UINT32 zeros = 0;
@@ -347,7 +356,7 @@ static BOOL encode_upgrade(TILE_JOB* job)
 		{
 			const int code = pending->residual[c][i];
 			const int mag = abs(code);
-			const UINT32 bits = i < LL3_OFFSET ? level : level / 2;
+			const UINT32 bits = progressive_bits(level, i >= LL3_OFFSET);
 			const UINT32 rem = (UINT32)(mag % RAW_MARKER);
 			if (tile->ref)
 			{
@@ -391,8 +400,6 @@ static void CALLBACK encode_tile(WINPR_ATTR_UNUSED PTP_CALLBACK_INSTANCE instanc
                                  WINPR_ATTR_UNUSED PTP_WORK work)
 {
 	TILE_JOB* job = context;
-	/* At most 4 RAW bits per coefficient. For SRL reserve 24 bits per
-	 * coefficient including zero runs, sign, unary bits and padding. */
 	const int capacity = job->upgrade ? PROGRESSIVE_ENCODE_BUFFER_SIZE : 3 * 8192;
 	job->payload = BufferPool_Take(job->ctx->bufferPool, capacity);
 	if (!job->payload)
@@ -512,12 +519,14 @@ static BOOL write_header(PROGRESSIVE_CONTEXT* ctx, const RECTANGLE_16* rects, UI
 	Stream_Write(s, quant, sizeof(quant));
 	if (level)
 	{
+		const UINT32 detail = progressive_bits(level, FALSE);
+		const UINT32 low = progressive_bits(level, TRUE);
 		Stream_Write_UINT8(s, (BYTE)(100 - level * 15));
 		for (size_t c = 0; c < TILE_COMPONENTS; c++)
 		{
-			Stream_Write_UINT8(s, (BYTE)((level << 4) | (level / 2)));
+			Stream_Write_UINT8(s, (BYTE)((detail << 4) | low));
 			for (size_t b = 1; b < 5; b++)
-				Stream_Write_UINT8(s, (BYTE)(level * 0x11));
+				Stream_Write_UINT8(s, (BYTE)(detail * 0x11));
 		}
 	}
 	return TRUE;

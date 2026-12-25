@@ -2767,7 +2767,8 @@ BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive)
 BOOL progressive_context_set_compression(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                          UINT32 level)
 {
-	if (!progressive || !rfx_context_set_compression(progressive->rfx_context, level))
+	if (!progressive || level > 5 ||
+	    !rfx_context_set_compression(progressive->rfx_context, MIN(level, 4u)))
 		return FALSE;
 	progressive->compressionLevel = level;
 	return TRUE;

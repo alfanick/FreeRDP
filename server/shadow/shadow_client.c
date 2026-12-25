@@ -1998,10 +1998,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	                      (GetTickCount64() - a->lastKey < 250 || damage->left > a->anchor.right ||
 	                       damage->right < a->anchor.left || damage->top > a->anchor.bottom ||
 	                       damage->bottom < a->anchor.top);
-	/* A copy and its corrections are indivisible. With music on a constrained
-	 * link, only allow this burst during a user-initiated scroll. */
-	const BOOL allowCopy = !enc->perf.playback.graphics || GetTickCount64() < a->scrollUntil;
-	const BOOL moved = !keyPending && !tracking && allowCopy && valid && gfx->SurfaceToSurface &&
+	const BOOL moved = !keyPending && !tracking && valid && gfx->SurfaceToSurface &&
 	                   !getenv("FREERDP_SHADOW_NO_MOVE") &&
 	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
 	if (valid)
@@ -2067,8 +2064,16 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	const BYTE* encoded = shadow_activity_filter(enc, data, stride, tiles, count);
 	if (count && progressive)
 	{
+		ShadowPlaybackBudget* music = &enc->perf.playback;
+		const BOOL preview = level == 4 && count >= 768 && music->pace && music->pace < 1800 &&
+		                     !a->urgent && !moved && !enc->perf.predictive.udpGfx;
+		if (preview)
+		{
+			music->preview = music->pace;
+			music->probeAt = 0;
+		}
 		if (!progressive_context_set_refinement(enc->progressive, TRUE, TRUE) ||
-		    !progressive_context_set_compression(enc->progressive, level))
+		    !progressive_context_set_compression(enc->progressive, preview ? 5 : level))
 			goto out;
 		REGION16 region;
 		region16_init(&region);
@@ -2111,12 +2116,6 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	if (count)
 		enc->perf.sentCodecId = cmd->codecId;
 	enc->perf.frameBytes += cmd->length;
-	if (enc->perf.playback.graphics && original && !a->pointerOnly && !a->urgent && !moved)
-	{
-		ShadowPlaybackBudget* music = &enc->perf.playback;
-		const UINT32 sample = (UINT32)MIN(16384ULL, MAX(40ULL, enc->perf.frameBytes / original));
-		music->tileBytes = MAX(sample, (music->tileBytes * 3 + sample) / 4);
-	}
 	shadow_rfx_commit_tiles(enc, data, stride, all, original, cmd->length);
 	/* Only a completed frame can advance the embedded cursor reference. */
 	a->sentPointer = a->pointer;
@@ -3393,12 +3392,15 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			perf->deferred = FALSE;
 			const UINT32 before = client->encoder->frameId;
 			const UINT64 start = GetTickCount64();
-			if (perf->playback.graphics)
-				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, perf->playback.graphics);
+			/* RDP-UDP has a separate congestion window. Pacing its input
+			 * a second time makes it measure the pacer instead of the link. */
+			const BOOL pace = perf->playback.pace && !perf->predictive.udpGfx;
+			if (pace)
+				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, perf->playback.pace);
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight, sw, sh, &damage);
-			if (perf->playback.graphics)
+			if (pace && !perf->playback.preview)
 				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, 0);
 			sent = ret && !perf->deferred && before != client->encoder->frameId;
 			if (sent)
@@ -3917,7 +3919,7 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	    !freerdp_settings_get_bool(client->context.settings, FreeRDP_SupportGraphicsPipeline))
 		return FALSE;
 
-	if (shadow_performance_wait(encoder))
+	if (WTSVirtualChannelManagerGraphicsPending(client->vcm) || shadow_performance_wait(encoder))
 		return TRUE;
 	if (!encoder->maxInFlight)
 		return FALSE;
@@ -4214,6 +4216,17 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		/* a frame that waits for an acknowledgement also goes out after a stall */
 		rdpShadowEncoder* enc = client->encoder;
 		shadow_performance_tick(enc);
+		ShadowPerformance* perf = &enc->perf;
+		if (perf->playback.preview)
+		{
+			const ShadowPredictiveLink* link = &perf->predictive.tcp;
+			perf->playback.preview =
+			    WTSVirtualChannelManagerGraphicsPending(client->vcm)
+			        ? shadow_playback_preview(&perf->playback, &perf->devices, GetTickCount64(),
+			                                  link->baseMs, enc->targetBitrate / 1000, link->queued)
+			        : 0;
+			WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, perf->playback.preview);
+		}
 		const UINT64 due = enc->perf.predictive.active && enc->perf.activity.regions
 		                       ? enc->perf.activity.nextDetail
 		                       : enc->perf.deadline;
@@ -4225,6 +4238,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		        ? 4
 		    : enc->adaptive && client->activated ? 80
 		                                         : INFINITE;
+		if (WTSVirtualChannelManagerGraphicsPending(client->vcm))
+			timeout = MIN(timeout, 4u);
 		if (client->rdpsnd)
 			timeout = MIN(timeout, 100u);
 		if (activeSubscription)
@@ -4480,7 +4495,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		const UINT64 now = GetTickCount64();
 		const BOOL channelCheckDue =
 		    udp && client->activated && (nextChannelCheck != 0) && (now >= nextChannelCheck);
-		if ((WaitForSingleObject(ChannelEvent, 0) == WAIT_OBJECT_0) || channelCheckDue)
+		if ((WaitForSingleObject(ChannelEvent, 0) == WAIT_OBJECT_0) || channelCheckDue ||
+		    WTSVirtualChannelManagerGraphicsPending(client->vcm))
 		{
 			if (!shadow_client_drain_channels(client, TRUE))
 			{

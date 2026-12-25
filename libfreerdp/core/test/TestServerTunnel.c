@@ -119,6 +119,65 @@ static BOOL drain(tunnelFixture* f)
 	return wts_tunnel_after_drain(&f->vcm, TRUE);
 }
 
+/* A TCP fragment queued before the route change must precede the
+ * Soft-Sync Request, even when pacing would defer it indefinitely. */
+static BOOL capture_soft_sync(freerdp_peer* peer, UINT16 id, const BYTE* data, size_t n)
+{
+	size_t* count = peer->ContextExtra;
+	if (id != 1004)
+		return FALSE;
+	switch ((*count)++)
+	{
+		case 0:
+			return n == 3 && data[0] == 0x30 && data[1] == 5 && data[2] == 'G';
+		case 1:
+			return n == 20 && data[0] == 0x80 && data[14] == 1 && data[16] == 5;
+		default:
+			return FALSE;
+	}
+}
+
+static BOOL paced_graphics_respect_soft_sync(void)
+{
+	tunnelFixture f;
+	TEST(fixture_init(&f));
+	size_t tcpPackets = 0;
+	freerdp_peer peer = WINPR_C_ARRAY_INIT;
+	peer.SendChannelData = capture_soft_sync;
+	peer.ContextExtra = &tcpPackets;
+	f.vcm.client = &peer;
+	f.drdynvc.channelId = 1004;
+	f.channel.channelType = RDP_PEER_CHANNEL_TYPE_DVC;
+	memcpy(f.channel.channelName, RDPGFX_DVC_CHANNEL_NAME, sizeof(RDPGFX_DVC_CHANNEL_NAME));
+	f.vcm.graphicsQueue = MessageQueue_New(nullptr);
+	TEST(f.vcm.graphicsQueue);
+	f.vcm.graphicsDue = UINT64_MAX / 2;
+	WTSVirtualChannelManagerSetGraphicsPacing(&f.vcm, 100);
+	ULONG written = 0;
+	TEST(FreeRDP_WTSVirtualChannelWrite(&f.channel, "G", 1, &written) && written == 1);
+	TEST(WTSVirtualChannelManagerCheckFileDescriptorEx(&f.vcm, FALSE));
+	TEST(!tcpPackets && WTSVirtualChannelManagerGraphicsPending(&f.vcm));
+
+	(void)InterlockedIncrement(&f.tunnel.tunnelReady);
+	TEST(wts_soft_sync(&f.vcm) && f.channel.tunnel);
+	TEST(WTSVirtualChannelManagerCheckFileDescriptorEx(&f.vcm, FALSE));
+	TEST(tcpPackets == 2 && !WTSVirtualChannelManagerGraphicsPending(&f.vcm));
+
+	/* Subsequent GFX retains its tunnel route in the deferred queue.
+	 * Inspect it there so this test does not require a UDP socket. */
+	f.vcm.graphicsDue = UINT64_MAX / 2;
+	TEST(FreeRDP_WTSVirtualChannelWrite(&f.channel, "T", 1, &written) && written == 1);
+	TEST(WTSVirtualChannelManagerCheckFileDescriptorEx(&f.vcm, FALSE));
+	TEST(tcpPackets == 2 && WTSVirtualChannelManagerGraphicsPending(&f.vcm));
+	wMessage msg = WINPR_C_ARRAY_INIT;
+	TEST(MessageQueue_Peek(f.vcm.graphicsQueue, &msg, TRUE) > 0);
+	TEST(msg.id == (WTS_QUEUE_TUNNEL | (100u << 2)));
+	free(msg.wParam);
+	MessageQueue_Free(f.vcm.graphicsQueue);
+	fixture_free(&f);
+	return TRUE;
+}
+
 /* A Create Response wakes the drain, also when it arrives while the drain runs: the drain resets
  * the queue's event when it takes the wake message, so it must wake itself again. Nothing is left
  * set once Soft-Sync has run, so the server's loop does not spin. */
@@ -346,6 +405,8 @@ int TestServerTunnel(int argc, char* argv[])
 	if (!console_routes_and_retries())
 		return -1;
 #endif
+	if (!paced_graphics_respect_soft_sync())
+		return -1;
 	if (!a_create_response_wakes_soft_sync())
 		return -1;
 	if (!soft_sync_leaves_a_lost_tunnel_alone())

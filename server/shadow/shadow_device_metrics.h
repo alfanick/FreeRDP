@@ -76,6 +76,7 @@ typedef enum
 	SD_SPEAKER_BPS,
 	SD_SPEAKER_QUEUE_FRAMES,
 	SD_SPEAKER_PROTECTED,
+	SD_SPEAKER_CONFIRM_AGE,
 	SD_SPEAKER_RECOVERY,
 	/* Private cross-thread signals, never transmitted. */
 	SD_SPEAKER_PRESSURE,
@@ -164,6 +165,7 @@ static inline const char* shadow_device_gauge_name(size_t index)
 		                                 "speaker_bps",
 		                                 "speaker_queue_frames",
 		                                 "speaker_protected",
+		                                 "speaker_confirmation_age_ms",
 		                                 "speaker_recovery" };
 	WINPR_STATIC_ASSERT(sizeof(names) / sizeof(names[0]) == SD_SPEAKER_PRESSURE);
 	return index < SD_SPEAKER_PRESSURE ? names[index] : NULL;

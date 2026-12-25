@@ -87,13 +87,14 @@ extern "C"
 	FREERDP_API BOOL progressive_context_reset(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive);
 
 	/** Select quantization for subsequent progressive_compress calls.
-	 *  Levels 0 through 4 follow rfx_context_set_compression. */
+	 *  Levels 0 through 4 follow rfx_context_set_compression. With refinement
+	 *  enabled, level 5 defers five detail bits and four low-frequency bits. */
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL progressive_context_set_compression(
 	    PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive, UINT32 level);
 
 	/** Opt into tile refinement on an encoder for one logical surface.
-	 * Levels 1..4 produce FIRST with refinable detail, level 0 sends full quality.
+	 * Levels 1..5 produce FIRST with refinable detail, level 0 sends full quality.
 	 * Differential coding uses previously transmitted coefficients when beneficial.
 	 * Changing either setting drops the references. Disabled by default. */
 	WINPR_ATTR_NODISCARD

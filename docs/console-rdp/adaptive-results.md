@@ -10,20 +10,37 @@ The [playback scheduler](adaptive-graphics.md#coding-with-music) protects audio 
 
 | Connection | Muted ms, old → new | Key p95 ms, old → new | Movie fps, old → new | Movie + panel fps, old → new | CPU % of one core, old → new |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| LAN | 0.0 → 0.0 | 37 → 35 | 30.0 → 30.0 | 30.0 → 30.0 | 52.6 → 46.5 |
-| Wi-Fi | 0.0 → 0.0 | 57 → 52 | 30.0 → 30.0 | 30.0 → 30.0 | 51.9 → 46.2 |
-| 8 Mbps TCP | 260.5 → 0.0 | 170 → 165 | 16.8 → 15.2 | 15.8 → 13.3 | 30.5 → 22.0 |
-| 2 Mbps TCP | 466.8 → 0.0 | 365 → 330 | 13.9 → 6.3 | 13.2 → 5.8 | 27.6 → 14.6 |
-| Variable TCP | 216.5 → 0.0 | 273 → 258 | 27.1 → 15.2 | 18.8 → 12.1 | 39.4 → 21.7 |
-| 8 Mbps UDP | 1013.8 → 0.0 | 166 → 163 | 16.4 → 13.8 | 14.3 → 10.1 | 29.6 → 20.9 |
+| LAN | 0.0 → 0.0 | 37 → 36 | 30.0 → 30.1 | 30.0 → 29.9 | 52.6 → 53.4 |
+| Wi-Fi | 0.0 → 0.0 | 57 → 56 | 30.0 → 30.0 | 30.0 → 29.9 | 51.9 → 52.0 |
+| 8 Mbps TCP | 260.5 → 0.0 | 170 → 173 | 16.8 → 12.9 | 15.8 → 19.0 | 30.5 → 30.8 |
+| 2 Mbps TCP | 466.8 → 0.0 | 365 → 353 | 13.9 → 6.4 | 13.2 → 6.0 | 27.6 → 20.5 |
+| Variable TCP | 216.5 → 0.0 | 273 → 261 | 27.1 → 22.4 | 18.8 → 16.4 | 39.4 → 33.6 |
+| 8 Mbps UDP | 1013.8 → 0.0 | 166 → 171 | 16.4 → 16.9 | 14.3 → 17.0 | 29.6 → 30.9 |
 
 Each row is the median of three 72-second runs on each build. The [per-run CSV](benchmarks/speaker.csv) keeps individual failures visible. Each test used a 1920×1080 depth-30 X11 desktop, Progressive graphics and dynamic-quality AAC. Two Linux network namespaces applied independent delay and rate limits. The 8 Mbps tests used 150 ms round trips, the 2 Mbps test used 300 ms. The variable profile started at 20 Mbps and 80 ms with jitter and loss, dropped to 2 Mbps and 400 ms while typing, then recovered. The UDP test used the 8 Mbps profile and checked that speaker bytes crossed the UDP tunnel.
 
 The workload alternated typing, competing terminal animation, a synthetic movie and a movie beside an animated panel. It included a return to typing immediately after a movie. Key latency is the 95th percentile of individual key-to-glyph times within each run. Video fps counts distinct frames seen at the client during the movie. A separate panel column captures the cost of competing animation. CPU is process time divided by elapsed time over measured scenes, with 100% equal to one core.
 
-**Startup delay.** The extra reserve trades some startup speed for continuous playback. Median time from the source onset to the listener rose from 232 to 386 ms at 8 Mbps and from 314 to 452 ms at 2 Mbps. These are approximate measurements from independent monitor streams. The 140 ms bound applies to the extra audio samples sent by the server. Total delay also depends on network transit, batching and the playback device.
+**Startup delay.** The extra reserve trades some startup speed for continuous playback. Median time from the source onset to the listener rose from 232 to 373 ms at 8 Mbps and from 314 to 460 ms at 2 Mbps. These are approximate measurements from independent monitor streams. The 140 ms bound applies to the extra audio samples sent by the server. Total delay also depends on network transit, batching and the playback device.
 
 **Controls.** Twelve additional runs without speaker audio checked the fast path. LAN and Wi-Fi both stayed within 1% of the previous movie cadence. A separate smoke test played a 440 Hz tone through AAC, Opus and PCM on both TCP and UDP. The benchmark ran several independent sessions on one machine, so small CPU differences can reflect scheduling noise.
+
+### Switching windows with a tablet-sized desktop
+
+The 1080p suite missed a problem reported during a cellular listening test. In one early 0.6.3 run at 2752×2064, half of the editor became visible after 932 ms but the last tile still showed the photo until 2,790 ms. The revised server sends [coherent updates with room for sound](adaptive-graphics.md#coding-with-music). We added a [separate test](../../server/shadow/test/TestShadowTablet.py) for that workload, including the new low-bandwidth preview.
+
+| TCP path | Scroll source | Photo → editor | Coherent scroll fps | Final top and bottom position | Detected audio breaks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 12 Mbps, 90 ms RTT | App output | 470 ms | 13.0 | 120 / 120 | 0 |
+| 12 Mbps, 90 ms RTT | Wheel input | 475 ms | 10.8 | 120 / 120 | 0 |
+| 2 Mbps, 300 ms RTT | App output | 1,142 ms | 3.8 | 120 / 120 | 0 |
+| 2 Mbps, 300 ms RTT | Wheel input | 822 ms | 4.0 | 120 / 120 | 0 |
+
+Each row is one 30-second Linux client run with stereo AAC and an animated panel. The test sampled 1,379 tiles roughly every 65 ms to determine when the editor had replaced the photo. That measures scene coverage. Full detail takes longer. The test also alternated windows every 1.5 seconds and checked for stale tiles at each boundary. All four runs passed. During a scroll the source advances 120 steps in four seconds. Only distinct positions with matching top and bottom markers count toward fps. Some intermediate updates were split or skipped, especially on the slower link.
+
+The large preview requires more tiles than the 1080p comparison above can contain. After adding it, we repeated one 1080p session on each of the six profiles. All six finished without detected audio interruptions or graphics stalls. The 8 Mbps TCP movie reached 16.9 fps on that repeat. The 2 Mbps movie reached 6.3 fps.
+
+These fixtures cannot reproduce a particular mobile provider, Windows App's playback buffer or a complete loss of connectivity. The Linux listener measures the received audio, while the dashboard measures how promptly the client confirms blocks.
 
 ### What counts as a break
 
@@ -58,6 +75,13 @@ for build in old new; do
 done
 python3 -B docs/console-rdp/benchmarks/speaker.py "$results/old" "$results/new"
 python3 -B docs/console-rdp/benchmarks/plot.py
+```
+
+For the tablet test, repeat this command with a fresh output directory, adding `--wheel` for client-driven scrolling or `--link weak` for the slower connection.
+
+```bash
+python3 -B server/shadow/test/TestShadowTablet.py /tmp/new/baseline \
+    --client-build /tmp/old/baseline --out /tmp/tablet
 ```
 
 ## Adaptive graphics in 0.6.0

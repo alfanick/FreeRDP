@@ -110,6 +110,47 @@ static BOOL negotiate(freerdp_peer* peer, const AUDIO_FORMAT* formats, UINT16 co
 		}                                                                            \
 	} while (0)
 
+/* Leave half a PCM input pending across a suppressed pause. A burst of
+ * synthetic leading silence must advance by AAC sample time from the first
+ * post-pause source timestamp, without carrying the old fragment's clock. */
+static BOOL verify_aac_resume(rdpShadowClient* client, UINT64 stamp, UINT32 rate)
+{
+	RdpsndServerContext* context = client->rdpsnd;
+	const INT16 quiet[960 * 2] = WINPR_C_ARRAY_INIT;
+	const size_t base = wire.packets;
+	if (rdpsnd_server_send_samples_at(context, quiet, 480, stamp) != CHANNEL_RC_OK)
+		return FALSE;
+	const UINT64 resume = stamp + 3000;
+	for (size_t i = 0; i < 12; i++)
+	{
+		const size_t prior = wire.packets;
+		if (rdpsnd_server_send_samples_at(context, quiet, i ? 960 : 480, resume + (i / 4) * 80) !=
+		        CHANNEL_RC_OK ||
+		    !WTSVirtualChannelManagerCheckFileDescriptor(client->vcm))
+			return FALSE;
+		if (wire.packets != prior &&
+		    wire.sourceTime != (UINT32)(resume + (prior - base) * 1024000ULL / rate))
+			return FALSE;
+	}
+	if (wire.packets - base < 8)
+		return FALSE;
+
+	/* The legacy API supplies both timestamps verbatim, even when used
+	 * immediately after the clocked monitor API on the same channel. */
+	const size_t previous = wire.packets;
+	for (UINT16 i = 0; i < 5; i++)
+	{
+		const size_t prior = wire.packets;
+		const UINT16 legacy = (UINT16)(65520 + i * 20);
+		if (context->SendSamples(context, quiet, 960, legacy) != CHANNEL_RC_OK ||
+		    !WTSVirtualChannelManagerCheckFileDescriptor(client->vcm))
+			return FALSE;
+		if (wire.packets != prior && (wire.sourceTime != legacy || wire.stamp != legacy))
+			return FALSE;
+	}
+	return wire.packets - previous >= 3;
+}
+
 /* Drive real encoders with two deterministic triangle waves. Discard one
  * second of priming after each step and measure the next two seconds on
  * the wire, not the nominal codec settings. AAC can overshoot at low rates. */
@@ -124,7 +165,9 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 	INT16 pcm[960 * 2];
 	UINT32 sample = 1;
 	BOOL inPlace = TRUE;
-	UINT32 stamp = UINT32_MAX - 1000;
+	UINT64 stamp = UINT32_MAX - 1000;
+	UINT64 anchor = stamp;
+	size_t first = wire.packets;
 	size_t previous = 0;
 	for (size_t step = 0; step < count; step++)
 	{
@@ -142,6 +185,8 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 			inPlace = FALSE;
 			if (context->SelectFormat(context, index) != CHANNEL_RC_OK)
 				return FALSE;
+			anchor = stamp;
+			first = wire.packets;
 		}
 		size_t start = 0, packets = 0;
 		for (size_t i = 0; i < 150; i++, stamp += 20)
@@ -159,11 +204,18 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 				    (INT16)(abs(n % 120 - 60) * 300 - 9000 + (int)((sample >> 16) & 31));
 			}
 			const size_t prior = wire.packets;
-			if (rdpsnd_server_send_samples_at(context, pcm, 960, stamp) != CHANNEL_RC_OK ||
+			/* Duplicate and delayed callbacks straddle the 32-bit wrap.
+			 * Count emitted packets across live bitrate changes, including
+			 * the 20 ms inputs where AAC produces no output. */
+			const UINT64 source = stamp - ((i % 3 == 1) ? 20 : 0);
+			if (rdpsnd_server_send_samples_at(context, pcm, 960, source) != CHANNEL_RC_OK ||
 			    !WTSVirtualChannelManagerCheckFileDescriptor(client->vcm))
 				return FALSE;
+			const UINT32 expected =
+			    aac ? (UINT32)(anchor + (prior - first) * 1024000ULL / codec->nSamplesPerSec)
+			        : (UINT32)source;
 			if (wire.packets != prior &&
-			    (wire.index != (inPlace ? 1 : index) || wire.sourceTime != stamp ||
+			    (wire.index != (inPlace ? 1 : index) || wire.sourceTime != expected ||
 			     wire.block != context->block_no))
 				return FALSE;
 		}
@@ -274,6 +326,7 @@ static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec, BOOL adapti
 		CHECK(shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_CONFIRM_AT));
 		if (codec->wFormatTag == WAVE_FORMAT_AAC_MS)
 		{
+			CHECK(verify_aac_resume(&client, wire.sourceTime + 20ULL, codec->nSamplesPerSec));
 			/* Set up a fresh 128/64-only ladder. Emergency preparation
 			 * must not happen midstream or survive a codec reset. */
 			CHECK(!rdpsnd_server_prepare_bitrate(client.rdpsnd, 3));

@@ -96,7 +96,8 @@ struct WTSVirtualChannelManager
 
 	rdpPeerChannel* drdynvc_channel;
 	volatile LONG graphicsKbps;
-	volatile LONG graphicsWaited;
+	wMessageQueue* graphicsQueue;
+	UINT64 graphicsDue;
 	BYTE drdynvc_state;
 	LONG dvc_channel_id_seq;
 	UINT16 dvc_spoken_version;
@@ -109,6 +110,10 @@ struct WTSVirtualChannelManager
 	/* Routes dynamic channels over the reliable UDP tunnel; see server_tunnel.c. */
 	struct s_wts_tunnel* tunnel;
 };
+
+/* Route occupies the low two message ID bits. A tag is private to
+ * the manager queue and is stripped before tunnel processing. */
+FREERDP_LOCAL UINT32 wts_graphics_tag(const rdpPeerChannel* channel);
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL WINAPI FreeRDP_WTSStartRemoteControlSessionW(LPWSTR pTargetServerName,

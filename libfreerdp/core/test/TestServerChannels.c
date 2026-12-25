@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server side virtual channel unit test
@@ -28,9 +29,12 @@
 #include <freerdp/constants.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/wtsvc.h>
+#include <freerdp/channels/rdpgfx.h>
+#include <freerdp/channels/rdpsnd.h>
 
 #include "../mcs.h"
 #include "../rdp.h"
+#include "../server.h"
 
 #define TEST_SVC_CHANNEL_ID 1004
 
@@ -134,7 +138,7 @@ static void test_dvc_fixture_free(test_dvc_fixture* fixture)
 
 /* Set up a peer with a ready drdynvc channel and one successfully created dynamic
  * channel (ChannelId 1). */
-static BOOL test_dvc_fixture_new(test_dvc_fixture* fixture)
+static BOOL test_dvc_fixture_new(test_dvc_fixture* fixture, LPSTR name)
 {
 	if (!fixture)
 		return FALSE;
@@ -181,7 +185,7 @@ static BOOL test_dvc_fixture_new(test_dvc_fixture* fixture)
 	if (sessionId == 0)
 		goto fail;
 
-	fixture->dvc = WTSVirtualChannelOpenEx(sessionId, "testdvc", WTS_CHANNEL_OPTION_DYNAMIC);
+	fixture->dvc = WTSVirtualChannelOpenEx(sessionId, name, WTS_CHANNEL_OPTION_DYNAMIC);
 	if (!fixture->dvc)
 		goto fail;
 
@@ -225,7 +229,7 @@ static BOOL read_full_message(HANDLE dvc, const BYTE* expected, size_t length)
 static BOOL test_fragmented_message(void)
 {
 	test_dvc_fixture fixture = WINPR_C_ARRAY_INIT;
-	if (!test_dvc_fixture_new(&fixture))
+	if (!test_dvc_fixture_new(&fixture, "testdvc"))
 		return FALSE;
 
 	BOOL rc = FALSE;
@@ -254,7 +258,7 @@ fail:
 static BOOL test_data_first_complete_message(void)
 {
 	test_dvc_fixture fixture = WINPR_C_ARRAY_INIT;
-	if (!test_dvc_fixture_new(&fixture))
+	if (!test_dvc_fixture_new(&fixture, "testdvc"))
 		return FALSE;
 
 	BOOL rc = FALSE;
@@ -281,6 +285,167 @@ fail:
 	return rc;
 }
 
+/* One GFX message spans three fragments. Verify each byte as it would
+ * arrive on drdynvc, including the total length in DATA_FIRST. */
+typedef struct
+{
+	BYTE frame[4097];
+	size_t offset;
+	char order[32];
+} pacingTrace;
+
+static BOOL capture_fragment(freerdp_peer* peer, UINT16 id, const BYTE* p, size_t n)
+{
+	pacingTrace* trace = peer->ContextExtra;
+	if (!trace)
+		return TRUE; /* Capabilities and Create Requests. */
+	const size_t pos = strlen(trace->order);
+	if (pos >= sizeof(trace->order) - 1)
+		return FALSE;
+	if (id == TEST_SVC_CHANNEL_ID + 1 && n == 1 && p[0] == 'S')
+		trace->order[pos] = 'S';
+	else if (id != TEST_SVC_CHANNEL_ID || n < 2)
+		return FALSE;
+	else if (n == 3 && p[0] == 0x30 && p[1] == 2 && p[2] == 'A')
+		trace->order[pos] = 'A';
+	else if (n == 2 && p[0] == 0x40 && p[1] == 1)
+		trace->order[pos] = 'C';
+	else
+	{
+		const size_t header = trace->offset ? 2 : 4;
+		if (n <= header || p[1] != 1 || p[0] != (trace->offset ? 0x30 : 0x24))
+			return FALSE;
+		if (!trace->offset && ((size_t)p[2] + 256u * p[3] != sizeof(trace->frame)))
+			return FALSE;
+		if (n - header > sizeof(trace->frame) - trace->offset ||
+		    memcmp(p + header, trace->frame + trace->offset, n - header))
+			return FALSE;
+		trace->offset += n - header;
+		trace->order[pos] = 'G';
+	}
+	return TRUE;
+}
+
+static BOOL write_fragment(HANDLE channel, void* data, ULONG n)
+{
+	ULONG written = 0;
+	return WTSVirtualChannelWrite(channel, data, n, &written) && written == n;
+}
+
+/* Observe queue teardown without replacing the actual buffer destructor. */
+static size_t discarded;
+static void count_discarded(void* object)
+{
+	const wMessage* message = object;
+	if (message->wParam)
+		discarded++;
+}
+
+#define CHECK_PACE(cond)                                                                      \
+	do                                                                                        \
+	{                                                                                         \
+		if (!(cond))                                                                          \
+		{                                                                                     \
+			(void)fprintf(stderr, "%s:%d: %s failed (order %s)\n", __func__, __LINE__, #cond, \
+			              trace.order);                                                       \
+			goto fail;                                                                        \
+		}                                                                                     \
+	} while (0)
+
+static BOOL test_graphics_pacing(BOOL disconnect)
+{
+	BOOL ok = FALSE;
+	test_dvc_fixture f = WINPR_C_ARRAY_INIT;
+	pacingTrace trace = WINPR_C_ARRAY_INIT;
+	HANDLE sound = nullptr;
+	if (!test_dvc_fixture_new(&f, RDPGFX_DVC_CHANNEL_NAME))
+		return FALSE;
+	WTSVirtualChannelManager* vcm = f.vcm;
+	f.client->SendChannelData = capture_fragment;
+	rdpMcs* mcs = f.client->context->rdp->mcs;
+	mcs->channelCount = 2;
+	(void)strncpy(mcs->channels[1].Name, RDPSND_CHANNEL_NAME, CHANNEL_NAME_LEN);
+	mcs->channels[1].ChannelId = TEST_SVC_CHANNEL_ID + 1;
+	mcs->channels[1].joined = TRUE;
+	sound = WTSVirtualChannelOpenEx(vcm->SessionId, RDPSND_CHANNEL_NAME, 0);
+	CHECK_PACE(sound);
+	HANDLE audio = WTSVirtualChannelOpenEx(vcm->SessionId, RDPSND_DVC_CHANNEL_NAME,
+	                                       WTS_CHANNEL_OPTION_DYNAMIC);
+	const BYTE create[] = { 0x10, 2, 0, 0, 0, 0 };
+	CHECK_PACE(audio && recv_pdu(f.client, create, sizeof(create)));
+	CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptor(vcm));
+	f.client->ContextExtra = &trace;
+	for (size_t i = 0; i < sizeof(trace.frame); i++)
+		trace.frame[i] = (BYTE)(i % 251);
+
+	/* Without opt-in the manager drains in FIFO order, even for audio. */
+	CHECK_PACE(write_fragment(f.dvc, trace.frame, sizeof(trace.frame)));
+	CHECK_PACE(write_fragment(audio, "A", 1));
+	CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptor(vcm));
+	CHECK_PACE(!strcmp(trace.order, "GGGA") && trace.offset == sizeof(trace.frame));
+	CHECK_PACE(!WTSVirtualChannelManagerGraphicsPending(vcm));
+
+	/* Hold the deadline deterministically. The queued fragments retain
+	 * their original rate after the producer restores unpaced writes. */
+	trace.offset = 0;
+	memset(trace.order, 0, sizeof(trace.order));
+	vcm->graphicsDue = UINT64_MAX / 2;
+	WTSVirtualChannelManagerSetGraphicsPacing(vcm, 1);
+	CHECK_PACE(write_fragment(f.dvc, trace.frame, sizeof(trace.frame)));
+	WTSVirtualChannelManagerSetGraphicsPacing(vcm, 0);
+	CHECK_PACE(write_fragment(audio, "A", 1));
+	CHECK_PACE(write_fragment(sound, "S", 1));
+	CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE));
+	CHECK_PACE(!strcmp(trace.order, "AS") && WTSVirtualChannelManagerGraphicsPending(vcm));
+	CHECK_PACE(WaitForSingleObject(WTSVirtualChannelManagerGetEventHandle(vcm), 0) == WAIT_TIMEOUT);
+	if (disconnect)
+	{
+		/* Teardown owns the deferred fragments and the undrained write. */
+		CHECK_PACE(write_fragment(audio, "A", 1));
+		wObject* deferred = MessageQueue_Object(vcm->graphicsQueue);
+		wObject* pending = MessageQueue_Object(vcm->queue);
+		CHECK_PACE(deferred->fnObjectFree && pending->fnObjectFree);
+		discarded = 0;
+		deferred->fnObjectUninit = pending->fnObjectUninit = count_discarded;
+		ok = TRUE;
+		goto fail;
+	}
+
+	/* At 1 kbit/s a full fragment uses more than the entire burst
+	 * allowance. Advance one deadline per poll without sleeping. */
+	for (size_t i = 0; i < 3; i++)
+	{
+		vcm->graphicsDue = 0;
+		if (i == 1)
+			CHECK_PACE(write_fragment(audio, "A", 1));
+		CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptorEx(vcm, FALSE));
+		CHECK_PACE(WTSVirtualChannelManagerGraphicsPending(vcm) == (i < 2));
+	}
+	CHECK_PACE(!strcmp(trace.order, "ASGAGG") && trace.offset == sizeof(trace.frame));
+
+	/* Close is a barrier. It must follow all fragments of its channel,
+	 * even if the handle was freed before the next drain. */
+	trace.offset = 0;
+	memset(trace.order, 0, sizeof(trace.order));
+	vcm->graphicsDue = UINT64_MAX / 2;
+	WTSVirtualChannelManagerSetGraphicsPacing(vcm, 1);
+	CHECK_PACE(write_fragment(f.dvc, trace.frame, sizeof(trace.frame)));
+	CHECK_PACE(WTSVirtualChannelClose(f.dvc));
+	f.dvc = nullptr;
+	CHECK_PACE(write_fragment(audio, "A", 1));
+	CHECK_PACE(WTSVirtualChannelManagerCheckFileDescriptor(vcm));
+	CHECK_PACE(!strcmp(trace.order, "GGGCA") && trace.offset == sizeof(trace.frame));
+	CHECK_PACE(!WTSVirtualChannelManagerGraphicsPending(vcm));
+	ok = TRUE;
+fail:
+	if (sound)
+		(void)WTSVirtualChannelClose(sound);
+	f.client->ContextExtra = nullptr;
+	test_dvc_fixture_free(&f);
+	return ok && (!disconnect || discarded == 4);
+}
+#undef CHECK_PACE
+
 int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
@@ -297,6 +462,9 @@ int TestServerChannels(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[
 		return -1;
 
 	if (!test_data_first_complete_message())
+		return -1;
+
+	if (!test_graphics_pacing(FALSE) || !test_graphics_pacing(TRUE))
 		return -1;
 
 	return 0;

@@ -74,8 +74,12 @@ extern "C"
 	FREERDP_API BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen);
 
 	/** Bound GFX write bursts on a server with an independent audio drain.
-	 * Pass zero to restore the default unpaced producer. */
+	 * A nonzero rate also updates pending graphics. Zero restores unpaced
+	 * writes and queued fragments keep their original rate. Servers must pump the
+	 * manager every few milliseconds until GraphicsPending returns FALSE,
+	 * before submitting another frame. */
 	FREERDP_API void WTSVirtualChannelManagerSetGraphicsPacing(HANDLE hServer, UINT32 kbps);
+	FREERDP_API BOOL WTSVirtualChannelManagerGraphicsPending(HANDLE hServer);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API HANDLE WTSVirtualChannelManagerGetEventHandle(HANDLE hServer);

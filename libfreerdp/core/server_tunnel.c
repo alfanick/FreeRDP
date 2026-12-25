@@ -679,7 +679,10 @@ BOOL wts_tunnel_queue_send_item(rdpPeerChannel* channel, BYTE* buffer, UINT32 le
 
 	if (!channel->tunnel)
 		return FALSE;
-	*status = wts_queue_item(channel->vcm->drdynvc_channel, buffer, length, TRUE);
+	const UINT16 id = (UINT16)channel->vcm->drdynvc_channel->channelId;
+	*status = MessageQueue_Post(channel->vcm->queue, (void*)(UINT_PTR)id,
+	                            WTS_QUEUE_TUNNEL | wts_graphics_tag(channel), buffer,
+	                            (void*)(UINT_PTR)length);
 	if (*status)
 		multitransport_server_record(wts_tunnel_multitransport(channel->vcm), channel->channelName,
 		                             length);

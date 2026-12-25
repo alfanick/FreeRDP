@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Audio Virtual Channel
@@ -50,6 +51,8 @@ struct s_rdpsnd_server_private
 	size_t out_buffer_size;
 	size_t out_frames;
 	size_t out_pending_frames;
+	UINT32 out_source_time;
+	BOOL out_separate_clock;
 	UINT32 src_bytes_per_sample;
 	UINT32 src_bytes_per_frame;
 	FREERDP_DSP_CONTEXT* dsp_context;

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 648" width="960" height="648" role="img" aria-labelledby="head desc">
+<title id="head">Music while typing</title><desc id="desc">Median of three 72 s sessions per profile · measured at the receiving client</desc>
+<rect width="100%" height="100%" fill="#faf9f3" rx="16"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#21221e">Music while typing</text>
+<text x="30" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#565750">Median of three 72 s sessions per profile · measured at the receiving client</text>
+<rect x="645" y="28" width="21" height="12" fill="#777971" rx="2"/>
+<text x="674" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.6.2</text>
+<rect x="752" y="28" width="21" height="12" fill="#df461c" rx="2"/>
+<text x="781" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.6.3</text>
+<text x="30" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Time muted during music (ms)</text>
+<path d="M130 148 V604" stroke="#d9d9cf"/>
+<text x="130" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M257 148 V604" stroke="#d9d9cf"/>
+<text x="257" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">800</text>
+<path d="M384 148 V604" stroke="#d9d9cf"/>
+<text x="384" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">1600</text>
+<text x="30" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">LAN</text>
+<rect x="130" y="158" width="0.0" height="14" rx="2" fill="#777971"/>
+<text x="137.0" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">0.0</text>
+<rect x="130" y="181" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="30" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Wi-Fi</text>
+<rect x="130" y="230" width="0.0" height="14" rx="2" fill="#777971"/>
+<text x="137.0" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">0.0</text>
+<rect x="130" y="253" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="30" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps</text>
+<rect x="130" y="302" width="41.35" height="14" rx="2" fill="#777971"/>
+<text x="178.35" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">260.5</text>
+<rect x="130" y="325" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="30" y="397" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2 Mbps</text>
+<rect x="130" y="374" width="74.1" height="14" rx="2" fill="#777971"/>
+<text x="211.1" y="387" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">466.8</text>
+<rect x="130" y="397" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="30" y="469" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Variable</text>
+<rect x="130" y="446" width="34.37" height="14" rx="2" fill="#777971"/>
+<text x="171.37" y="459" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">216.5</text>
+<rect x="130" y="469" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="482" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="30" y="541" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps UDP</text>
+<rect x="130" y="518" width="160.93" height="14" rx="2" fill="#777971"/>
+<text x="297.93" y="531" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">1,013.8</text>
+<rect x="130" y="541" width="0.0" height="14" rx="2" fill="#df461c"/>
+<text x="137.0" y="554" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">0.0</text>
+<text x="498" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Key to visible glyph at p95 (ms)</text>
+<path d="M598 148 V604" stroke="#d9d9cf"/>
+<text x="598" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M725 148 V604" stroke="#d9d9cf"/>
+<text x="725" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">250</text>
+<path d="M852 148 V604" stroke="#d9d9cf"/>
+<text x="852" y="628" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">500</text>
+<text x="498" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">LAN</text>
+<rect x="598" y="158" width="18.81" height="14" rx="2" fill="#777971"/>
+<text x="623.81" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">37</text>
+<rect x="598" y="181" width="17.79" height="14" rx="2" fill="#df461c"/>
+<text x="622.79" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">35</text>
+<text x="498" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Wi-Fi</text>
+<rect x="598" y="230" width="28.91" height="14" rx="2" fill="#777971"/>
+<text x="633.91" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">57</text>
+<rect x="598" y="253" width="26.37" height="14" rx="2" fill="#df461c"/>
+<text x="631.37" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">52</text>
+<text x="498" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps</text>
+<rect x="598" y="302" width="86.28" height="14" rx="2" fill="#777971"/>
+<text x="691.28" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">170</text>
+<rect x="598" y="325" width="83.58" height="14" rx="2" fill="#df461c"/>
+<text x="688.58" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">165</text>
+<text x="498" y="397" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2 Mbps</text>
+<rect x="598" y="374" width="185.22" height="14" rx="2" fill="#777971"/>
+<text x="790.22" y="387" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">365</text>
+<rect x="598" y="397" width="167.67" height="14" rx="2" fill="#df461c"/>
+<text x="772.67" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">330</text>
+<text x="498" y="469" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">Variable</text>
+<rect x="598" y="446" width="138.73" height="14" rx="2" fill="#777971"/>
+<text x="743.73" y="459" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">273</text>
+<rect x="598" y="469" width="130.88" height="14" rx="2" fill="#df461c"/>
+<text x="735.88" y="482" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">258</text>
+<text x="498" y="541" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8 Mbps UDP</text>
+<rect x="598" y="518" width="84.16" height="14" rx="2" fill="#777971"/>
+<text x="689.16" y="531" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">166</text>
+<rect x="598" y="541" width="83.05" height="14" rx="2" fill="#df461c"/>
+<text x="688.05" y="554" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">163</text>
+</g></svg>

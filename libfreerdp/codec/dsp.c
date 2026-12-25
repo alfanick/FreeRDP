@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing
@@ -1833,6 +1834,31 @@ BOOL freerdp_dsp_supports_format(const AUDIO_FORMAT* WINPR_RESTRICT format, BOOL
 
 	return FALSE;
 #endif
+}
+
+BOOL freerdp_dsp_set_bitrate(FREERDP_DSP_CONTEXT* context, UINT32 bitsPerSecond, UINT32 minimum)
+{
+	FREERDP_DSP_COMMON_CONTEXT* common = (FREERDP_DSP_COMMON_CONTEXT*)context;
+	if (!common || !common->encoder || bitsPerSecond < 24000 || bitsPerSecond > 128000 ||
+	    bitsPerSecond % 8 || minimum > bitsPerSecond)
+		return FALSE;
+
+#if defined(WITH_DSP_FFMPEG)
+#if defined(WITH_FDK_AAC) || defined(WITH_MEDIACODEC)
+	if (common->format.wFormatTag == WAVE_FORMAT_AAC_MS)
+		return FALSE;
+#endif
+	if (!freerdp_dsp_ffmpeg_set_bitrate(context, bitsPerSecond, minimum))
+		return FALSE;
+#elif defined(WITH_OPUS)
+	if (common->format.wFormatTag != WAVE_FORMAT_OPUS ||
+	    !dsp_opus_bitrate(context->opus_encoder, bitsPerSecond))
+		return FALSE;
+#else
+	return FALSE;
+#endif
+	common->format.nAvgBytesPerSec = bitsPerSecond / 8;
+	return TRUE;
 }
 
 BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,

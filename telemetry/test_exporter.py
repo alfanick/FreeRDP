@@ -47,6 +47,25 @@ def sample():
                              clipboard_to_client=7))
 
 
+def speaker_sample():
+    snap = sample()
+    d = snap["devices"]
+    d.update(speaker_bps=128000, speaker_queue_frames=1440, speaker_protected=1,
+             speaker_recovery=0, speaker_drop_frames=480, speaker_hole_frames=48,
+             speaker_errors=3, speaker_protected_ms=1500, speaker_recoveries=5,
+             speaker_throttle_ms=200, speaker_late=4, speaker_changes=2,
+             speaker_normal_ms=1300, speaker_reduced_ms=920, speaker_emergency_ms=0)
+    for key in ("speaker_wait", "speaker_gap", "speaker_confirm"):
+        # The sound thread increments disjoint bins. The exported histogram
+        # must be cumulative and include observations beyond the final bound.
+        d.update({f"{key}_{i}": 0 for i in range(14)})
+        d[key + "_0"] = 3
+        d[key + "_7"] = 1
+        d[key + "_13"] = 1
+        d[key + "_sum_ms"] = 3053
+    return snap
+
+
 def wait_for(check, timeout=8):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -220,6 +239,44 @@ class Telemetry(unittest.TestCase):
             self.send(dict(snap, sessions=4, predictive_mode="secret", predictive_activity="secret"))
             self.assertNotIn("secret", self.metrics("console_rdp_sessions_total 4"))
 
+    def test_speaker(self):
+        with self.start():
+            wait_for(self.sock.exists)
+            self.send(sample())
+            self.assertNotIn("console_rdp_speaker_", self.metrics("console_rdp_sessions_active 1"))
+            snap = speaker_sample()
+            for invalid in (
+                dict(snap["devices"], speaker_wait_0=-1),
+                dict(snap["devices"], speaker_gap_sum_ms=True),
+                dict(snap["devices"], speaker_confirm_1=2**64-1),
+                dict(speaker_gap_0=1),
+                dict(speaker_wait_sum_ms=1),
+            ):
+                self.send(dict(snap, devices=invalid))
+            self.metrics("console_rdp_exporter_collection_errors_total 5")
+            self.send(snap)
+            body = self.metrics("console_rdp_speaker_protected 1")
+            for line in ("queue_seconds 0.03", "target_bytes_per_second 16000", "recovery 0",
+                         "dropped_seconds_total 0.010000", "capture_hole_seconds_total 0.001000",
+                         "errors_total 3", "protected_seconds_total 1.500000", "recoveries_total 5",
+                         "video_throttle_seconds_total 0.200000", "late_total 4", "bitrate_changes_total 2",
+                         'quality_seconds_total{tier="normal"} 1.300',
+                         'quality_seconds_total{tier="reduced"} 0.920',
+                         'quality_seconds_total{tier="emergency"} 0.000'):
+                self.assertIn("console_rdp_speaker_" + line + "\n", body)
+            for name in ("queue_wait", "submission_gap", "confirmation"):
+                for suffix in ('bucket{le="0.001"} 3', 'bucket{le="0.033"} 3',
+                               'bucket{le="0.05"} 4', 'bucket{le="+Inf"} 5',
+                               'count 5', 'sum 3.053'):
+                    self.assertIn(f"console_rdp_speaker_{name}_seconds_{suffix}\n", body)
+            subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)
+            self.send(dict(snap, active=0, disconnects=3))
+            idle = self.metrics("console_rdp_sessions_active 0")
+            for name in ("queue_seconds", "target_bytes_per_second", "protected", "recovery"):
+                self.assertNotIn(f"console_rdp_speaker_{name} ", idle)
+            self.assertIn("console_rdp_speaker_late_total 4", idle)
+            self.assertIn("console_rdp_speaker_submission_gap_seconds_count 5", idle)
+
     def test_address_change_and_port_conflict(self):
         with self.start() as child:
             wait_for(self.sock.exists)
@@ -338,8 +395,9 @@ scrape_configs:
             wait_for(self.sock.exists)
 
             def check():
-                self.send(sample())
-                query = 'console_rdp_frames_per_second{service="console-rdp",host="desktop",site="lab"}'
+                self.send(speaker_sample())
+                query = ('console_rdp_frames_per_second{service="console-rdp",host="desktop",site="lab"} '
+                         'and (console_rdp_speaker_queue_wait_seconds_count == 5)')
                 code, _, body = fetch(port, "/api/v1/query?" + urlencode(dict(query=query)))
                 if code == 200:
                     results = json.loads(body)["data"]["result"]

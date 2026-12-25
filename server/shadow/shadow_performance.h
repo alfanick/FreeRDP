@@ -9,12 +9,14 @@
 #include "shadow_telemetry.h"
 #include "shadow_predictive.h"
 #include "shadow_activity.h"
+#include "shadow_playback.h"
 
 typedef struct
 {
 	int fd, tcpFd;
 	ShadowPredictive predictive;
 	ShadowActivity activity;
+	ShadowPlaybackBudget playback;
 	char path[108];
 	UINT32 quality, fps, ceiling, targetFps, maxFps;
 	UINT64 byteDebt, debtTime, frameBytes, motionFrames, lastMotion, scrollUntil, lastReduction,

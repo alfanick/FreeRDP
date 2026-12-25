@@ -23,25 +23,41 @@ sys.dont_write_bytecode = True
 from TestShadowCommon import await_ready, run, stop, xvfb
 
 
-def check(build, work, stack, args):
-    for key in tuple(os.environ):
-        if key.startswith(("FREERDP_SHADOW_", "PULSE_")) or key in ("DISPLAY", "WAYLAND_DISPLAY"):
-            del os.environ[key]
+def private_audio(start, work):
+    """Use two null sinks, with no hardware or connections to the user's daemon."""
     pulse = work / "pulse-native"
+    for key in tuple(os.environ):
+        if key.startswith("PULSE_"):
+            del os.environ[key]
     os.environ.update(
-        HOME=str(work), XDG_RUNTIME_DIR=str(work), PIPEWIRE_RUNTIME_DIR=str(work),
-        XDG_CONFIG_HOME=str(work / "config"), XDG_CACHE_HOME=str(work / "cache"),
-        XDG_STATE_HOME=str(work / "state"), XAUTHORITY=str(work / "authority"),
         PULSE_SERVER=f"unix:{pulse}", PULSE_RUNTIME_PATH=str(work / "pulse"),
         PULSE_STATE_PATH=str(work / "state"), PULSE_CONFIG_PATH=str(work / "config"),
-        DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
-        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
-        LIBGL_ALWAYS_SOFTWARE="1", ALSA_CONFIG_PATH=str(work / "alsa.conf"),
+        ALSA_CONFIG_PATH=str(work / "alsa.conf"),
     )
     # A client built with ALSA must never fall through to a hardware device.
     (work / "alsa.conf").write_text("pcm.!default { type null }\n")
     for folder in ("pulse", "state", "config", "cache"):
-        (work / folder).mkdir(mode=0o700)
+        (work / folder).mkdir(mode=0o700, exist_ok=True)
+    audio = start("pulseaudio", "-n", "--daemonize=no", "--disable-shm", "--use-pid-file=no",
+                  "--exit-idle-time=-1", f"--load=module-native-protocol-unix socket={pulse}",
+                  "--load=module-null-sink sink_name=desktop rate=48000 channels=2",
+                  "--load=module-null-sink sink_name=listener rate=48000 channels=2")
+    await_ready(audio, pulse.is_socket)
+    run("pactl", "set-default-sink", "desktop")
+
+
+def check(build, work, stack, args):
+    for key in tuple(os.environ):
+        if key.startswith(("FREERDP_SHADOW_", "PULSE_")) or key in ("DISPLAY", "WAYLAND_DISPLAY"):
+            del os.environ[key]
+    os.environ.update(
+        HOME=str(work), XDG_RUNTIME_DIR=str(work), PIPEWIRE_RUNTIME_DIR=str(work),
+        XDG_CONFIG_HOME=str(work / "config"), XDG_CACHE_HOME=str(work / "cache"),
+        XDG_STATE_HOME=str(work / "state"), XAUTHORITY=str(work / "authority"),
+        DBUS_SESSION_BUS_ADDRESS=f"unix:path={work}/unavailable",
+        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={work}/unavailable",
+        LIBGL_ALWAYS_SOFTWARE="1", ALSA_CONFIG_PATH=str(work / "alsa.conf"),
+    )
     ip = "127.0.0.1"
     # A network-isolated container already has loopback up and needs no
     # CAP_NET_ADMIN. Fresh user namespaces start with loopback down.
@@ -59,12 +75,7 @@ def check(build, work, stack, args):
 
     displays = [xvfb(start, f"1280x720x{depth}")[0] for depth in (30, 24)]
 
-    audio = start("pulseaudio", "-n", "--daemonize=no", "--disable-shm", "--use-pid-file=no",
-                  "--exit-idle-time=-1", f"--load=module-native-protocol-unix socket={pulse}",
-                  "--load=module-null-sink sink_name=desktop rate=48000 channels=2",
-                  "--load=module-null-sink sink_name=listener rate=48000 channels=2")
-    await_ready(audio, pulse.is_socket)
-    run("pactl", "set-default-sink", "desktop")
+    private_audio(start, work)
     udp = args.transport == "udp"
     shadow = start(build / "server/shadow/cli/freerdp-shadow-cli",
                    f"/bind-address:{ip}", "/port:39382", "/monitors:0", "/sec:nla",

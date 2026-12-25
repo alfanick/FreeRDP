@@ -74,6 +74,46 @@ static inline UINT32 shadow_audio_find(const AUDIO_FORMAT* format, const AUDIO_F
 	return UINT32_MAX;
 }
 
+/* Playback and AUDIN have separate policies. Tier 0 is the original
+ * format, tier 1 the normal downshift, tier 2 emergency AAC. */
+typedef struct
+{
+	UINT16 formats[3];
+	UINT16 current;
+	UINT16 candidate;
+	UINT64 since;
+	UINT64 changed;
+	BOOL lastDown;
+	BOOL pauseOnly;
+} ShadowSpeakerRate;
+
+static inline UINT16 shadow_speaker_target(ShadowSpeakerRate* rate, UINT64 pressure, UINT64 now)
+{
+	UINT16 target = rate->current;
+	if (pressure >= 2)
+	{
+		if (pressure >= 3 && rate->formats[2] != UINT16_MAX)
+			target = 2;
+		else if (!rate->current && rate->formats[1] != UINT16_MAX)
+			target = 1;
+	}
+	else if (!pressure && rate->current)
+		target = (rate->current == 2 && rate->formats[1] != UINT16_MAX) ? 1 : 0;
+
+	/* A hold interrupts both timers. Require a full dwell after each
+	 * change and extra settling time before reversing direction. */
+	if (target != rate->candidate)
+	{
+		rate->candidate = target;
+		rate->since = now;
+	}
+	const BOOL down = target > rate->current;
+	if (now - rate->since < (down ? 3000u : 8000u) ||
+	    (rate->changed && rate->lastDown != down && now - rate->changed < 12000u))
+		return rate->current;
+	return target;
+}
+
 /* AUDIN format replies are asynchronous. Keep decoding the same stream,
  * never send a second request while one is pending, and never assume a
  * lower rate until the client explicitly acknowledges it. */

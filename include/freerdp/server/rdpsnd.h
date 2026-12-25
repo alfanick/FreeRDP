@@ -206,6 +206,20 @@ extern "C"
 	WINPR_ATTR_NODISCARD
 	FREERDP_API UINT rdpsnd_server_handle_messages(RdpsndServerContext* context);
 
+	/** PCM with a separate source clock (monotonic milliseconds). */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API UINT rdpsnd_server_send_samples_at(RdpsndServerContext* context, const void* buf,
+	                                               size_t nframes, UINT64 sourceTime);
+
+	/** Before the first frame, prepare for live changes down to the specified
+	 * negotiated variant. Keep the selected rate until set_bitrate is called. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rdpsnd_server_prepare_bitrate(RdpsndServerContext* context, UINT16 minimum);
+
+	/** Use the bitrate of a negotiated variant without reopening the device. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL rdpsnd_server_set_bitrate(RdpsndServerContext* context, UINT16 variant);
+
 	FREERDP_API void rdpsnd_server_context_lock(RdpsndServerContext* context);
 	FREERDP_API void rdpsnd_server_context_unlock(RdpsndServerContext* context);
 

@@ -193,7 +193,8 @@ class Lab:
         self.viewer.sync()
 
     def start(self, *cmd, **kwargs):
-        process = subprocess.Popen(cmd, stdout=sys.stderr, **kwargs)
+        kwargs.setdefault("stdout", sys.stderr)
+        process = subprocess.Popen(cmd, **kwargs)
         self.stack.callback(stop, process)
         return process
 
@@ -239,6 +240,9 @@ class Lab:
         conn = isolated_display(name, proc)
         self.stack.callback(conn.close)
         return name, conn
+
+    def client_options(self):
+        return ()
 
     def connect(self, source, viewer):
         args = self.args
@@ -288,6 +292,7 @@ class Lab:
             f"/size:{args.size}",
             "-clipboard",
             "/multitransport:udp",
+            *self.client_options(),
             "/gfx:AVC420:off,AVC444:off,progressive:on,HEVC:off,AV1:off",
             stdin=subprocess.PIPE,
             env=dict(os.environ, DISPLAY=viewer),
@@ -415,11 +420,14 @@ class Lab:
             # Detail passes may continue while the screen is still. Wait
             # for primary content, leaving refinement enabled on both builds.
             refining = status["refined"] > previous.get("refined", status["refined"])
-            if not status["queued_bytes"] and (not status["pending_frames"] or refining):
+            if self.graphics_ready(status, refining):
                 return
             previous = status
             time.sleep(0.1)
         raise TimeoutError(f"Graphics queue failed to drain {status}")
+
+    def graphics_ready(self, status, refining):
+        return not status["queued_bytes"] and (not status["pending_frames"] or refining)
 
     def pixmap(self, image):
         source = upload(self.root, self.gc, image, self.depth)
@@ -597,7 +605,7 @@ class Lab:
         row = self.view.get_image(0, y, 160, 1, X.ZPixmap, 0xFFFFFFFF).data
         return sum((row[bit * 64 + 32] > 128) << bit for bit in range(10))
 
-    def motion(self, scene):
+    def motion(self, scene, *, allow_stalls=False):
         video = scene != "scroll"
         panel = self.pixmap(text_image(512, 1450)) if scene == "video-panel" else None
         last_panel = -1
@@ -654,15 +662,15 @@ class Lab:
             time.sleep(0.003)
         if mismatch_since is not None:
             mismatch_seconds += max(0, CLOCK() - mismatch_since - 0.016)
-        if not times:
+        if not times and not allow_stalls:
             raise RuntimeError(f"No coherent motion frame at viewer. Markers {top}/{bottom}, {self.status()}")
         # Frame age in these rows is measured from the scheduled source
         # frame time. FPS excludes the first second of each motion scene.
         self.report(
             scene,
             events=len(times),
-            p50_ms=round(np.median(lags), 2),
-            p95_ms=round(np.percentile(lags, 95), 2),
+            p50_ms=round(np.median(lags), 2) if lags else None,
+            p95_ms=round(np.percentile(lags, 95), 2) if lags else None,
             fps=round(len(times) / (self.args.seconds - 1), 2),
             mismatch_pct=round(100 * mismatch_seconds / self.args.seconds, 2),
         )

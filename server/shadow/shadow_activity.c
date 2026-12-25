@@ -81,6 +81,7 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 	ShadowActivity* a = &p->activity;
 	const UINT64 now = GetTickCount64();
 	a->urgent = FALSE;
+	a->movingVideo = FALSE;
 	a->pointerOnly = FALSE;
 	a->pointerTiles = 0;
 	if (!p->predictive.active)
@@ -99,7 +100,8 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 		return;
 	if (moved)
 	{
-		a->scrollUntil = now + 220;
+		if (!p->playback.graphics)
+			a->scrollUntil = now + 220;
 		a->heavy = 0;
 		a->videoUntil = 0;
 	}
@@ -111,10 +113,14 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 			ShadowRegion* r = &a->regions[index_at(a, &tiles[i])];
 			r->changed = now;
 			r->ui = 0;
+			r->fill = 0;
 		}
 		return;
 	}
 	unsigned moving = 0;
+	const BOOL group = p->playback.graphics && !moved && e->client && e->client->rdpgfx &&
+	                   e->client->rdpgfx->SolidFill;
+	const BYTE* color = nullptr;
 	for (UINT16 i = 0; i < count; i++)
 	{
 		const RFX_RECT* t = &tiles[i];
@@ -126,6 +132,17 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 			r->changed = stamp;
 		}
 		r->ui = flat_runs(src, step, t, p->predictive.effective) ? 1 : 2;
+		r->fill = 0;
+		if (group && r->ui == 1)
+		{
+			const BYTE* pixel = src + (size_t)t->y * step + t->x * 4;
+			if ((!color || !memcmp(color, pixel, 3)) &&
+			    shadow_solid_tile(pixel, step, t->width, t->height))
+			{
+				color = pixel;
+				r->fill = 1;
+			}
+		}
 		if (r->ui == 2 && r->motion >= 2)
 			moving++;
 		a->analyzed++;
@@ -136,11 +153,13 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 				r = &a->regions[index_at(a, &tiles[i])];
 				r->changed = stamp;
 				r->ui = 0;
+				r->fill = 0;
 			}
 			break;
 		}
 	}
-	if (!moved && now >= a->scrollUntil && moving >= MIN((a->count + 4) / 5, 120u))
+	a->movingVideo = !moved && moving >= MIN((a->count + 4) / 5, 120u);
+	if (a->movingVideo && now >= a->scrollUntil)
 	{
 		if (now - a->lastHeavy > 800)
 			a->heavy = 0;
@@ -173,7 +192,10 @@ static BOOL dense_change(const ShadowActivity* a, const RFX_RECT* t)
 	{
 		const unsigned before = cells;
 		for (int x = MAX(0, col - 2); x <= col + 2 && x < (int)a->columns; x++)
-			cells += a->regions[y * a->columns + x].changed == stamp;
+		{
+			const ShadowRegion* r = &a->regions[y * a->columns + x];
+			cells += r->changed == stamp && !r->fill;
+		}
 		rows += cells != before;
 	}
 	return rows >= 3 && cells >= 8;
@@ -233,7 +255,9 @@ static UINT16 select_changes(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count,
 		if (now < a->nextBulk)
 			return 0;
 		a->nextBulk = now + (p->predictive.pressure || p->predictive.safeKbps < 4000 ? 180 : 95);
-		const UINT16 limit = (UINT16)MIN(48u, MAX(4u, p->predictive.safeKbps / 420u));
+		const UINT16 limit = p->playback.graphics
+		                         ? (UINT16)MIN(6u, MAX(2u, p->playback.graphics / 1000u))
+		                         : (UINT16)MIN(48u, MAX(4u, p->predictive.safeKbps / 420u));
 		if (count > limit)
 		{
 			const UINT32 offset = a->bulkIndex % count;
@@ -280,7 +304,9 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 	const BOOL pointer = a->pointerGeneration && a->sentGeneration &&
 	                     a->pointerGeneration != a->sentGeneration;
 	const BOOL typing = a->key || now < a->streamUntil;
-	if (!p->predictive.active || !a->regions || !count || moved || (!typing && !pointer))
+	const ShadowPlaybackBudget* music = &p->playback;
+	if (!p->predictive.active || !a->regions || !count || moved ||
+	    (!typing && !pointer && !music->graphics))
 		return count;
 	const UINT64 start = shadow_predictive_begin(&p->predictive, now);
 	if (!start)
@@ -303,10 +329,25 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 		}
 	}
 	a->pointerTiles = prefix;
+	/* A movie closing can leave hundreds of blank tiles. They fit in one
+	 * SolidFill (8 bytes per rectangle). Drain them before the tile budget
+	 * so stale damage cannot hide the first line of a new typing burst. */
+	if (music->graphics && !prefix)
+	{
+		for (UINT16 i = 0; i < count && prefix < 256; i++)
+		{
+			const RFX_RECT t = tiles[i];
+			if (a->regions[index_at(a, &t)].fill)
+			{
+				tiles[i] = tiles[prefix];
+				tiles[prefix++] = t;
+			}
+		}
+	}
 	UINT16 selected = count;
 	if (typing && count > prefix)
 		selected = prefix + select_changes(e, tiles + prefix, count - prefix, now);
-	else if (prefix && count > prefix)
+	else if (a->pointerTiles && count > prefix)
 	{
 		/* Bound the work queued ahead of the next movement, but give
 		 * continuous background animation a regular turn. */
@@ -317,7 +358,30 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 			a->nextBulk = MIN(now + 55, a->lastScene + gap);
 		}
 	}
-	a->pointerOnly = prefix && prefix == selected;
+	if (music->graphics && !a->urgent && now >= a->scrollUntil &&
+	    (!a->movingVideo || now >= a->videoUntil) && selected > prefix)
+	{
+		/* Cap the prefix before committing any differential references. The
+		 * unselected damage is re-read from the newest source next pass. */
+		const UINT64 bytes = music->graphics * (UINT64)music->burstMs / 8;
+		const UINT32 cost = MAX(1000u, music->tileBytes);
+		const UINT16 limit = (UINT16)MIN(selected - prefix, MAX(1ULL, bytes / cost));
+		if (selected - prefix > limit)
+		{
+			const UINT32 len = selected - prefix;
+			const UINT32 offset = a->bulkIndex % len;
+			for (UINT32 i = 0; i < limit; i++)
+			{
+				const UINT32 j = prefix + (offset + i) % len;
+				const RFX_RECT tmp = tiles[j];
+				tiles[j] = tiles[prefix + i];
+				tiles[prefix + i] = tmp;
+			}
+			a->bulkIndex = (offset + limit) % len;
+			selected = prefix + limit;
+		}
+	}
+	a->pointerOnly = a->pointerTiles && a->pointerTiles == selected;
 	shadow_predictive_charge(&p->predictive, start, SHADOW_COST_MOTION);
 	return selected;
 }
@@ -398,16 +462,20 @@ void shadow_activity_feedback(rdpShadowEncoder* e, UINT64 bytes, UINT64 now)
 	if (!model->active || now >= a->videoUntil || !a->videoFps || a->urgent || a->pointerOnly)
 		return;
 	a->mediaFrames++;
-	const UINT64 budget = (UINT64)model->safeKbps * 1000 / (8 * a->videoFps);
+	const UINT32 safe = p->playback.graphics ? p->playback.graphics : model->safeKbps;
+	const UINT64 budget = (UINT64)safe * 1000 / (8 * a->videoFps);
 	if (now - a->lastStep < 250)
 		return;
 	/* A lightly loaded path initially reports only an application-limited
 	 * rate. Probe at the target cadence until real queue pressure appears. */
 	const BOOL building = model->pressure || p->queued || p->ackMs > p->rtt + 80;
-	if (model->pressure >= 2 || (building && budget && bytes > budget * 11 / 10))
+	if (model->pressure >= 2 ||
+	    ((building || p->playback.graphics) && budget && bytes > budget * 11 / 10))
 	{
 		a->stable = 0;
-		if (a->videoFps > 15)
+		if (p->playback.graphics && a->scale < 4)
+			a->scale *= 2;
+		else if (a->videoFps > 15)
 			a->videoFps = MAX(15u, a->videoFps - 5);
 		else
 			a->scale = MIN(16u, 2 * a->scale);
@@ -416,10 +484,14 @@ void shadow_activity_feedback(rdpShadowEncoder* e, UINT64 bytes, UINT64 now)
 	         ++a->stable >= (a->scale == 1 && !building && bytes < budget * 7 / 10 ? 2u : 4u))
 	{
 		a->stable = 0;
-		if (a->scale > 1)
+		if (a->videoFps < MIN(p->fps, 15u))
+			a->videoFps = MIN(MIN(p->fps, 15u), a->videoFps + 5);
+		else if (a->scale > 1 && (!p->playback.graphics || bytes * 2 < budget))
 			a->scale /= 2;
-		else
+		else if (a->scale == 1)
 			a->videoFps = MIN(a->videoFps + 5, p->fps);
 	}
+	if (p->playback.fps)
+		a->videoFps = MIN(a->videoFps, p->playback.fps);
 	a->lastStep = now;
 }

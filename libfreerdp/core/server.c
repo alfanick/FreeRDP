@@ -39,6 +39,7 @@
 #include <freerdp/constants.h>
 #include <freerdp/server/channels.h>
 #include <freerdp/channels/drdynvc.h>
+#include <freerdp/channels/rdpgfx.h>
 #include <freerdp/utils/drdynvc.h>
 
 #include "rdp.h"
@@ -1897,6 +1898,21 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelRead(HANDLE hChannelHandle, WINPR_ATTR_UNUS
 	return TRUE;
 }
 
+void WTSVirtualChannelManagerSetGraphicsPacing(HANDLE hServer, UINT32 kbps)
+{
+	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)hServer;
+	if (vcm && hServer != INVALID_HANDLE_VALUE)
+	{
+		if (kbps)
+		{
+			const LONG waited = InterlockedExchange(&vcm->graphicsWaited, 0);
+			(void)waited;
+		}
+		const LONG old = InterlockedExchange(&vcm->graphicsKbps, (LONG)MIN(kbps, 5000000u));
+		(void)old;
+	}
+}
+
 BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, ULONG uLength,
                                            PULONG pBytesWritten)
 {
@@ -1942,8 +1958,35 @@ BOOL WINAPI FreeRDP_WTSVirtualChannelWrite(HANDLE hChannelHandle, PCHAR Buffer, 
 		first = TRUE;
 
 		size_t Length = uLength;
+		/* Only the GFX producer yields. The sound thread can enqueue and
+		 * drain complete channel fragments between graphics chunks. Never
+		 * reorder a posted PDU, wait on a consumer or delay short writes.
+		 * Share a single sleep allowance across all commands in the frame,
+		 * including large Planar patches on the same GFX channel. */
+		const UINT32 rate =
+		    uLength > 6400 && !strcmp(channel->channelName, RDPGFX_DVC_CHANNEL_NAME)
+		        ? (UINT32)InterlockedCompareExchange(&channel->vcm->graphicsKbps, 0, 0)
+		        : 0;
+		const UINT64 start = rate ? GetTickCount64() : 0;
+		const UINT32 allowance = rate < 1850 ? 75 : 35;
+		const UINT32 waited =
+		    rate ? (UINT32)InterlockedCompareExchange(&channel->vcm->graphicsWaited, 0, 0) : 0;
+		const UINT32 limit = allowance - MIN(allowance, waited);
+		UINT64 next = 15;
 		while (Length > 0)
 		{
+			if (rate && next <= limit && totalWritten * 8ULL >= next * rate)
+			{
+				const UINT64 elapsed = GetTickCount64() - start;
+				if (elapsed < next)
+				{
+					const LONG delay = (LONG)(next - elapsed);
+					const LONG prior = InterlockedExchangeAdd(&channel->vcm->graphicsWaited, delay);
+					(void)prior;
+					Sleep((DWORD)delay);
+				}
+				next += 10;
+			}
 			s = Stream_New(nullptr, DVC_MAX_DATA_PDU_SIZE);
 
 			if (!s)

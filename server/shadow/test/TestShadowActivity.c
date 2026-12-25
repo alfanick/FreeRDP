@@ -190,6 +190,44 @@ static void pointer_priority(rdpShadowEncoder* e)
 	shadow_activity_clear(a);
 }
 
+static UINT can_fill(RdpgfxServerContext* gfx, const RDPGFX_SOLID_FILL_PDU* fill)
+{
+	(void)gfx;
+	(void)fill;
+	return 0;
+}
+
+/* A video closes just as a key is echoed. The blank rectangles must
+ * neither consume the whole motion budget nor hide this isolated echo. */
+static void movie_to_editor(rdpShadowEncoder* e)
+{
+	RdpgfxServerContext gfx = { .SolidFill = can_fill };
+	rdpShadowClient client = { .rdpgfx = &gfx };
+	ShadowActivity* a = &e->perf.activity;
+	RFX_RECT tiles[COUNT];
+	memcpy(tiles, all, sizeof(tiles));
+	e->client = &client;
+	e->perf.playback.graphics = 1200;
+	e->perf.playback.burstMs = 10;
+	memset(pixels, 0, sizeof(pixels));
+	pixels[68][140] = 0xffffff;
+	a->key = a->lastKey = tick;
+	a->remaining = TRUE;
+	frame(e, FALSE);
+	assert(shadow_activity_select(e, tiles, COUNT, FALSE) == COUNT);
+	assert(a->urgent && a->anchor.left == 128 && a->anchor.top == 64);
+	assert(!a->pointerOnly && !a->pointerTiles);
+	assert(tiles[COUNT - 1].x == 128 && tiles[COUNT - 1].y == 64);
+
+	/* Without the solid fill command, respect the single-tile budget. */
+	gfx.SolidFill = NULL;
+	a->key = a->streamUntil = 0;
+	frame(e, FALSE);
+	assert(shadow_activity_select(e, tiles, COUNT, FALSE) == 1);
+	e->client = NULL;
+	shadow_activity_clear(a);
+}
+
 static void denial_and_reset(rdpShadowEncoder* e)
 {
 	ShadowActivity* a = &e->perf.activity;
@@ -234,6 +272,7 @@ int main(void)
 	video(&e);
 	denial_and_reset(&e);
 	pointer_priority(&e);
+	movie_to_editor(&e);
 	puts("Shadow activity tests passed");
 	return 0;
 }

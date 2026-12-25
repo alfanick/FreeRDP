@@ -11,6 +11,11 @@ INK, SOFT, ORANGE, GRAY = "#21221e", "#565750", "#df461c", "#777971"
 
 
 def values(group, link, scene, metric):
+    if group == "speaker":
+        with (ROOT / "speaker.csv").open(encoding="utf-8") as f:
+            rows = [row for row in csv.DictReader(f) if row["link"] == link]
+        return [median(float(row[metric]) for row in rows if row["version"] == v)
+                for v in ("0.6.2", "0.6.3")]
     result = []
     for version in ("base", "new"):
         source = group if group in ("matrix", "cursor") else "extra"
@@ -40,7 +45,8 @@ def chart(name, title, subtitle, panels, group="matrix"):
 
     text(30, 42, title, 26, 700)
     text(30, 74, subtitle, 16, fill=SOFT)
-    for x, label, color in ((645, "0.5.2", GRAY), (752, "0.6.0 staging", ORANGE)):
+    old, new = ("0.6.2", "0.6.3") if group == "speaker" else ("0.5.2", "0.6.0 staging")
+    for x, label, color in ((645, old, GRAY), (752, new, ORANGE)):
         svg.append(f'<rect x="{x}" y="28" width="21" height="12" fill="{color}" rx="2"/>')
         text(x + 29, 40, label, 16, 700)
     for j, (heading, metric, maximum, digits, rows) in enumerate(panels):
@@ -106,3 +112,11 @@ chart("cpu", "CPU used by the whole server",
       "Simultaneous pairs · 100% is one core · includes capture, encoding and transport", [
           ("Typing beside animation (%)", "cpu_pct", 40, 1, cpu),
           ("Synthetic video (%)", "cpu_pct", 140, 1, [(a, b, "video") for a, b, _ in cpu])], "paired")
+
+speaker = [(label, link, None) for label, link in (
+    ("LAN", "lan"), ("Wi-Fi", "wifi"), ("8 Mbps", "typical"), ("2 Mbps", "weak"),
+    ("Variable", "unstable"), ("8 Mbps UDP", "udp"))]
+chart("speaker", "Music while typing",
+      "Median of three 72 s sessions per profile · measured at the receiving client", [
+          ("Time muted during music (ms)", "mute_ms", 1600, 1, speaker),
+          ("Key to visible glyph at p95 (ms)", "key_p95_ms", 500, 0, speaker)], "speaker")

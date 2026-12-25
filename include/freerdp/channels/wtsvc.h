@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Virtual Channel Interface
@@ -71,6 +72,10 @@ extern "C"
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL WTSVirtualChannelManagerCheckFileDescriptorEx(HANDLE hServer, BOOL autoOpen);
+
+	/** Bound GFX write bursts on a server with an independent audio drain.
+	 * Pass zero to restore the default unpaced producer. */
+	FREERDP_API void WTSVirtualChannelManagerSetGraphicsPacing(HANDLE hServer, UINT32 kbps);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API HANDLE WTSVirtualChannelManagerGetEventHandle(HANDLE hServer);

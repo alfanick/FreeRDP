@@ -73,7 +73,7 @@ scrape_configs:
           service: console-rdp
 ```
 
-Budget roughly **300 samples per scrape** for a connected 0.6.0 session with both transports and all features built in, or about 1.7 million samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
+Budget roughly **365 samples per scrape** for a connected 0.6.3 session with both transports and all features built in, or about 2.1 million samples per day at 15-second intervals. Idle sessions emit fewer series. The exporter keeps one snapshot in memory. Prometheus handles history and retention. The HTTP listener accepts up to 16 concurrent clients, with an 8 KiB request limit and a four-second client deadline.
 
 ### Example metrics
 
@@ -167,6 +167,43 @@ To graph the additional cost as a percentage of one CPU core, break it down by s
 
 ```promql
 100 * sum by (host, component) (rate(console_rdp_predictive_component_cpu_seconds_total{job="console-rdp"}[2m]))
+```
+
+## Speaker continuity in 0.6.3
+
+If sound breaks up as the screen catches up after typing, compare the speaker queue, late submissions and missing audio with post-typing recovery. Server measurements stop at the RDP channel and any confirmation the client sends. They cannot tell you whether the listener heard a glitch.
+
+All names in this table start with `console_rdp_speaker_`. Older servers and builds without speaker support omit these metrics. Gauges disappear when the client disconnects. Histograms and counters remain available between sessions while the server is healthy.
+
+| Question | Measurements |
+| --- | --- |
+| How much audio is waiting? | `queue_seconds` gives the duration of queued PCM at the last sample. The `queue_wait_seconds` histogram measures time from enqueue until the sound worker processes a chunk with the channel lock. A short spike can clear before the next scrape. |
+| Where did time go? | `submission_gap_seconds` measures time between successful speaker payload submissions. `late_total` counts gaps more than 10 ms beyond the expected codec cadence. The first packet after negotiation or suppressed silence is excluded. `confirmation_seconds` measures time to the first matching block confirmation when available. Some clients send none. |
+| Was audio missing on the server? | `capture_hole_seconds_total` tracks missing source samples. `dropped_seconds_total` tracks captured audio discarded before enqueue. Both use the source's 48 kHz PCM clock. `errors_total` counts queue, submission and channel drain errors. Intentional silence suppression is excluded. |
+| Did audio quality change? | `target_bytes_per_second` is the nominal rate. `bitrate_changes_total` counts successful changes. `quality_seconds_total` estimates playback time by `tier` (normal, reduced or emergency) from intervals between submissions. Each interval contributes at most two seconds. |
+| Was video held back? | `protected` and `recovery` describe the current speaker reservation and the graphics ramp after typing. `protected_seconds_total` and `video_throttle_seconds_total` track time spent in protection and time with video capped for audio. `recoveries_total` counts starts of post-typing recovery. These events can be shorter than a scrape interval. |
+
+Compare actual speaker payload in kilobits per second with `0.008 * console_rdp_speaker_target_bytes_per_second`. The measured rate includes quiet periods in the selected window.
+
+```promql
+0.008 * sum by (host) (rate(console_rdp_component_bytes_total{job="console-rdp",component="audio",name="speaker"}[2m]))
+```
+
+For queue wait p95 in milliseconds, require at least five observations per host. The final finite histogram bucket is 2.5 seconds.
+
+```promql
+1000 * histogram_quantile(0.95, sum by (host, le) (rate(console_rdp_speaker_queue_wait_seconds_bucket{job="console-rdp"}[2m])))
+and on (host) (sum by (host) (increase(console_rdp_speaker_queue_wait_seconds_count{job="console-rdp"}[2m])) >= 5)
+```
+
+Plot the following two queries together. A matching rise is a clue. Check capture holes and queue time before attributing a problem to the network.
+
+```promql
+sum by (host) (increase(console_rdp_speaker_recoveries_total{job="console-rdp"}[2m]))
+```
+
+```promql
+sum by (host) (increase(console_rdp_speaker_late_total{job="console-rdp"}[2m]))
 ```
 
 ## Monitoring Hub

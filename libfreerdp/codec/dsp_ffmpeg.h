@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing - FFMPEG backend
@@ -53,5 +54,9 @@ WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL freerdp_dsp_ffmpeg_decode(FREERDP_DSP_CO
 
 WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL
 freerdp_dsp_ffmpeg_context_reset(FREERDP_DSP_CONTEXT* context, const AUDIO_FORMAT* targetFormat);
+
+WINPR_ATTR_NODISCARD FREERDP_LOCAL BOOL freerdp_dsp_ffmpeg_set_bitrate(FREERDP_DSP_CONTEXT* context,
+                                                                       UINT32 bitsPerSecond,
+                                                                       UINT32 minimum);
 
 #endif /* FREERDP_LIB_CODEC_DSP_FFMPEG_H */

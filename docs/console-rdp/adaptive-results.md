@@ -1,5 +1,67 @@
 # Measuring adaptive graphics
 
+## Music and typing in 0.6.3
+
+The [playback scheduler](adaptive-graphics.md#coding-with-music) protects audio while you type and as background activity resumes. To test this, the same 0.6.2 Linux client recorded sound at the receiving end of a real RDP session. It also measured how long each key took to produce a visible character.
+
+![Muted time and key latency in paired Console RDP sessions](benchmarks/speaker.svg)
+
+**All 18 candidate runs finished without a detected interruption.** On 0.6.2 all six LAN and Wi-Fi runs passed, while the receiver recorded interruptions in all 12 shaped runs. The candidate kept its 128 kbps AAC target throughout. On the 2 Mbps link, it gave up about half the video frames to protect music and text. Every character in the candidate’s shaped runs matched the source pixels 400 ms after the last echo.
+
+| Connection | Muted ms, old → new | Key p95 ms, old → new | Movie fps, old → new | Movie + panel fps, old → new | CPU % of one core, old → new |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LAN | 0.0 → 0.0 | 37 → 35 | 30.0 → 30.0 | 30.0 → 30.0 | 52.6 → 46.5 |
+| Wi-Fi | 0.0 → 0.0 | 57 → 52 | 30.0 → 30.0 | 30.0 → 30.0 | 51.9 → 46.2 |
+| 8 Mbps TCP | 260.5 → 0.0 | 170 → 165 | 16.8 → 15.2 | 15.8 → 13.3 | 30.5 → 22.0 |
+| 2 Mbps TCP | 466.8 → 0.0 | 365 → 330 | 13.9 → 6.3 | 13.2 → 5.8 | 27.6 → 14.6 |
+| Variable TCP | 216.5 → 0.0 | 273 → 258 | 27.1 → 15.2 | 18.8 → 12.1 | 39.4 → 21.7 |
+| 8 Mbps UDP | 1013.8 → 0.0 | 166 → 163 | 16.4 → 13.8 | 14.3 → 10.1 | 29.6 → 20.9 |
+
+Each row is the median of three 72-second runs on each build. The [per-run CSV](benchmarks/speaker.csv) keeps individual failures visible. Each test used a 1920×1080 depth-30 X11 desktop, Progressive graphics and dynamic-quality AAC. Two Linux network namespaces applied independent delay and rate limits. The 8 Mbps tests used 150 ms round trips, the 2 Mbps test used 300 ms. The variable profile started at 20 Mbps and 80 ms with jitter and loss, dropped to 2 Mbps and 400 ms while typing, then recovered. The UDP test used the 8 Mbps profile and checked that speaker bytes crossed the UDP tunnel.
+
+The workload alternated typing, competing terminal animation, a synthetic movie and a movie beside an animated panel. It included a return to typing immediately after a movie. Key latency is the 95th percentile of individual key-to-glyph times within each run. Video fps counts distinct frames seen at the client during the movie. A separate panel column captures the cost of competing animation. CPU is process time divided by elapsed time over measured scenes, with 100% equal to one core.
+
+**Startup delay.** The extra reserve trades some startup speed for continuous playback. Median time from the source onset to the listener rose from 232 to 386 ms at 8 Mbps and from 314 to 452 ms at 2 Mbps. These are approximate measurements from independent monitor streams. The 140 ms bound applies to the extra audio samples sent by the server. Total delay also depends on network transit, batching and the playback device.
+
+**Controls.** Twelve additional runs without speaker audio checked the fast path. LAN and Wi-Fi both stayed within 1% of the previous movie cadence. A separate smoke test played a 440 Hz tone through AAC, Opus and PCM on both TCP and UDP. The benchmark ran several independent sessions on one machine, so small CPU differences can reflect scheduling noise.
+
+### What counts as a break
+
+The source is a continuous 48 kHz stereo signal with a changing reference tone, harmonies and a pulsed bass line. The detector checks independent source and receiver recordings for silence, clicks, missing or repeated samples, timing jumps and alignment failures. The chart reports left-channel mute duration to avoid counting a stereo gap twice. A flag on **either** channel, a source fault, dropped audio, a capture hole or a send error fails a run. A frozen movie or any typing burst with p95 above one second also fails. The comparison checks median key p95 against the previous build with a tolerance of 20 ms or 10%, whichever is larger. The CPU allowance is 10%. LAN and Wi-Fi must retain at least 95% of their previous movie cadence.
+
+The detector self-test covers clean AAC, isolated clicks and injected 1, 2, 5, 10 and 21.33 ms mutes, skips and repeats. A clean result applies to this signal, client and workload. It cannot rule out every audible defect on a cellular link. Startup estimates include application and codec buffers. The server can replay up to 140 ms of previously suppressed silence at the start of a stream. It never inserts this reserve in the middle of music.
+
+**Bitrate changes.** A separate 22-second encoder check forced 128 → 64 → 24 → 64 → 128 kbps at four-second intervals to exercise the switches. The wire format index stayed constant. An independent FFmpeg decode of the captured AAC frames matched all 1,056,000 stereo sample frames of the received signal. The emergency segment averaged 28.2 kbps. The target controls an average, and low rates reduce musical detail. A separate clock-driven test checks the production timing rules, including the minimum 11 seconds of sustained pressure before emergency AAC.
+
+**Color experiment.** Smoothing chroma in 2×2 blocks before Progressive encoding saved a median of 5.41% across three synthetic scenes and three compression levels, below the 8% threshold. The range was 0.48–11.89%. The filter remains disabled. See [the experiment](benchmarks/chroma.py) and [encoded byte counts](benchmarks/chroma.csv).
+
+### Reproduce the speaker comparison
+
+Build 0.6.2 and 0.6.3 using the [X11 instructions below](#reproduce), substituting those revisions for old and new. Install PulseAudio, its command-line utilities and FFmpeg as well. Run the 0.6.3 harness for both binaries with a fresh output directory. It creates private displays, sound servers and network namespaces. Keep the captures local. Only the summary CSV and plot belong in the repository.
+
+```bash
+set -eu
+lab=server/shadow/test/TestShadowSpeakerContinuity.py
+python3 -B "$lab" --self-test
+results=$(mktemp -d)
+for build in old new; do
+    for link in lan wifi typical weak unstable udp; do
+        args=(--link "$link")
+        if [[ $link == udp ]]; then args=(--link typical --udp); fi
+        for n in 1 2 3; do
+            out="$results/$build-$link-m$n"
+            python3 -B "$lab" "/tmp/$build/baseline" --client-build /tmp/old/baseline \
+                --codec aac --dynamic-quality --duration 72 "${args[@]}" --out "$out" ||
+                test -s "$out/continuity.json"
+        done
+    done
+done
+python3 -B docs/console-rdp/benchmarks/speaker.py "$results/old" "$results/new"
+python3 -B docs/console-rdp/benchmarks/plot.py
+```
+
+## Adaptive graphics in 0.6.0
+
 These are synthetic X11 tests of the 0.6.0 staging server and
 [Console RDP 0.5.2](https://github.com/alfanick/FreeRDP/commit/2be144d5bca56418f02bad3e08aac83915b7db4d).
 The client is the same 0.5.2 `xfreerdp` executable in both cases.

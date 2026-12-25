@@ -402,7 +402,7 @@ static void control(rdpShadowEncoder* e)
 	ShadowPerformance* p = &e->perf;
 	for (unsigned x = 0; p->fd >= 0 && x < 4; x++)
 	{
-		char cmd[64], out[4096];
+		char cmd[64], out[8192];
 		struct sockaddr_un sa = { 0 };
 		socklen_t len = sizeof(sa);
 		const ssize_t n = recvfrom(p->fd, cmd, sizeof(cmd), MSG_TRUNC, (struct sockaddr*)&sa, &len);
@@ -496,14 +496,41 @@ static void control(rdpShadowEncoder* e)
 			    "\"interactive_frames\":%" PRIu64 ",\"interactive_bytes\":%" PRIu64 ","
 			    "\"pointer_frames\":%" PRIu64 ",\"pending_text\":%u,\"pending_image\":%u,"
 			    "\"video_target_fps\":%u,\"video_"
-			    "divisor\":%u}",
+			    "divisor\":%u,"
+			    "\"speaker_bps\":%" PRIu64 ",\"speaker_payload_kbps\":%u,"
+			    "\"speaker_queue_frames\":%" PRIu64 ",\"speaker_dropped_frames\":%" PRIu64 ","
+			    "\"speaker_hole_frames\":%" PRIu64 ",\"speaker_errors\":%" PRIu64 ","
+			    "\"speaker_gap_ms\":%" PRIu64 ",\"speaker_confirmation_ms\":%" PRIu64 ","
+			    "\"speaker_late\":%" PRIu64 ",\"speaker_changes\":%" PRIu64 ","
+			    "\"speaker_normal_ms\":%" PRIu64 ",\"speaker_reduced_ms\":%" PRIu64 ","
+			    "\"speaker_emergency_ms\":%" PRIu64 ",\"speaker_throttle_ms\":%" PRIu64 ","
+			    "\"speaker_protected_ms\":%" PRIu64 ",\"speaker_recoveries\":%" PRIu64 ","
+			    "\"speaker_protected\":%s,\"speaker_recovery\":%s,\"speaker_pressure\":%" PRIu64
+			    "}",
 			    shadow_predictive_name(model->mode), shadow_predictive_name(model->effective),
 			    shadow_activity_name(a, now), model->pressure, model->safeKbps, link->baseMs,
 			    link->queueMs, link->forecastMs, (UINT32)(100 * link->confidence), model->cpuUs,
 			    model->budgetUs, model->exhaustions, a->interactiveFrames, a->interactiveBytes,
 			    a->pointerFrames, a->pendingText, a->pendingImage,
-			    now < a->videoUntil ? a->videoFps : 0,
-			    now < a->videoUntil ? a->scale : 1);
+			    now < a->videoUntil ? a->videoFps : 0, now < a->videoUntil ? a->scale : 1,
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_BPS), p->playback.kbps,
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_QUEUE_FRAMES),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_DROP_FRAMES),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_HOLE_FRAMES),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_ERRORS),
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_GAP_MS),
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_CONFIRM_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_LATE),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_CHANGES),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_NORMAL_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_REDUCED_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_EMERGENCY_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_THROTTLE_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_PROTECTED_MS),
+			    shadow_device_counter(&p->devices, SD_SPEAKER_RECOVERIES),
+			    p->playback.protectedAudio ? "true" : "false",
+			    p->playback.recovering ? "true" : "false",
+			    shadow_device_gauge(&p->devices, SD_SPEAKER_PRESSURE));
 			count = (n > 0 && (size_t)n < left) ? count + n - 1 : 0;
 		}
 		if (count > 0 && (size_t)count < sizeof(out))
@@ -582,7 +609,15 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		}
 		const UINT32 level = p->predictive.pressure;
 		const BOOL interactive = now - p->activity.lastKey < 600 || now < p->activity.scrollUntil;
-		shadow_device_set(&p->devices, SD_PRESSURE, level && interactive ? 2 : level);
+		const ShadowPredictiveLink* link =
+		    p->predictive.udpGfx ? &p->predictive.udp : &p->predictive.tcp;
+		shadow_playback_update(&p->playback, &p->devices, now, p->activity.lastKey,
+		                       MIN(e->targetBitrate / 1000, p->predictive.safeKbps), level,
+		                       link->queued, p->predictive.active, now < p->activity.videoUntil);
+		if (p->playback.fps && p->activity.videoFps > p->playback.fps)
+			p->activity.videoFps = p->playback.fps;
+		shadow_device_set(&p->devices, SD_PRESSURE,
+		                  (level && interactive) || p->playback.riskSince ? 2 : level);
 		if (p->activity.key && now - p->activity.key > 250)
 			p->activity.key = 0;
 	}
@@ -746,9 +781,9 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 	}
 	/* The adaptive scheduler can hold a large background update for
 	 * longer. An eligible key bypasses this debt, never transport limits. */
-	const UINT32 pace = p->predictive.active && p->predictive.safeKbps
-	                        ? MIN(e->targetBitrate, p->predictive.safeKbps * 1000)
-	                        : e->targetBitrate;
+	const UINT32 budget = p->playback.graphics ? p->playback.graphics : p->predictive.safeKbps;
+	const UINT32 pace =
+	    p->predictive.active && budget ? MIN(e->targetBitrate, budget * 1000) : e->targetBitrate;
 	const UINT64 drained = (now - p->debtTime) * pace / 8000;
 	p->debtTime = now;
 	p->byteDebt -= MIN(drained, p->byteDebt);
@@ -770,7 +805,7 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 
 BOOL shadow_performance_wait(rdpShadowEncoder* e)
 {
-	const ShadowPerformance* p = &e->perf;
+	ShadowPerformance* p = &e->perf;
 	if (!e->adaptive)
 		return FALSE;
 	const UINT64 now = GetTickCount64();
@@ -779,7 +814,9 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 		const ShadowActivity* a = &p->activity;
 		const ShadowPredictiveLink* link =
 		    p->predictive.udpGfx ? &p->predictive.udp : &p->predictive.tcp;
-		const UINT32 safe = MAX(500u, MIN(e->targetBitrate / 1000u, p->predictive.safeKbps));
+		const UINT32 safe = p->playback.graphics
+		                        ? p->playback.graphics
+		                        : MAX(500u, MIN(e->targetBitrate / 1000u, p->predictive.safeKbps));
 		const UINT64 age = now - p->lastFrame;
 		const BOOL key = a->key && now - a->key < 250 && !a->bypass;
 		if (link->queued * 8ULL > safe * 40ULL && age < 120)
@@ -794,6 +831,16 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 			return FALSE;
 		if (now < a->streamUntil && age >= 28 && shadow_encoder_inflight_frames(e) < 5)
 			return FALSE;
+		if (p->playback.protectedAudio && now >= a->scrollUntil)
+		{
+			/* Yield to the sound thread before admitting more bulk work.
+			 * Never hold the channel lock while waiting. */
+			if (age < 150 && (shadow_device_gauge(&p->devices, SD_SPEAKER_QUEUE_FRAMES) >= 960 ||
+			                  link->queued * 8ULL > safe * 12ULL))
+				return TRUE;
+			if (p->playback.suspended && age < 1000)
+				return TRUE;
+		}
 		if (now < a->videoUntil && now >= a->scrollUntil && a->videoFps &&
 		    (now - p->lastMotion + MIN(14u, p->encodeMs + 5)) * MIN(a->videoFps, p->fps) < 915)
 			return TRUE;
@@ -802,7 +849,14 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 			return TRUE;
 		if (p->predictive.pressure >= 2 && pending >= 3 && age < MIN(100u, MAX(30u, p->rtt / 4)))
 			return TRUE;
-		const UINT64 grace = now < a->videoUntil ? 85u : now < a->scrollUntil ? 60u : 15u;
+		const UINT64 grace = p->playback.graphics
+		                         ? (now < a->videoUntil && !p->playback.riskSince &&
+		                                    !link->queued && !p->predictive.pressure && p->rtt < 230
+		                                ? 80u
+		                                : 5u)
+		                     : now < a->videoUntil  ? 85u
+		                     : now < a->scrollUntil ? 60u
+		                                            : 15u;
 		return p->byteDebt > (age + grace) * safe / 8 || (now + 1) * p->fps < p->nextFrame;
 	}
 	const UINT32 grace = p->quality == 2 ? 180 : 100;
@@ -824,7 +878,9 @@ UINT32 shadow_performance_level(rdpShadowEncoder* e, UINT32 count)
 		if (now < p->activity.scrollUntil)
 			return p->predictive.safeKbps < 4000 ? (count > 40 ? 4 : 2) : MIN(1u, e->tileLevel);
 		if (now < p->activity.videoUntil)
-			return MIN(4u, MAX(e->tileLevel, p->activity.scale > 1 ? 4u : 1u));
+			return MIN(4u, MAX(e->tileLevel, p->activity.scale > 1  ? 4u
+			                                 : p->playback.graphics ? 3u
+			                                                        : 1u));
 		if (count > 24 && p->rtt >= 200 &&
 		    (p->predictive.pressure || p->predictive.safeKbps < 4000))
 			return 4;

@@ -25,7 +25,8 @@ static const struct field counters[] = {
 	  "Encoded interactive payload bytes", 1 },
 	{ "interactive_frames", "predictive_interactive_frames_total", "Interactive frames sent", 1 },
 	{ "copied_pixels", "predictive_scroll_pixels_total", "Pixels reused during scrolling", 1 },
-	{ "pointer_frames", "predictive_pointer_frames_total", "Frames prioritizing the embedded pointer", 1 },
+	{ "pointer_frames", "predictive_pointer_frames_total",
+	  "Frames prioritizing the embedded pointer", 1 },
 	{ "media_frames", "predictive_media_frames_total", "Frames scheduled as media", 1 },
 	{ "dynamic_resizes", "dynamic_resizes_total", "Exact desktop sizes applied", 1 },
 	{ "dynamic_fallbacks", "dynamic_fallbacks_total", "Rejected dynamic layouts", 1 },
@@ -135,6 +136,42 @@ static const struct
 	  "Wall time for a batch of tile analysis" },
 };
 
+/* Sound and capture workers increment independent scalar bins. A v1 exporter
+ * predating this feature ignores extra numbers in devices, but would reject
+ * unknown top-level arrays and discard the rest of the server snapshot. */
+static const struct
+{
+	const char *key, *name, *help;
+} speaker_histograms[] = {
+	{ "speaker_wait", "speaker_queue_wait_seconds",
+	  "Time from speaker enqueue to processing with the channel lock" },
+	{ "speaker_gap", "speaker_submission_gap_seconds",
+	  "Gap between RDPSND payload submissions during playback" },
+	{ "speaker_confirm", "speaker_confirmation_seconds",
+	  "Time to receive a matching speaker block confirmation" },
+};
+
+static bool valid_speaker_hist(json_object* devices, const char* prefix)
+{
+	char key[64];
+	snprintf(key, sizeof(key), "%s_sum_ms", prefix);
+	json_object* sum = field(devices, key);
+	if (sum && !unsigned_value(sum))
+		return false;
+	uint64_t count = 0;
+	for (size_t i = 0; i < LEN(bounds); i++)
+	{
+		snprintf(key, sizeof(key), "%s_%zu", prefix, i);
+		json_object* bin = field(devices, key);
+		if (!sum && !bin)
+			continue;
+		if (!sum || !unsigned_value(bin) || json_object_get_uint64(bin) > UINT64_MAX - count)
+			return false;
+		count += json_object_get_uint64(bin);
+	}
+	return true;
+}
+
 static bool valid_link(json_object* obj)
 {
 	if (!json_object_is_type(obj, json_type_object))
@@ -167,6 +204,9 @@ static bool valid(json_object* s)
 	json_object* d = field(s, "devices");
 	if (!json_object_is_type(d, json_type_object))
 		return false;
+	for (size_t i = 0; i < LEN(speaker_histograms); i++)
+		if (!valid_speaker_hist(d, speaker_histograms[i].key))
+			return false;
 	json_object_object_foreach(d, name, value)
 	{
 		(void)name;
@@ -263,19 +303,34 @@ static void counter(FILE* f, const char* key, const char* help, uint64_t value)
 	fprintf(f, PREFIX "%s %" PRIu64 "\n", key, value);
 }
 
-static void histogram(FILE* f, json_object* s, const char* name, const char* help,
-                      const char* buckets, const char* sum)
+static void emit_fields(FILE* f, json_object* s, const struct field* fields, size_t count,
+                        bool totals)
 {
-	json_object* a = field(s, buckets);
-	header(f, name, "histogram", help);
-	uint64_t n = 0;
-	for (size_t i = 0; i < LEN(bounds); i++)
+	for (size_t i = 0; i < count; i++)
 	{
-		n = json_object_get_uint64(json_object_array_get_idx(a, i));
-		fprintf(f, PREFIX "%s_bucket{le=\"%s\"} %" PRIu64 "\n", name, bounds[i], n);
+		const struct field* c = &fields[i];
+		if (!field(s, c->key))
+			continue;
+		if (!totals)
+			gauge(f, c->name, c->help, num(s, c->key) * c->scale);
+		else if (c->scale == 1)
+			counter(f, c->name, c->help, num(s, c->key));
+		else
+		{
+			header(f, c->name, "counter", c->help);
+			fprintf(f, PREFIX "%s %.6f\n", c->name, num(s, c->key) * c->scale);
+		}
 	}
-	fprintf(f, PREFIX "%s_sum %.3f\n" PREFIX "%s_count %" PRIu64 "\n", name, num(s, sum) / 1000.0,
-	        name, n);
+}
+
+static void histogram(FILE* f, const char* name, const char* help, const uint64_t bins[LEN(bounds)],
+                      uint64_t sum)
+{
+	header(f, name, "histogram", help);
+	for (size_t i = 0; i < LEN(bounds); i++)
+		fprintf(f, PREFIX "%s_bucket{le=\"%s\"} %" PRIu64 "\n", name, bounds[i], bins[i]);
+	fprintf(f, PREFIX "%s_sum %.3f\n" PREFIX "%s_count %" PRIu64 "\n", name, sum / 1000.0, name,
+	        bins[LEN(bounds) - 1]);
 }
 
 /* Never copy client-controlled strings, even when a future producer adds new values. */
@@ -291,12 +346,7 @@ static const char* label(json_object* s, const char* key, const char* const* cho
 
 static void session(FILE* f, json_object* s)
 {
-	for (size_t i = 0; i < LEN(gauges); i++)
-	{
-		const struct field* g = &gauges[i];
-		if (field(s, g->key))
-			gauge(f, g->name, g->help, num(s, g->key) * g->scale);
-	}
+	emit_fields(f, s, gauges, LEN(gauges), false);
 	const char* desktop =
 	    ENUM("desktop", "x11", "Wayland (GNOME)", "Wayland (KDE)", "Wayland (Hyprland)");
 	if (!strcmp(desktop, "Wayland (GNOME)"))
@@ -564,8 +614,79 @@ static void predictive(FILE* f, json_object* s, bool active)
 	                         { 0 } });
 }
 
+static void speaker(FILE* f, json_object* d, bool active)
+{
+	for (size_t i = 0; i < LEN(speaker_histograms); i++)
+	{
+		const char* key = speaker_histograms[i].key;
+		const char* name = speaker_histograms[i].name;
+		char field_name[64];
+		snprintf(field_name, sizeof(field_name), "%s_sum_ms", key);
+		if (!field(d, field_name))
+			continue;
+		const uint64_t sum = num(d, field_name);
+		uint64_t bins[LEN(bounds)] = { 0 };
+		uint64_t count = 0;
+		for (size_t j = 0; j < LEN(bounds); j++)
+		{
+			snprintf(field_name, sizeof(field_name), "%s_%zu", key, j);
+			count += num(d, field_name);
+			bins[j] = count;
+		}
+		histogram(f, name, speaker_histograms[i].help, bins, sum);
+	}
+
+	/* Capture and queue lengths use 48 kHz source frames, even when the
+	 * negotiated wire format resamples stereo audio to another rate. */
+	static const struct field totals[] = {
+		{ "speaker_drop_frames", "speaker_dropped_seconds_total",
+		  "Source audio discarded by the server", 1.0 / 48000 },
+		{ "speaker_hole_frames", "speaker_capture_hole_seconds_total",
+		  "Missing audio in the capture stream", 1.0 / 48000 },
+		{ "speaker_errors", "speaker_errors_total",
+		  "Speaker queue, submission or channel drain errors", 1 },
+		{ "speaker_protected_ms", "speaker_protected_seconds_total",
+		  "Time spent protecting speaker audio", 0.001 },
+		{ "speaker_recoveries", "speaker_recoveries_total", "Speaker recovery transitions", 1 },
+		{ "speaker_throttle_ms", "speaker_video_throttle_seconds_total",
+		  "Time video was throttled for speaker audio", 0.001 },
+		{ "speaker_late", "speaker_late_total",
+		  "Speaker submissions more than 10 ms beyond codec cadence", 1 },
+		{ "speaker_changes", "speaker_bitrate_changes_total", "Successful speaker bitrate changes",
+		  1 },
+	};
+	emit_fields(f, d, totals, LEN(totals), true);
+	static const struct series tiers[] = { { "speaker_normal_ms", "normal" },
+		                                   { "speaker_reduced_ms", "reduced" },
+		                                   { "speaker_emergency_ms", "emergency" } };
+	bool first = true;
+	for (size_t i = 0; i < LEN(tiers); i++)
+	{
+		if (!field(d, tiers[i].key))
+			continue;
+		if (first)
+			header(f, "speaker_quality_seconds_total", "counter",
+			       "Active playback time by speaker quality tier");
+		first = false;
+		fprintf(f, PREFIX "speaker_quality_seconds_total{tier=\"%s\"} %.3f\n", tiers[i].value,
+		        num(d, tiers[i].key) / 1000.0);
+	}
+	if (!active)
+		return;
+	static const struct field current[] = {
+		{ "speaker_bps", "speaker_target_bytes_per_second",
+		  "Selected speaker target in bytes per second", 0.125 },
+		{ "speaker_queue_frames", "speaker_queue_seconds", "Duration of audio awaiting submission",
+		  1.0 / 48000 },
+		{ "speaker_protected", "speaker_protected", "Speaker protection currently active", 1 },
+		{ "speaker_recovery", "speaker_recovery", "Speaker recovery currently active", 1 },
+	};
+	emit_fields(f, d, current, LEN(current), false);
+}
+
 static void devices(FILE* f, json_object* d, bool active)
 {
+	speaker(f, d, active);
 	bool first = true;
 	for (size_t i = 0; i < LEN(components); i++)
 	{
@@ -670,7 +791,8 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 	if (field(s, "dynamic_listening"))
 	{
 		gauge(f, "dynamic_listening", "Dynamic listener is bound", num(s, "dynamic_listening"));
-		gauge(f, "dynamic_session", "Current peer uses the dynamic listener", num(s, "dynamic_session"));
+		gauge(f, "dynamic_session", "Current peer uses the dynamic listener",
+		      num(s, "dynamic_session"));
 		gauge(f, "dynamic_exact", "Exact client layout is applied", num(s, "dynamic_exact"));
 		gauge(f, "dynamic_grace", "Layout retained for reconnect", num(s, "dynamic_grace"));
 		gauge(f, "dynamic_requested_width_pixels", "Last requested width in pixels",
@@ -680,19 +802,7 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 		gauge(f, "dynamic_resize_duration_seconds", "Last resize operation duration",
 		      num(s, "dynamic_resize_ms") / 1000.0);
 	}
-	for (size_t i = 0; i < LEN(counters); i++)
-	{
-		const struct field* c = &counters[i];
-		if (!field(s, c->key))
-			continue;
-		if (c->scale == 1)
-			counter(f, c->name, c->help, num(s, c->key));
-		else
-		{
-			header(f, c->name, "counter", c->help);
-			fprintf(f, PREFIX "%s %.6f\n", c->name, num(s, c->key) * c->scale);
-		}
-	}
+	emit_fields(f, s, counters, LEN(counters), true);
 	group(f, s, "transmitted_bytes_total", "counter",
 	      "RDP stream or UDP datagram bytes transmitted", "transport",
 	      (struct series[]){ { "tcp_sent", "tcp" }, { "udp_sent", "udp" }, { 0 } });
@@ -707,9 +817,13 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 	                         { 0 } });
 	for (size_t i = 0; i < LEN(histograms); i++)
 	{
-		if (field(s, histograms[i].buckets))
-			histogram(f, s, histograms[i].name, histograms[i].help, histograms[i].buckets,
-			          histograms[i].sum);
+		json_object* a = field(s, histograms[i].buckets);
+		if (!a)
+			continue;
+		uint64_t bins[LEN(bounds)] = { 0 };
+		for (size_t j = 0; j < LEN(bounds); j++)
+			bins[j] = json_object_get_uint64(json_object_array_get_idx(a, j));
+		histogram(f, histograms[i].name, histograms[i].help, bins, num(s, histograms[i].sum));
 	}
 	predictive(f, s, active);
 	if (active)

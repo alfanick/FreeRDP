@@ -4,11 +4,12 @@
 
 #include "shadow_telemetry.h"
 #include <freerdp/codec/rfx.h>
+#include <string.h>
 
 typedef struct
 {
 	UINT64 changed;
-	BYTE motion, ui, exact;
+	BYTE motion, ui, exact, fill;
 } ShadowRegion;
 
 typedef struct
@@ -30,12 +31,22 @@ typedef struct
 	UINT64 lastHeavy, nextDetail, nextImage, lastStep;
 	UINT32 heavy, scale, videoFps, stable, pendingText, pendingImage;
 	UINT32 bulkIndex;
-	BOOL urgent, remaining, bypass;
+	BOOL urgent, remaining, bypass, movingVideo;
 	UINT64 ackStart[64];
 	UINT32 ackId[64];
 	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames, pointerFrames;
 	ShadowLatency inputLatency, responseLatency, detailLatency, analysisLatency;
 } ShadowActivity;
+
+static inline BOOL shadow_solid_tile(const BYTE* src, UINT32 stride, UINT32 w, UINT32 h)
+{
+	if (w > 1 && memcmp(src, src + 4, 4 * (w - 1)))
+		return FALSE;
+	for (size_t y = 1; y < h; y++)
+		if (memcmp(src, src + y * stride, w * 4))
+			return FALSE;
+	return TRUE;
+}
 
 const char* shadow_activity_name(const ShadowActivity* a, UINT64 now);
 void shadow_activity_clear(ShadowActivity* a);

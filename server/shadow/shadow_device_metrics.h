@@ -7,6 +7,9 @@
 #include <winpr/interlocked.h>
 #include <winpr/sysinfo.h>
 
+/* Fourteen disjoint timing bins plus the sum in milliseconds. */
+#define SHADOW_SPEAKER_HIST_SIZE 15
+
 /* Keep the private layout identical in Shadow and the subsystem libraries.
  * Feature defines are local to the Shadow build. They determine which fields
  * the publisher emits, never the size of the encoder. */
@@ -32,7 +35,21 @@ typedef enum
 	SD_INPUT_POINTER,
 	SD_INPUT_TOUCH,
 	SD_INPUT_PEN,
-	SHADOW_DEVICE_COUNTER_COUNT
+	SD_SPEAKER_DROP_FRAMES,
+	SD_SPEAKER_HOLE_FRAMES,
+	SD_SPEAKER_ERRORS,
+	SD_SPEAKER_PROTECTED_MS,
+	SD_SPEAKER_RECOVERIES,
+	SD_SPEAKER_THROTTLE_MS,
+	SD_SPEAKER_LATE,
+	SD_SPEAKER_CHANGES,
+	SD_SPEAKER_NORMAL_MS,
+	SD_SPEAKER_REDUCED_MS,
+	SD_SPEAKER_EMERGENCY_MS,
+	SD_SPEAKER_WAIT,
+	SD_SPEAKER_GAP = SD_SPEAKER_WAIT + SHADOW_SPEAKER_HIST_SIZE,
+	SD_SPEAKER_CONFIRM = SD_SPEAKER_GAP + SHADOW_SPEAKER_HIST_SIZE,
+	SHADOW_DEVICE_COUNTER_COUNT = SD_SPEAKER_CONFIRM + SHADOW_SPEAKER_HIST_SIZE
 } ShadowDeviceCounter;
 
 typedef enum
@@ -56,6 +73,19 @@ typedef enum
 	SD_CAMERA_LIMITED,
 	SD_SPEAKER_LIMITED,
 	SD_MIC_LIMITED,
+	SD_SPEAKER_BPS,
+	SD_SPEAKER_QUEUE_FRAMES,
+	SD_SPEAKER_PROTECTED,
+	SD_SPEAKER_RECOVERY,
+	/* Private cross-thread signals, never transmitted. */
+	SD_SPEAKER_PRESSURE,
+	SD_SPEAKER_GAP_MS,
+	SD_SPEAKER_GAP_AT,
+	SD_SPEAKER_CONFIRM_MS,
+	SD_SPEAKER_CONFIRM_AT,
+	SD_SPEAKER_SILENCE,
+	SD_SPEAKER_RESUME_AT,
+	SD_SPEAKER_PREROLL,
 	SHADOW_DEVICE_GAUGE_COUNT
 } ShadowDeviceGauge;
 
@@ -67,16 +97,45 @@ typedef struct
 
 static inline const char* shadow_device_counter_name(size_t index)
 {
-	static const char* const names[] = { "speaker_bytes",        "mic_bytes",
-		                                 "camera_front_bytes",   "camera_rear_bytes",
-		                                 "camera_unknown_bytes", "camera_front_frames",
-		                                 "camera_rear_frames",   "camera_unknown_frames",
-		                                 "drive_read_bytes",     "drive_write_bytes",
-		                                 "drive_read_ops",       "drive_write_ops",
-		                                 "drive_read_errors",    "drive_write_errors",
-		                                 "clipboard_to_client",  "clipboard_from_client",
-		                                 "input_keyboard",       "input_pointer",
-		                                 "input_touch",          "input_pen" };
+	/* Keep v1 device samples scalar so older exporters can ignore new counters. */
+#define SPEAKER_BINS(name)                                                                  \
+	name "_0", name "_1", name "_2", name "_3", name "_4", name "_5", name "_6", name "_7", \
+	    name "_8", name "_9", name "_10", name "_11", name "_12", name "_13", name "_sum_ms"
+	static const char* const names[] = { "speaker_bytes",
+		                                 "mic_bytes",
+		                                 "camera_front_bytes",
+		                                 "camera_rear_bytes",
+		                                 "camera_unknown_bytes",
+		                                 "camera_front_frames",
+		                                 "camera_rear_frames",
+		                                 "camera_unknown_frames",
+		                                 "drive_read_bytes",
+		                                 "drive_write_bytes",
+		                                 "drive_read_ops",
+		                                 "drive_write_ops",
+		                                 "drive_read_errors",
+		                                 "drive_write_errors",
+		                                 "clipboard_to_client",
+		                                 "clipboard_from_client",
+		                                 "input_keyboard",
+		                                 "input_pointer",
+		                                 "input_touch",
+		                                 "input_pen",
+		                                 "speaker_drop_frames",
+		                                 "speaker_hole_frames",
+		                                 "speaker_errors",
+		                                 "speaker_protected_ms",
+		                                 "speaker_recoveries",
+		                                 "speaker_throttle_ms",
+		                                 "speaker_late",
+		                                 "speaker_changes",
+		                                 "speaker_normal_ms",
+		                                 "speaker_reduced_ms",
+		                                 "speaker_emergency_ms",
+		                                 SPEAKER_BINS("speaker_wait"),
+		                                 SPEAKER_BINS("speaker_gap"),
+		                                 SPEAKER_BINS("speaker_confirm") };
+#undef SPEAKER_BINS
 	WINPR_STATIC_ASSERT(sizeof(names) / sizeof(names[0]) == SHADOW_DEVICE_COUNTER_COUNT);
 	return names[index];
 }
@@ -101,15 +160,20 @@ static inline const char* shadow_device_gauge_name(size_t index)
 		                                 "drive_limited",
 		                                 "camera_limited",
 		                                 "speaker_limited",
-		                                 "mic_limited" };
-	WINPR_STATIC_ASSERT(sizeof(names) / sizeof(names[0]) == SHADOW_DEVICE_GAUGE_COUNT);
-	return names[index];
+		                                 "mic_limited",
+		                                 "speaker_bps",
+		                                 "speaker_queue_frames",
+		                                 "speaker_protected",
+		                                 "speaker_recovery" };
+	WINPR_STATIC_ASSERT(sizeof(names) / sizeof(names[0]) == SD_SPEAKER_PRESSURE);
+	return index < SD_SPEAKER_PRESSURE ? names[index] : NULL;
 }
 
 static inline BOOL shadow_device_counter_supported(size_t index)
 {
 #ifndef WITH_SHADOW_PULSE
-	if (index == SD_SPEAKER_BYTES)
+	if (index == SD_SPEAKER_BYTES ||
+	    (index >= SD_SPEAKER_DROP_FRAMES && index < SD_SPEAKER_CONFIRM + SHADOW_SPEAKER_HIST_SIZE))
 		return FALSE;
 #endif
 #ifndef WITH_SHADOW_MICROPHONE
@@ -149,7 +213,7 @@ static inline BOOL shadow_device_gauge_supported(size_t index)
 		return shadow_device_counter_supported(SD_DRIVE_READ_BYTES);
 	if (index == SD_CAMERA_LIMITED)
 		return shadow_device_counter_supported(SD_CAMERA_FRONT_BYTES);
-	if (index == SD_SPEAKER_LIMITED)
+	if (index == SD_SPEAKER_LIMITED || (index >= SD_SPEAKER_BPS && index <= SD_SPEAKER_RECOVERY))
 		return shadow_device_counter_supported(SD_SPEAKER_BYTES);
 	if (index == SD_MIC_LIMITED)
 		return shadow_device_counter_supported(SD_MIC_BYTES);
@@ -175,6 +239,24 @@ static inline void shadow_device_adjust(volatile LONG64* value, LONG64 delta)
 static inline void shadow_device_add(ShadowDeviceMetrics* devices, size_t index, UINT64 count)
 {
 	shadow_device_adjust(&devices->counters[index], (LONG64)count);
+}
+
+/* The sound and peer threads record independent observations. The exporter
+ * accumulates bins in order, so a concurrent snapshot cannot invert buckets.
+ * Keep the boundaries aligned with shadow_latency_observe(). */
+static inline void shadow_speaker_observe(ShadowDeviceMetrics* devices, ShadowDeviceCounter series,
+                                          UINT64 elapsed)
+{
+	static const UINT32 bounds[] = { 1, 2, 5, 10, 16, 25, 33, 50, 100, 200, 500, 1000, 2500 };
+	WINPR_ASSERT(series == SD_SPEAKER_WAIT || series == SD_SPEAKER_GAP ||
+	             series == SD_SPEAKER_CONFIRM);
+	const size_t count = sizeof(bounds) / sizeof(bounds[0]);
+	WINPR_STATIC_ASSERT(sizeof(bounds) / sizeof(bounds[0]) + 2 == SHADOW_SPEAKER_HIST_SIZE);
+	size_t i = 0;
+	while (i < count && elapsed > bounds[i])
+		i++;
+	shadow_device_add(devices, (size_t)series + i, 1);
+	shadow_device_add(devices, (size_t)series + count + 1, elapsed);
 }
 
 static inline void shadow_device_set(ShadowDeviceMetrics* devices, size_t index, UINT64 value)

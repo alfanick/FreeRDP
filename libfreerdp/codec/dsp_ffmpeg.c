@@ -22,6 +22,7 @@
 #include <freerdp/config.h>
 
 #include <freerdp/log.h>
+#include <string.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
@@ -46,6 +47,12 @@ struct S_FREERDP_DSP_CONTEXT
 	BOOL isOpen;
 
 	UINT32 bufferedSamples;
+	UINT32 invalidFrames;
+	BOOL encodingStarted;
+	BOOL lowRateAac;
+#if defined(WITH_OPUS)
+	OpusEncoder* liveOpus;
+#endif
 
 	enum AVCodecID id;
 	const AVCodec* codec;
@@ -197,6 +204,14 @@ static void ffmpeg_close_context(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
 		if (context->buffered)
 			av_frame_free(&context->buffered);
 		context->bufferedSamples = 0;
+		context->invalidFrames = 0;
+#if defined(WITH_OPUS)
+		if (context->liveOpus)
+			opus_encoder_destroy(context->liveOpus);
+		context->liveOpus = nullptr;
+#endif
+		context->encodingStarted = FALSE;
+		context->lowRateAac = FALSE;
 
 		if (context->packet)
 			av_packet_free(&context->packet);
@@ -453,9 +468,26 @@ static BOOL ffmpeg_resample_frame(AVAudioResampleContext* WINPR_RESTRICT context
 }
 #endif
 
-static BOOL ffmpeg_encode_frame(AVCodecContext* WINPR_RESTRICT context, AVFrame* WINPR_RESTRICT in,
+static BOOL ffmpeg_encode_frame(FREERDP_DSP_CONTEXT* dsp, AVFrame* WINPR_RESTRICT in,
                                 AVPacket* WINPR_RESTRICT packet, wStream* WINPR_RESTRICT out)
 {
+	AVCodecContext* context = dsp->context;
+#if defined(WITH_OPUS)
+	if (dsp->liveOpus)
+	{
+		/* Reuse FFmpeg's resampler and 20 ms frame assembly. */
+		const int limit = 1275;
+		if (!Stream_EnsureRemainingCapacity(out, (size_t)limit))
+			return FALSE;
+		const opus_int16* pcm = WINPR_PACKED_ALIGN_CAST(const opus_int16*, in->data[0]);
+		const int bytes =
+		    opus_encode(dsp->liveOpus, pcm, in->nb_samples, Stream_Pointer(out), limit);
+		if (bytes < 0)
+			return FALSE;
+		Stream_Seek(out, (size_t)bytes);
+		return TRUE;
+	}
+#endif
 	if (in->format == AV_SAMPLE_FMT_FLTP)
 	{
 		uint8_t** pp = in->extended_data;
@@ -489,9 +521,10 @@ static BOOL ffmpeg_encode_frame(AVCodecContext* WINPR_RESTRICT context, AVFrame*
 	if (ret < 0)
 	{
 		const char* err = av_err2str(ret);
-		// Ignore errors: AAC encoder sometimes returns -22
-		// The log message from ffmpeg is '[aac @ 0x7f140db753c0] Input contains (near) NaN/+-Inf'
-		if (ret == AVERROR(EINVAL))
+		/* AAC may reject a single malformed frame. Do not report a
+		 * permanently broken encoder as successful buffering forever. */
+		if (ret == AVERROR(EINVAL) && context->codec_id == AV_CODEC_ID_AAC &&
+		    ++dsp->invalidFrames < 3)
 		{
 			WLog_DBG(TAG, "Error submitting the packet to the encoder %s [%d], ignoring", err, ret);
 			return TRUE;
@@ -502,6 +535,7 @@ static BOOL ffmpeg_encode_frame(AVCodecContext* WINPR_RESTRICT context, AVFrame*
 		return FALSE;
 	}
 
+	dsp->invalidFrames = 0;
 	/* read all the output frames (in general there may be any number of them */
 	while (TRUE)
 	{
@@ -702,6 +736,58 @@ void freerdp_dsp_ffmpeg_context_free(FREERDP_DSP_CONTEXT* context)
 	}
 }
 
+BOOL freerdp_dsp_ffmpeg_set_bitrate(FREERDP_DSP_CONTEXT* context, UINT32 bitsPerSecond,
+                                    UINT32 minimum)
+{
+	if (!context->isOpen || !context->context || !context->codec ||
+	    (minimum && context->encodingStarted))
+		return FALSE;
+#if defined(WITH_OPUS)
+	/* FFmpeg's libopus wrapper only sets bitrate at open. Opt in to
+	 * native rate control before the first frame, never switch active
+	 * encoders. Other DSP callers continue to use the wrapper. */
+	if (context->id == AV_CODEC_ID_OPUS && context->common.format.nChannels == 2 &&
+	    context->context->sample_fmt == AV_SAMPLE_FMT_S16 &&
+	    context->context->sample_rate == 48000 && context->context->frame_size == 960)
+	{
+		if (context->liveOpus)
+			return dsp_opus_bitrate(context->liveOpus, bitsPerSecond);
+		if (context->encodingStarted)
+			return FALSE;
+		int error = OPUS_OK;
+		OpusEncoder* opus = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
+		if (!opus)
+			return FALSE;
+		if (opus_encoder_ctl(opus, OPUS_SET_VBR_CONSTRAINT(1)) != OPUS_OK ||
+		    !dsp_opus_bitrate(opus, bitsPerSecond))
+		{
+			opus_encoder_destroy(opus);
+			return FALSE;
+		}
+		context->liveOpus = opus;
+		return TRUE;
+	}
+#endif
+	/* Only the native AAC encoder reads bit_rate for each frame. */
+	if (context->id != AV_CODEC_ID_AAC || strcmp(context->codec->name, "aac") != 0 ||
+	    (context->context->flags & AV_CODEC_FLAG_QSCALE))
+		return FALSE;
+	/* At 24 kbps, intensity stereo on a stream opened at 128 kbps can
+	 * obscure even a low-frequency signal. Keep automatic mid/side stereo,
+	 * configuring this once before the first frame only for that ladder. */
+	if (minimum == 24000 && context->common.format.nChannels == 2)
+	{
+		if (!context->context->priv_data ||
+		    av_opt_set_int(context->context->priv_data, "aac_is", 0, 0) < 0)
+			return FALSE;
+		context->lowRateAac = TRUE;
+	}
+	if (bitsPerSecond == 24000 && !context->lowRateAac)
+		return FALSE;
+	context->context->bit_rate = bitsPerSecond;
+	return TRUE;
+}
+
 BOOL freerdp_dsp_ffmpeg_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                       const AUDIO_FORMAT* WINPR_RESTRICT targetFormat)
 {
@@ -814,6 +900,8 @@ BOOL freerdp_dsp_ffmpeg_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	if (!context || !format || !sdata || !out || !context->common.encoder)
 		return FALSE;
 
+	context->encodingStarted = TRUE;
+
 	/* https://github.com/FreeRDP/FreeRDP/issues/7607
 	 *
 	 * we get noisy data with channel transformation, so do it ourselves.
@@ -833,7 +921,7 @@ BOOL freerdp_dsp_ffmpeg_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 	if (context->context->frame_size <= 0)
 	{
-		return ffmpeg_encode_frame(context->context, context->resampled, context->packet, out);
+		return ffmpeg_encode_frame(context, context->resampled, context->packet, out);
 	}
 	else
 	{
@@ -870,7 +958,7 @@ BOOL freerdp_dsp_ffmpeg_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 			if (context->context->frame_size <= (int)context->bufferedSamples)
 			{
 				/* Encode in desired format. */
-				if (!ffmpeg_encode_frame(context->context, context->buffered, context->packet, out))
+				if (!ffmpeg_encode_frame(context, context->buffered, context->packet, out))
 					return FALSE;
 
 				context->bufferedSamples = 0;

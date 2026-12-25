@@ -166,12 +166,35 @@ The same per-session pressure signal reaches the [media helpers](../../server/sh
 | --- | --- | --- | --- |
 | [Drives](../../server/shadow/X11/x11_drives.c) | Up to 16 KiB per file request | Up to 8 KiB | Subsequent requests can return to 128 KiB. Each read or write still completes or reports its error. |
 | [Camera](../../server/shadow/X11/x11_camera.c) | Up to 10 new frame requests/s | Up to 5 new frame requests/s | The camera resumes its normal pull rate. Transit and decoding already count toward the interval. |
-| [Speakers](../../server/shadow/shadow_rdpsnd.c) | Keep the current format | After sustained pressure, try the matching lower rate during silence | Wait for a quiet gap and an empty playback queue before restoring the original rate. |
+| [Speakers](../../server/shadow/shadow_rdpsnd.c) | Keep the current format | Reserve speaker bandwidth and reduce background work before adjusting bitrate | Restore the negotiated rate in steps. Encoders that require a restart wait for a pause. |
 | [Microphone](../../server/shadow/X11/x11_microphone.c) | Keep the current format | Request a matching lower rate on an active stream | Wait for client confirmation, then request the original rate when conditions recover. |
 
 A smaller file request reduces the size of a burst. Its effect on total throughput depends on round-trip time. Camera pacing happens before the next request so it does not deliberately drop dependent frames after transmission. Closing the last local consumer still ends on-demand capture.
 
-Audio is the last adjustment. It requires about three seconds of heavy pressure and an offered, accepted AAC or Opus variant with the same codec, sample rate and channel count at half the nominal bitrate. Returning to the original rate requires about eight seconds below heavy pressure. Speaker playback additionally requires dynamic quality support. A continuous call can keep the original speaker format throughout. The microphone sends at most one outstanding rate request. A client may acknowledge the format yet continue using its previous encoder settings. Use observed byte rates to check savings. PCM remains unchanged.
+The microphone sends at most one outstanding rate request. A client can acknowledge the format and continue using its previous encoder settings. Use measured byte rates to check savings. PCM remains unchanged.
+
+### Coding with music
+
+In 0.6.3 the scheduler protects both key feedback and sound. A movie or a terminal dashboard can otherwise refill the transport queue the instant you stop typing. On an ordered connection, even a small audio packet must wait behind those bytes.
+
+When predictive scheduling is active and speakers are streaming, the [playback policy](../../server/shadow/shadow_playback.h) reserves the larger of the nominal and recently measured audio payload rate, with 48 kbit/s of allowance for framing and transport overhead. It keeps some capacity available for input feedback. After the last key, discretionary graphics start at about one third of the remaining budget. Following a 350 ms pause, the budget gradually returns to normal over two seconds. Image repairs wait during this recovery. The server bounds batches of unrelated damage and keeps cursor updates, scrolling copies and moving video frames together.
+
+**Protecting the next packet.** The capture queue counts 48 kHz stereo sample frames so small capture callbacks cannot fill a fixed message allowance. It has room for 150 ms of pending audio. This is a backstop for a stalled sender. The sound worker normally submits audio as soon as it is ready. After a quiet interval on a constrained connection, the server can send up to 140 ms of the suppressed silence just before the first new samples. This provides the receiver with a short playback reserve. The reserve expires naturally during pauses. During continuous music the server preserves the sample sequence. Network, codec and client buffers add their own latency.
+
+**When the connection deteriorates.** The scheduler holds background repairs, limits camera and drive requests and reduces moving picture detail. Sustained speaker queue buildup, delayed submissions or transport backlog can take video down through 15, 10, 5 and 2 fps. At the most severe level only occasional background refreshes remain. A keypress or a high round-trip time alone cannot trigger a speaker quality change.
+
+| Speaker codec | Normal target | Reduced target | Emergency target |
+| --- | ---: | ---: | ---: |
+| AAC-LC stereo | 128 kbps | 64 kbps | 24 kbps |
+| Opus stereo | 96 kbps | 48 kbps | — |
+
+A matching bitrate must be offered and accepted, and the client must allow dynamic quality. The encoder changes its target at frame boundaries while keeping the channel, sample rate and speaker layout. Native FFmpeg AAC and supported libopus paths can do this mid-song. Encoders without live control wait until the stream is quiet and the queue has drained. A reduction takes three seconds of persistent pressure. The emergency tier requires continued risk after background video has already slowed and most background work has stopped. This setting can noticeably reduce musical detail. Returning one step takes eight seconds of good conditions, with at least twelve seconds between opposite changes. Variable-rate encoders can exceed a nominal target.
+
+**Checking playback.** Run `rdpctl status` during music for measured and target payload rates, pending time and dropped audio. Use `rdpctl status --json` for per-session counters. The [optional exporter](../../telemetry/observability.md) records timing distributions and losses between scrapes. A server submission or a [client confirmation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d003889b-2883-431a-aa7c-43015e0c6e28) cannot establish that sound reached a listener. The [isolated tests](../../server/shadow/test/TestShadowSpeakerContinuity.py) also check decoded output on the receiving desktop.
+
+The emergency step is intentionally slow. Under uninterrupted severe backlog, the first reduction can happen at three seconds. The video ceiling reaches 10 fps at three seconds, 5 at 4.5 seconds and 2 at six seconds. After seven seconds, discretionary frames can wait up to a second. Only continued starvation at eight seconds can start the three-second emergency dwell. During recovery the scheduler restores audio quality before relaxing the video ceiling. Fresh typing and pointer feedback retain their priority.
+
+See the [paired speaker and typing tests](adaptive-results.md#music-and-typing-in-063) for measured gaps, latency, video cadence and CPU cost.
 
 ## How to measure it
 

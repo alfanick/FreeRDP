@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Server Channels
@@ -94,6 +95,8 @@ struct WTSVirtualChannelManager
 	wMessageQueue* queue;
 
 	rdpPeerChannel* drdynvc_channel;
+	volatile LONG graphicsKbps;
+	volatile LONG graphicsWaited;
 	BYTE drdynvc_state;
 	LONG dvc_channel_id_seq;
 	UINT16 dvc_spoken_version;

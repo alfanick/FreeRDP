@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing
@@ -52,6 +53,12 @@ extern "C"
 	                                    const AUDIO_FORMAT* WINPR_RESTRICT srcFormat,
 	                                    const BYTE* WINPR_RESTRICT data, size_t length,
 	                                    wStream* WINPR_RESTRICT out);
+
+	/** Change an encoder target between calls to encode. Pass the negotiated
+	 * minimum on initial setup only, then zero. FALSE leaves the target unchanged. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_dsp_set_bitrate(FREERDP_DSP_CONTEXT* context, UINT32 bitsPerSecond,
+	                                         UINT32 minimum);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,

@@ -1998,7 +1998,10 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	                      (GetTickCount64() - a->lastKey < 250 || damage->left > a->anchor.right ||
 	                       damage->right < a->anchor.left || damage->top > a->anchor.bottom ||
 	                       damage->bottom < a->anchor.top);
-	const BOOL moved = !keyPending && !tracking && valid && gfx->SurfaceToSurface &&
+	/* A copy and its corrections are indivisible. With music on a constrained
+	 * link, only allow this burst during a user-initiated scroll. */
+	const BOOL allowCopy = !enc->perf.playback.graphics || GetTickCount64() < a->scrollUntil;
+	const BOOL moved = !keyPending && !tracking && allowCopy && valid && gfx->SurfaceToSurface &&
 	                   !getenv("FREERDP_SHADOW_NO_MOVE") &&
 	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
 	if (valid)
@@ -2108,6 +2111,12 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	if (count)
 		enc->perf.sentCodecId = cmd->codecId;
 	enc->perf.frameBytes += cmd->length;
+	if (enc->perf.playback.graphics && original && !a->pointerOnly && !a->urgent && !moved)
+	{
+		ShadowPlaybackBudget* music = &enc->perf.playback;
+		const UINT32 sample = (UINT32)MIN(16384ULL, MAX(40ULL, enc->perf.frameBytes / original));
+		music->tileBytes = MAX(sample, (music->tileBytes * 3 + sample) / 4);
+	}
 	shadow_rfx_commit_tiles(enc, data, stride, all, original, cmd->length);
 	/* Only a completed frame can advance the embedded cursor reference. */
 	a->sentPointer = a->pointer;
@@ -3384,9 +3393,13 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			perf->deferred = FALSE;
 			const UINT32 before = client->encoder->frameId;
 			const UINT64 start = GetTickCount64();
+			if (perf->playback.graphics)
+				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, perf->playback.graphics);
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight, sw, sh, &damage);
+			if (perf->playback.graphics)
+				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, 0);
 			sent = ret && !perf->deferred && before != client->encoder->frameId;
 			if (sent)
 				shadow_performance_sent(client->encoder, start);
@@ -3704,6 +3717,16 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 			    (const SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES*)message->wParam;
 
 			WINPR_ASSERT(msg);
+			/* Only the per-client Pulse monitor accounts queued frames. Other
+			 * subsystems broadcast messages with their own source timestamps. */
+			const BOOL monitor = message->context == client;
+			ShadowDeviceMetrics* devices = &client->encoder->perf.devices;
+			if (monitor)
+			{
+				shadow_device_adjust(&devices->gauges[SD_SPEAKER_QUEUE_FRAMES],
+				                     -(LONG64)msg->nFrames);
+				shadow_speaker_observe(devices, SD_SPEAKER_WAIT, GetTickCount64() - message->time);
+			}
 
 			/* Samples that arrive before the client agreed on a format (or when it
 			 * agreed on none) are dropped */
@@ -3715,11 +3738,29 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 				{
 					client->rdpsnd->src_format = msg->audio_format;
 
-					const UINT error =
-					    IFCALLRESULT(CHANNEL_RC_OK, client->rdpsnd->SendSamples, client->rdpsnd,
-					                 msg->buf, msg->nFrames, msg->wTimestamp);
+					UINT error = CHANNEL_RC_OK;
+					if (monitor)
+					{
+						static const BYTE quiet[960 * 4] = { 0 };
+						/* Replay only the very end of a suppressed quiet interval.
+						 * Preserve the source clock across the leading packets. */
+						for (UINT_PTR n = MIN(7U, (UINT_PTR)message->lParam);
+						     n && error == CHANNEL_RC_OK; n--)
+							error = rdpsnd_server_send_samples_at(client->rdpsnd, quiet, 960,
+							                                      message->time - n * 20);
+						if (error == CHANNEL_RC_OK)
+							error = rdpsnd_server_send_samples_at(client->rdpsnd, msg->buf,
+							                                      msg->nFrames, message->time);
+					}
+					else
+						error =
+						    IFCALLRESULT(CHANNEL_RC_OK, client->rdpsnd->SendSamples, client->rdpsnd,
+						                 msg->buf, msg->nFrames, msg->wTimestamp);
 					if (CHANNEL_RC_OK != error)
+					{
+						shadow_device_add(devices, SD_SPEAKER_ERRORS, 1);
 						client->encoder->audioFailed = TRUE;
+					}
 				}
 				rdpsnd_server_context_unlock(client->rdpsnd);
 			}
@@ -3786,6 +3827,7 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 		wMessage message = WINPR_C_ARRAY_INIT;
 		BOOL quit = FALSE;
 		BOOL queued = FALSE;
+		size_t batch = 0;
 
 		while (MessageQueue_Peek(queue, &message, TRUE))
 		{
@@ -3803,6 +3845,8 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 			}
 
 			/* Serialize playback with format negotiation and channel replacement. */
+			if (message.id == SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES_ID && message.context == client)
+				batch += ((const SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES*)message.wParam)->nFrames;
 			EnterCriticalSection(&client->vcmLock);
 			const int rc = shadow_client_subsystem_process_message(client, &message);
 			LeaveCriticalSection(&client->vcmLock);
@@ -3812,6 +3856,10 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 				WLog_WARN(TAG, "sound: the samples or the volume could not be sent");
 			}
 			queued = TRUE;
+			/* Submit one 20 ms quantum before consuming the rest of a burst.
+			 * Leave the lock available for input and control messages. */
+			if (batch >= 960)
+				break;
 		}
 
 		/* A failed drain means the connection is gone. Draining on held the channel lock and
@@ -3819,6 +3867,7 @@ static DWORD WINAPI shadow_client_sound_thread(LPVOID arg)
 		 * the lock instead of ending the client. */
 		if (queued && !broken && !shadow_client_drain_channels(client, FALSE))
 		{
+			shadow_device_add(&client->encoder->perf.devices, SD_SPEAKER_ERRORS, 1);
 			broken = TRUE;
 			WLog_DBG(TAG, "sound: the channel data was not sent, no more sound for this client");
 		}

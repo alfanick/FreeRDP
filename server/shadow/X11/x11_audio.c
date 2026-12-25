@@ -29,13 +29,16 @@
 #include <freerdp/log.h>
 
 #include "x11_audio.h"
+#include "../shadow_encoder.h"
 
 #define TAG SERVER_TAG("shadow.x11.audio")
 
 #define AUDIO_RATE 48000
 #define FRAME_BYTES 4
 #define CHUNK_BYTES ((AUDIO_RATE / 50) * FRAME_BYTES)
-#define MAX_PENDING 10
+/* Pulse can split a 20 ms interval into many small fragments. Bound samples
+ * outstanding (including the sample waiting for the channel lock), not calls. */
+#define MAX_PENDING_FRAMES (AUDIO_RATE * 150 / 1000)
 
 struct x11_shadow_audio
 {
@@ -46,6 +49,7 @@ struct x11_shadow_audio
 	BOOL running;
 	uint32_t monitor;
 	size_t silence;
+	size_t skipped;
 };
 
 /* Server preference. Monitor capture stays stereo S16 at 48 kHz. */
@@ -62,7 +66,11 @@ static const AUDIO_FORMAT offered[] = {
 #ifdef WITH_DSP_FFMPEG
 	{ WAVE_FORMAT_AAC_MS, 2, 44100, 8000, 4, 16, 0, nullptr },
 #endif
-	{ WAVE_FORMAT_OPUS, 2, AUDIO_RATE, 6000, 1, 16, 0, nullptr }
+	{ WAVE_FORMAT_OPUS, 2, AUDIO_RATE, 6000, 1, 16, 0, nullptr },
+#ifdef WITH_DSP_FFMPEG
+	{ WAVE_FORMAT_AAC_MS, 2, AUDIO_RATE, 3000, 4, 16, 0, nullptr },
+	{ WAVE_FORMAT_AAC_MS, 2, 44100, 3000, 4, 16, 0, nullptr },
+#endif
 };
 
 /* rdpsnd retains this pointer beyond the lifetime of each message. */
@@ -108,34 +116,64 @@ static void audio_free_message(WINPR_ATTR_UNUSED UINT32 id, SHADOW_MSG_OUT* msg)
 
 static void audio_post(x11ShadowAudio* audio, const BYTE* data, size_t bytes)
 {
+	ShadowDeviceMetrics* d = &audio->client->encoder->perf.devices;
+	const size_t frames = bytes / FRAME_BYTES;
+	UINT_PTR lead = 0;
 	/* Flush the last rdpsnd packet, then avoid streaming silence indefinitely. */
 	static const BYTE silence[CHUNK_BYTES] = { 0 };
 	if (memcmp(data, silence, bytes) == 0)
 	{
 		if (audio->silence >= AUDIO_RATE * FRAME_BYTES / 5)
+		{
+			audio->skipped = MIN(7 * CHUNK_BYTES, audio->skipped + bytes);
+			shadow_device_set(d, SD_SPEAKER_SILENCE, 1);
 			return;
+		}
 		audio->silence += bytes;
 	}
 	else
+	{
+		if (shadow_device_gauge(d, SD_SPEAKER_SILENCE))
+		{
+			shadow_device_set(d, SD_SPEAKER_RESUME_AT, GetTickCount64());
+			shadow_device_set(d, SD_SPEAKER_SILENCE, 0);
+			/* Up to 140 ms of suppressed silence can prime the receiver on
+			 * a constrained link. Queue only the duration, never extra PCM.
+			 * An uninterrupted track is never padded or truncated. */
+			if (shadow_device_gauge(d, SD_SPEAKER_PREROLL))
+				lead = audio->skipped / CHUNK_BYTES;
+			audio->skipped = 0;
+		}
 		audio->silence = 0;
+	}
 
-	/* Drop stale audio rather than growing the client queue on slow connections. */
-	if (MessageQueue_Size(audio->client->SoundQueue) >= MAX_PENDING)
+	if (shadow_device_gauge(d, SD_SPEAKER_QUEUE_FRAMES) + frames > MAX_PENDING_FRAMES)
+	{
+		shadow_device_add(d, SD_SPEAKER_DROP_FRAMES, frames);
 		return;
+	}
 
 	SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES* msg = calloc(1, sizeof(*msg) + bytes);
 	if (!msg)
+	{
+		shadow_device_add(d, SD_SPEAKER_DROP_FRAMES, frames);
 		return;
+	}
 	msg->common.Free = audio_free_message;
 	msg->audio_format = &source;
 	msg->buf = msg + 1;
 	memcpy(msg->buf, data, bytes);
-	msg->nFrames = bytes / FRAME_BYTES;
+	msg->nFrames = frames;
 	msg->wTimestamp = (UINT16)(GetTickCount64() & 0xffff);
 	/* Dispatch releases its reference on failure as well. */
-	if (!shadow_client_post_msg(audio->client, nullptr, SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES_ID,
-	                            &msg->common, nullptr))
+	shadow_device_adjust(&d->gauges[SD_SPEAKER_QUEUE_FRAMES], (LONG64)frames);
+	if (!shadow_client_post_msg(audio->client, audio->client, SHADOW_MSG_OUT_AUDIO_OUT_SAMPLES_ID,
+	                            &msg->common, (void*)lead))
+	{
+		shadow_device_adjust(&d->gauges[SD_SPEAKER_QUEUE_FRAMES], -(LONG64)frames);
+		shadow_device_add(d, SD_SPEAKER_ERRORS, 1);
 		WLog_WARN(TAG, "Could not queue audio samples");
+	}
 }
 
 static void stream_read(pa_stream* stream, WINPR_ATTR_UNUSED size_t available, void* userdata)
@@ -146,7 +184,10 @@ static void stream_read(pa_stream* stream, WINPR_ATTR_UNUSED size_t available, v
 	if (pa_stream_peek(stream, &data, &bytes) < 0 || bytes == 0)
 		return;
 	/* A hole has a length but no data. Also discard any data from a moved stream. */
-	if (data && pa_stream_get_device_index(stream) == audio->monitor)
+	if (!data)
+		shadow_device_add(&audio->client->encoder->perf.devices, SD_SPEAKER_HOLE_FRAMES,
+		                  bytes / FRAME_BYTES);
+	else if (pa_stream_get_device_index(stream) == audio->monitor)
 	{
 		const BYTE* src = data;
 		bytes -= bytes % FRAME_BYTES;
@@ -187,8 +228,8 @@ static void sink_info(pa_context* context, const pa_sink_info* sink, int eol, vo
 		return;
 	pa_stream_set_state_callback(audio->stream, stream_state, audio);
 	pa_stream_set_read_callback(audio->stream, stream_read, audio);
-	const pa_buffer_attr attr = { CHUNK_BYTES * MAX_PENDING, UINT32_MAX, UINT32_MAX, UINT32_MAX,
-		                          CHUNK_BYTES };
+	const pa_buffer_attr attr = { MAX_PENDING_FRAMES * FRAME_BYTES, UINT32_MAX, UINT32_MAX,
+		                          UINT32_MAX, CHUNK_BYTES };
 	if (pa_stream_connect_record(audio->stream, sink->monitor_source_name, &attr,
 	                             PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY) < 0)
 		WLog_WARN(TAG, "Could not open playback monitor: %s",

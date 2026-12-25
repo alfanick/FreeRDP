@@ -35,16 +35,6 @@ static BOOL tile_equal(const ShadowTile* tile, const BYTE* src, UINT32 stride)
 	return TRUE;
 }
 
-static BOOL solid(const BYTE* src, UINT32 stride, UINT32 w, UINT32 h)
-{
-	if (w > 1 && memcmp(src, src + 4, 4 * (w - 1)))
-		return FALSE;
-	for (size_t y = 1; y < h; y++)
-		if (memcmp(src, src + y * stride, w * 4))
-			return FALSE;
-	return TRUE;
-}
-
 static BOOL ui_tile(const BYTE* src, UINT32 stride, UINT32 w, UINT32 h)
 {
 	/* Flat spans and sharp boundaries are common in text and menus. Avoid
@@ -298,7 +288,7 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 			nfill = 0;
 		}
 		if (gfx->SolidFill && nfill < ARRAYSIZE(fills) && (!nfill || !memcmp(src, &color, 3)) &&
-		    solid(src, stride, t.width, t.height))
+		    shadow_solid_tile(src, stride, t.width, t.height))
 		{
 			memcpy(&color, src, 3);
 			color.XA = 0xff;
@@ -409,6 +399,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	if (adaptive)
 	{
 		a->nextDetail = now + 60;
+		if (p->playback.riskSince || (p->playback.recovering && now - a->lastKey < 700))
+			return TRUE;
 		/* Animated UI islands within a movie can look stationary between
 		 * frames. Don't spend the last available video slots sharpening them. */
 		if ((now < a->videoUntil && (p->actualFps <= 15 || p->predictive.pressure)) || a->key ||
@@ -418,6 +410,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		if (!charge)
 			return TRUE;
 		budget = MIN(budget, MAX(16384u, p->predictive.safeKbps * 4));
+		if (p->playback.graphics)
+			budget = (UINT32)MIN(budget, MAX(2200ULL, (UINT64)p->playback.graphics * 2));
 		a->pendingText = a->pendingImage = 0;
 		for (size_t i = 0; i < p->dirtyCount; i++)
 		{
@@ -475,7 +469,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			if (now - cell->changed < (now < a->videoUntil ? 1200
 			                           : text              ? 260
 			                                               : 850) ||
-			    (!text && (a->pendingText || now - a->lastKey < 700 || now < a->nextImage)))
+			    (!text && (a->pendingText || now - a->lastKey < 700 || now < a->nextImage ||
+			               p->playback.recovering)))
 				continue;
 		}
 		kind = p->dirty[i];
@@ -487,7 +482,7 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			const BYTE* pixel = src + y * (size_t)stride + x * 4;
 			if ((!adaptive || a->regions[i].ui != 1) &&
 			    (!ui_tile(pixel, stride, tiles[n].width, tiles[n].height) ||
-			     solid(pixel, stride, tiles[n].width, tiles[n].height)))
+			     shadow_solid_tile(pixel, stride, tiles[n].width, tiles[n].height)))
 			{
 				mark(p, i, 0);
 				continue;
@@ -576,8 +571,8 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			a->cursor = idx + 1;
 		}
 		/* Bound background bandwidth by bytes, including lossless overlays. */
-		const UINT64 wait = (p->frameBytes + cmd.length) * 8 /
-		                    MAX(1u, p->predictive.safeKbps / (kind == 3 ? 3 : 6));
+		const UINT32 safe = p->playback.graphics ? p->playback.graphics : p->predictive.safeKbps;
+		const UINT64 wait = (p->frameBytes + cmd.length) * 8 / MAX(1u, safe / (kind == 3 ? 3 : 6));
 		a->nextDetail = now + MAX(now - p->lastMotion < 300 ? 100u : 12u, wait);
 		if (kind != 3)
 			a->nextImage = now + MAX(40u, wait);

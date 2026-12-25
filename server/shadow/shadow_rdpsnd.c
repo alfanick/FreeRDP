@@ -48,9 +48,9 @@ typedef struct
 	BOOL started;
 	BOOL failed;
 	size_t nextFormat;
-	ShadowAudioPressure pressure;
-	UINT16 normal;
-	UINT16 reduced;
+	ShadowSpeakerRate rate;
+	UINT64 lastSent;
+	UINT64 sent[256];
 #ifdef WITH_SHADOW_PULSE
 	x11ShadowAudio* audio;
 #endif
@@ -58,31 +58,85 @@ typedef struct
 
 static void rdpsnd_audio_sent(RdpsndServerContext* context, UINT32 bytes)
 {
-	const ShadowPlayback* playback = context->data;
+	ShadowPlayback* playback = context->data;
 	ShadowDeviceMetrics* devices = &playback->client->encoder->perf.devices;
+	if (!bytes)
+		return;
+	const UINT64 now = GetTickCount64();
+	const UINT64 last = playback->lastSent;
 	shadow_device_add(devices, SD_SPEAKER_BYTES, bytes);
-	if (bytes)
-		shadow_device_set(devices, SD_SPEAKER_ACTIVE, GetTickCount64());
+	shadow_device_set(devices, SD_SPEAKER_ACTIVE, now);
+	playback->sent[context->block_no] = now;
+	playback->lastSent = now;
+
+	/* Exclude the first packet after quiet and channel negotiation. AAC
+	 * accumulates 1024 samples, so some 20 ms calls produce no packet. */
+	if (!last || shadow_device_gauge(devices, SD_SPEAKER_RESUME_AT) > last)
+		return;
+	const UINT64 gap = now - last;
+	const AUDIO_FORMAT* format = &context->client_formats[context->selected_client_format];
+	const UINT64 expected = format->wFormatTag == WAVE_FORMAT_AAC_MS ? 40 : 20;
+	shadow_speaker_observe(devices, SD_SPEAKER_GAP, gap);
+	if (gap > expected + 10)
+	{
+		shadow_device_add(devices, SD_SPEAKER_LATE, 1);
+		shadow_device_set(devices, SD_SPEAKER_GAP_MS, gap);
+		shadow_device_set(devices, SD_SPEAKER_GAP_AT, now);
+	}
+	const ShadowDeviceCounter times[] = { SD_SPEAKER_NORMAL_MS, SD_SPEAKER_REDUCED_MS,
+		                                  SD_SPEAKER_EMERGENCY_MS };
+	shadow_device_add(devices, times[playback->rate.current], MIN(gap, 2000u));
 }
 
-/* Client formats may be filtered or reordered. Only use a matching pair
- * actually offered by this server and accepted at both bitrates. */
-static UINT16 rdpsnd_reduced_format(const RdpsndServerContext* context)
+static UINT rdpsnd_confirm(RdpsndServerContext* context, BYTE block, UINT16 stamp)
 {
-	if (context->clientVersion < 6 || context->qualityMode != DYNAMIC_QUALITY)
-		return UINT16_MAX;
+	ShadowPlayback* playback = context->data;
+	const UINT64 sent = playback->sent[block];
+	const UINT64 now = GetTickCount64();
+	/* A client can send two confirmations per block or none. Only take
+	 * the first plausible one. The 8-bit block number wraps in ~5 s,
+	 * and the returned 16-bit timestamp may include render latency. */
+	const UINT16 delta = (UINT16)(stamp - (UINT16)sent);
+	if (!sent || now - sent >= 4000 || (delta > 4000 && delta < UINT16_MAX - 250))
+		return CHANNEL_RC_OK;
+	playback->sent[block] = 0;
+	ShadowDeviceMetrics* devices = &playback->client->encoder->perf.devices;
+	shadow_speaker_observe(devices, SD_SPEAKER_CONFIRM, now - sent);
+	shadow_device_set(devices, SD_SPEAKER_CONFIRM_MS, now - sent);
+	shadow_device_set(devices, SD_SPEAKER_CONFIRM_AT, now);
+	return CHANNEL_RC_OK;
+}
+
+/* Filtered and reordered formats are normal. Require an exact match in
+ * both lists; never infer acceptance from the codec tag alone. */
+static UINT16 rdpsnd_variant(const RdpsndServerContext* context, UINT32 bytes)
+{
 	const AUDIO_FORMAT* normal = &context->client_formats[context->selected_client_format];
-	if (normal->wFormatTag != WAVE_FORMAT_AAC_MS && normal->wFormatTag != WAVE_FORMAT_OPUS)
+	if (context->clientVersion < 6 || context->qualityMode != DYNAMIC_QUALITY ||
+	    bytes >= normal->nAvgBytesPerSec)
 		return UINT16_MAX;
-	const UINT32 bytes = normal->nAvgBytesPerSec / 2;
 	for (size_t i = 0; i < context->num_server_formats; i++)
 	{
-		if (!shadow_audio_match(normal, &context->server_formats[i], bytes))
-			continue;
-		return (UINT16)shadow_audio_find(normal, context->client_formats,
-		                                 context->num_client_formats, bytes);
+		if (shadow_audio_match(normal, &context->server_formats[i], bytes))
+			return (UINT16)shadow_audio_find(normal, context->client_formats,
+			                                 context->num_client_formats, bytes);
 	}
 	return UINT16_MAX;
+}
+
+static ShadowSpeakerRate rdpsnd_rates(const RdpsndServerContext* context)
+{
+	const UINT16 index = context->selected_client_format;
+	const AUDIO_FORMAT* normal = &context->client_formats[index];
+	ShadowSpeakerRate rate = { .formats = { index, UINT16_MAX, UINT16_MAX } };
+	if (normal->wFormatTag == WAVE_FORMAT_AAC_MS)
+	{
+		rate.formats[1] = rdpsnd_variant(context, 8000);
+		rate.formats[2] = rdpsnd_variant(context, 3000);
+	}
+	else if (normal->wFormatTag == WAVE_FORMAT_OPUS)
+		rate.formats[1] = rdpsnd_variant(context, 6000);
+	return rate;
 }
 
 static BOOL rdpsnd_select_next(RdpsndServerContext* context)
@@ -102,9 +156,25 @@ static BOOL rdpsnd_select_next(RdpsndServerContext* context)
 				continue;
 
 			rdpShadowClient* client = playback->client;
-			playback->normal = i;
-			playback->reduced = rdpsnd_reduced_format(context);
-			playback->pressure = (ShadowAudioPressure){ 0 };
+			playback->rate = rdpsnd_rates(context);
+			/* Opt into live control before the first packet, while the
+			 * encoder can still choose a backend without losing PCM. */
+			const UINT16 minimum = playback->rate.formats[2] != UINT16_MAX
+			                           ? playback->rate.formats[2]
+			                           : playback->rate.formats[1];
+			if (minimum != UINT16_MAX)
+			{
+				/* Leave fixed playback untouched. If the policy is enabled
+				 * later, use the safe silence-only path for this stream. */
+				playback->rate.pauseOnly =
+				    !client->encoder->adaptive ||
+				    client->encoder->perf.predictive.mode == SHADOW_PREDICT_OFF ||
+				    !rdpsnd_server_prepare_bitrate(context, minimum);
+			}
+			playback->lastSent = 0;
+			ZeroMemory(playback->sent, sizeof(playback->sent));
+			shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_BPS,
+			                  8ULL * format->nAvgBytesPerSec);
 			shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_LIMITED, 0);
 			shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_FORMAT,
 			                  format->wFormatTag);
@@ -148,6 +218,7 @@ static BOOL rdpsnd_prepare(rdpShadowClient* client, BOOL dynamic)
 	rdpsnd->use_dynamic_virtual_channel = dynamic;
 	rdpsnd->deferFormats = dynamic;
 	rdpsnd->AudioSent = rdpsnd_audio_sent;
+	rdpsnd->ConfirmBlock = rdpsnd_confirm;
 	rdpsnd->latency = 20;
 
 	if (client->subsystem->rdpsndFormats)
@@ -213,6 +284,11 @@ void shadow_client_rdpsnd_uninit(rdpShadowClient* client)
 			x11_audio_stop(playback->audio);
 #endif
 		client->rdpsnd = nullptr;
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_BPS, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_GAP_AT, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_GAP_MS, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_CONFIRM_AT, 0);
+		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_CONFIRM_MS, 0);
 		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_FORMAT, 0);
 		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_ACTIVE, 0);
 		shadow_device_set(&client->encoder->perf.devices, SD_SPEAKER_LIMITED, 0);
@@ -287,32 +363,49 @@ static BOOL rdpsnd_poll(RdpsndServerContext* context)
 	return TRUE;
 }
 
-/* A new format index can reopen the playback device. Only switch in
- * silence, after the capture tail and any pending packets have drained.
- * vcmLock excludes the sound thread for the whole selection/rollback. */
+/* vcmLock serializes this with SendSamples. An in-place change takes
+ * effect on the next encoder frame, without changing the wire index. */
 static BOOL rdpsnd_adapt(RdpsndServerContext* context)
 {
 	ShadowPlayback* playback = context->data;
-	if (playback->reduced >= context->num_client_formats ||
-	    context->selected_client_format >= context->num_client_formats)
+	ShadowSpeakerRate* rate = &playback->rate;
+	if (context->selected_client_format >= context->num_client_formats ||
+	    (rate->formats[1] == UINT16_MAX && rate->formats[2] == UINT16_MAX))
 		return TRUE;
 	rdpShadowClient* client = playback->client;
 	ShadowDeviceMetrics* metrics = &client->encoder->perf.devices;
-	const UINT16 old = context->selected_client_format;
-	const BOOL reduced = old == playback->reduced;
-	const BOOL desired = shadow_audio_reduce(
-	    &playback->pressure, shadow_device_gauge(metrics, SD_PRESSURE), reduced, GetTickCount64());
-	if (reduced == desired || shadow_device_gauge(metrics, SD_SPEAKER_ACTIVE) ||
-	    MessageQueue_Size(client->SoundQueue))
+	const UINT64 now = GetTickCount64();
+	const UINT16 target =
+	    shadow_speaker_target(rate, shadow_device_gauge(metrics, SD_SPEAKER_PRESSURE), now);
+	if (target == rate->current)
 		return TRUE;
-	if (context->SelectFormat(context, desired ? playback->reduced : playback->normal) !=
-	    CHANNEL_RC_OK)
+	const UINT16 index = rate->formats[target];
+	if (index >= context->num_client_formats)
+		return TRUE;
+	if (rate->pauseOnly || !rdpsnd_server_set_bitrate(context, index))
 	{
-		/* SelectFormat invalidates the old index even on failure. */
-		playback->reduced = UINT16_MAX;
-		return context->SelectFormat(context, old) == CHANNEL_RC_OK;
+		/* Unsupported encoder. A new wire index may reopen the client
+		 * device, so wait for the silence tail and queued PCM to drain. */
+		rate->pauseOnly = TRUE;
+		if (shadow_device_gauge(metrics, SD_SPEAKER_ACTIVE) ||
+		    MessageQueue_Size(client->SoundQueue))
+			return TRUE;
+		const UINT16 old = context->selected_client_format;
+		if (context->SelectFormat(context, index) != CHANNEL_RC_OK)
+		{
+			/* SelectFormat invalidates the old index even on failure. */
+			rate->formats[1] = rate->formats[2] = UINT16_MAX;
+			return context->SelectFormat(context, old) == CHANNEL_RC_OK;
+		}
+		playback->lastSent = 0;
 	}
-	shadow_device_set(metrics, SD_SPEAKER_LIMITED, desired);
+	rate->lastDown = target > rate->current;
+	rate->changed = rate->since = now;
+	rate->current = target;
+	shadow_device_set(metrics, SD_SPEAKER_LIMITED, target > 0);
+	shadow_device_set(metrics, SD_SPEAKER_BPS,
+	                  8ULL * context->client_formats[index].nAvgBytesPerSec);
+	shadow_device_add(metrics, SD_SPEAKER_CHANGES, 1);
 	return TRUE;
 }
 

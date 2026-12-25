@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Digital Sound Processing - backend
@@ -26,6 +27,24 @@
 #include <freerdp/api.h>
 #include <freerdp/codec/audio.h>
 #include <freerdp/codec/dsp.h>
+
+#if defined(WITH_OPUS)
+#include <opus/opus.h>
+
+static inline BOOL dsp_opus_bitrate(OpusEncoder* encoder, UINT32 bitsPerSecond)
+{
+	opus_int32 old = 0;
+	opus_int32 actual = 0;
+	if (!encoder || opus_encoder_ctl(encoder, OPUS_GET_BITRATE(&old)) != OPUS_OK ||
+	    opus_encoder_ctl(encoder, OPUS_SET_BITRATE((opus_int32)bitsPerSecond)) != OPUS_OK)
+		return FALSE;
+	if (opus_encoder_ctl(encoder, OPUS_GET_BITRATE(&actual)) == OPUS_OK &&
+	    actual == (opus_int32)bitsPerSecond)
+		return TRUE;
+	(void)opus_encoder_ctl(encoder, OPUS_SET_BITRATE(old));
+	return FALSE;
+}
+#endif
 
 typedef struct
 {

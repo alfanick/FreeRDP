@@ -23,6 +23,9 @@ static struct
 {
 	size_t formats, creates, packets, bytes;
 	BOOL dynamic;
+	UINT16 index, stamp;
+	UINT32 sourceTime;
+	BYTE block;
 } wire;
 
 static BOOL receive(freerdp_peer* peer, UINT16 id, const BYTE* p, size_t n)
@@ -57,12 +60,16 @@ static BOOL send_channel(WINPR_ATTR_UNUSED freerdp_peer* peer, UINT16 id, const 
 	}
 	if (p[0] != SNDC_WAVE2 || n <= 16 || p[8] != (BYTE)(wire.packets + 1) || wire.dynamic != (id == DYN_ID))
 		return FALSE;
+	wire.index = (UINT16)(p[6] + 256 * p[7]);
+	wire.stamp = (UINT16)(p[4] + 256 * p[5]);
+	wire.block = p[8];
+	wire.sourceTime = p[12] | ((UINT32)p[13] << 8) | ((UINT32)p[14] << 16) | ((UINT32)p[15] << 24);
 	wire.packets++;
 	wire.bytes += n - 16;
 	return TRUE;
 }
 
-static BOOL negotiate(freerdp_peer* peer, const AUDIO_FORMAT* formats)
+static BOOL negotiate(freerdp_peer* peer, const AUDIO_FORMAT* formats, UINT16 count)
 {
 	BYTE data[128] = WINPR_C_ARRAY_INIT;
 	wStream buffer = WINPR_C_ARRAY_INIT;
@@ -75,16 +82,18 @@ static BOOL negotiate(freerdp_peer* peer, const AUDIO_FORMAT* formats)
 	}
 	Stream_Write_UINT8(s, SNDC_FORMATS);
 	Stream_Write_UINT8(s, 0);
-	Stream_Write_UINT16(s, 20 + 18 * 2);
+	Stream_Write_UINT16(s, (UINT16)(20 + 18 * count));
 	Stream_Write_UINT32(s, 1);
 	Stream_Zero(s, 10);
-	Stream_Write_UINT16(s, 2);
+	Stream_Write_UINT16(s, count);
 	Stream_Write_UINT8(s, 0);
 	Stream_Write_UINT16(s, 8);
 	Stream_Write_UINT8(s, 0);
 	/* Return PCM first. The server should still select its compressed offer. */
-	if (!audio_format_write(s, &formats[1]) || !audio_format_write(s, &formats[0]) ||
-	    !receive(peer, id, data, Stream_GetPosition(s)))
+	for (UINT16 i = 0; i < count; i++)
+		if (!audio_format_write(s, &formats[i < 2 ? 1 - i : i]))
+			return FALSE;
+	if (!receive(peer, id, data, Stream_GetPosition(s)))
 		return FALSE;
 	const BYTE quality[] = { 0x30, 1, SNDC_QUALITYMODE, 0, 4, 0, 0, 0, 0, 0 };
 	const size_t skip = wire.dynamic ? 0 : 2;
@@ -101,16 +110,96 @@ static BOOL negotiate(freerdp_peer* peer, const AUDIO_FORMAT* formats)
 		}                                                                            \
 	} while (0)
 
-static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec)
+/* Drive real encoders with two deterministic triangle waves. Discard one
+ * second of priming after each step and measure the next two seconds on
+ * the wire, not the nominal codec settings. AAC can overshoot at low rates. */
+static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
+{
+	RdpsndServerContext* context = client->rdpsnd;
+	const BOOL aac = codec->wFormatTag == WAVE_FORMAT_AAC_MS;
+	const UINT16 aacSteps[] = { 1, 2, 3, 2, 1 };
+	const UINT16 opusSteps[] = { 1, 2, 1 };
+	const UINT16* steps = aac ? aacSteps : opusSteps;
+	const size_t count = aac ? ARRAYSIZE(aacSteps) : ARRAYSIZE(opusSteps);
+	INT16 pcm[960 * 2];
+	UINT32 sample = 1;
+	BOOL inPlace = TRUE;
+	UINT32 stamp = UINT32_MAX - 1000;
+	size_t previous = 0;
+	for (size_t step = 0; step < count; step++)
+	{
+		const UINT16 index = steps[step];
+		const UINT32 target = context->client_formats[index].nAvgBytesPerSec * 8;
+		if (step && !rdpsnd_server_set_bitrate(context, index))
+		{
+#ifdef WITH_OPUS
+			if (!aac)
+				return FALSE;
+#endif
+			/* Wrappers lacking live rate control use the pause-only path. */
+			if (step > 1 && inPlace)
+				return FALSE;
+			inPlace = FALSE;
+			if (context->SelectFormat(context, index) != CHANNEL_RC_OK)
+				return FALSE;
+		}
+		size_t start = 0, packets = 0;
+		for (size_t i = 0; i < 150; i++, stamp += 20)
+		{
+			if (i == 50)
+			{
+				start = wire.bytes;
+				packets = wire.packets;
+			}
+			for (int n = 0; n < 960; n++)
+			{
+				sample = 1664525u * sample + 1013904223u;
+				pcm[2 * n] = (INT16)(abs(n % 96 - 48) * 400 - 9600 + (int)(sample >> 27));
+				pcm[2 * n + 1] =
+				    (INT16)(abs(n % 120 - 60) * 300 - 9000 + (int)((sample >> 16) & 31));
+			}
+			const size_t prior = wire.packets;
+			if (rdpsnd_server_send_samples_at(context, pcm, 960, stamp) != CHANNEL_RC_OK ||
+			    !WTSVirtualChannelManagerCheckFileDescriptor(client->vcm))
+				return FALSE;
+			if (wire.packets != prior &&
+			    (wire.index != (inPlace ? 1 : index) || wire.sourceTime != stamp ||
+			     wire.block != context->block_no))
+				return FALSE;
+		}
+		const size_t bps = (wire.bytes - start) * 4;
+		fprintf(stderr, "speaker %s %u Hz: %u target, %zu payload bit/s (%s)\n",
+		        aac ? "AAC" : "Opus", codec->nSamplesPerSec, target, bps,
+		        inPlace ? "stable index" : "pause-only");
+		if (wire.packets - packets < 80 || wire.packets - packets > 100 || bps < target / 2 ||
+		    bps > (aac ? target * 2 : target * 5 / 2) ||
+		    (step &&
+		     (index > steps[step - 1] ? bps * 10 >= previous * 9 : bps * 9 <= previous * 10)))
+			return FALSE;
+		previous = bps;
+	}
+	return TRUE;
+}
+
+static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec, BOOL adaptive)
 {
 	BOOL ok = FALSE;
 	freerdp_peer peer = WINPR_C_ARRAY_INIT;
 	rdpShadowEncoder encoder = WINPR_C_ARRAY_INIT;
 	rdpShadowSubsystem subsystem = WINPR_C_ARRAY_INIT;
 	rdpShadowClient client = WINPR_C_ARRAY_INIT;
-	AUDIO_FORMAT formats[] = { *codec, { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0, nullptr } };
+	AUDIO_FORMAT formats[] = {
+		*codec, { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0, nullptr }, *codec, *codec
+	};
+	const UINT16 count = codec->wFormatTag == WAVE_FORMAT_AAC_MS ? 4
+	                     : codec->wFormatTag == WAVE_FORMAT_OPUS ? 3
+	                                                             : 2;
+	formats[2].nAvgBytesPerSec /= 2;
+	formats[3].nAvgBytesPerSec = 3000;
 	subsystem.rdpsndFormats = formats;
-	subsystem.nRdpsndFormats = ARRAYSIZE(formats);
+	subsystem.nRdpsndFormats = count;
+	encoder.adaptive = TRUE;
+	encoder.perf.predictive.mode = adaptive ? SHADOW_PREDICT_AUTO : SHADOW_PREDICT_OFF;
 	client.encoder = &encoder;
 	client.subsystem = &subsystem;
 	client.activated = TRUE;
@@ -144,7 +233,7 @@ static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec)
 	shadow_client_rdpsnd_tick(&client);
 	CHECK(WTSVirtualChannelManagerCheckFileDescriptor(client.vcm));
 	CHECK(wire.formats == 1 && wire.dynamic == (result == ACCEPT));
-	CHECK(negotiate(&peer, formats));
+	CHECK(negotiate(&peer, formats, count));
 	shadow_client_rdpsnd_tick(&client);
 	CHECK(client.rdpsnd &&
 	      shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) == codec->wFormatTag);
@@ -166,12 +255,47 @@ static BOOL playback(enum outcome result, const AUDIO_FORMAT* codec)
 	if (codec->wFormatTag != WAVE_FORMAT_PCM)
 	{
 		CHECK(wire.bytes < 8 * sizeof(pcm));
+		CHECK(!rdpsnd_server_set_bitrate(client.rdpsnd, 0));
+		if (!adaptive)
+		{
+			/* The peer accepted 24 kbps, but the server started with
+			 * adaptive playback off. No low-rate setup should have run. */
+			CHECK(!rdpsnd_server_set_bitrate(client.rdpsnd, 3));
+			ok = TRUE;
+			goto out;
+		}
+		CHECK(verify_rates(&client, codec));
+		CHECK(wire.packets > 256);
+		const BYTE confirm[] = { 0x30,       1, SNDC_WAVECONFIRM, 0,
+			                     4,          0, (BYTE)wire.stamp, (BYTE)(wire.stamp >> 8),
+			                     wire.block, 0 };
+		CHECK(receive(&peer, DYN_ID, confirm, sizeof(confirm)));
+		shadow_client_rdpsnd_tick(&client);
+		CHECK(shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_CONFIRM_AT));
+		if (codec->wFormatTag == WAVE_FORMAT_AAC_MS)
+		{
+			/* Set up a fresh 128/64-only ladder. Emergency preparation
+			 * must not happen midstream or survive a codec reset. */
+			CHECK(!rdpsnd_server_prepare_bitrate(client.rdpsnd, 3));
+			CHECK(client.rdpsnd->SelectFormat(client.rdpsnd, 1) == CHANNEL_RC_OK);
+			if (rdpsnd_server_prepare_bitrate(client.rdpsnd, 2))
+			{
+				CHECK(rdpsnd_server_set_bitrate(client.rdpsnd, 2));
+				CHECK(!rdpsnd_server_set_bitrate(client.rdpsnd, 3));
+			}
+		}
 		shadow_client_rdpsnd_failed(&client);
 		CHECK(client.rdpsnd &&
 		      shadow_device_gauge(&encoder.perf.devices, SD_SPEAKER_FORMAT) == WAVE_FORMAT_PCM);
 	}
 	else
-		CHECK(wire.bytes == sizeof(pcm) * 25);
+	{
+		CHECK(wire.bytes == sizeof(pcm) * 25 && wire.stamp == 480 && wire.sourceTime == 480);
+		CHECK(rdpsnd_server_send_samples_at(client.rdpsnd, pcm, 480, 0x1234fffc) == CHANNEL_RC_OK);
+		CHECK(rdpsnd_server_send_samples_at(client.rdpsnd, pcm, 480, 0x12350006) == CHANNEL_RC_OK);
+		CHECK(WTSVirtualChannelManagerCheckFileDescriptor(client.vcm));
+		CHECK(wire.sourceTime == 0x1234fffc && wire.packets == 26);
+	}
 
 	ok = TRUE;
 out:
@@ -190,9 +314,16 @@ int TestShadowAudio(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 	const AUDIO_FORMAT pcm = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0, nullptr };
 	if (!WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()))
 		return -1;
-	if (freerdp_dsp_supports_format(&aac, TRUE) && !playback(ACCEPT, &aac))
+	if (freerdp_dsp_supports_format(&aac, TRUE) &&
+	    (!playback(ACCEPT, &aac, TRUE) || !playback(ACCEPT, &aac, FALSE)))
 		return -1;
-	if (freerdp_dsp_supports_format(&opus, TRUE) && !playback(ACCEPT, &opus))
+#ifdef WITH_DSP_FFMPEG
+	AUDIO_FORMAT aac441 = aac;
+	aac441.nSamplesPerSec = 44100;
+	if (freerdp_dsp_supports_format(&aac441, TRUE) && !playback(ACCEPT, &aac441, TRUE))
 		return -1;
-	return playback(REJECT, &pcm) && playback(TIMEOUT, &pcm) ? 0 : -1;
+#endif
+	if (freerdp_dsp_supports_format(&opus, TRUE) && !playback(ACCEPT, &opus, TRUE))
+		return -1;
+	return playback(REJECT, &pcm, FALSE) && playback(TIMEOUT, &pcm, FALSE) ? 0 : -1;
 }

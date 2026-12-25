@@ -30,6 +30,7 @@
 #include <winpr/assert.h>
 #include <winpr/cast.h>
 #include <winpr/print.h>
+#include <winpr/sysinfo.h>
 #include <winpr/stream.h>
 
 #include <freerdp/freerdp.h>
@@ -542,6 +543,44 @@ out:
 	return error;
 }
 
+static BOOL rdpsnd_server_bitrate(RdpsndServerContext* context, UINT16 variant, BOOL prepare)
+{
+	if (!context || !context->priv)
+		return FALSE;
+	BOOL ok = FALSE;
+	EnterCriticalSection(&context->priv->lock);
+	const UINT16 current = context->selected_client_format;
+	if (current < context->num_client_formats && variant < context->num_client_formats &&
+	    context->qualityMode == DYNAMIC_QUALITY && context->clientVersion >= CHANNEL_VERSION_WIN_7)
+	{
+		const AUDIO_FORMAT* wire = &context->client_formats[current];
+		const AUDIO_FORMAT* target = &context->client_formats[variant];
+		/* Keep the wire index stable. A new index can reopen the client
+		 * decoder even when only the nominal average bitrate differs. */
+		if (audio_format_compatible(wire, target) && !wire->cbSize && !target->cbSize &&
+		    wire->nBlockAlign == target->nBlockAlign && target->nAvgBytesPerSec <= UINT32_MAX / 8 &&
+		    wire->nAvgBytesPerSec <= UINT32_MAX / 8)
+		{
+			const UINT32 bps = target->nAvgBytesPerSec * 8;
+			ok = freerdp_dsp_set_bitrate(context->priv->dsp_context,
+			                             prepare ? wire->nAvgBytesPerSec * 8 : bps,
+			                             prepare ? bps : 0);
+		}
+	}
+	LeaveCriticalSection(&context->priv->lock);
+	return ok;
+}
+
+BOOL rdpsnd_server_prepare_bitrate(RdpsndServerContext* context, UINT16 minimum)
+{
+	return rdpsnd_server_bitrate(context, minimum, TRUE);
+}
+
+BOOL rdpsnd_server_set_bitrate(RdpsndServerContext* context, UINT16 variant)
+{
+	return rdpsnd_server_bitrate(context, variant, FALSE);
+}
+
 /**
  * Send Training PDU (2.2.3.1)
  *
@@ -839,7 +878,8 @@ out:
 }
 
 /* Wrapper function to send WAVE or WAVE2 PDU depending on client connected */
-static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wTimestamp)
+static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wTimestamp,
+                                         UINT32 sourceTime)
 {
 	const BYTE* src = nullptr;
 	size_t length = 0;
@@ -855,7 +895,7 @@ static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wT
 
 	if (context->clientVersion >= CHANNEL_VERSION_WIN_8)
 		return rdpsnd_server_send_wave2_pdu(context, context->selected_client_format, src, length,
-		                                    FALSE, wTimestamp, wTimestamp);
+		                                    FALSE, wTimestamp, sourceTime);
 	else
 		return rdpsnd_server_send_wave_pdu(context, wTimestamp);
 }
@@ -865,8 +905,8 @@ static UINT rdpsnd_server_send_audio_pdu(RdpsndServerContext* context, UINT16 wT
  *
  * @return 0 on success, otherwise a Win32 error code
  */
-static UINT rdpsnd_server_send_samples(RdpsndServerContext* context, const void* buf,
-                                       size_t nframes, UINT16 wTimestamp)
+static UINT rdpsnd_server_send_samples_int(RdpsndServerContext* context, const void* buf,
+                                           size_t nframes, UINT32 sourceTime, BOOL separateClock)
 {
 	UINT error = CHANNEL_RC_OK;
 
@@ -885,6 +925,11 @@ static UINT rdpsnd_server_send_samples(RdpsndServerContext* context, const void*
 
 	while (nframes > 0)
 	{
+		if (!context->priv->out_pending_frames)
+		{
+			context->priv->out_source_time = separateClock ? sourceTime : 0;
+			context->priv->out_separate_clock = separateClock;
+		}
 		const size_t cframes =
 		    MIN(nframes, context->priv->out_frames - context->priv->out_pending_frames);
 		size_t cframesize = cframes * context->priv->src_bytes_per_frame;
@@ -897,7 +942,11 @@ static UINT rdpsnd_server_send_samples(RdpsndServerContext* context, const void*
 
 		if (context->priv->out_pending_frames >= context->priv->out_frames)
 		{
-			if ((error = rdpsnd_server_send_audio_pdu(context, wTimestamp)))
+			/* MS-RDPEA 2.2.3.10: distinguish creation time and capture time.
+			 * Legacy SendSamples supplies one 16-bit stamp for both. */
+			const UINT16 stamp = separateClock ? (UINT16)GetTickCount64() : (UINT16)sourceTime;
+			const UINT32 capture = separateClock ? context->priv->out_source_time : sourceTime;
+			if ((error = rdpsnd_server_send_audio_pdu(context, stamp, capture)))
 			{
 				WLog_ERR(TAG, "rdpsnd_server_send_audio_pdu failed with error %" PRIu32 "", error);
 				break;
@@ -908,6 +957,18 @@ static UINT rdpsnd_server_send_samples(RdpsndServerContext* context, const void*
 out:
 	LeaveCriticalSection(&context->priv->lock);
 	return error;
+}
+
+static UINT rdpsnd_server_send_samples(RdpsndServerContext* context, const void* buf,
+                                       size_t nframes, UINT16 wTimestamp)
+{
+	return rdpsnd_server_send_samples_int(context, buf, nframes, wTimestamp, FALSE);
+}
+
+UINT rdpsnd_server_send_samples_at(RdpsndServerContext* context, const void* buf, size_t nframes,
+                                   UINT64 sourceTime)
+{
+	return rdpsnd_server_send_samples_int(context, buf, nframes, (UINT32)sourceTime, TRUE);
 }
 
 /**
@@ -986,9 +1047,12 @@ static UINT rdpsnd_server_close(RdpsndServerContext* context)
 			WLog_ERR(TAG, "Pending audio frame exists while no format selected.");
 			error = ERROR_INVALID_DATA;
 		}
-		else if ((error = rdpsnd_server_send_audio_pdu(context, 0)))
+		else
 		{
-			WLog_ERR(TAG, "rdpsnd_server_send_audio_pdu failed with error %" PRIu32 "", error);
+			const UINT16 stamp = context->priv->out_separate_clock ? (UINT16)GetTickCount64() : 0;
+			if ((error =
+			         rdpsnd_server_send_audio_pdu(context, stamp, context->priv->out_source_time)))
+				WLog_ERR(TAG, "rdpsnd_server_send_audio_pdu failed with error %" PRIu32 "", error);
 		}
 	}
 

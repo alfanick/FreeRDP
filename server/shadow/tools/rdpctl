@@ -59,7 +59,7 @@ def request(command):
         sock.bind(str(Path(tmp) / "c"))
         sock.connect(str(path))
         sock.send(command.encode("ascii"))
-        data = json.loads(sock.recv(4096))
+        data = json.loads(sock.recv(8192))
         if "error" in data:
             raise SystemExit(data["error"])
         return data
@@ -93,6 +93,11 @@ def show(d):
     print("Speakers", fmt.get(d["speaker_format"], hex(d["speaker_format"])),
           "  Microphone", fmt.get(d["mic_format"], hex(d["mic_format"])),
           "  Camera", ("hardware" if d["camera_hw"] else "software") if d["camera_bytes"] else "idle")
+    if d.get("speaker_bps"):
+        state = "recovering" if d["speaker_recovery"] else "protected" if d["speaker_protected"] else "normal"
+        print(f'Audio   {d["speaker_payload_kbps"]}/{d["speaker_bps"] // 1000} kbps sent/target   '
+              f'{d["speaker_queue_frames"] / 48:.1f} ms queued   '
+              f'{d["speaker_dropped_frames"] / 48:.1f} ms dropped   {state}')
 
 
 def main():

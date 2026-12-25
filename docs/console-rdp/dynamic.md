@@ -71,11 +71,11 @@ journalctl --user -u console-rdp.service -n 60
 
 `exact` reports whether the requested size is applied. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
 
-The listener accepts one display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. If the desktop refuses a valid size, the staging build restores the original layout and fits the picture inside the requested canvas. Bars can appear in this fallback. Pointer and touch coordinates follow the visible picture. An invalid size or an unavailable fit uses the regular display geometry. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
+The listener accepts one display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. If the desktop refuses a valid size, Console RDP restores the original layout and fits the picture inside the requested canvas. Bars can appear in this fallback. Pointer and touch coordinates follow the visible picture. An invalid size or an unavailable fit uses the regular display geometry. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
 
 Private recovery files in `$XDG_RUNTIME_DIR` let the user service retry after a crash. If you see `restore_failed`, reconnect any missing displays, unlock locally if necessary, then restart `console-rdp.service` as your user. Inspect the journal before changing the layout again. Recovery is scoped to the original graphical session.
 
-## Rotation diagnostics on the 0.5.2 staging branch
+## Rotation diagnostics in 0.5.2
 
 Run `rdpctl dynamic status --json` before and after rotating. Compare the following fields while connected.
 
@@ -89,6 +89,8 @@ Run `rdpctl dynamic status --json` before and after rotating. Compare the follow
 | `pending`, `first_frame_ms` | A resize stays pending through the first repaint. The timer starts when the server begins applying the layout and ends when it sends that frame. It excludes the settling interval and client display time. |
 
 For a temporary diagnostic run, set `FREERDP_SHADOW_ROTATION_TRACE=1` in the user service environment. The journal records Display Control setup, layout dimensions, angles and scale factors. Remove the setting after testing.
+
+## Tested with 0.5.2
 
 A Linux RDP client completed two 2752 × 1976 → 1976 × 2752 → 2752 × 1976 cycles on X11 and in Arch Linux VMs running Plasma 6.8.4, GNOME 51.2 and Hyprland 0.57.2. Checks covered asymmetric markers, a circle, clicks, keyboard input and restoration. X11 tests also exercised suspended output, classic RDP reactivation and fallback. A Linux test harness using FreeRDP’s native Android layout sender verified 2400 × 1080 → 1080 × 2400 → 2400 × 1080. Windows App on Android has not been tested on a device.
 

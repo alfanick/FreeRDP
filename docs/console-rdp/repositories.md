@@ -22,10 +22,10 @@ Expect exactly one primary key with the fingerprint above. Signing subkeys have 
 
 ## Verify the bootstrap or release assets
 
-To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.5.1. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.5.2. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
 
 ```bash
-version=0.5.1
+version=0.5.2
 release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
 (
   set -euo pipefail

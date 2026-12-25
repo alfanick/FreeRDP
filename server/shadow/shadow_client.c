@@ -3086,8 +3086,10 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	EnterCriticalSection(&surface->lock);
 	/* A layout change can complete between capture and encoding. Transfer
 	 * ownership of the damage to the mandatory first full repaint. */
-	const LONG phase = InterlockedCompareExchange(&client->resizing, 0, 0);
+	/* The writer sets APPLYING before incrementing the generation. Read in
+	 * reverse order so an old repaint cannot complete the next layout. */
 	const LONG generation = InterlockedCompareExchange(&client->layoutGeneration, 0, 0);
+	const LONG phase = InterlockedCompareExchange(&client->resizing, 0, 0);
 	UINT32 width = 0, height = 0;
 	const BOOL fitted = shadow_fit_size(client, surface, &width, &height);
 	if (client->dynamicPeer &&

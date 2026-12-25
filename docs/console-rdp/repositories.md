@@ -22,10 +22,10 @@ Expect exactly one primary key with the fingerprint above. Signing subkeys have 
 
 ## Verify the bootstrap or release assets
 
-To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.4.0. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.4.1. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
 
 ```bash
-version=0.4.0
+version=0.4.1
 release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
 (
   set -euo pipefail
@@ -51,7 +51,7 @@ Choose the entry matching the host's distribution. Mint tracks its Ubuntu base.
 | --- | --- |
 | Ubuntu 24.04 or Mint 22.x | `noble` |
 | Ubuntu 26.04 or Mint 27.x | `resolute` |
-| Debian 13 or Raspberry Pi OS Trixie (64-bit X11) | `trixie` |
+| Debian 13 or [Raspberry Pi OS Trixie](raspberry-pi.md) (64-bit X11) | `trixie` |
 
 Run from the temporary directory with the verified key. Set `suite` to the value from the table. Inspect existing files with these names before replacing them.
 

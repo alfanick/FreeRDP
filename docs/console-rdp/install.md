@@ -12,7 +12,7 @@ Share one monitor in an existing Linux X11 or Wayland session with one RDP clien
 
 ## Raspberry Pi OS
 
-Use the **64-bit Trixie desktop**. Check that `dpkg --print-architecture` prints `arm64`. A 64-bit kernel with 32-bit `armhf` packages is unsupported. In `sudo raspi-config`, select **Advanced Options → Wayland → X11 (Openbox)**. Reboot, sign in and run setup. The default labwc Wayland desktop lacks the interfaces required for safe remote control. The desktop test used the official ARM64 image under emulation. Hardware-specific acceleration and performance on physical boards are unverified.
+Follow the [Raspberry Pi OS guide](raspberry-pi.md) to check your architecture and select X11 with Openbox on the 64-bit Trixie desktop before running setup.
 
 ## Run setup
 

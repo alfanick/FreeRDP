@@ -45,7 +45,7 @@
           Built on FreeRDP
         </div>
         <h1 id="headline">Your Linux<br>desktop.<br><em>Anywhere.</em></h1>
-        <p>Use <strong>Windows App on iPad</strong> to control the desktop already open on your Linux PC. Pick up where you left off, with your apps and files in place.</p>
+        <p>Use <strong>Windows App on iPad</strong> to control your existing X11 or Wayland desktop. Pick up where you left off, with your Linux apps and files in place.</p>
         <div class="actions">
           <a class="button primary" href="#install"><svg class="icon" aria-hidden="true"><use href="#download"/></svg>Install on Linux</a>
           <a class="button" href="#how">Connect an iPad <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
@@ -69,7 +69,7 @@
           <li><img src="assets/archlinux.svg" alt="">Arch Linux</li>
           <li><img src="assets/omarchy.svg" alt="">Omarchy</li>
           <li><img src="assets/nixos.svg" alt="">NixOS</li>
-          <li><img src="assets/processor.svg" alt="">Raspberry Pi OS</li>
+          <li><a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/raspberry-pi.md" aria-label="Raspberry Pi OS setup guide"><img src="assets/processor.svg" alt="">Raspberry Pi OS</a></li>
         </ul>
       </div>
     </div>
@@ -145,9 +145,9 @@
             <code>curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash</code>
           </div>
           <p class="resources"><a href="setup.sh">Inspect installer</a> · <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/repositories.md">Manual install</a> · <a href="#packages">Verify packages</a></p>
-          <p>Where available, <code>setup.sh</code> uses your distribution’s package manager. APT, DNF or pacman can then update Console RDP with your other apps, including through automatic updates that allow third-party repositories.</p>
+          <p><code>setup.sh</code> uses APT, DNF or pacman where available. Automatic updates work when your distribution allows them for third-party repositories.</p>
           <h3>Choose what to share</h3>
-          <p>Start with <strong>Desktop</strong> for screen and input. <strong>Full iPad</strong> adds read/write drives, rich clipboard, speakers, microphone, cameras and touch. Each feature needs support and permission from the client and desktop. Pick <strong>Custom</strong> for individual controls. Run <code>console-rdp setup</code> to change your choices later.</p>
+          <p><strong>Desktop</strong> shares your screen, keyboard and pointer. <strong>Full iPad</strong> adds read/write drives, rich clipboard, audio, microphone, cameras and touch where supported. Pick <strong>Custom</strong> to choose individually. Change settings with <code>console-rdp setup</code>.</p>
         </div>
       </div>
     </section>
@@ -160,7 +160,7 @@
       </div>
       <div class="questions">
         <details id="desktops">
-          <summary>Which Linux desktops have you tested?</summary>
+          <summary>Which desktops have you tested on x86-64?</summary>
           <table>
             <thead><tr><th scope="col">Distribution</th><th scope="col">Desktop session</th></tr></thead>
             <tbody>
@@ -168,34 +168,28 @@
               <tr><th scope="row">Omarchy stable</th><td>Hyprland on Wayland</td></tr>
               <tr><th scope="row">Ubuntu 26.04</th><td>KDE Plasma and GNOME on Wayland</td></tr>
               <tr><th scope="row">Linux Mint 27</th><td>X11</td></tr>
-              <tr><th scope="row">Raspberry Pi OS Trixie</th><td>X11 on emulated ARM64</td></tr>
             </tbody>
           </table>
-          <p>We tested Raspberry Pi OS in an emulator and the other desktops on x86-64. We haven’t tested physical Raspberry Pi boards. On Sway and niri we checked protocol availability only.</p>
-          <p>Other combinations with the same desktop interfaces should work, though we haven’t tested each one.</p>
+          <p>Other combinations with the same desktop interfaces should work, though we haven’t tested each one. On Sway and niri we checked protocol availability only.</p>
         </details>
         <details id="security">
           <summary>Is the connection encrypted, including UDP?</summary>
-          <p>Yes. TLS protects the main TCP connection. Network Level Authentication (NLA) checks your credentials before you can access the desktop.</p>
-          <p>When both devices use <a href="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/df18a918-58f6-4022-8843-b2c7ec47b948">reliable RDP-UDP</a>, a separate TLS handshake protects the data on that channel. Console RDP requires TLS 1.2 or newer for UDP. If UDP setup fails, the session continues over encrypted TCP.</p>
-          <p>Use a unique RDP password and compare the certificate’s SHA-256 fingerprint with the one setup prints. Check any unexpected change before accepting it.</p>
-          <p>For access away from home, connect both devices to <strong>WireGuard, Tailscale or another private VPN</strong>. Choose the VPN interface in setup and keep both TCP and UDP ports off the public internet.</p>
+          <p>Yes. Network Level Authentication (NLA) checks your credentials before desktop access. TLS protects TCP, and <a href="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/df18a918-58f6-4022-8843-b2c7ec47b948">reliable RDP-UDP</a> uses a separate TLS 1.2 or newer connection. If UDP setup fails, encrypted TCP stays available.</p>
+          <p>Use a unique RDP password and verify the certificate fingerprint against the one setup prints. For remote access, choose a <strong>WireGuard, Tailscale or other private VPN</strong> interface. Keep both ports off the public internet.</p>
         </details>
         <details>
           <summary>Which distributions and processors can I use?</summary>
           <p>Signed packages cover Ubuntu 24.04 and 26.04, Linux Mint 22 and 27, Debian 13 and Fedora 44 and 45 on x86-64 and ARM64. Arch Linux and Omarchy stable use separate x86-64 pacman repositories.</p>
-          <p>For Raspberry Pi OS Trixie (64-bit), choose an <strong>X11 session</strong> before running setup. The default labwc Wayland session is unsupported. Setup uses the Debian 13 ARM64 package.</p>
-          <p>On NixOS 26.11, setup builds from signed source using pinned Nix inputs. Run setup again to update your user profile. If you use the NixOS module, update through your system configuration.</p>
+          <p>On <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/nix/README.md">NixOS 26.11</a>, setup builds from signed source with pinned inputs. Update through setup or your NixOS module.</p>
         </details>
         <details>
           <summary>How do I approve Wayland sharing?</summary>
-          <p>On Linux, approve sharing for the selected monitor. On GNOME, turn on <strong>Allow Remote Interaction</strong>. On Hyprland, approve input and optional clipboard access in the Console RDP prompt. Your desktop may ask again after login. If you lock the desktop, unlock it locally before reconnecting.</p>
-          <p>Check access with <code>console-rdp status</code>. Run <code>console-rdp reauthorize</code> to request permission again. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#wayland-approval">Wayland guide</a> for details.</p>
+          <p>Approve one monitor on Linux. On GNOME, enable <strong>Allow Remote Interaction</strong>. On Hyprland, approve input and optional clipboard access separately. Your desktop may ask again after login. Unlock locally before reconnecting.</p>
+          <p>Run <code>console-rdp reauthorize</code> to renew <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#wayland-approval">Wayland permissions</a>.</p>
         </details>
         <details>
           <summary>Does the server need root access?</summary>
-          <p>No. Console RDP starts as a systemd user service when you sign in. Your account controls it with <code>systemctl --user</code>. Package installation and updates use administrator privileges.</p>
-          <p>The standard camera and microphone use PipeWire. Optional system changes, such as enabling the GeoClue location bridge or configuring a virtual camera kernel module, need separate administrator access.</p>
+          <p>No. Console RDP starts as a systemd user service at sign-in. Package installation, updates and optional system changes such as the GeoClue location bridge need administrator access.</p>
         </details>
         <details>
           <summary>Can someone at the computer see what I do?</summary>
@@ -203,20 +197,16 @@
         </details>
         <details>
           <summary>Do I need an iPad, a particular GPU or UDP?</summary>
-          <p>Other native RDP clients can connect. Optional hardware acceleration uses VAAPI on compatible GPUs, including supported AMD hardware. UDP and hardware acceleration have separate off switches. TCP and software graphics are available when the client or system lacks support.</p>
+          <p>No. Other native RDP clients work too. TCP and software encoding are available by default. You can switch off UDP and VAAPI acceleration independently, including on AMD GPUs.</p>
+          <p>To try <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">experimental HEVC or AV1</a>, run <code>rdpctl codec auto</code> and reconnect. Our iPad negotiated Progressive.</p>
         </details>
         <details>
-          <summary>Can I try HEVC or AV1?</summary>
-          <p>These experimental desktop codecs are off by default. Run <code>rdpctl codec auto</code> on Linux and reconnect to try HEVC420, then AV1, then standard graphics. We tested VAAPI HEVC and software AV1 with a Linux FreeRDP client. Our iPad client offered neither codec and used Progressive.</p>
-          <p>Use <code>rdpctl codec default</code> to restore your saved preference for new connections. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">codec guide</a> for other choices.</p>
-        </details>
-        <details>
-          <summary>Where are my iPad files after reconnecting?</summary>
-          <p>With storage sharing and the drive shortcut enabled, reopen <code>~/RDP-Drives</code> from your Linux home folder. Console RDP recovers the shortcut if a restart left a disconnected mount behind. See the <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md#sharing-devices">iPad storage guide</a>.</p>
+          <summary>Where are my iPad files?</summary>
+          <p>Enable <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/ipad.md#sharing-devices">storage sharing and the drive shortcut</a>, then open <code>~/RDP-Drives</code> in your Linux home folder.</p>
         </details>
         <details>
           <summary>Does my iPad continuously send camera and microphone data?</summary>
-          <p>PipeWire requests a stream only when a Linux app opens the device. Close the last app using it to stop the stream. A preview or level meter can keep it active. Location requires separate setup and client support.</p>
+          <p>No. PipeWire requests a stream when an app opens the device and stops it after the last app closes it. A preview or level meter can keep the stream active.</p>
         </details>
         <details id="packages">
           <summary>How do I verify the packages?</summary>

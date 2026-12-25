@@ -85,8 +85,10 @@ def check_site(folder, source=False):
         require(f"assets/{logo}.svg" in parser.urls and label in credits, f"Missing logo or credit for {label}")
     require({"security", "desktops", "packages"} <= parser.ids, "Missing FAQ section")
     require("Raspberry Pi is a trademark of Raspberry Pi Ltd" in credits, "Missing Raspberry Pi credit")
-    require("Raspberry Pi OS Trixie" in html and "emulated ARM64" in html and "labwc" in html,
-            "Missing Raspberry Pi OS test and session limitations")
+    require(REPO + "blob/x11-console/docs/console-rdp/raspberry-pi.md" in parser.urls
+            and "assets/processor.svg" in parser.urls, "Missing Raspberry Pi OS guide or logo")
+    require(all(term not in html.lower() for term in ("labwc", "raspi-config", "emulated arm64")),
+            "Keep Raspberry Pi OS session details in the dedicated guide")
     require("reliable RDP-UDP" in html and "TLS 1.2" in html and "NLA" in html, "Missing channel security guidance")
     if source:
         require(
@@ -133,10 +135,15 @@ def main():
         fingerprint and fingerprint[1] in (DOCS / "repositories.md").read_text(),
         "Installer pin missing from verification guide",
     )
+    pi = (DOCS / "raspberry-pi.md").read_text()
+    require(all(term in pi for term in ("dpkg --print-architecture", "arm64", "X11", "labwc", "QEMU")),
+            "Missing Pi architecture, desktop or emulation information")
     for page in [ROOT / "README.md", *DOCS.rglob("*.md")]:
         content = page.read_text()
-        if page.name in ("README.md", "install.md"):
+        if page.name in ("README.md", "install.md", "raspberry-pi.md"):
             require(COMMAND in content, f"{page}: install command missing")
+        if page.name in ("README.md", "install.md"):
+            require("raspberry-pi.md)" in content, f"{page}: missing Pi guide link")
         for url in re.findall(r"\]\(([^ )]+)\)", content):
             check_link(page, url)
         for script in re.findall(r"```(?:bash|sh)\n(.+?)```", content, re.S):

@@ -45,6 +45,14 @@ PACMAN_INCLUDE = "Include = /etc/pacman.d/console-rdp.conf"
 PACMAN_OWNER = Path("/etc/pacman.d/console-rdp.key-owner")
 OMA_HOOK = HOME / ".config/omarchy/hooks/pre-refresh-pacman.d/console-rdp"
 OMA_BIN = Path("/usr/share/omarchy/bin")
+RPI_ISSUE = Path("/etc/rpi-issue")
+PI_LABWC = {"LABWC", "RPD-LABWC"}
+PI_LABWC_HINT = (
+    "Raspberry Pi OS labwc cannot reliably report screen locks. "
+    "Run sudo raspi-config, choose Advanced Options > Wayland > X11 (Openbox), "
+    "reboot, sign in and run setup again. "
+    "https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/raspberry-pi.md"
+)
 FEATURE = "FREERDP_SHADOW_"
 SYSTEM_PATH = "/usr/bin:/usr/sbin:/bin:/sbin"
 
@@ -645,6 +653,11 @@ def adopt_desktop():
         return candidates[0]
 
     sid, data = session()
+    # The Pi login manager calls the session rpd-labwc, while labwc
+    # exports labwc:wlroots. Neither a forwarded DISPLAY nor LockedHint=no
+    # makes this desktop safe to share.
+    if data["Type"] == "wayland" and data.get("Desktop", "").upper() in PI_LABWC and RPI_ISSUE.is_file():
+        raise SetupError(PI_LABWC_HINT)
 
     def environment():
         reply = run("systemctl", "--user", "show-environment", "--output=json")
@@ -775,13 +788,10 @@ def portal_display():
         raise SetupError("Open a terminal inside the Wayland desktop and try again.")
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
     desktops = set(desktop.upper().split(":"))
+    if desktops.intersection(PI_LABWC) and RPI_ISSUE.is_file():
+        raise SetupError(PI_LABWC_HINT)
     if "HYPRLAND" in desktops:
         return "Hyprland"
-    if "LABWC" in desktops and Path("/etc/rpi-issue").exists():
-        raise SetupError(
-            "Raspberry Pi OS needs X11. In sudo raspi-config select Advanced Options > "
-            "Wayland > X11 (Openbox), reboot, then run setup again."
-        )
     if not desktops.intersection({"GNOME", "KDE"}):
         raise SetupError(
             "Wayland control supports KDE Plasma, GNOME and Hyprland. "

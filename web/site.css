@@ -134,6 +134,7 @@ em { color: var(--accent); font-style: normal; }
 .platforms p { color: #696a63; white-space: nowrap; }
 .platforms ul { flex: 1; gap: 15px; flex-wrap: wrap; }
 .platforms li { gap: 9px; font-size: 1.06rem; font-weight: 780; color: #484a43; letter-spacing: -.04em; white-space: nowrap; }
+.platforms a { display: flex; align-items: center; gap: inherit; text-decoration-thickness: 1px; }
 .platforms img { width: 27px; height: 27px; opacity: .7; }
 
 .sharing {

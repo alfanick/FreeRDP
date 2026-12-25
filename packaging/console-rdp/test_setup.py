@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Console RDP setup without a desktop, network or system changes."""
 
-from contextlib import redirect_stdout, ExitStack
+from contextlib import redirect_stderr, redirect_stdout, ExitStack
 import errno
 import importlib.util
 import io
@@ -341,6 +341,57 @@ class SetupTests(unittest.TestCase):
             run.return_value.stdout = "arm64\n"
             self.assertTrue(installer.apt_architecture_matches("aarch64"))
 
+    def test_raspberry_pi_labwc_blocks_setup_before_install_and_reports_fallback(self):
+        self.wayland("labwc:wlroots")
+        issue = self.config / "rpi-issue"
+        issue.touch()
+        info = {"ID": "debian", "VERSION_ID": "13"}
+        with (
+            patch.object(installer, "RPI_ISSUE", issue),
+            patch.object(installer, "LIB", self.config),
+            patch.object(installer.platform, "freedesktop_os_release", return_value=info),
+            patch.object(installer.platform, "machine", return_value="aarch64"),
+            patch.object(installer, "run", return_value=Mock(returncode=0, stdout="arm64\n")),
+            patch.object(installer, "addresses", return_value=[self.ip]),
+            patch.object(installer, "portal_runtime", return_value=self.config),
+            patch.object(installer, "portal_property") as probe,
+            patch.object(installer, "update_packages") as update,
+            patch.object(installer, "configure") as configure,
+            patch.object(installer, "execute") as execute,
+            patch.dict(os.environ, SSH_TTY="", SSH_CONNECTION=""),
+            patch("os.getuid", return_value=1000),
+            patch("os.umask"),
+            patch.object(sys.stdin, "isatty", return_value=True),
+        ):
+            with (
+                patch.object(sys, "argv", ["console-rdp", "doctor", "--json"]),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(installer.main(), 1)
+                result = json.loads(output.getvalue())
+            self.assertFalse(result["ready"])
+            self.assertNotIn("X11", result["checks"])
+            wayland = result["checks"]["Wayland"]
+            self.assertEqual(wayland["status"], "blocked")
+            for phrase in ("labwc", "screen locks", "sudo raspi-config", "X11 (Openbox)", "raspberry-pi.md"):
+                self.assertIn(phrase, wayland["detail"])
+            os.environ["XDG_CURRENT_DESKTOP"] = "rpd-labwc"
+            with (
+                patch.object(sys, "argv", ["console-rdp", "setup"]),
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(installer.main(), 1)
+                self.assertIn("[blocked] Wayland   " + wayland["detail"], output.getvalue())
+                self.assertIn("before installing", errors.getvalue())
+            probe.assert_not_called()
+            update.assert_not_called()
+            configure.assert_not_called()
+            execute.assert_not_called()
+            issue.unlink()
+            with self.assertRaisesRegex(installer.SetupError, "Wayland control supports"):
+                installer.portal_display()
+
     def test_nix_profile_and_module(self):
         root = Path(__file__).resolve().parents[2]
         self.assertIn(
@@ -483,6 +534,14 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(installer.SetupError):
                 installer.adopt_desktop()
             sessions.pop()
+            issue = self.config / "rpi-issue"
+            issue.touch()
+            with (
+                patch.dict(local, Type="wayland", Desktop="rpd-labwc"),
+                patch.object(installer, "RPI_ISSUE", issue),
+                self.assertRaisesRegex(installer.SetupError, "labwc cannot reliably report screen locks"),
+            ):
+                installer.adopt_desktop()
             self.assertEqual(confirm.call_count, 1)
             confirm.side_effect = lambda *a: local.update(LockedHint="yes") or True
             with self.assertRaisesRegex(installer.SetupError, "changed|unlocked"):

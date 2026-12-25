@@ -42,6 +42,9 @@ async function check() {
       await page.evaluate(() => document.fonts.ready);
       assert.equal(await page.locator(".meta a").textContent(), "v" + version);
       assert.equal(await page.locator(".platforms img").count(), 8);
+      const pi = page.locator(".platforms a", { hasText: "Raspberry Pi OS" });
+      assert.equal(await pi.getAttribute("href"), "https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/raspberry-pi.md");
+      assert.ok(await pi.locator('img[src="assets/processor.svg"]').isVisible());
       const rows = await page.locator(".platforms li").evaluateAll(items =>
         new Set(items.map(item => Math.round(item.getBoundingClientRect().top))).size);
       assert.equal(rows, width <= 600 ? 4 : width <= 1060 ? 2 : 1, "platform rows at " + width);

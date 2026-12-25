@@ -133,6 +133,35 @@ def main():
 
         wait(input_received, "pointer and keyboard delivery")
         print("Screen, pointer and keyboard OK", flush=True)
+        if os.environ.get("VM_DISTRO") == "pi":
+            # Pi X11 runs at depth 24. Its cursor is native to the RDP client
+            # and therefore absent from screenshots of the framebuffer.
+            assert state["desktop"].lower() == "x11", state["desktop"]
+            d.xfixes_query_version()
+
+            def cursor_at(x, y):
+                cursor = d.xfixes_get_cursor_image(root)
+                return (cursor.x, cursor.y) == (x, y) and any(p >> 24 for p in cursor.cursor_image)
+
+            wait(lambda: cursor_at(width // 2 - 90, height // 2 - 75), "visible cursor at click")
+            # Exercise a drag across the receiver. A single synthetic warp
+            # can be coalesced by the client before XInput reports motion.
+            dest = (width // 2 + 100, height // 2 + 80)
+            xtest.fake_input(d, X.ButtonPress, 1)
+            for offset in range(9, -1, -1):
+                xtest.fake_input(d, X.MotionNotify, x=dest[0] - 20 * offset, y=dest[1])
+                d.sync()
+                time.sleep(.05)
+            xtest.fake_input(d, X.ButtonRelease, 1)
+            d.sync()
+            wait(lambda: cursor_at(*dest), "visible cursor after motion")
+            position = (
+                'systemd-run --user --quiet --wait --pipe --collect python3 -c "'
+                "import gi; gi.require_version('Gdk','3.0'); from gi.repository import Gdk; "
+                'print(Gdk.Display.get_default().get_default_seat().get_pointer().get_position()[1:])"'
+            )
+            wait(lambda: remote(position) == str(dest), "guest pointer matching client cursor")
+            print("Visible client cursor and guest pointer agree", flush=True)
         mount = '"$XDG_RUNTIME_DIR"/rdp-drives/check-*'
         assert wait(lambda: remote("cat " + mount + "/request 2>/dev/null")) == marker
         remote("cd " + mount + " && printf %s " + marker + " > response")

@@ -17,7 +17,7 @@ curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash
 
 [Inspect the installer](setup.sh) or [verify the packages](docs/console-rdp/repositories.md). Setup uses APT, DNF or pacman where available, so your usual system updates can also update Console RDP. On [NixOS](nix/README.md), choose a dedicated user profile or a declarative module.
 
-Use an **X11 desktop** or **KDE Plasma, GNOME or Hyprland on Wayland**. The server runs as your desktop user through `systemd --user`. See the [supported systems and Raspberry Pi OS instructions](docs/console-rdp/install.md#before-you-install).
+Use an **X11 desktop** or **KDE Plasma, GNOME or Hyprland on Wayland**. The server runs as your desktop user through `systemd --user`. Check the [supported systems](docs/console-rdp/install.md#before-you-install) or follow the [Raspberry Pi OS guide](docs/console-rdp/raspberry-pi.md).
 
 1. Pick a trusted interface, IP address and monitor. Choose **Desktop**, **Full iPad** or **Custom**. Set a separate RDP password when prompted. On Wayland, [approve screen and input access](docs/console-rdp/install.md#wayland-approval) on the local desktop.
 2. In [Windows App on iPad](docs/console-rdp/ipad.md), tap **+ → PC**, enter the address from setup and choose which devices to share. Other native RDP clients can connect too.
@@ -46,7 +46,7 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.4.0](docs/console-rdp/releases/console-rdp-v0.4.0.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.4.1](docs/console-rdp/releases/console-rdp-v0.4.1.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 

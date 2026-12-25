@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.4.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.4.1 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -158,6 +158,8 @@ The [build workflow](../../.github/workflows/console-rdp.yml) requires both pacm
 Run [arch-install](../../packaging/console-rdp/vm/arch-install) or [omarchy-install](../../packaging/console-rdp/vm/omarchy-install) with a directory containing that lane’s three pacman artifacts. Use [pi-install](../../packaging/console-rdp/vm/pi-install) with a Trixie ARM64 DEB for the emulated Raspberry Pi OS desktop. Give each test a fresh absolute `VM_DIR` with mode 0700 and a unique loopback `VM_PORT` and following port. These tests operate only on new guest disks. The software-only Arch and NixOS Hyprland guests use a local XDPH picker for their only output. Omarchy uses the stock ISO and picker. Shut down guests after a local run and discard their private test credentials with the VM directory.
 
 The [daily rolling check](../../.github/workflows/console-rdp-rolling.yml) verifies immutable release assets against the pinned key and probes package compatibility. A library mismatch rebuilds both lanes at the same signed source revision with an incremented pacman pkgrel. Both VM checks, test signing and upstream security review must pass before publishing a separate signed packaging revision. The product version and Nix inputs stay fixed.
+
+For the local Pi check, start with an empty private VM directory. The harness tests the stock labwc session, crashes and restores the guest’s screen locker, and unlocks through the guest’s virtual keyboard. It then selects Openbox inside the VM, verifies cursor position and RDP interaction, reboots and repeats the client checks. Keep the monitor socket, logs and test credentials private. Record the desktop and image version in the [Pi guide](raspberry-pi.md) when retesting.
 
 ## Review upstream and licensing
 

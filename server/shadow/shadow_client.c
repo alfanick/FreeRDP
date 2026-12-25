@@ -2023,7 +2023,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	    freerdp_settings_get_bool(client->context.settings, FreeRDP_GfxPlanar))
 	{
 		const UINT16 chosen = shadow_activity_select(enc, tiles, count, moved);
-		if (chosen && keyPending && a->captured >= a->key)
+		if (chosen > a->pointerTiles && keyPending && a->captured >= a->key)
 			a->bypass = TRUE;
 		a->remaining = chosen < count;
 		if (a->remaining)
@@ -2109,6 +2109,16 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 		enc->perf.sentCodecId = cmd->codecId;
 	enc->perf.frameBytes += cmd->length;
 	shadow_rfx_commit_tiles(enc, data, stride, all, original, cmd->length);
+	/* Only a completed frame can advance the embedded cursor reference. */
+	a->sentPointer = a->pointer;
+	a->sentGeneration = a->pointerGeneration;
+	if (a->pointerTiles)
+	{
+		a->pointerSent = GetTickCount64();
+		a->pointerFrames++;
+	}
+	if (!a->pointerOnly && !a->urgent)
+		a->lastScene = GetTickCount64();
 	if (!enc->tileLogged)
 	{
 		WLog_INFO(TAG, "Adaptive %s tile updates enabled",
@@ -3290,6 +3300,11 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			 * the live surface again during this round. */
 			ShadowPerformance* perf = &client->encoder->perf;
 			perf->activity.urgent = FALSE;
+			perf->activity.pointerTiles = 0;
+			perf->activity.pointerOnly = FALSE;
+			const BOOL overlay = output == surface && !server->shareSubRect && fullframegfx;
+			perf->activity.pointerGeneration = overlay ? surface->cursorGeneration : 0;
+			perf->activity.pointer = overlay ? surface->cursorBounds : (RECTANGLE_16){ 0 };
 			perf->activity.captured = surface->capturedAt;
 			perf->activity.focus = (output == surface) ? surface->focusBounds : (RECTANGLE_16){ 0 };
 			const UINT16 sw = (UINT16)(surfaceRect.right - surfaceRect.left);

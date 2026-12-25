@@ -203,6 +203,7 @@ static void collect(ShadowTotals* total, rdpShadowEncoder* e, const Negotiation*
 	total->analyzed += a->analyzed;
 	total->copiedPixels += a->copiedPixels;
 	total->mediaFrames += a->mediaFrames;
+	total->pointerFrames += a->pointerFrames;
 	merge(&total->input, &a->inputLatency);
 	merge(&total->response, &a->responseLatency);
 	merge(&total->detail, &a->detailLatency);
@@ -276,6 +277,7 @@ static void predictive(Snapshot* out, const ShadowTotals* t, const rdpShadowEnco
 	number(out, "analysis_tiles", t->analyzed);
 	number(out, "copied_pixels", t->copiedPixels);
 	number(out, "media_frames", t->mediaFrames);
+	number(out, "pointer_frames", t->pointerFrames);
 	histogram(out, "input", &t->input);
 	histogram(out, "response", &t->response);
 	histogram(out, "detail", &t->detail);

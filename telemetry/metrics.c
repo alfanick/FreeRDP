@@ -25,6 +25,7 @@ static const struct field counters[] = {
 	  "Encoded interactive payload bytes", 1 },
 	{ "interactive_frames", "predictive_interactive_frames_total", "Interactive frames sent", 1 },
 	{ "copied_pixels", "predictive_scroll_pixels_total", "Pixels reused during scrolling", 1 },
+	{ "pointer_frames", "predictive_pointer_frames_total", "Frames prioritizing the embedded pointer", 1 },
 	{ "media_frames", "predictive_media_frames_total", "Frames scheduled as media", 1 },
 	{ "dynamic_resizes", "dynamic_resizes_total", "Exact desktop sizes applied", 1 },
 	{ "dynamic_fallbacks", "dynamic_fallbacks_total", "Rejected dynamic layouts", 1 },

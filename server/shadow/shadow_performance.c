@@ -492,13 +492,15 @@ static void control(rdpShadowEncoder* e)
 			    "\"predictive_cpu_us\":%" PRIu64 ",\"budget_us\":%u,\"budget_exhaustions\":%" PRIu64
 			    ","
 			    "\"interactive_frames\":%" PRIu64 ",\"interactive_bytes\":%" PRIu64 ","
-			    "\"pending_text\":%u,\"pending_image\":%u,\"video_target_fps\":%u,\"video_"
+			    "\"pointer_frames\":%" PRIu64 ",\"pending_text\":%u,\"pending_image\":%u,"
+			    "\"video_target_fps\":%u,\"video_"
 			    "divisor\":%u}",
 			    shadow_predictive_name(model->mode), shadow_predictive_name(model->effective),
 			    shadow_activity_name(a, now), model->pressure, model->safeKbps, link->baseMs,
 			    link->queueMs, link->forecastMs, (UINT32)(100 * link->confidence), model->cpuUs,
 			    model->budgetUs, model->exhaustions, a->interactiveFrames, a->interactiveBytes,
-			    a->pendingText, a->pendingImage, now < a->videoUntil ? a->videoFps : 0,
+			    a->pointerFrames, a->pendingText, a->pendingImage,
+			    now < a->videoUntil ? a->videoFps : 0,
 			    now < a->videoUntil ? a->scale : 1);
 			count = (n > 0 && (size_t)n < left) ? count + n - 1 : 0;
 		}
@@ -781,6 +783,12 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 		if (link->queued * 8ULL > safe * 40ULL && age < 120)
 			return TRUE;
 		if (key && age >= 5)
+			return FALSE;
+		/* A coalesced pointer may pass video pacing and background byte
+		 * debt. Keep the send queue guard and leave room for a key. */
+		if (a->sentGeneration && a->pointerInput > a->pointerSent &&
+		    now - a->pointerInput < 100 && age >= 12 && now - a->pointerSent >= 16 &&
+		    shadow_encoder_inflight_frames(e) < MIN(6u, e->maxInFlight))
 			return FALSE;
 		if (now < a->streamUntil && age >= 28 && shadow_encoder_inflight_frames(e) < 5)
 			return FALSE;

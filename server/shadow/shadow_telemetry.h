@@ -28,7 +28,7 @@ typedef struct
 	UINT64 devices[SHADOW_DEVICE_COUNTER_COUNT];
 	ShadowFilterTotals tcp, udp;
 	UINT64 costs[SHADOW_COST_COUNT], cpuUs, exhaustions, backoffs, reductions;
-	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames;
+	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames, pointerFrames;
 	ShadowLatency ack, encode, input, response, detail, analysis;
 } ShadowTotals;
 

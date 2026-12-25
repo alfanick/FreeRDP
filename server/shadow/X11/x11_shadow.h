@@ -114,6 +114,8 @@ struct x11_shadow_subsystem
 	UINT32 cursorWidth;
 	UINT32 cursorHeight;
 	UINT64 cursorId;
+	RECTANGLE_16 cursorInk;
+	UINT64 cursorGeneration;
 	BYTE* cursorPixels;
 	UINT32 cursorMaxWidth;
 	UINT32 cursorMaxHeight;

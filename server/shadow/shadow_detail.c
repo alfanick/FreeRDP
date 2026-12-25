@@ -282,7 +282,7 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 		const BYTE* src = data + t.y * (size_t)stride + t.x * 4;
 		const size_t idx = index_of(cmd->width, &t);
 		const RECTANGLE_16 r = rect(&t);
-		const BOOL priority = adaptive && a->urgent && lossless;
+		const BOOL priority = adaptive && lossless && (a->urgent || i < a->pointerTiles);
 		const BOOL canCrop = priority && a->regions[idx].exact;
 		if (adaptive)
 			a->regions[idx].exact = 0;

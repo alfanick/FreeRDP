@@ -175,6 +175,7 @@ class Telemetry(unittest.TestCase):
                     predictive_interval_ms=50, video_fps=15, video_scale=2,
                     analysis_us=7300, filter_us=700, predictive_us=8000, process_us=5000000,
                     pending_text=7, pending_image=37, interactive_bytes=4500, analysis_tiles=40,
+                    pointer_frames=234,
                     exhaustions=2, cpu_backoffs=1, congestion_backoffs=3)
         snap["devices"].update(drive_limited=1, camera_limited=1)
         for event in ("input", "analysis", "detail", "response"):
@@ -204,7 +205,8 @@ class Telemetry(unittest.TestCase):
                          'delay_trend{transport="tcp"} -0.073',
                          'log_rate_residual{transport="tcp"} -0.075',
                          'throttled{component="drive"} 1', 'pending_tiles{component="text"} 7',
-                         'video_detail_ratio 0.5', 'interactive_ack_seconds_sum 2.345',
+                         'pointer_frames_total 234', 'video_detail_ratio 0.5',
+                         'interactive_ack_seconds_sum 2.345',
                          'input_to_frame_seconds_count 13', 'refinement_seconds_count 13',
                          'analysis_seconds_bucket{le="+Inf"} 13'):
                 self.assertIn("console_rdp_predictive_" + line + "\n", body)

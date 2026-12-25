@@ -56,6 +56,30 @@ static void shadow_input_hint(rdpShadowClient* client, UINT16 flags)
 		a->wake = now + 12;
 }
 
+/* Native RDP cursors move independently. Only accelerate a known embedded
+ * pointer, and let a burst of events share one new capture. */
+static BOOL shadow_embedded_pointer(const rdpShadowClient* client)
+{
+	return client->encoder && client->activated && client->mayView && !client->inLobby &&
+	       !client->suppressOutput && client->encoder->perf.predictive.active &&
+	       client->encoder->perf.activity.sentGeneration != 0;
+}
+
+static void shadow_pointer_hint(rdpShadowClient* client)
+{
+	if (!shadow_embedded_pointer(client))
+		return;
+	ShadowActivity* a = &client->encoder->perf.activity;
+	rdpShadowSubsystem* sub = client->server->subsystem;
+	const UINT64 now = GetTickCount64();
+	a->pointerInput = now;
+	a->nextDetail = MAX(a->nextDetail, now + 125);
+	if (now >= a->pointerWake && sub->captureBackend && !strcmp(sub->captureBackend, "X11") &&
+	    sub->MsgPipe &&
+	    MessageQueue_Post(sub->MsgPipe->In, nullptr, SHADOW_MSG_IN_POINTER_WAKE_ID, nullptr, nullptr))
+		a->pointerWake = now + 16;
+}
+
 /* A key in rdpShadowClient::keysDown: the scan code with its extended flags */
 #define KEY_INDEX_EXTENDED 0x100
 #define KEY_INDEX_EXTENDED1 0x200
@@ -401,10 +425,13 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 
 	if ((flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL | PTR_FLAGS_WHEEL_NEGATIVE)) == 0)
 	{
+		const BOOL changed = client->pointerX != x || client->pointerY != y;
 		client->pointerX = x;
 		client->pointerY = y;
 
-		if ((client->pointerX == subsystem->pointerX) && (client->pointerY == subsystem->pointerY))
+		/* A fast A -> B -> A can return before the next capture of B. */
+		if ((!changed || !shadow_embedded_pointer(client)) &&
+		    (client->pointerX == subsystem->pointerX) && (client->pointerY == subsystem->pointerY))
 		{
 			flags &= ~PTR_FLAGS_MOVE;
 
@@ -430,6 +457,9 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 				a->scrollUntil = GetTickCount64() + 220;
 				a->streamUntil = 0;
 			}
+			else if (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 |
+			                  PTR_FLAGS_BUTTON3))
+				shadow_pointer_hint(client);
 			if (flags & PTR_FLAGS_DOWN)
 			{
 				a->anchor = (RECTANGLE_16){ 0 };
@@ -471,7 +501,10 @@ static BOOL shadow_input_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xD
 	const BOOL rc =
 	    IFCALLRESULT(TRUE, subsystem->RelMouseEvent, subsystem, client, flags, xDelta, yDelta);
 	if (rc && subsystem->RelMouseEvent)
+	{
 		count_input(client, SD_INPUT_POINTER);
+		shadow_pointer_hint(client);
+	}
 	if (rc)
 	{
 		/* a relative event has both kinds of buttons, and one bit for down */
@@ -513,7 +546,10 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 	const BOOL rc =
 	    IFCALLRESULT(TRUE, subsystem->ExtendedMouseEvent, subsystem, client, flags, x, y);
 	if (rc && subsystem->ExtendedMouseEvent)
+	{
 		count_input(client, SD_INPUT_POINTER);
+		shadow_pointer_hint(client);
+	}
 	if (rc)
 		shadow_input_button_mark(client, shadow_input_xbutton_index(flags),
 		                         (flags & PTR_XFLAGS_DOWN) != 0);

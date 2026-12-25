@@ -81,11 +81,18 @@ void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
 	ShadowActivity* a = &p->activity;
 	const UINT64 now = GetTickCount64();
 	a->urgent = FALSE;
+	a->pointerOnly = FALSE;
+	a->pointerTiles = 0;
 	if (!p->predictive.active)
 		return;
 	if (!e->gfxSnapshotValid)
 	{
+		/* A full first frame establishes the delivered cursor position. */
+		const RECTANGLE_16 pointer = a->pointer;
+		const UINT64 generation = a->pointerGeneration;
 		shadow_activity_clear(a);
+		a->pointer = pointer;
+		a->pointerGeneration = generation;
 		return;
 	}
 	if (!shadow_activity_grid(a, e->gfxSnapshotWidth, e->gfxSnapshotHeight))
@@ -270,13 +277,47 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 	ShadowPerformance* p = &e->perf;
 	ShadowActivity* a = &p->activity;
 	const UINT64 now = GetTickCount64();
-	if (!p->predictive.active || !a->regions || !count || moved ||
-	    (!a->key && now >= a->streamUntil))
+	const BOOL pointer = a->pointerGeneration && a->sentGeneration &&
+	                     a->pointerGeneration != a->sentGeneration;
+	const BOOL typing = a->key || now < a->streamUntil;
+	if (!p->predictive.active || !a->regions || !count || moved || (!typing && !pointer))
 		return count;
 	const UINT64 start = shadow_predictive_begin(&p->predictive, now);
 	if (!start)
 		return count;
-	const UINT16 selected = select_changes(e, tiles, count, now);
+
+	/* A captured cursor is part of the desktop. Erase the last delivered
+	 * shape and paint the new one in the same frame. Never split this set
+	 * with text selection or mistake it for a keyboard response. */
+	UINT16 prefix = 0;
+	if (pointer)
+	{
+		for (UINT16 i = 0; i < count; i++)
+		{
+			const RFX_RECT t = tiles[i];
+			if (overlaps(&t, &a->sentPointer, 0) || overlaps(&t, &a->pointer, 0))
+			{
+				tiles[i] = tiles[prefix];
+				tiles[prefix++] = t;
+			}
+		}
+	}
+	a->pointerTiles = prefix;
+	UINT16 selected = count;
+	if (typing && count > prefix)
+		selected = prefix + select_changes(e, tiles + prefix, count - prefix, now);
+	else if (prefix && count > prefix)
+	{
+		/* Bound the work queued ahead of the next movement, but give
+		 * continuous background animation a regular turn. */
+		const UINT64 gap = p->predictive.pressure || p->predictive.safeKbps < 4000 ? 160 : 85;
+		if (now - a->lastScene < gap)
+		{
+			selected = prefix;
+			a->nextBulk = MIN(now + 55, a->lastScene + gap);
+		}
+	}
+	a->pointerOnly = prefix && prefix == selected;
 	shadow_predictive_charge(&p->predictive, start, SHADOW_COST_MOTION);
 	return selected;
 }
@@ -317,7 +358,7 @@ const BYTE* shadow_activity_filter(rdpShadowEncoder* e, const BYTE* src, UINT32 
 		if (!(i % 16))
 			expired = shadow_predictive_expired(&p->predictive, start);
 		const size_t offset = t->y * (size_t)step + t->x * 4;
-		if (expired || !r->ui || r->motion < 2 ||
+		if (expired || !r->ui || r->motion < 2 || overlaps(t, &a->pointer, 0) ||
 		    (r->ui != 2 && (side < 8 || r->motion < 4 || overlaps(t, &a->anchor, 64))))
 		{
 			for (UINT32 j = 0; j < t->height; j++)
@@ -354,7 +395,7 @@ void shadow_activity_feedback(rdpShadowEncoder* e, UINT64 bytes, UINT64 now)
 	ShadowPerformance* p = &e->perf;
 	ShadowActivity* a = &p->activity;
 	ShadowPredictive* model = &p->predictive;
-	if (!model->active || now >= a->videoUntil || !a->videoFps || a->urgent)
+	if (!model->active || now >= a->videoUntil || !a->videoFps || a->urgent || a->pointerOnly)
 		return;
 	a->mediaFrames++;
 	const UINT64 budget = (UINT64)model->safeKbps * 1000 / (8 * a->videoFps);

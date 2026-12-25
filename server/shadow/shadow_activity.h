@@ -19,6 +19,13 @@ typedef struct
 	BYTE* filtered;
 	size_t capacity;
 	RECTANGLE_16 focus, anchor;
+	/* Screen-local bounds for embedded pointers. The previous position is
+	 * the last one delivered, even if several captures were skipped. */
+	RECTANGLE_16 pointer, sentPointer;
+	UINT64 pointerGeneration, sentGeneration;
+	UINT64 pointerWake, pointerInput, pointerSent, lastScene;
+	UINT16 pointerTiles;
+	BOOL pointerOnly;
 	UINT64 captured, key, lastKey, wake, scrollUntil, streamUntil, nextBulk, videoUntil;
 	UINT64 lastHeavy, nextDetail, nextImage, lastStep;
 	UINT32 heavy, scale, videoFps, stable, pendingText, pendingImage;
@@ -26,7 +33,7 @@ typedef struct
 	BOOL urgent, remaining, bypass;
 	UINT64 ackStart[64];
 	UINT32 ackId[64];
-	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames;
+	UINT64 interactiveBytes, interactiveFrames, analyzed, copiedPixels, mediaFrames, pointerFrames;
 	ShadowLatency inputLatency, responseLatency, detailLatency, analysisLatency;
 } ShadowActivity;
 

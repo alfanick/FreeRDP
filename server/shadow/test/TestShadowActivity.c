@@ -146,6 +146,50 @@ static void video(rdpShadowEncoder* e)
 	assert(shadow_activity_filter(e, src, STEP, all, COUNT) == src);
 }
 
+static void pointer_priority(rdpShadowEncoder* e)
+{
+	ShadowActivity* a = &e->perf.activity;
+	ShadowPredictive* p = &e->perf.predictive;
+	shadow_activity_clear(a);
+	e->gfxSnapshotValid = TRUE;
+	shadow_predictive_init(p, "high", tick);
+	memset(pixels, 0x44, sizeof(pixels));
+	frame(e, FALSE);
+	p->safeKbps = 2000;
+	/* A clipped pointer jumps across the screen during unrelated animation.
+	 * Both footprints must arrive before any of the intervening tiles. */
+	a->sentPointer = (RECTANGLE_16){ 59, 52, 72, 61 };
+	a->pointer = (RECTANGLE_16){ WIDTH - 2, HEIGHT - 2, WIDTH, HEIGHT };
+	a->sentGeneration = 1;
+	a->pointerGeneration = 4;
+	a->lastScene = tick;
+	RFX_RECT tiles[] = { all[3], all[1], all[COUNT - 1], all[0], all[8] };
+	const UINT16 n = ARRAYSIZE(tiles);
+	assert(shadow_activity_select(e, tiles, n, FALSE) == 3);
+	assert(a->pointerOnly && a->pointerTiles == 3 && !a->urgent && !a->anchor.right);
+	assert(index_at(a, &tiles[0]) == 1 && index_at(a, &tiles[1]) == COUNT - 1 &&
+	       index_at(a, &tiles[2]) == 0);
+	/* A simultaneous key must still anchor at the responding line. */
+	a->captured = a->key = a->lastKey = ++tick;
+	shadow_activity_observe(e, src, STEP, tiles, n, FALSE);
+	assert(shadow_activity_select(e, tiles, n, FALSE) > 3);
+	assert(!a->pointerOnly && a->urgent && a->anchor.left >= 3 * 64);
+	/* A hidden sprite must get erased. A move operation stays atomic. */
+	a->key = a->streamUntil = 0;
+	a->pointer = (RECTANGLE_16){ 0 };
+	shadow_activity_observe(e, src, STEP, tiles, n, FALSE);
+	assert(shadow_activity_select(e, tiles, n, FALSE) == 2);
+	assert(a->pointerOnly && !a->urgent);
+	shadow_activity_observe(e, src, STEP, tiles, n, TRUE);
+	assert(shadow_activity_select(e, tiles, n, TRUE) == n && !a->pointerTiles);
+	/* Background must eventually get a turn even with a moving pointer. */
+	tick += 200;
+	shadow_activity_observe(e, src, STEP, tiles, n, FALSE);
+	assert(shadow_activity_select(e, tiles, n, FALSE) == n && a->pointerTiles == 2);
+	assert(!a->pointerOnly);
+	shadow_activity_clear(a);
+}
+
 static void denial_and_reset(rdpShadowEncoder* e)
 {
 	ShadowActivity* a = &e->perf.activity;
@@ -189,6 +233,7 @@ int main(void)
 	bulk(&e);
 	video(&e);
 	denial_and_reset(&e);
+	pointer_priority(&e);
 	puts("Shadow activity tests passed");
 	return 0;
 }

@@ -830,7 +830,7 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 {
 	int x = 0;
 	int y = 0;
-	int n = 0;
+	const BOOL wasVisible = subsystem->cursorOnMonitor && subsystem->cursorInk.right;
 	rdpShadowServer* server = nullptr;
 	rdpShadowSurface* surface = nullptr;
 	server = subsystem->common.server;
@@ -862,14 +862,28 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 		subsystem->cursorWidth = ci->width;
 		subsystem->cursorHeight = ci->height;
 		subsystem->cursorId = ci->cursor_serial;
-		n = ci->width * ci->height;
 		pDstPixel = WINPR_PACKED_ALIGN_CAST(UINT32*, subsystem->cursorPixels);
 
-		for (int k = 0; k < n; k++)
+		/* Measure once per shape. A theme can leave most of the sprite
+		 * transparent or supply a completely invisible pointer. */
+		RECTANGLE_16 ink = { ci->width, ci->height, 0, 0 };
+		for (UINT16 row = 0; row < ci->height; row++)
 		{
-			/* XFixesCursorImage.pixels is in *unsigned long*, which may be 8 bytes */
-			*pDstPixel++ = (UINT32)ci->pixels[k];
+			for (UINT16 col = 0; col < ci->width; col++)
+			{
+				/* XFixesCursorImage.pixels is unsigned long, possibly 8 bytes. */
+				const UINT32 pixel = (UINT32)ci->pixels[row * ci->width + col];
+				*pDstPixel++ = pixel;
+				if (subsystem->overlayCursor && (pixel >> 24))
+				{
+					ink.left = MIN(ink.left, col);
+					ink.top = MIN(ink.top, row);
+					ink.right = MAX(ink.right, (UINT16)(col + 1));
+					ink.bottom = (UINT16)(row + 1);
+				}
+			}
 		}
+		subsystem->cursorInk = ink;
 
 		XFree(ci);
 		if (!subsystem->overlayCursor && x11_shadow_pointer_alpha_update(subsystem) < 0)
@@ -914,7 +928,12 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 		y = MIN(y, rect->bottom - 1);
 	}
 
-	if ((x != (INT64)subsystem->common.pointerX) || (y != (INT64)subsystem->common.pointerY))
+	const BOOL moved =
+	    (x != (INT64)subsystem->common.pointerX) || (y != (INT64)subsystem->common.pointerY);
+	const BOOL visible = subsystem->cursorOnMonitor && subsystem->cursorInk.right;
+	if (subsystem->overlayCursor && (wasVisible != visible || (visible && (moved || getImage))))
+		subsystem->cursorGeneration++;
+	if (moved)
 	{
 		subsystem->common.pointerX = (UINT32)MAX(0, x);
 		subsystem->common.pointerY = (UINT32)MAX(0, y);
@@ -924,35 +943,70 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 	return 1;
 }
 
-WINPR_ATTR_NODISCARD
-static int x11_shadow_handle_xevent(x11ShadowSubsystem* subsystem, XEvent* xevent)
+/* Use the same scaled hotspot and clipping as x11_shadow_overlay_cursor.
+ * A sprite overhanging a monitor edge must never wrap into the next row. */
+static RECTANGLE_16 x11_cursor_bounds(const x11ShadowSubsystem* sub)
 {
+	if (!sub->overlayCursor || !sub->cursorOnMonitor || !sub->cursorInk.right)
+		return (RECTANGLE_16){ 0 };
+	const INT64 x = (INT64)sub->common.pointerX - sub->cursorHotX;
+	const INT64 y = (INT64)sub->common.pointerY - sub->cursorHotY;
+	const INT64 left = MAX(x + sub->cursorInk.left, sub->content.left);
+	const INT64 top = MAX(y + sub->cursorInk.top, sub->content.top);
+	const INT64 right = MIN(x + sub->cursorInk.right, sub->content.right);
+	const INT64 bottom = MIN(y + sub->cursorInk.bottom, sub->content.bottom);
+	if (right <= left || bottom <= top)
+		return (RECTANGLE_16){ 0 };
+	return (RECTANGLE_16){ (UINT16)left, (UINT16)top, (UINT16)right, (UINT16)bottom };
+}
+
+/* XQueryPointer and XSync can leave events in Xlib after draining the
+ * socket. Check that queue before each capture, even without fd readiness.
+ * Bound each batch so a busy root window cannot starve the capture loop. */
+WINPR_ATTR_NODISCARD
+static BOOL x11_shadow_drain_events(x11ShadowSubsystem* sub, BOOL readable)
+{
+	BOOL cursorChanged = FALSE;
+	XLockDisplay(sub->display);
+	for (unsigned i = 0; i < 128; i++)
+	{
+		if (XEventsQueued(sub->display, QueuedAlready) <= 0)
+		{
+			if (!readable || XEventsQueued(sub->display, QueuedAfterReading) <= 0)
+				break;
+			readable = FALSE;
+		}
+		/* Hold the display lock from the check through removal so that
+		 * XNextEvent never waits for another event. */
+		XEvent event;
+		XNextEvent(sub->display, &event);
 #ifdef WITH_SHADOW_XRANDR
-	if (subsystem->randrEvents && (xevent->type == subsystem->randrEvents + RRNotify ||
-	                               xevent->type == subsystem->randrEvents + RRScreenChangeNotify))
-	{
-		if (xevent->type == subsystem->randrEvents + RRScreenChangeNotify)
-			XRRUpdateConfiguration(xevent);
-		subsystem->verifyAfter = 0;
-		return 1;
-	}
+		if (sub->randrEvents && (event.type == sub->randrEvents + RRNotify ||
+		                         event.type == sub->randrEvents + RRScreenChangeNotify))
+		{
+			if (event.type == sub->randrEvents + RRScreenChangeNotify)
+				XRRUpdateConfiguration(&event);
+			sub->verifyAfter = 0;
+		}
 #endif
-	if (xevent->type == MotionNotify)
-	{
-	}
-
 #ifdef WITH_XFIXES
-	else if (xevent->type == subsystem->xfixes_cursor_notify_event)
-	{
-		return x11_shadow_query_cursor(subsystem, TRUE);
-	}
-
+		if (sub->use_xfixes && event.type == sub->xfixes_cursor_notify_event)
+			cursorChanged = TRUE;
 #endif
-	else
-	{
 	}
+	XUnlockDisplay(sub->display);
 
-	return 1;
+	/* Query the latest shape once, outside the event queue lock. */
+	if (!cursorChanged)
+		return TRUE;
+#ifdef WITH_SHADOW_XRANDR
+	EnterCriticalSection(&sub->layoutLock);
+#endif
+	const BOOL ok = x11_shadow_query_cursor(sub, TRUE) >= 0;
+#ifdef WITH_SHADOW_XRANDR
+	LeaveCriticalSection(&sub->layoutLock);
+#endif
+	return ok;
 }
 
 /* Blend into the converted, private capture before dirty detection. This
@@ -1523,9 +1577,19 @@ static int x11_shadow_update_native(x11ShadowSubsystem* sub, rdpShadowSurface* s
 	return damage->bottom ? 1 : 0;
 }
 
+/* Publish cursor and capture timestamp under the same lock as the pixels.
+ * Deferred sends may sample the surface between capture and notification. */
+static void x11_capture_metadata(const x11ShadowSubsystem* sub, rdpShadowSurface* surface,
+                                 UINT64 captured)
+{
+	surface->capturedAt = captured;
+	surface->cursorBounds = x11_cursor_bounds(sub);
+	surface->cursorGeneration = sub->cursorGeneration;
+}
+
 WINPR_ATTR_NODISCARD
 static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XImage** ppimage,
-                                              RECTANGLE_16* invalidRect)
+                                              RECTANGLE_16* invalidRect, UINT64 captured)
 {
 	WINPR_ASSERT(subsystem);
 	WINPR_ASSERT(ppimage);
@@ -1556,6 +1620,8 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 			{
 				*ppimage = image;
 				status = x11_shadow_update_native(subsystem, surface, image, invalidRect);
+				if (status > 0)
+					x11_capture_metadata(subsystem, surface, captured);
 				LeaveCriticalSection(&surface->lock);
 				return status;
 			}
@@ -1637,13 +1703,15 @@ static BOOL x11_shadow_surface_update_invalid(rdpShadowSurface* surface,
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL x11_shadow_surface_update_contents(rdpShadowSurface* surface, UINT32 format,
-                                               const XImage* image, const RECTANGLE_16* content)
+static BOOL x11_shadow_surface_update_contents(const x11ShadowSubsystem* sub,
+                                               rdpShadowSurface* surface, const XImage* image,
+                                               UINT64 captured)
 {
 	WINPR_ASSERT(surface);
 	WINPR_ASSERT(image);
 
 	EnterCriticalSection(&surface->lock);
+	const RECTANGLE_16* content = &sub->content;
 	const RECTANGLE_16* extents = region16_extents(&surface->invalidRegion);
 	RECTANGLE_16 rect = WINPR_C_ARRAY_INIT;
 	BOOL success = TRUE;
@@ -1652,8 +1720,10 @@ static BOOL x11_shadow_surface_update_contents(rdpShadowSurface* surface, UINT32
 		success = freerdp_image_copy_no_overlap(
 		    surface->data, surface->format, surface->scanline, rect.left, rect.top,
 		    rect.right - rect.left, rect.bottom - rect.top, (BYTE*)image->data,
-		    image->depth == 30 ? surface->format : format, (UINT32)image->bytes_per_line,
+		    image->depth == 30 ? surface->format : sub->format, (UINT32)image->bytes_per_line,
 		    rect.left - content->left, rect.top - content->top, nullptr, FREERDP_FLIP_NONE);
+		if (success)
+			x11_capture_metadata(sub, surface, captured);
 	}
 	LeaveCriticalSection(&surface->lock);
 	return success;
@@ -1727,6 +1797,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 	XImage* image = nullptr;
 	RECTANGLE_16 invalidRect = WINPR_C_ARRAY_INIT;
+	UINT64 captured = 0;
 	int status = -1;
 	{
 		XLockDisplay(subsystem->display);
@@ -1736,25 +1807,22 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 */
 		XErrorHandler previous = XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
-		const UINT64 captured = GetTickCount64();
+		captured = GetTickCount64();
 		const BOOL query = subsystem->queryFocus;
 		const RECTANGLE_16 focus =
 		    query ? x11_focus_bounds(subsystem, surface) : (RECTANGLE_16){ 0 };
 		subsystem->queryFocus = FALSE;
-		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
+		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect, captured);
 		/* Restore the default error handler even on a failed capture. */
 		XSync(subsystem->display, False);
 		XSetErrorHandler(previous);
 		XUnlockDisplay(subsystem->display);
 		if (status < 0)
 			goto fail_capture;
-		if (status || query)
+		if (query)
 		{
 			EnterCriticalSection(&surface->lock);
-			if (status)
-				surface->capturedAt = captured;
-			if (query)
-				surface->focusBounds = focus;
+			surface->focusBounds = focus;
 			LeaveCriticalSection(&surface->lock);
 		}
 	}
@@ -1767,9 +1835,8 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		{
 			const BOOL alreadyCopied =
 			    image->depth == 30 && subsystem->scaleDen == 1 && image->width <= 4096;
-			const BOOL success =
-			    alreadyCopied || x11_shadow_surface_update_contents(surface, subsystem->format,
-			                                                        image, &subsystem->content);
+			const BOOL success = alreadyCopied || x11_shadow_surface_update_contents(
+			                                          subsystem, surface, image, captured);
 			if (!success)
 				goto fail_capture;
 			subsystem->refreshSurface = FALSE;
@@ -1838,11 +1905,11 @@ WINPR_ATTR_NODISCARD
 static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 {
 	x11ShadowSubsystem* subsystem = (x11ShadowSubsystem*)arg;
-	XEvent xevent;
 	DWORD status = 0;
 	DWORD nCount = 0;
 	DWORD dwInterval = 0;
 	UINT64 frameTime = 0;
+	UINT64 nextPointerCapture = 0;
 	HANDLE events[32];
 	wMessage message;
 	wMessagePipe* MsgPipe = nullptr;
@@ -1878,31 +1945,31 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 					subsystem->queryFocus = TRUE;
 					continue;
 				}
+				if (message.id == SHADOW_MSG_IN_POINTER_WAKE_ID)
+				{
+					/* Coalesce moves at the latest server position. Native RDP
+					 * pointers do not need an extra desktop capture. */
+					if (subsystem->overlayCursor)
+					{
+						const UINT64 due = MAX(nextPointerCapture, GetTickCount64() + 1);
+						frameTime = MIN(frameTime, due);
+					}
+					continue;
+				}
 				const int rc = x11_shadow_subsystem_process_message(subsystem, &message);
 				if (rc < 0)
 					break;
 			}
 		}
 
-		if (WaitForSingleObject(subsystem->common.event, 0) == WAIT_OBJECT_0)
-		{
-			int rc = 0;
-			XLockDisplay(subsystem->display);
-
-			if (XEventsQueued(subsystem->display, QueuedAlready))
-			{
-				XNextEvent(subsystem->display, &xevent);
-				rc = x11_shadow_handle_xevent(subsystem, &xevent);
-			}
-
-			XUnlockDisplay(subsystem->display);
-			if (rc < 0)
-				break;
-		}
+		const BOOL readable = WaitForSingleObject(subsystem->common.event, 0) == WAIT_OBJECT_0;
+		if (!x11_shadow_drain_events(subsystem, readable))
+			break;
 
 		if ((status == WAIT_TIMEOUT) || (GetTickCount64() > frameTime))
 		{
 			BOOL failed = FALSE;
+			nextPointerCapture = GetTickCount64() + 16;
 #ifdef WITH_SHADOW_XRANDR
 			EnterCriticalSection(&subsystem->layoutLock);
 			if (x11_validate_head(subsystem) && x11_shadow_check_resize(subsystem))

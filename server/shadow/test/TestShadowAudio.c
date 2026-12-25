@@ -151,19 +151,19 @@ static BOOL verify_aac_resume(rdpShadowClient* client, UINT64 stamp, UINT32 rate
 	return wire.packets - previous >= 3;
 }
 
-/* Drive real encoders with two deterministic triangle waves. Discard one
- * second of priming after each step and measure the next two seconds on
- * the wire, not the nominal codec settings. AAC can overshoot at low rates. */
+/* Measure two seconds of actual payload after one second of priming.
+ * Exercise both normal tiers with independent stereo tones. FFmpeg 9.1
+ * can spend ~65 kbps on those tones even at a 24 kbps target. For the
+ * emergency tier and both adjacent 64 kbps steps, replay the same broadband
+ * noise in both channels so the drop and recovery use identical content. */
 static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 {
 	RdpsndServerContext* context = client->rdpsnd;
 	const BOOL aac = codec->wFormatTag == WAVE_FORMAT_AAC_MS;
-	const UINT16 aacSteps[] = { 1, 2, 3, 2, 1 };
-	const UINT16 opusSteps[] = { 1, 2, 1 };
-	const UINT16* steps = aac ? aacSteps : opusSteps;
-	const size_t count = aac ? ARRAYSIZE(aacSteps) : ARRAYSIZE(opusSteps);
+	const UINT16 steps[] = { 1, 2, 1, 2, 3, 2, 1 };
+	const size_t stereoSteps = 3;
+	const size_t count = aac ? ARRAYSIZE(steps) : stereoSteps;
 	INT16 pcm[960 * 2];
-	UINT32 sample = 1;
 	BOOL inPlace = TRUE;
 	UINT64 stamp = UINT32_MAX - 1000;
 	UINT64 anchor = stamp;
@@ -171,6 +171,8 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 	size_t previous = 0;
 	for (size_t step = 0; step < count; step++)
 	{
+		UINT32 sample = 1;
+		const BOOL dualMono = step >= stereoSteps;
 		const UINT16 index = steps[step];
 		const UINT32 target = context->client_formats[index].nAvgBytesPerSec * 8;
 		if (step && !rdpsnd_server_set_bitrate(context, index))
@@ -199,6 +201,11 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 			for (int n = 0; n < 960; n++)
 			{
 				sample = 1664525u * sample + 1013904223u;
+				if (dualMono)
+				{
+					pcm[2 * n] = pcm[2 * n + 1] = (INT16)((int)(sample >> 17) - 16384);
+					continue;
+				}
 				pcm[2 * n] = (INT16)(abs(n % 96 - 48) * 400 - 9600 + (int)(sample >> 27));
 				pcm[2 * n + 1] =
 				    (INT16)(abs(n % 120 - 60) * 300 - 9000 + (int)((sample >> 16) & 31));
@@ -220,9 +227,9 @@ static BOOL verify_rates(rdpShadowClient* client, const AUDIO_FORMAT* codec)
 				return FALSE;
 		}
 		const size_t bps = (wire.bytes - start) * 4;
-		fprintf(stderr, "speaker %s %u Hz: %u target, %zu payload bit/s (%s)\n",
+		fprintf(stderr, "speaker %s %u Hz: %u target, %zu payload bit/s (%s, %s)\n",
 		        aac ? "AAC" : "Opus", codec->nSamplesPerSec, target, bps,
-		        inPlace ? "stable index" : "pause-only");
+		        inPlace ? "stable index" : "pause-only", dualMono ? "dual mono" : "stereo");
 		if (wire.packets - packets < 80 || wire.packets - packets > 100 || bps < target / 2 ||
 		    bps > (aac ? target * 2 : target * 5 / 2) ||
 		    (step &&

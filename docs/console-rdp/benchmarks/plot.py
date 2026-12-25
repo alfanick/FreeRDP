@@ -13,7 +13,7 @@ INK, SOFT, ORANGE, GRAY = "#21221e", "#565750", "#df461c", "#777971"
 def values(group, link, scene, metric):
     result = []
     for version in ("base", "new"):
-        source = "matrix" if group == "matrix" else "extra"
+        source = group if group in ("matrix", "cursor") else "extra"
         with (ROOT / f"{source}_{version}.csv").open(encoding="utf-8") as f:
             runs = [float(r[metric]) for r in csv.DictReader(f)
                     if r["link"] == link and r["scene"] == scene
@@ -93,6 +93,13 @@ chart("settled", "How video settles",
       "Fresh connections · synthetic video · a 15 fps target during sustained motion", [
           ("Seconds 2–15 (fps)", "fps", 32, 1, profiles("video")),
           ("Final five seconds (fps)", "final5_fps", 32, 1, profiles("video"))], "cold")
+pointer = [(f"{rate}M {label}", link, scene)
+           for link, rate in (("typical", "8"), ("weak", "2"))
+           for scene, label in (("busy", "pane"), ("video", "video"))]
+chart("cursor", "Cursor response under load",
+      "60 moves per second · 8 Mbps at 150 ms RTT and 2 Mbps at 300 ms RTT · one run each", [
+          ("Input to visible position at p95 (ms)", "p95_ms", 2000, 0, pointer),
+          ("Visible positions per second", "fps", 40, 1, pointer)], "cursor")
 cpu = [(label, loc, "busy") for label, loc in
        [("LAN", "lan"), ("Wi-Fi", "wifi"), ("8 Mbps", "typical"), ("2 Mbps", "weak")]]
 chart("cpu", "CPU used by the whole server",

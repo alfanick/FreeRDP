@@ -88,6 +88,16 @@ The predictor does not read the document, query the application's text, request 
 
 A blinking caret, animated text or a dashboard in the same window can mislead the heuristic. A very slow application can miss the priority interval. Scaling on the client can soften even a lossless patch. No metric contains the text, a screenshot, a window title or the position of the inferred input area. Activity states and event counts can reveal when someone is using the machine, so keep monitoring access private.
 
+## Cursor response under load
+
+Many clients render a native RDP pointer locally. On a 30-bit X11 desktop Console RDP can also draw the pointer into the captured image so it stays visible in Windows App. With an embedded pointer, every movement has to travel to the server and the changed pixels have to travel back.
+
+When predictive scheduling is active, the X11 backend can wake for an admitted pointer event. It coalesces wakeups at a 16 ms interval and reads the latest cursor shape even when Xlib has already queued the event. For Progressive or RemoteFX graphics with Planar support, the encoder identifies changed tiles that intersect the last delivered cursor or its new visible bounds. It sends the erasure and replacement together at full detail, even when intermediate positions were skipped. Hiding the pointer only requires the erasure. Hovering over a link can update the shape without moving the pointer.
+
+The scheduler keeps scrolling copies atomic and gives competing animation regular turns. Cursor updates can pass video pacing and background byte debt, subject to the transport queue and frame limits. Cursor-only frames do not count as key echoes or feed the video quality controller. The [measurements](adaptive-results.md#cursor-response-under-load) include visible positions per second as well as latency, so dropping most of the positions cannot masquerade as smooth motion.
+
+The specific tile scheduling requires reliable cursor bounds. A Wayland compositor that supplies a precomposited image without cursor metadata keeps the usual graphics path. Native RDP pointer redirection also remains independent. Use `pointer_frames` in `rdpctl status --json` or `console_rdp_predictive_pointer_frames_total` in Prometheus to check for prioritized frames.
+
 ## Scrolling and restoring detail
 
 **Scrolling.** Mouse-wheel events and detected moves temporarily suppress video filtering. Detail repairs wait for the affected tiles to settle. The [move planner](../../server/shadow/shadow_rfx_dirty.c) compares a candidate shift against a previously transmitted surface. When it can reuse a rectangle safely, it sends an [RDP surface copy](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0b19d058-fff0-43e5-8671-8c4186d60529) together with corrections in one frame. Newly exposed lines still need fresh pixels. If the reference is incomplete or the shift cannot be confirmed, the server encodes the changes normally.
@@ -174,6 +184,7 @@ Start with `rdpctl status --json` during normal use. Use `rdpctl watch` if you w
 | `safe_kbps`, `confidence_pct`, `limit_kbps` | Working budget, confidence in recent samples and the configured ceiling. Low confidence is common after a quiet interval. |
 | `interactive_frames`, `interactive_bytes` | Frames and payload sent with priority. Several keystrokes can share a frame. |
 | `pending_text`, `pending_image` | Work identified on the latest refinement pass. A growing count during heavy motion can be normal. |
+| `pointer_frames` | Frames that prioritized the embedded cursor. A healthy auto session can stay at zero. |
 | `video_target_fps`, `video_divisor`, `fps` | Motion target, moving-image block size and actual server motion rate. A divisor of 1 uses native detail. |
 | `predictive_cpu_us`, `budget_us`, `budget_exhaustions` | Cumulative measured extra CPU, budget per second and denied batches. Compare changes over the same wall-clock interval. |
 

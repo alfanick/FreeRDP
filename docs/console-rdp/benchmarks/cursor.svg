@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 504" width="960" height="504" role="img" aria-labelledby="head desc">
+<title id="head">Cursor response under load</title><desc id="desc">60 moves per second · 8 Mbps at 150 ms RTT and 2 Mbps at 300 ms RTT · one run each</desc>
+<rect width="100%" height="100%" fill="#faf9f3" rx="16"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="30" y="42" font-size="26" font-weight="700" text-anchor="start" fill="#21221e">Cursor response under load</text>
+<text x="30" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#565750">60 moves per second · 8 Mbps at 150 ms RTT and 2 Mbps at 300 ms RTT · one run each</text>
+<rect x="645" y="28" width="21" height="12" fill="#777971" rx="2"/>
+<text x="674" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.5.2</text>
+<rect x="752" y="28" width="21" height="12" fill="#df461c" rx="2"/>
+<text x="781" y="40" font-size="16" font-weight="700" text-anchor="start" fill="#21221e">0.6.0 staging</text>
+<text x="30" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Input to visible position at p95 (ms)</text>
+<path d="M130 148 V460" stroke="#d9d9cf"/>
+<text x="130" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M257 148 V460" stroke="#d9d9cf"/>
+<text x="257" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">1000</text>
+<path d="M384 148 V460" stroke="#d9d9cf"/>
+<text x="384" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">2000</text>
+<text x="30" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8M pane</text>
+<rect x="130" y="158" width="62.97" height="14" rx="2" fill="#777971"/>
+<text x="199.97" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">496</text>
+<rect x="130" y="181" width="26.14" height="14" rx="2" fill="#df461c"/>
+<text x="163.14" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">206</text>
+<text x="30" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8M video</text>
+<rect x="130" y="230" width="70.5" height="14" rx="2" fill="#777971"/>
+<text x="207.5" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">555</text>
+<rect x="130" y="253" width="28.96" height="14" rx="2" fill="#df461c"/>
+<text x="165.96" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">228</text>
+<text x="30" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2M pane</text>
+<rect x="130" y="302" width="203.91" height="14" rx="2" fill="#777971"/>
+<text x="340.90999999999997" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">1,606</text>
+<rect x="130" y="325" width="74.42" height="14" rx="2" fill="#df461c"/>
+<text x="211.42000000000002" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">586</text>
+<text x="30" y="397" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2M video</text>
+<rect x="130" y="374" width="226.25" height="14" rx="2" fill="#777971"/>
+<text x="363.25" y="387" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">1,781</text>
+<rect x="130" y="397" width="52.08" height="14" rx="2" fill="#df461c"/>
+<text x="189.07999999999998" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">410</text>
+<text x="498" y="126" font-size="18" font-weight="700" text-anchor="start" fill="#21221e">Visible positions per second</text>
+<path d="M598 148 V460" stroke="#d9d9cf"/>
+<text x="598" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">0</text>
+<path d="M725 148 V460" stroke="#d9d9cf"/>
+<text x="725" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">20</text>
+<path d="M852 148 V460" stroke="#d9d9cf"/>
+<text x="852" y="484" font-size="14" font-weight="400" text-anchor="middle" fill="#565750">40</text>
+<text x="498" y="181" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8M pane</text>
+<rect x="598" y="158" width="113.22" height="14" rx="2" fill="#777971"/>
+<text x="718.22" y="171" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">17.8</text>
+<rect x="598" y="181" width="218.0" height="14" rx="2" fill="#df461c"/>
+<text x="823.0" y="194" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">34.3</text>
+<text x="498" y="253" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">8M video</text>
+<rect x="598" y="230" width="114.3" height="14" rx="2" fill="#777971"/>
+<text x="719.3" y="243" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">18.0</text>
+<rect x="598" y="253" width="153.48" height="14" rx="2" fill="#df461c"/>
+<text x="758.48" y="266" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">24.2</text>
+<text x="498" y="325" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2M pane</text>
+<rect x="598" y="302" width="45.53" height="14" rx="2" fill="#777971"/>
+<text x="650.53" y="315" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">7.2</text>
+<rect x="598" y="325" width="77.28" height="14" rx="2" fill="#df461c"/>
+<text x="682.28" y="338" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">12.2</text>
+<text x="498" y="397" font-size="16" font-weight="400" text-anchor="start" fill="#21221e">2M video</text>
+<rect x="598" y="374" width="50.8" height="14" rx="2" fill="#777971"/>
+<text x="655.8" y="387" font-size="15" font-weight="400" text-anchor="start" fill="#21221e">8.0</text>
+<rect x="598" y="397" width="97.35" height="14" rx="2" fill="#df461c"/>
+<text x="702.35" y="410" font-size="15" font-weight="700" text-anchor="start" fill="#21221e">15.3</text>
+</g></svg>

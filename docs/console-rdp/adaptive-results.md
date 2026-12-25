@@ -16,7 +16,10 @@ recovery in a busy background terminal, smooth terminal and browser scrolling,
 and usable photos and video. Webcam motion was limited. On switching to Wi-Fi
 without reconnecting, the server saw an 11 ms round trip, an empty send queue
 and no frames awaiting acknowledgement. Auto returned to the normal graphics
-path at the same desktop size. These are observations from one session.
+path at the same desktop size. On the return to 5G, a roughly 2 MB send queue
+drained and adaptive scheduling resumed without disconnecting. The tester
+also reported smoother cursor movement in a second session and better video
+after closing an animated dashboard. These are observations from one tester.
 We did not instrument touch-to-display latency on the iPad.
 
 ## Before and after
@@ -52,6 +55,30 @@ moving average (EWMA) filter with the same scheduler. Its mixed p95 was
 mode. Both produced 100% exact cells. A single handoff cannot establish
 which filter is better. The before-and-after tables measure the effect
 of the complete scheduler.
+
+### Cursor response under load
+
+![Cursor input to visible movement and visible positions per second](benchmarks/cursor.svg)
+
+| Competing activity | 8 Mbps p95 (ms) | 8 Mbps positions/s | 2 Mbps p95 (ms) | 2 Mbps positions/s |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 199 → 195 | 39.7 → 43.3 | 355 → 352 | 24.3 → 21.7 |
+| Animated text pane | 496 → 206 | 17.8 → 34.3 | 1,606 → 586 | 7.2 → 12.2 |
+| Video | 555 → 228 | 18.0 → 24.2 | 1,781 → 410 | 8.0 → 15.3 |
+
+The [cursor test](../../server/shadow/test/TestShadowCursor.py) sends 60 moves
+per second for six seconds and samples the embedded cursor in the viewer's
+pixels. A 16×16 square moves along a dark strip, separate from an animated
+text pane at 18 Hz or a 1280×720 video at 30 Hz. The test times only distinct
+positions that became visible. It also checks for a single final cursor after
+motion settles. The shape check changes the hotspot, hides the cursor and
+brings it back while stationary.
+
+These are single runs per build and profile. The largest gains came with
+competing motion. The idle 2 Mbps case delivered fewer positions per second.
+On LAN, the predictor stayed off for all three scenes. Beside animated text,
+the viewer showed 58.0 → 57.2 positions/s. With video it showed 54.5 → 50.5.
+The comparison covers the complete builds, including the scheduling changes.
 
 ### Movement and detail
 
@@ -92,6 +119,23 @@ on the fastest links. We also ran simultaneous pairs to check this effect.
 In that check, p95 video age went from 45 to 40 ms on LAN and 90 to 79 ms
 on Wi-Fi. Both fixtures kept the existing scheduling path with zero
 prioritized frames across all three staging trials.
+
+### How a busy dashboard affects video
+
+In a separate [staging comparison](benchmarks/video_panel.csv), the same
+1280×720 video played beside either a blank area or a 512×320 text pane
+that changed 12 times a second. Each session ran for ten seconds on its
+own simulated 8 Mbps connection. Both started together.
+
+| Workload | Video fps | Frame age p95 | Download | Server CPU (% of one core) |
+| --- | ---: | ---: | ---: | ---: |
+| Video alone | 16.78 | 153 ms | 1.51 MB | 59.0 |
+| Video with animated text | 16.56 | 174 ms | 3.80 MB | 68.2 |
+
+The animated pane more than doubled traffic. Video cadence held above
+15 fps, but the frames arrived later. This synthetic pane approximates a
+busy dashboard. Actual costs depend on its size, refresh rate and contents.
+Console RDP has no application-specific rule for `btop`.
 
 ### CPU use in simultaneous paired runs
 
@@ -186,14 +230,15 @@ still drop packets.
 
 ## Measurements and plots
 
-Each row is one scene from one run. The CSV files contain measurements from generated test screens. The `run` column identifies repeats. An empty value means the measurement was unavailable or did not apply. An infinite PSNR means every compared pixel matched.
+Each row is one scene from one run. The CSV files contain measurements from generated test screens. Where present, the `run` column identifies repeats. An empty value means the measurement was unavailable or did not apply. An infinite PSNR means every compared pixel matched.
 
 | Measurements | 0.5.2 | 0.6.0 staging |
 | --- | --- | --- |
 | Main comparisons, 98 rows per build | [CSV](benchmarks/matrix_base.csv) | [CSV](benchmarks/matrix_new.csv) |
 | Paired CPU, editor and longer video runs, 35 rows per build | [CSV](benchmarks/extra_base.csv) | [CSV](benchmarks/extra_new.csv) |
+| Cursor motion, 9 rows per build | [CSV](benchmarks/cursor_base.csv) | [CSV](benchmarks/cursor_new.csv) |
 
-Run `python3 docs/console-rdp/benchmarks/plot.py` from the project root to regenerate all five charts. The [plot script](benchmarks/plot.py) uses Python's standard library and the checked-in CSVs. The line-by-line timing data can be collected with `--samples` when repeating the experiment.
+Run `python3 docs/console-rdp/benchmarks/plot.py` from the project root to regenerate all six charts. The [plot script](benchmarks/plot.py) uses Python's standard library and the checked-in CSVs. The line-by-line timing data can be collected with `--samples` when repeating the experiment.
 
 ## Reproduce
 
@@ -221,6 +266,15 @@ for build in old new; do
     done
 done
 ```
+
+For the cursor measurements, use `server/shadow/test/TestShadowCursor.py`
+with the same two builds, `--seconds 6` and each of `--link lan`,
+`--link typical` and `--link weak`. Add `--verify-shapes` for the staging
+server. On 0.5.2 the stationary shape check can time out.
+
+To repeat the dashboard comparison, start two independent staging runs
+with `--link typical --seconds 10`. Use `--scenes video` for one and
+`--scenes video-panel` for the other.
 
 To reproduce the longer video run, use `--scenes video --seconds 15`.
 For each sample, add `latency_ms / 1000` to `time_s` to get display time,

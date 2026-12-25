@@ -1,0 +1,10 @@
+run,link,mode,transport,size,depth,scene,seconds,cpu_pct,down_kbytes,up_kbytes,p50_ms,p95_ms,events,exact_pct,fps,mismatch_pct,psnr_initial,psnr_final,frames,copies,refined,pending,rtt_ms,ack_ms,effective,pressure,safe_kbps,predictive_cpu_pct,budget_exhaustions,interactive_frames,interactive_bytes,pending_text,pending_image,video_target_fps,video_divisor,max_gap_ms,final_ms,pointer_frames
+cursor,lan,auto,TCP,1920x1080,30,idle,6.057,5.61,133,86,36.67,45.99,246,,41.0,,,,249,0,0,0,3,4,,,,,,,,,,,,67.0,48.3,
+cursor,lan,auto,TCP,1920x1080,30,busy,6.054,29.4,11193,217,36.75,46.29,348,,58.0,,,,355,71,0,0,3,4,,,,,,,,,,,,42.96,49.62,
+cursor,lan,auto,TCP,1920x1080,30,video,6.053,87.89,14868,231,36.38,46.0,327,,54.5,,,,346,0,0,0,3,4,,,,,,,,,,,,59.44,48.68,
+cursor,typical,auto,TCP,1920x1080,30,idle,6.199,5.16,100,82,184.53,198.55,238,,39.67,,,,240,0,0,0,151,152,,,,,,,,,,,,61.83,193.36,
+cursor,typical,auto,TCP,1920x1080,30,busy,6.209,20.46,5129,185,336.53,495.8,107,,17.83,,,,151,69,0,507,154,230,,,,,,,,,,,,106.81,202.81,
+cursor,typical,auto,TCP,1920x1080,30,video,6.307,56.28,5801,199,413.01,555.1,108,,18.0,,,,133,0,0,240,284,437,,,,,,,,,,,,118.86,299.84,
+cursor,weak,auto,TCP,1920x1080,30,idle,6.354,4.41,70,65,340.92,354.96,146,,24.33,,,,155,0,0,0,303,306,,,,,,,,,,,,170.56,344.83,
+cursor,weak,auto,TCP,1920x1080,30,busy,6.426,9.49,1381,75,826.83,1605.58,43,,7.17,,,,60,34,0,507,317,1087,,,,,,,,,,,,341.71,420.2,
+cursor,weak,auto,TCP,1920x1080,30,video,6.368,29.84,1493,78,753.51,1781.46,48,,8.0,,,,60,0,0,240,524,975,,,,,,,,,,,,165.73,362.41,

@@ -1,0 +1,3 @@
+link,mode,transport,size,depth,scene,seconds,cpu_pct,down_kbytes,up_kbytes,p50_ms,p95_ms,events,exact_pct,fps,mismatch_pct,psnr_initial,psnr_final,frames,copies,refined,pending,rtt_ms,ack_ms,effective,pressure,safe_kbps,predictive_cpu_pct,budget_exhaustions,interactive_frames,interactive_bytes,pending_text,pending_image,video_target_fps,video_divisor
+typical,auto,TCP,1920x1080,30,video,10.006,58.97,1510,67,125.71,152.97,151,,16.78,0.0,,,163,0,7,239,153,162,medium,1,2227,1.732,0,0,0,1,146,15,8
+typical,auto,TCP,1920x1080,30,video-panel,10.007,68.15,3795,125,146.52,174.39,149,,16.56,0.0,,,159,0,0,279,166,183,medium,1,4545,2.211,0,0,0,0,170,15,2

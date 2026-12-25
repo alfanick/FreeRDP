@@ -616,7 +616,10 @@ class Lab:
         row = self.view.get_image(0, y, 160, 1, X.ZPixmap, 0xFFFFFFFF).data
         return sum((row[bit * 64 + 32] > 128) << bit for bit in range(10))
 
-    def motion(self, video):
+    def motion(self, scene):
+        video = scene != "scroll"
+        panel = self.pixmap(text_image(512, 1450)) if scene == "video-panel" else None
+        last_panel = -1
         if video:
             w, h = 1280, 720
             frames = [self.pixmap(movie_frame(i, w, h)) for i in range(30)]
@@ -644,6 +647,13 @@ class Lab:
                 self.app.copy_area(self.gc, frames[index % len(frames)], 0, y, w, h, 0, 0)
                 self.mark(index, h)
                 self.source.flush()
+            if panel is not None:
+                # An independently timed dashboard outside the video rectangle.
+                frame = int((CLOCK() - start) * 12)
+                if frame > last_panel:
+                    self.app.copy_area(self.gc, panel, 0, (frame * 341) % 910, 512, 320, 1344, 192)
+                    self.source.flush()
+                    last_panel = frame
             top, bottom = self.marker(8), self.marker(h - 8)
             now = CLOCK()
             if top != bottom:
@@ -659,7 +669,7 @@ class Lab:
                     if now >= start + 1:
                         times.append(now)
                         lags.append((now - start - (top - 1) / 30) * 1000)
-                        self.log_sample("video" if video else "scroll", top, (top - 1) / 30, lags[-1])
+                        self.log_sample(scene, top, (top - 1) / 30, lags[-1])
             time.sleep(0.003)
         if mismatch_since is not None:
             mismatch_seconds += max(0, CLOCK() - mismatch_since - 0.016)
@@ -668,7 +678,7 @@ class Lab:
         # Frame age in these rows is measured from the scheduled source
         # frame time. FPS excludes the first second of each motion scene.
         self.report(
-            "video" if video else "scroll",
+            scene,
             events=len(times),
             p50_ms=round(np.median(lags), 2),
             p95_ms=round(np.percentile(lags, 95), 2),
@@ -691,6 +701,8 @@ class Lab:
                 raise RuntimeError(f"scroll content mismatch {errors.mean():.3f}")
         for frame in frames:
             frame.free()
+        if panel is not None:
+            panel.free()
 
     def image(self, idle):
         self.clear()
@@ -748,7 +760,7 @@ def main():
     parser.add_argument(
         "--scenes",
         nargs="+",
-        choices=("typing", "mixed", "busy", "stable", "stream", "scroll", "video", "image", "idle"),
+        choices=("typing", "mixed", "busy", "stable", "stream", "scroll", "video", "video-panel", "image", "idle"),
         default=["typing", "mixed", "busy", "scroll", "video", "image", "idle"],
     )
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
@@ -769,8 +781,8 @@ def main():
                 lab.typing(scene)
             elif scene in ("stable", "stream"):
                 lab.output_pane(scene == "stream")
-            elif scene in ("scroll", "video"):
-                lab.motion(scene == "video")
+            elif scene in ("scroll", "video", "video-panel"):
+                lab.motion(scene)
             else:
                 lab.image(scene == "idle")
 

@@ -31,7 +31,10 @@ from pathlib import Path
 import runpy,sys
 setup = runpy.run_path(sys.argv[1])
 assert setup["shadow"]() == Path(sys.argv[2])
-assert setup["backend_loads"]()
+if not setup["backend_loads"]():
+    import subprocess
+    subprocess.run(["ldd", sys.argv[2]], check=False)
+    raise SystemExit(f"Cannot load {sys.argv[2]}")
 ' "$app/console-rdp-setup.py" "$base/shadow"
   /usr/bin/python3 -I -c 'import ctypes,sys; assert ctypes.CDLL(sys.argv[1]).NTOWFv1A' \
     "$base/lib/libconsole-rdp-winpr3.so.3"
@@ -85,6 +88,8 @@ fi
 console-rdp --help
 rdpctl --help
 rdpctl telemetry --help
+rdpctl dynamic --help
+test -x "$app/dynamic/desktop.py"
 test -s "$app/telemetry.py"
 test -x "$app/telemetry"
 test -x "$app/stop-telemetry"

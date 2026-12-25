@@ -198,10 +198,14 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(installer.desktop_config(), installer.DISPLAY_DEFAULTS)
         self.assertEqual(installer.shadow().parent.name, "x11")
         self.assertNotIn("libei1", installer.backend_packages("apt"))
+        self.assertIn("libxrandr2", installer.backend_packages("apt"))
+        self.assertIn("libXrandr", installer.backend_packages("dnf"))
         self.wayland("ubuntu:GNOME")
         self.assertEqual(installer.select_backend(installer.desktop_config()), "portal")
         self.assertEqual(installer.shadow().parent.name, "portal")
         self.assertNotIn("libX11", installer.backend_packages("dnf"))
+        self.assertNotIn("libXrandr", installer.backend_packages("dnf"))
+        self.assertNotIn("libxrandr2", installer.backend_packages("apt"))
         self.assertEqual(installer.portal_display(), "GNOME")
         self.assertIsNone(installer.x11_depth())  # Xwayland DISPLAY must never be probed.
         with self.assertRaises(installer.SetupError):

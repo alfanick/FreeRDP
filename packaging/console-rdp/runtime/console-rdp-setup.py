@@ -238,6 +238,7 @@ def backend_packages(manager):
             "libx11-6",
             "libxext6",
             "libxinerama1",
+            "libxrandr2",
             "libxdamage1",
             "libxfixes3",
             "libxtst6",
@@ -251,6 +252,7 @@ def backend_packages(manager):
         "libX11",
         "libXext",
         "libXinerama",
+        "libXrandr",
         "libXdamage",
         "libXfixes",
         "libXtst",
@@ -1561,6 +1563,9 @@ def dynamic_cli(argv):
                 print(result["reason"].replace("_", " "))
             print("Configuration", CONFIG / DYNAMIC)
         return 0
+    except EOFError:
+        print("rdpctl: SSH setup needs interactive confirmation. Run from your desktop terminal.", file=sys.stderr)
+        return 1
     except (OSError, ValueError, SetupError, subprocess.SubprocessError) as exc:
         print(f"rdpctl: {exc}", file=sys.stderr)
         return 1

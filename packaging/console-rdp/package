@@ -18,6 +18,9 @@ source /etc/os-release
 mkdir -p "$app" "$root/usr/bin" "$doc" "$dist"
 install -m755 "$base/runtime/console-rdp" server/shadow/tools/{rdpctl,rdp-location} "$root/usr/bin/"
 install -m644 "$base/runtime/"{console-rdp-setup,geoclue,telemetry}.py server/shadow/tools/rdp-geoclue "$app/"
+install -Dm755 "$base/dynamic/desktop.py" "$app/dynamic/desktop.py"
+install -m644 "$base/dynamic/kwin.js" "$app/dynamic/"
+install -Dm644 -t "$app/dynamic/gnome" "$base/dynamic/gnome/"{metadata.json,extension.js}
 "$base/build-telemetry" "$app/telemetry"
 strip --strip-unneeded "$app/telemetry"
 install -Dm644 "$base/runtime/io.github.alfanick.ConsoleRDP.desktop" \
@@ -123,6 +126,7 @@ Priority: optional
 Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
 Homepage: https://alfanick.github.io/FreeRDP/
 Depends: python3, openssl, systemd, iproute2, coreutils, fuse3, $deps
+Recommends: python3-gi, gir1.2-glib-2.0, zenity
 Description: Native RDP sharing for an existing Linux X11 or Wayland desktop
  Run console-rdp setup from your desktop terminal to get started.
  Upgrades restart running Console RDP services. Remote clients must reconnect.

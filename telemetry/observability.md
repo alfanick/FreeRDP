@@ -99,6 +99,8 @@ The table omits the `console_rdp_` prefix.
 | Group | What to look for |
 | --- | --- |
 | Sessions | `sessions_total`, `disconnects_total`, `sessions_active`, `session_duration_seconds` and `server_uptime_seconds` distinguish reconnects from server restarts. |
+| Dynamic Desktop | `dynamic_listening` reports the optional listener. `dynamic_session`, `dynamic_exact` and `dynamic_grace` distinguish an active peer, an applied layout and the reconnect interval. |
+| Display changes | `dynamic_requested_width_pixels`, `dynamic_requested_height_pixels` and `dynamic_resize_duration_seconds` describe the last request. `dynamic_resizes_total`, `dynamic_fallbacks_total` and `dynamic_restore_failures_total` count outcomes since the service started. See [Dynamic Desktop](../docs/console-rdp/dynamic.md). |
 | Graphics | `frames_per_second` measures motion. `frames_total` includes refinements. Compare `target_frames_per_second`, `hardware_encoding`, `graphics_info` and `codec_negotiation_info`. Display dimensions distinguish capture, logical desktop and transmitted surface. |
 | Network | `transmitted_bytes_total` and `received_bytes_total` split traffic by `transport`. `queued_bytes`, `frames_in_flight`, `client_queue` and `pending_tiles` help identify backlogs. `client_queue` is omitted when the client supplies no usable depth. |
 | UDP | `udp_offers_total`, `udp_tunnels_ready_total` and `udp_fallbacks_total` track negotiation. `udp_info` gives the current stage or reason. `udp_ready` reports tunnel readiness. Check `session_info` for graphics transport and `udp_channel_bytes_total` for actual channel usage. TCP can be a healthy outcome. |

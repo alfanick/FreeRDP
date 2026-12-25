@@ -27,6 +27,7 @@
 #include "shadow.h"
 
 #include "shadow_disp.h"
+#include "shadow_dynamic.h"
 
 #define TAG SERVER_TAG("shadow.disp")
 
@@ -100,6 +101,19 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 	HANDLE events[] = { sd->stop, sd->event };
 	while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
 	{
+		if (client->dynamicPeer)
+		{
+			/* Restart the quiet interval on each layout, including repeats. */
+			for (;;)
+			{
+				(void)ResetEvent(sd->event);
+				const DWORD next = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 250);
+				if (next == WAIT_TIMEOUT)
+					break;
+				if (next != WAIT_OBJECT_0 + 1)
+					return 0;
+			}
+		}
 		EnterCriticalSection(&sd->lock);
 		(void)ResetEvent(sd->event);
 		const BOOL pending = sd->pending;
@@ -115,7 +129,15 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 		UINT32 oldHeight = 0;
 		shadow_disp_client_size(sd, &oldWidth, &oldHeight);
 
-		if (!subsystem->ClientResize(subsystem, client, width, height))
+		if (client->dynamicPeer)
+		{
+			if (!shadow_dynamic_resize(client, width, height))
+			{
+				(void)MessageQueue_PostQuit(client->MsgQueue, 0);
+				return 0;
+			}
+		}
+		else if (!subsystem->ClientResize(subsystem, client, width, height))
 			WLog_WARN(TAG, "cannot follow the client to %" PRIu32 "x%" PRIu32, width, height);
 
 		const UINT64 start = GetTickCount64();
@@ -125,7 +147,7 @@ static DWORD WINAPI shadow_disp_thread(LPVOID arg)
 			if (!shadow_disp_wait(sd, SHADOW_DISP_CHECK_MS))
 				return 0;
 		}
-		if (!shadow_disp_wait(sd, SHADOW_DISP_GAP_MS))
+		if (!client->dynamicPeer && !shadow_disp_wait(sd, SHADOW_DISP_GAP_MS))
 			return 0;
 
 		EnterCriticalSection(&sd->lock);
@@ -150,7 +172,7 @@ static UINT shadow_disp_monitor_layout(DispServerContext* context,
 	rdpShadowClient* client = sd->client;
 	WINPR_ASSERT(client);
 
-	if (!client->mayInteract || (pdu->NumMonitors == 0))
+	if (!client->mayInteract || (pdu->NumMonitors == 0) || (client->dynamicPeer && pdu->NumMonitors != 1))
 		return CHANNEL_RC_OK;
 
 	const DISPLAY_CONTROL_MONITOR_LAYOUT* monitor = &pdu->Monitors[0];
@@ -183,7 +205,7 @@ BOOL shadow_client_disp_init(rdpShadowClient* client)
 	WINPR_ASSERT(client->subsystem);
 
 #if defined(CHANNEL_DISP_SERVER)
-	if (!client->subsystem->ClientResize)
+	if (!client->subsystem->ClientResize && !client->dynamicPrepared)
 		return TRUE;
 
 	ShadowDisp* sd = calloc(1, sizeof(ShadowDisp));
@@ -221,9 +243,9 @@ BOOL shadow_client_disp_init(rdpShadowClient* client)
 
 	disp->custom = sd;
 	disp->rdpcontext = &client->context;
-	disp->MaxNumMonitors = SHADOW_DISP_MAX_MONITORS;
+	disp->MaxNumMonitors = client->dynamicPeer ? 1 : SHADOW_DISP_MAX_MONITORS;
 	disp->MaxMonitorAreaFactorA = SHADOW_DISP_MAX_SIDE;
-	disp->MaxMonitorAreaFactorB = SHADOW_DISP_MAX_SIDE;
+	disp->MaxMonitorAreaFactorB = client->dynamicPeer ? 2048 : SHADOW_DISP_MAX_SIDE;
 	disp->DispMonitorLayout = shadow_disp_monitor_layout;
 #endif
 	return TRUE;

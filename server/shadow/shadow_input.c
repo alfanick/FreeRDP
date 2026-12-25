@@ -18,6 +18,7 @@
  */
 
 #include <winpr/assert.h>
+#include <winpr/interlocked.h>
 #include <freerdp/config.h>
 
 #include <freerdp/log.h>
@@ -318,15 +319,20 @@ static UINT16 shadow_input_map_axis(UINT16 pos, UINT32 source, UINT32 target)
 	                (source - 1));
 }
 
-void shadow_input_map_point(const rdpShadowClient* client, UINT16* x, UINT16* y)
+void shadow_input_map_point(rdpShadowClient* client, UINT16* x, UINT16* y)
 {
 	const rdpShadowEncoder* encoder = client->encoder;
-	if (!encoder || !encoder->inputWidth || !encoder->inputHeight)
+	if (!encoder)
+		return;
+	const UINT32 grid = (UINT32)InterlockedCompareExchange(&client->dynamicInput, 0, 0);
+	const UINT32 width = client->dynamicPeer ? grid & 0xFFFFU : encoder->inputWidth;
+	const UINT32 height = client->dynamicPeer ? grid >> 16 : encoder->inputHeight;
+	if (!width || !height)
 		return;
 	const rdpSettings* settings = client->context.settings;
-	*x = shadow_input_map_axis(*x, encoder->inputWidth,
+	*x = shadow_input_map_axis(*x, width,
 	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth));
-	*y = shadow_input_map_axis(*y, encoder->inputHeight,
+	*y = shadow_input_map_axis(*y, height,
 	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
 }
 
@@ -336,6 +342,8 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 	WINPR_ASSERT(input);
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
+	if (InterlockedCompareExchange(&client->resizing, 0, 0))
+		return TRUE;
 	WINPR_ASSERT(client->server);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
@@ -384,6 +392,8 @@ static BOOL shadow_input_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xD
 
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
+	if (InterlockedCompareExchange(&client->resizing, 0, 0))
+		return TRUE;
 	WINPR_ASSERT(client->server);
 
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
@@ -420,6 +430,8 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 	WINPR_ASSERT(input);
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
+	if (InterlockedCompareExchange(&client->resizing, 0, 0))
+		return TRUE;
 	WINPR_ASSERT(client->server);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);

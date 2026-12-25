@@ -15,6 +15,9 @@ struct field
 };
 
 static const struct field counters[] = {
+	{ "dynamic_resizes", "dynamic_resizes_total", "Exact desktop sizes applied", 1 },
+	{ "dynamic_fallbacks", "dynamic_fallbacks_total", "Rejected dynamic layouts", 1 },
+	{ "dynamic_restore_failures", "dynamic_restore_failures_total", "Incomplete desktop restores", 1 },
 	{ "sessions", "sessions_total", "Authenticated desktop sessions started", 1 },
 	{ "disconnects", "disconnects_total", "Authenticated desktop sessions ended", 1 },
 	{ "frames", "frames_total", "Graphics frames sent including refinements", 1 },
@@ -422,6 +425,19 @@ void expose(FILE* f, const struct exporter* e, uint64_t now)
 		return;
 	gauge(f, "server_uptime_seconds", "Shadow process uptime at last sample",
 	      num(s, "uptime_ms") / 1000.0);
+	if (field(s, "dynamic_listening"))
+	{
+		gauge(f, "dynamic_listening", "Dynamic listener is bound", num(s, "dynamic_listening"));
+		gauge(f, "dynamic_session", "Current peer uses the dynamic listener", num(s, "dynamic_session"));
+		gauge(f, "dynamic_exact", "Exact client layout is applied", num(s, "dynamic_exact"));
+		gauge(f, "dynamic_grace", "Layout retained for reconnect", num(s, "dynamic_grace"));
+		gauge(f, "dynamic_requested_width_pixels", "Last requested width in pixels",
+		      num(s, "dynamic_requested_width"));
+		gauge(f, "dynamic_requested_height_pixels", "Last requested height in pixels",
+		      num(s, "dynamic_requested_height"));
+		gauge(f, "dynamic_resize_duration_seconds", "Last resize operation duration",
+		      num(s, "dynamic_resize_ms") / 1000.0);
+	}
 	for (size_t i = 0; i < LEN(counters); i++)
 	{
 		const struct field* c = &counters[i];

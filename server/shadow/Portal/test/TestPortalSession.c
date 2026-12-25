@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -20,12 +21,52 @@ static BOOL transition(PortalSession* s, const char* event)
 	                          "/org/freedesktop/portal/desktop", "org.example.MockPortal",
 	                          "Transition", nullptr, nullptr, "so", event,
 	                          portal_session_path(s)) >= 0);
+	if (!strcmp(event, "virtual"))
+		return TRUE;
 	if (unplug)
 	{
 		struct pollfd f = { .fd = portal_session_wayland_fd(s), .events = POLLIN };
 		assert(poll(&f, 1, 3000) > 0);
 	}
 	return portal_session_dispatch(s, unplug);
+}
+
+static void test_dynamic(PortalSession* physical, PortalSessionOptions opts)
+{
+	assert(mkdir("virtual", 0700) == 0);
+	char path[512];
+	assert(snprintf(path, sizeof(path), "%s/virtual", getenv("XDG_RUNTIME_DIR")) > 0);
+	opts.dynamic = TRUE;
+	opts.clipboard = FALSE;
+	opts.stateDir = path;
+	opts.width = 2752;
+	opts.height = 1976;
+	/* Remote connect cannot use the existing physical token or request a
+	 * new virtual grant. Obtain it only from a local approval. */
+	assert(!portal_session_open(&opts));
+	for (int trial = 0; trial < 2; trial++)
+	{
+		opts.authorize = trial == 0;
+		assert(portal_session_expect_head(physical));
+		PortalSession* child = portal_session_open(&opts);
+		assert(child);
+		assert(transition(physical, "virtual"));
+		assert(portal_session_commit_head(physical, child, 2752, 1976));
+		const PortalStream* stream = portal_session_stream(child);
+		assert(stream->dynamic && stream->width == 2752 && stream->height == 1976 &&
+		       stream->x == 5120);
+		assert(stream->devices == (dlsym(RTLD_DEFAULT, "ei_disconnect") ? 7 : 3));
+		assert(!strcmp(stream->connector, "Virtual-3"));
+		assert(!strcmp(portal_session_stream(physical)->connector, "DP-2"));
+		portal_session_close(child);
+		assert(transition(physical, "virtual"));
+		assert(portal_session_retire_head(physical));
+	}
+	/* A virtual stream with only legacy Notify* may not control an
+	 * unverified region. This must leave the existing physical grant intact. */
+	opts.useEis = FALSE;
+	assert(!portal_session_open(&opts));
+	assert(portal_session_dispatch(physical, FALSE) && !portal_session_locked(physical));
 }
 
 int main(int argc, char** argv)
@@ -54,6 +95,8 @@ int main(int argc, char** argv)
 	if (cancelled)
 		assert(write(cancel[1], "!", 1) == 1);
 	PortalSession* s = portal_session_open(&opts);
+	if (!strcmp(mode, "dynamic"))
+		test_dynamic(s, opts);
 	close(cancel[0]);
 	close(cancel[1]);
 	if (!strcmp(mode, "denied") || !strcmp(mode, "gnome_wrong") || !strcmp(mode, "ambiguous") ||

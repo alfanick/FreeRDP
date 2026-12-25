@@ -29,6 +29,7 @@ typedef struct x11_shadow_subsystem x11ShadowSubsystem;
 #include <winpr/synch.h>
 #include <winpr/thread.h>
 #include <winpr/stream.h>
+#include <winpr/interlocked.h>
 #include <winpr/collections.h>
 
 #include <X11/Xlib.h>
@@ -53,6 +54,10 @@ typedef struct x11_shadow_subsystem x11ShadowSubsystem;
 #include <X11/extensions/Xinerama.h>
 #endif
 
+#ifdef WITH_SHADOW_XRANDR
+#include "x11_layout.h"
+#endif
+
 struct x11_shadow_subsystem
 {
 	rdpShadowSubsystem common;
@@ -65,6 +70,16 @@ struct x11_shadow_subsystem
 	UINT32 scaleDen;
 	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
 	BOOL refreshSurface;
+	BOOL exact;
+	volatile LONG changing;
+#ifdef WITH_SHADOW_XRANDR
+	CRITICAL_SECTION layoutLock;
+	X11Lease* lease;
+	X11Box pinned;
+	int randrEvents;
+	UINT64 verifyAfter;
+	BOOL layoutBlocked;
+#endif
 	int deltaRemainderX;
 	int deltaRemainderY;
 	UINT32 buttonsDown;
@@ -118,7 +133,9 @@ struct x11_shadow_subsystem
 
 static inline BOOL x11_touch_geometry(rdpShadowSubsystem* common, ShadowTouchGeometry* g)
 {
-	const x11ShadowSubsystem* sub = (const x11ShadowSubsystem*)common;
+	x11ShadowSubsystem* sub = (x11ShadowSubsystem*)common;
+	if (InterlockedCompareExchange(&sub->changing, 0, 0))
+		return FALSE;
 	const rdpShadowSurface* surface = common->server->surface;
 	g->content = sub->content;
 	g->width = sub->width;

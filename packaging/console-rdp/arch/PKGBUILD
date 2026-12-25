@@ -27,7 +27,7 @@ package_console-rdp-x11() {
 
 package_console-rdp-wayland() {
   pkgdesc='Console RDP Wayland session backend'
-  depends=("console-rdp=$pkgver-$pkgrel" zenity @WAYLAND_DEPS@)
+  depends=("console-rdp=$pkgver-$pkgrel" zenity python-gobject @WAYLAND_DEPS@)
   optdepends=()
   cp -a --no-preserve=ownership "$startdir/wayland/usr" "$pkgdir/"
 }

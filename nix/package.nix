@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 {
   lib, callPackage, runCommandCC, pkg-config, json_c, python3, bash, systemd,
-  coreutils, iproute2, openssl, libx11, zenity,
+  coreutils, iproute2, openssl, libx11, zenity, glib,
 }:
 let
+  desktopPython = python3.withPackages (p: [ p.pygobject3 ]);
   engine = callPackage ./server.nix { };
   runtime = ../packaging/console-rdp/runtime;
   legal = ../packaging/console-rdp;
@@ -43,6 +44,12 @@ in runCommandCC "console-rdp-${engine.version}" {
       "${tools}/$tool" > "$out/bin/$tool"
   done
   cp ${runtime}/telemetry.py "$app/"
+  mkdir -p "$app/dynamic"
+  cp -r ${legal}/dynamic/{gnome,kwin.js} "$app/dynamic/"
+  sed -e '1c #!${desktopPython}/bin/python3 -I' \
+      -e '/^import os$/a os.environ["GI_TYPELIB_PATH"] = "${lib.getLib glib}/lib/girepository-1.0"' \
+      ${legal}/dynamic/desktop.py > "$app/dynamic/desktop.py"
+  chmod 755 "$app/dynamic/desktop.py"
   mkdir -p packaging/console-rdp telemetry
   cp ${legal}/{build-telemetry,VERSION} packaging/console-rdp/
   cp ${../telemetry}/*.{c,h} telemetry/

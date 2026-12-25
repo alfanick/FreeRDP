@@ -48,3 +48,7 @@ foreach(test ${${MODULE_PREFIX}_TESTS})
 endforeach()
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "Server/shadow/Test")
+
+if(TARGET TestShadowX11Layout)
+  add_dependencies(TestShadow TestShadowX11Layout)
+endif()

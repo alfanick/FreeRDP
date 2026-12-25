@@ -4,6 +4,8 @@
 #include <freerdp/config.h>
 
 #include <libei.h>
+#include <errno.h>
+#include <poll.h>
 #include <linux/input-event-codes.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -57,6 +59,8 @@ struct portal_input
 	InputAction queue[QUEUE_SIZE];
 	size_t head, count;
 	BOOL reset;
+	RECTANGLE_16 touchContent;
+	BOOL allowPen, allowTouch;
 
 	/* Only accessed on the session owner thread. */
 	struct ei* ei;
@@ -254,17 +258,20 @@ static BOOL relative_mouse(rdpShadowSubsystem* sub, rdpShadowClient* client, UIN
 static BOOL touch_geometry(rdpShadowSubsystem* sub, ShadowTouchGeometry* g)
 {
 	PortalShadow* shadow = (PortalShadow*)sub;
-	const PortalInput* input = shadow->input;
+	PortalInput* input = shadow->input;
 	if (!input || !portal_shadow_interactive(shadow))
 		return FALSE;
 	const char* pen = getenv("FREERDP_SHADOW_PEN");
 	/* Unlike EIS, uinput has no connection to a particular monitor. */
-	g->pen = shadow->singleOutput && pen && strcmp(pen, "1") == 0;
-	g->content = shadow->content;
+	pthread_mutex_lock(&input->mutex);
+	g->pen = input->allowPen && pen && strcmp(pen, "1") == 0;
+	g->content = input->touchContent;
+	const BOOL touch = input->allowTouch;
+	pthread_mutex_unlock(&input->mutex);
 	g->width = g->content.right - g->content.left;
 	g->height = g->content.bottom - g->content.top;
 	g->num = g->den = 1;
-	return g->pen || (input->stream.devices & PORTAL_TOUCH);
+	return g->pen || touch;
 }
 
 static BOOL touch_contact(rdpShadowSubsystem* sub, ShadowTouchAction action, UINT32 slot, int x,
@@ -330,7 +337,9 @@ static struct ei_region* match_region(struct ei_device* device, const PortalStre
 			continue;
 		if (stream->mapping[0] && id)
 		{
-			if (strcmp(id, stream->mapping) == 0)
+			if (strcmp(id, stream->mapping) == 0 &&
+			    (!stream->dynamic || (ei_region_get_width(region) == (UINT32)stream->width &&
+			                          ei_region_get_height(region) == (UINT32)stream->height)))
 				return region;
 			continue;
 		}
@@ -888,9 +897,12 @@ static BOOL apply_action(PortalInput* input, const InputAction* action)
 
 static BOOL dispatch_input(PortalShadow* shadow)
 {
-	PortalInput* input = shadow->input;
-	if (!input)
+	PortalInput* queue = shadow->input;
+	if (!queue)
 		return TRUE;
+	PortalInput* input = shadow->virtualOutput ? shadow->virtualOutput->input : queue;
+	if (input != queue && queue->ei && !dispatch_ei(queue))
+		return FALSE;
 	if (input->ei && !dispatch_ei(input))
 		return FALSE;
 
@@ -898,27 +910,27 @@ static BOOL dispatch_input(PortalShadow* shadow)
 	 * notifications. Never hold the queue lock while sending IPC. */
 	for (size_t i = 0; i < 128; i++)
 	{
-		pthread_mutex_lock(&input->mutex);
-		const BOOL reset = input->reset;
-		input->reset = FALSE;
+		pthread_mutex_lock(&queue->mutex);
+		const BOOL reset = queue->reset;
+		queue->reset = FALSE;
 		if (!portal_shadow_interactive(shadow))
 		{
-			input->count = 0;
-			pthread_mutex_unlock(&input->mutex);
+			queue->count = 0;
+			pthread_mutex_unlock(&queue->mutex);
 			const BOOL ok = release_all(input);
 			if (input->native)
 				stop_native(input);
 			return ok;
 		}
-		const BOOL pending = input->count > 0;
+		const BOOL pending = queue->count > 0;
 		InputAction action = { 0 };
 		if (pending)
 		{
-			action = input->queue[input->head];
-			input->head = (input->head + 1) % QUEUE_SIZE;
-			input->count--;
+			action = queue->queue[queue->head];
+			queue->head = (queue->head + 1) % QUEUE_SIZE;
+			queue->count--;
 		}
-		pthread_mutex_unlock(&input->mutex);
+		pthread_mutex_unlock(&queue->mutex);
 		if (reset && !release_all(input))
 			return FALSE;
 		if (input->native)
@@ -941,7 +953,7 @@ BOOL portal_input_dispatch(PortalShadow* shadow)
 {
 	if (!dispatch_input(shadow))
 		return FALSE;
-	const PortalInput* input = shadow->input;
+	const PortalInput* input = shadow->virtualOutput ? shadow->virtualOutput->input : shadow->input;
 	/* Never leave input buffered for the next poll timeout. Backpressure
 	 * means a stalled compositor, so terminate instead of replaying later. */
 	return !input || !input->native || wl_display_flush(input->native->display) >= 0;
@@ -950,6 +962,19 @@ BOOL portal_input_dispatch(PortalShadow* shadow)
 int portal_input_fd(PortalShadow* shadow)
 {
 	return shadow->input && shadow->input->ei ? ei_get_fd(shadow->input->ei) : -1;
+}
+
+/* The peer may query touch geometry from a different thread. Publish a
+ * coherent copy without exposing a borrowed pointer to a transient head. */
+void portal_input_set_layout(PortalShadow* shadow, const PortalShadow* head)
+{
+	PortalInput* input = shadow->input;
+	const PortalStream* stream = portal_session_stream(head->session);
+	pthread_mutex_lock(&input->mutex);
+	input->touchContent = head->content;
+	input->allowPen = stream->singleOutput;
+	input->allowTouch = (stream->devices & PORTAL_TOUCH) != 0;
+	pthread_mutex_unlock(&input->mutex);
 }
 
 BOOL portal_input_init(PortalShadow* shadow)
@@ -984,6 +1009,7 @@ BOOL portal_input_init(PortalShadow* shadow)
 	}
 	shadow->eis = input->ei != NULL;
 	shadow->input = input;
+	portal_input_set_layout(shadow, shadow);
 	shadow->common.KeyboardEvent = keyboard;
 	shadow->common.UnicodeKeyboardEvent = unicode_key;
 	shadow->common.SynchronizeEvent = synchronize;
@@ -1036,4 +1062,56 @@ void portal_input_uninit(PortalShadow* shadow)
 	}
 	pthread_mutex_destroy(&input->mutex);
 	free(input);
+}
+
+/* Drain replacement EIS devices only after output identity and dimensions have
+ * been confirmed. Do not admit input while libei still maps to the old head. */
+BOOL portal_input_rebind(PortalShadow* head)
+{
+	PortalInput* input = head->input;
+	const PortalStream* stream = portal_session_stream(head->session);
+	if (!input || !stream || !stream->dynamic)
+		return FALSE;
+	input->stream = *stream;
+	if (!input->ei)
+		return TRUE;
+	const UINT64 end = GetTickCount64() + 1600;
+	do
+	{
+		if (!dispatch_ei(input) || !portal_session_dispatch(head->session, FALSE) ||
+		    portal_session_locked(head->session))
+			return FALSE;
+		if (input->absolute && !paused(input->absolute) && input->button &&
+		    !paused(input->button) && input->keyboard && !paused(input->keyboard) &&
+		    input->pointerRegion && match_region(input->absolute, stream) == input->pointerRegion &&
+		    (!(stream->devices & PORTAL_TOUCH) ||
+		     (input->touch && !paused(input->touch) && input->touchRegion &&
+		      match_region(input->touch, stream) == input->touchRegion)))
+			return TRUE;
+		struct pollfd fd = { ei_get_fd(input->ei), POLLIN, 0 };
+		if (poll(&fd, 1, 20) < 0 && errno != EINTR)
+			return FALSE;
+	} while (GetTickCount64() < end);
+	WLog_WARN(TAG,
+	          "Virtual EIS not ready after resize: keyboard %d, absolute %d, "
+	          "pointer region %d, touch %d",
+	          !!input->keyboard, !!input->absolute, !!input->pointerRegion, !!input->touch);
+	return FALSE;
+}
+
+/* On a new virtual desktop the pointer can still be over the physical
+ * mirror. Move it to the approved head once, so a client that has not yet
+ * sent a motion event can open applications on the remote screen. */
+BOOL portal_input_center(PortalShadow* head)
+{
+	PortalInput* input = head->input;
+	if (!input || !input->stream.dynamic || !head->physical ||
+	    portal_session_locked(head->session) || portal_session_locked(head->physical->session))
+		return FALSE;
+	if (input->native && !input->virtualPointer && !start_native(input))
+		return FALSE;
+	const InputAction center = { INPUT_MOUSE, PTR_FLAGS_MOVE, 0, (int)head->width / 2,
+		                         (int)head->height / 2 };
+	return process_pointer(input, &center) &&
+	       (!input->native || wl_display_flush(input->native->display) >= 0);
 }

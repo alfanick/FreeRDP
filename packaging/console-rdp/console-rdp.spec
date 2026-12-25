@@ -15,6 +15,7 @@ URL: https://alfanick.github.io/FreeRDP/
 BuildRequires: systemd-rpm-macros
 Requires: python3, openssl, systemd, iproute, coreutils, fuse3
 Requires: %{backend_requires}
+Recommends: python3-gobject-base, zenity
 %description
 Console RDP shares one monitor in the logged-in user's X11 or Wayland session.
 Run console-rdp setup as that desktop user to enable it.

@@ -38,6 +38,8 @@
 #define DEV_POINTER 2u
 #define DEV_TOUCH 4u
 #define SOURCE_MONITOR 1u
+#define SOURCE_VIRTUAL 4u
+#define RESTORE_TIMEOUT_MS 2500u
 #define CURSOR_METADATA 4u
 #define CURSOR_EMBEDDED 2u
 
@@ -48,7 +50,7 @@ typedef struct
 	struct wl_output* output;
 	struct zxdg_output_v1* logical;
 	int x, y, width, height;
-	BOOL positioned;
+	BOOL positioned, done;
 	char name[256];
 } PortalOutput;
 
@@ -65,6 +67,9 @@ struct portal_session
 	size_t count;
 	BOOL ready, changed, locked, closed, lost, clipboardRequested, registered;
 	BOOL persisted, suspended;
+	BOOL authorize, expecting, retiring;
+	uint32_t owned;
+	UINT32 targetWidth, targetHeight;
 	sd_bus* bus;
 	const char *locker, *lockPath;
 	char path[256];
@@ -90,8 +95,10 @@ static void output_position(void* data, struct zxdg_output_v1* object, int32_t x
 {
 	PortalOutput* o = data;
 	(void)object;
-	if (o->session->ready && ((x != o->x) || (y != o->y)))
+	if (o->session->ready && !(o->session->expecting && o->global == o->session->owned) &&
+	    ((x != o->x) || (y != o->y)))
 		o->session->changed = TRUE;
+	o->done = FALSE;
 	o->x = x;
 	o->y = y;
 	o->positioned = TRUE;
@@ -101,8 +108,10 @@ static void output_size(void* data, struct zxdg_output_v1* object, int32_t width
 {
 	PortalOutput* o = data;
 	(void)object;
-	if (o->session->ready && ((width != o->width) || (height != o->height)))
+	if (o->session->ready && !(o->session->expecting && o->global == o->session->owned) &&
+	    ((width != o->width) || (height != o->height)))
 		o->session->changed = TRUE;
+	o->done = FALSE;
 	o->width = width;
 	o->height = height;
 }
@@ -111,14 +120,15 @@ static void output_name(void* data, struct zxdg_output_v1* object, const char* n
 {
 	PortalOutput* o = data;
 	(void)object;
-	if (!*name || strpbrk(name, "\t\n\r") || (o->session->ready && strcmp(o->name, name)) ||
+	if (!*name || strpbrk(name, "\t\n\r") ||
+	    (o->session->ready && o->name[0] && strcmp(o->name, name)) ||
 	    !copy_string(o->name, sizeof(o->name), name))
 		o->session->changed = TRUE;
 }
 
 static void output_done(void* data, struct zxdg_output_v1* object)
 {
-	(void)data;
+	((PortalOutput*)data)->done = TRUE;
 	(void)object;
 }
 
@@ -205,7 +215,7 @@ static void registry_global(void* data, struct wl_registry* registry, uint32_t n
 	PortalSession* s = data;
 	if (!strcmp(interface, wl_output_interface.name))
 	{
-		if (s->ready || s->count >= MAX_OUTPUTS)
+		if ((s->ready && (!s->expecting || s->owned)) || s->count >= MAX_OUTPUTS)
 		{
 			s->changed = TRUE;
 			return;
@@ -215,6 +225,15 @@ static void registry_global(void* data, struct wl_registry* registry, uint32_t n
 		output->global = name;
 		/* wl_output version 1 is adequate: xdg-output v2 has its own done event. */
 		output->output = wl_registry_bind(registry, name, &wl_output_interface, 1);
+		if (s->ready)
+		{
+			s->owned = name;
+			if (!output->output ||
+			    !(output->logical =
+			          zxdg_output_manager_v1_get_xdg_output(s->manager, output->output)) ||
+			    zxdg_output_v1_add_listener(output->logical, &output_listener, output) < 0)
+				s->changed = TRUE;
+		}
 	}
 	else if (!s->manager && version >= 2 &&
 	         !strcmp(interface, zxdg_output_manager_v1_interface.name))
@@ -233,8 +252,23 @@ static void registry_remove(void* data, struct wl_registry* registry, uint32_t n
 		s->lost = TRUE;
 	for (size_t i = 0; i < s->count; i++)
 	{
-		if (s->outputs[i].global == name)
-			s->changed = TRUE;
+		if (s->outputs[i].global != name)
+			continue;
+		/* Removing a pre-existing output, even during a transition, is never expected. */
+		if (s->retiring && name == s->owned && i + 1 == s->count)
+		{
+			PortalOutput* output = &s->outputs[i];
+			if (output->logical)
+				zxdg_output_v1_destroy(output->logical);
+			if (output->output)
+				wl_output_destroy(output->output);
+			*output = (PortalOutput){ 0 };
+			s->count--;
+			s->owned = 0;
+			s->retiring = FALSE;
+			break;
+		}
+		s->changed = TRUE;
 	}
 }
 
@@ -533,7 +567,7 @@ BOOL portal_session_dispatch(PortalSession* s, BOOL waylandReadable)
 		return FALSE;
 	/* The PipeWire negotiation loop also calls here. Drain lock events on
 	 * that path before allowing the listener to start. */
-	if (s->stream.hyprland && !waylandReadable)
+	if (!waylandReadable)
 	{
 		struct pollfd fd = { wl_display_get_fd(s->display), POLLIN, 0 };
 		if (poll(&fd, 1, 0) < 0 || (fd.revents & (POLLHUP | POLLERR | POLLNVAL)))
@@ -580,9 +614,19 @@ static void close_object(PortalSession* s, const char* path, const char* interfa
 {
 	sd_bus_message* call = nullptr;
 	if (s->bus && !s->lost && path && *path &&
-	    sd_bus_message_new_method_call(s->bus, &call, SERVICE, path, interface, "Close") >= 0 &&
-	    sd_bus_message_set_expect_reply(call, 0) >= 0)
-		sd_bus_send(s->bus, call, nullptr);
+	    sd_bus_message_new_method_call(s->bus, &call, SERVICE, path, interface, "Close") >= 0)
+	{
+		if (s->stream.hyprland && s->stream.dynamic && !strcmp(interface, PORTAL "Session"))
+		{
+			/* Fence outstanding capture requests before the external output
+			 * owner tears down the virtual monitor. Bound shutdown if the
+			 * portal itself is already gone. */
+			if (sd_bus_call(s->bus, call, 500000, nullptr, nullptr) < 0)
+				WLog_WARN(TAG, "Virtual capture close was not acknowledged");
+		}
+		else if (sd_bus_message_set_expect_reply(call, 0) >= 0)
+			sd_bus_send(s->bus, call, nullptr);
+	}
 	sd_bus_message_unref(call);
 }
 
@@ -606,6 +650,8 @@ static BOOL wait_for_unlock(PortalSession* s)
 {
 	if (!wait_events(s, 0) || (!s->stream.hyprland && !query_lock(s, s->lockPath)))
 		return FALSE;
+	if (s->locked && s->stream.dynamic)
+		return FALSE;
 	if (s->locked)
 		WLog_INFO(TAG, "Waiting for local screen unlock before portal authorization");
 	while (s->locked)
@@ -621,6 +667,8 @@ static BOOL wait_for_unlock(PortalSession* s)
 static BOOL wait_response(PortalSession* s, sd_bus_message** signal)
 {
 	const UINT64 start = GetTickCount64();
+	const UINT64 timeout =
+	    (s->stream.dynamic && !s->authorize) ? RESTORE_TIMEOUT_MS : CONSENT_TIMEOUT_MS;
 	while (!*signal)
 	{
 		if (!portal_session_dispatch(s, FALSE))
@@ -628,13 +676,13 @@ static BOOL wait_response(PortalSession* s, sd_bus_message** signal)
 		if (*signal)
 			break;
 		const UINT64 elapsed = GetTickCount64() - start;
-		if (elapsed >= CONSENT_TIMEOUT_MS)
+		if (elapsed >= timeout || (s->stream.dynamic && s->locked))
 		{
 			lastDenied = TRUE;
 			WLog_WARN(TAG, "Portal authorization timed out");
 			return FALSE;
 		}
-		if (!wait_events(s, (int)(CONSENT_TIMEOUT_MS - elapsed)))
+		if (!wait_events(s, (int)(timeout - elapsed)))
 			return FALSE;
 	}
 	return !s->lost && !s->closed;
@@ -670,8 +718,12 @@ static BOOL request_options(PortalSession* s, sd_bus_message* call, RequestStage
 			break;
 		case REQUEST_SOURCES:
 			/* KDE returns a composite of every monitor when multiple=false. */
-			if (sd_bus_message_append(call, "{sv}", "types", "u", SOURCE_MONITOR) < 0 ||
-			    sd_bus_message_append(call, "{sv}", "multiple", "b", (int)s->stream.kde) < 0 ||
+			if (sd_bus_message_append(call, "{sv}", "types", "u",
+			                          s->stream.dynamic && !s->stream.hyprland
+			                              ? SOURCE_VIRTUAL
+			                              : SOURCE_MONITOR) < 0 ||
+			    sd_bus_message_append(call, "{sv}", "multiple", "b",
+			                          (int)(s->stream.kde && !s->stream.dynamic)) < 0 ||
 			    sd_bus_message_append(call, "{sv}", "cursor_mode", "u", s->stream.cursorMode) < 0)
 				return FALSE;
 			break;
@@ -865,7 +917,8 @@ static BOOL parse_stream(sd_bus_message* m, PortalStream* stream, BOOL* hasPosit
 		if (sd_bus_message_exit_container(m) < 0)
 			return FALSE;
 	}
-	return rc >= 0 && sd_bus_message_exit_container(m) >= 0 && source == SOURCE_MONITOR;
+	return rc >= 0 && sd_bus_message_exit_container(m) >= 0 &&
+	       source == (stream->dynamic ? SOURCE_VIRTUAL : SOURCE_MONITOR);
 }
 
 static BOOL select_stream(PortalSession* s, sd_bus_message* m, const PortalOutput* output)
@@ -877,11 +930,25 @@ static BOOL select_stream(PortalSession* s, sd_bus_message* m, const PortalOutpu
 	int rc = 0;
 	while ((rc = sd_bus_message_enter_container(m, 'r', "ua{sv}")) > 0)
 	{
-		PortalStream candidate = { 0 };
+		PortalStream candidate = { .dynamic = s->stream.dynamic && !s->stream.hyprland };
 		BOOL hasPosition = FALSE, hasSize = FALSE;
 		if (++count > MAX_OUTPUTS || !parse_stream(m, &candidate, &hasPosition, &hasSize) ||
 		    sd_bus_message_exit_container(m) < 0)
 			return FALSE;
+		if (candidate.dynamic)
+		{
+			/* PipeWire negotiation creates the virtual monitor and determines its final
+			 * dimensions. A portal may return no geometry, or a provisional 1920x1080. */
+			if (count != 1 ||
+			    !copy_string(s->stream.mapping, sizeof(s->stream.mapping), candidate.mapping))
+				return FALSE;
+			s->stream.node = candidate.node;
+			s->stream.serial = candidate.serial;
+			s->stream.singleOutput = FALSE;
+			s->stream.width = (int)s->targetWidth;
+			s->stream.height = (int)s->targetHeight;
+			continue;
+		}
 		/* XDPH 1.5.0 identifies outputs by connector, but reports position
 		 * (0,0) even on secondary displays and physical, not logical, size.
 		 * Only xdg-output can supply geometry for virtual input here. */
@@ -911,7 +978,7 @@ static BOOL select_stream(PortalSession* s, sd_bus_message* m, const PortalOutpu
 	}
 	return rc >= 0 && sd_bus_message_exit_container(m) >= 0 &&
 	       sd_bus_message_exit_container(m) >= 0 && s->stream.node &&
-	       (s->stream.kde ? count == s->count : count == 1);
+	       (s->stream.kde && !s->stream.dynamic ? count == s->count : count == 1);
 }
 
 static BOOL start_session(PortalSession* s, const PortalOutput* output)
@@ -1014,13 +1081,19 @@ static BOOL get_capabilities(PortalSession* s, const PortalSessionOptions* optio
 	                                 nullptr, 'u', &devices) < 0))
 		return FALSE;
 	s->stream.devices = DEV_POINTER | DEV_KEYBOARD;
-	if (options->touch && (devices & DEV_TOUCH))
+	/* A virtual display always creates a multi-monitor layout. On old
+	 * libei versions omit touch on this grant only, so keyboard and mapped
+	 * pointer still use EIS. Leave the physical session unchanged. */
+	if (options->touch && (devices & DEV_TOUCH) &&
+	    (!options->dynamic || dlsym(RTLD_DEFAULT, "ei_disconnect")))
 		s->stream.devices |= DEV_TOUCH;
 	if ((s->stream.devices & devices) != s->stream.devices)
 		return FALSE;
 	/* iPad touch mode can suppress native RDP pointer shapes. Ask the
 	 * compositor to render its real cursor, including scale and hotspots. */
-	if (options->embedCursor && (modes & CURSOR_EMBEDDED))
+	if (options->dynamic && !(modes & CURSOR_EMBEDDED))
+		return FALSE; /* The local copy must include the pointer. */
+	if ((options->embedCursor || options->dynamic) && (modes & CURSOR_EMBEDDED))
 		s->stream.cursorMode = CURSOR_EMBEDDED;
 	else if (modes & CURSOR_METADATA)
 		s->stream.cursorMode = CURSOR_METADATA;
@@ -1048,6 +1121,10 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 	s->stateDir = s->pipewireFd = s->eisFd = -1;
 	s->cancelFd = options->cancelFd;
 	s->stream.kde = options->kde;
+	s->stream.dynamic = options->dynamic;
+	s->authorize = options->authorize;
+	s->targetWidth = options->width;
+	s->targetHeight = options->height;
 	s->stream.hyprland = options->hyprland;
 	s->clipboardRequested = options->hyprland && options->clipboard && options->nativeClipboard;
 	s->tokenName = options->hyprland ? "hyprland.token"
@@ -1061,10 +1138,21 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 		WLog_ERR(TAG, "Portal state must be a private, unlocked directory");
 		goto fail;
 	}
+	if (options->dynamic && !options->authorize && !token[0])
+	{
+		WLog_WARN(TAG, "Dynamic display needs local approval");
+		goto fail;
+	}
 	if (!output_init(s) || !(output = selected_output(s, options->monitor)))
 	{
 		WLog_ERR(TAG, "Configured Wayland output is missing or ambiguous");
 		goto fail;
+	}
+	if (options->dynamic)
+	{
+		s->expecting = TRUE;
+		if (options->hyprland)
+			s->owned = output->global;
 	}
 	if (options->hyprland)
 		s->native.output = output->output;
@@ -1073,10 +1161,17 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 		WLog_ERR(TAG, "Required Wayland portal capabilities unavailable");
 		goto fail;
 	}
+	if (options->dynamic && !s->registered)
+		goto fail;
 	if (!wait_for_unlock(s) || !create_session(s) ||
 	    !select_resources(s, token, options->clipboard) || !wait_for_unlock(s) ||
 	    !start_session(s, output))
 		goto fail;
+	if (options->dynamic && !s->persisted)
+	{
+		WLog_WARN(TAG, "Dynamic display needs a restorable desktop grant");
+		goto fail;
+	}
 	s->pipewireFd = portal_fd(s, CAST, "OpenPipeWireRemote");
 	if (s->pipewireFd < 0)
 	{
@@ -1093,10 +1188,18 @@ PortalSession* portal_session_open(const PortalSessionOptions* options)
 	if (!options->hyprland && options->useEis && (options->kde || s->stream.mapping[0]) &&
 	    (!multiTouch || dlsym(RTLD_DEFAULT, "ei_disconnect")))
 		s->eisFd = portal_fd(s, REMOTE, "ConnectToEIS");
+	/* Notify* has no verifiable region for a virtual monitor. An
+	 * unbound pointer could operate the physical desktop instead. */
+	if (options->dynamic && !options->hyprland && s->eisFd < 0)
+	{
+		WLog_WARN(TAG, "Dynamic display requires mapped EIS input");
+		goto fail;
+	}
 	if (!wait_events(s, 0))
 		goto fail;
-	WLog_INFO(TAG, "Wayland monitor %s, logical %dx%d, %s input, clipboard %s", s->stream.connector,
-	          s->stream.width, s->stream.height,
+	WLog_INFO(TAG, "Wayland monitor %s, logical %dx%d, %s input, clipboard %s",
+	          s->stream.connector[0] ? s->stream.connector : "virtual", s->stream.width,
+	          s->stream.height,
 	          options->hyprland ? "virtual"
 	          : s->eisFd >= 0   ? "EIS"
 	                            : "portal",
@@ -1196,4 +1299,105 @@ int portal_session_take_eis_fd(PortalSession* s)
 int portal_session_wayland_fd(PortalSession* s)
 {
 	return s && s->display ? wl_display_get_fd(s->display) : -1;
+}
+
+struct wl_display* portal_session_display(PortalSession* s)
+{
+	return s ? s->display : nullptr;
+}
+
+struct wl_output* portal_session_output(PortalSession* s)
+{
+	const PortalOutput* o = s ? selected_output(s, s->stream.connector) : nullptr;
+	return o ? o->output : nullptr;
+}
+
+BOOL portal_session_expect_head(PortalSession* s)
+{
+	if (!s || !portal_session_dispatch(s, FALSE) || portal_session_locked(s) || s->retiring)
+		return FALSE;
+	s->expecting = TRUE;
+	return TRUE;
+}
+
+static const PortalOutput* owned_output(PortalSession* s)
+{
+	if (!s->owned || !s->expecting || !portal_session_dispatch(s, FALSE) ||
+	    portal_session_locked(s))
+		return nullptr;
+	for (size_t i = 0; i < s->count; i++)
+	{
+		const PortalOutput* o = &s->outputs[i];
+		if (o->global == s->owned && o->done && o->positioned && o->name[0] &&
+		    o == selected_output(s, o->name))
+			return o;
+	}
+	return nullptr;
+}
+
+/* Verify the single newly-created head independently on both compositor
+ * connections. The original approved output and all other heads stay fixed.
+ * Never infer the source from dimensions alone, including on a single screen. */
+BOOL portal_session_commit_head(PortalSession* physical, PortalSession* child, UINT32 w, UINT32 h)
+{
+	const UINT64 deadline = GetTickCount64() + 1400;
+	if (!physical || !child || !child->stream.dynamic || physical->stream.dynamic)
+		return FALSE;
+	while (GetTickCount64() < deadline)
+	{
+		if (!wait_events(physical, 5) || !wait_events(child, 5) ||
+		    portal_session_locked(physical) || portal_session_locked(child))
+			return FALSE;
+		const PortalOutput* a = owned_output(physical);
+		const PortalOutput* b = owned_output(child);
+		if (!a || !b || physical->count != child->count || a->global != b->global ||
+		    strcmp(a->name, b->name) || a->x != b->x || a->y != b->y || a->width != (int)w ||
+		    a->height != (int)h || a->width != b->width || a->height != b->height)
+			continue;
+		if (child->stream.connector[0] && strcmp(child->stream.connector, b->name))
+			return FALSE;
+		if (!strcmp(physical->stream.connector, a->name))
+			return FALSE;
+		for (size_t i = 0; i < physical->count; i++)
+		{
+			const PortalOutput* o = &physical->outputs[i];
+			if (o == a)
+				continue;
+			if ((INT64)o->x < (INT64)a->x + a->width && (INT64)a->x < (INT64)o->x + o->width &&
+			    (INT64)o->y < (INT64)a->y + a->height && (INT64)a->y < (INT64)o->y + o->height)
+				return FALSE;
+		}
+		child->stream.x = b->x;
+		child->stream.y = b->y;
+		child->stream.width = b->width;
+		child->stream.height = b->height;
+		child->stream.singleOutput = FALSE;
+		physical->expecting = child->expecting = FALSE;
+		return copy_string(child->stream.connector, sizeof(child->stream.connector), b->name);
+	}
+	WLog_WARN(TAG, "Virtual monitor did not match the authorized stream");
+	return FALSE;
+}
+
+/* Called after the child session closes. Only the temporary head is allowed
+ * to disappear. A hotplug of anything else still ends sharing. */
+BOOL portal_session_retire_head(PortalSession* s)
+{
+	if (!s || !s->display)
+		return FALSE;
+	s->retiring = TRUE;
+	const UINT64 deadline = GetTickCount64() + 1500;
+	if (wl_display_roundtrip(s->display) < 0)
+		return FALSE;
+	s->expecting = FALSE;
+	while (s->owned && GetTickCount64() < deadline)
+	{
+		struct pollfd fd = { .fd = wl_display_get_fd(s->display), .events = POLLIN };
+		if (poll(&fd, 1, 30) > 0 && wl_display_dispatch(s->display) < 0)
+			return FALSE;
+	}
+	s->retiring = FALSE;
+	if (s->owned)
+		s->changed = TRUE;
+	return !s->changed && !s->lost;
 }

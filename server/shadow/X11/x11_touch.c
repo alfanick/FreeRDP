@@ -13,6 +13,7 @@
 #include <freerdp/log.h>
 #include <freerdp/server/rdpei.h>
 #include <winpr/sysinfo.h>
+#include <winpr/interlocked.h>
 #include <winpr/thread.h>
 #include "x11_touch.h"
 #include "../shadow_encoder.h"
@@ -39,6 +40,7 @@ struct x11_shadow_touch
 	int screen;
 	int pen;
 	BOOL ready;
+	LONG layoutGeneration;
 	TouchSlot slots[TOUCH_SLOTS];
 	int penTool;
 	UINT8 penId;
@@ -211,6 +213,8 @@ static UINT touch_event(RdpeiServerContext* context, const RDPINPUT_TOUCH_EVENT*
 	x11ShadowTouch* touch = context->user_data;
 	if (!touch->ready)
 		return ERROR_INVALID_STATE;
+	if (InterlockedCompareExchange(&touch->client->resizing, 0, 0))
+		return CHANNEL_RC_OK;
 	for (UINT16 i = 0; i < event->frameCount; i++)
 	{
 		const RDPINPUT_TOUCH_FRAME* frame = &event->frames[i];
@@ -299,6 +303,8 @@ static UINT pen_event(RdpeiServerContext* context, const RDPINPUT_PEN_EVENT* eve
 	x11ShadowTouch* touch = context->user_data;
 	if (!touch->ready || context->clientVersion < RDPINPUT_PROTOCOL_V200)
 		return ERROR_INVALID_STATE;
+	if (InterlockedCompareExchange(&touch->client->resizing, 0, 0))
+		return CHANNEL_RC_OK;
 	for (UINT16 i = 0; i < event->frameCount; i++)
 	{
 		const RDPINPUT_PEN_FRAME* frame = &event->frames[i];
@@ -331,7 +337,7 @@ static UINT client_ready(RdpeiServerContext* context)
 	}
 }
 
-static void close_devices(x11ShadowTouch* touch)
+static void release_contacts(x11ShadowTouch* touch)
 {
 	if (touch->backend->contact)
 	{
@@ -353,13 +359,23 @@ static void close_devices(x11ShadowTouch* touch)
 		}
 		(void)emit_event(touch->screen, EV_KEY, BTN_TOUCH, 0);
 		(void)emit_event(touch->screen, EV_SYN, SYN_REPORT, 0);
+	}
+	memset(touch->slots, 0, sizeof(touch->slots));
+	if (touch->pen >= 0)
+		(void)pen_out(touch);
+}
+
+static void close_devices(x11ShadowTouch* touch)
+{
+	release_contacts(touch);
+	if (touch->screen >= 0)
+	{
 		(void)ioctl(touch->screen, UI_DEV_DESTROY);
 		close(touch->screen);
 		touch->screen = -1;
 	}
 	if (touch->pen >= 0)
 	{
-		(void)pen_out(touch);
 		(void)ioctl(touch->pen, UI_DEV_DESTROY);
 		close(touch->pen);
 		touch->pen = -1;
@@ -420,6 +436,12 @@ static DWORD WINAPI touch_worker(LPVOID arg)
 		    !rdpei_server_channel_ready(ctx, &open) || !open || !allowed(touch->client) ||
 		    (!touch->ready && GetTickCount64() - start > 15000))
 			break;
+		const LONG generation = InterlockedCompareExchange(&touch->client->layoutGeneration, 0, 0);
+		if (touch->layoutGeneration != generation)
+		{
+			release_contacts(touch);
+			touch->layoutGeneration = generation;
+		}
 		/* A portal lock may interrupt a stroke even when the peer is idle. */
 		if (touch->penTool && (!query_geometry(touch, &g) || !g.pen) && !pen_out(touch))
 			break;

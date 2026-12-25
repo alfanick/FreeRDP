@@ -7,6 +7,7 @@
 #include <freerdp/config.h>
 #include <winpr/sysinfo.h>
 #include "shadow.h"
+#include "shadow_dynamic.h"
 #include "shadow_telemetry.h"
 
 void shadow_latency_observe(ShadowLatency* h, UINT64 elapsed)
@@ -295,7 +296,8 @@ static void session(Snapshot* out, rdpShadowEncoder* e, const Negotiation* mt)
 	number(out, "tile_level", e->tileLevel);
 }
 
-static void publish(const ShadowTelemetry* state, rdpShadowEncoder* e, UINT64 now)
+static void publish(const rdpShadowServer* server, const ShadowTelemetry* state,
+                    rdpShadowEncoder* e, UINT64 now)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	if (!destination(&addr))
@@ -309,6 +311,17 @@ static void publish(const ShadowTelemetry* state, rdpShadowEncoder* e, UINT64 no
 	append(&out, "{\"v\":1");
 	number(&out, "sample_ms", (UINT64)sample.tv_sec * 1000 + (UINT64)sample.tv_nsec / 1000000);
 	number(&out, "active", e ? 1u : 0u);
+	const ShadowDynamicStats dyn = shadow_dynamic_stats(server);
+	number(&out, "dynamic_listening", dyn.listening ? 1u : 0u);
+	number(&out, "dynamic_session", e && e->client->dynamicPeer ? 1u : 0u);
+	number(&out, "dynamic_exact", dyn.exact ? 1u : 0u);
+	number(&out, "dynamic_grace", dyn.grace ? 1u : 0u);
+	number(&out, "dynamic_requested_width", dyn.width);
+	number(&out, "dynamic_requested_height", dyn.height);
+	number(&out, "dynamic_resize_ms", dyn.elapsed);
+	number(&out, "dynamic_resizes", dyn.changes);
+	number(&out, "dynamic_fallbacks", dyn.fallbacks);
+	number(&out, "dynamic_restore_failures", dyn.failures);
 	number(&out, "uptime_ms", now - state->started);
 	number(&out, "sessions", state->sessions);
 	number(&out, "disconnects", state->sessions - (e ? 1u : 0u));
@@ -354,7 +367,7 @@ DWORD shadow_telemetry_idle(rdpShadowServer* server)
 			state->nextIdle = now + 1000;
 			EnterCriticalSection(&owner->lock);
 			if (!state->active)
-				publish(state, nullptr, now);
+				publish(server, state, nullptr, now);
 			LeaveCriticalSection(&owner->lock);
 		}
 		return (DWORD)(state->nextIdle - now);
@@ -391,7 +404,7 @@ DWORD shadow_telemetry_tick(rdpShadowEncoder* e)
 		if (e->perf.nextPublish <= now)
 		{
 			e->perf.nextPublish = now + 1000;
-			publish(&e->server->capture->telemetry, e, now);
+			publish(e->server, &e->server->capture->telemetry, e, now);
 		}
 		return (DWORD)(e->perf.nextPublish - now);
 	}
@@ -413,7 +426,7 @@ void shadow_telemetry_disconnected(rdpShadowEncoder* e)
 	collect(&state->completed, e, &mt, TRUE);
 	state->active = FALSE;
 	e->perf.sessionStarted = 0;
-	publish(state, nullptr, GetTickCount64());
+	publish(e->server, state, nullptr, GetTickCount64());
 	LeaveCriticalSection(&owner->lock);
 #else
 	(void)e;

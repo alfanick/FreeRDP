@@ -21,6 +21,17 @@ struct portal_session
 	int fd;
 };
 
+/* Only EIS and Notify input are under test. No compositor event source. */
+BOOL portal_session_dispatch(PortalSession* session, BOOL waylandReadable)
+{
+	assert(session && !waylandReadable);
+	return TRUE;
+}
+BOOL portal_session_locked(PortalSession* session)
+{
+	assert(session);
+	return FALSE;
+}
 BOOL portal_shadow_interactive(PortalShadow* p)
 {
 	return p->interactive && !p->locked;

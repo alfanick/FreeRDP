@@ -41,6 +41,7 @@
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/region.h>
 #include "portal_video.h"
+#include "portal_mirror.h"
 
 #define TAG SERVER_TAG("shadow.portal.video")
 
@@ -54,7 +55,7 @@ struct portal_video
 	struct spa_hook coreListener, streamListener;
 	BOOL failed, active, pending, fullPaint, haveFormat, embedded;
 	UINT32 format, lastSequence;
-	BOOL haveSequence;
+	BOOL haveSequence, resizing, fresh, subscribed;
 	UINT32 cursorHash;
 	BOOL cursorKnown, cursorResend;
 	BYTE* cursorPixels;
@@ -346,8 +347,16 @@ static void portal_on_param_changed(void* data, uint32_t id, const struct spa_po
 	 * stream must still describe the same rectangle, up to rounding. */
 	const UINT32 w = info.size.width;
 	const UINT32 h = info.size.height;
+	if (source->dynamic && (w != p->options.width || h != p->options.height))
+	{
+		/* During a requested renegotiation an old format may still be queued. */
+		if (!v->resizing)
+			v->failed = TRUE;
+		return;
+	}
 	if (!w || !h || w > 8192 || h > 8192 || w * h > 16777216 ||
-	    llabs((INT64)w * source->height - (INT64)h * source->width) > 2LL * (w + h) ||
+	    (!source->dynamic &&
+	     llabs((INT64)w * source->height - (INT64)h * source->width) > 2LL * (w + h)) ||
 	    (v->haveFormat && (w != p->width || h != p->height)))
 	{
 		WLog_ERR(TAG, "Unexpected or changed stream geometry %ux%u", w, h);
@@ -407,10 +416,10 @@ static void portal_on_param_changed(void* data, uint32_t id, const struct spa_po
 }
 
 static const struct spa_pod* portal_stream_format(struct spa_pod_builder* b,
-                                                  const struct spa_rectangle* size)
+                                                  const struct spa_rectangle* size, BOOL exact)
 {
-	const struct spa_rectangle minSize = SPA_RECTANGLE(1, 1);
-	const struct spa_rectangle maxSize = SPA_RECTANGLE(8192, 8192);
+	const struct spa_rectangle minSize = exact ? *size : SPA_RECTANGLE(1, 1);
+	const struct spa_rectangle maxSize = exact ? *size : SPA_RECTANGLE(8192, 8192);
 	const struct spa_fraction rate = SPA_FRACTION(0, 1);
 	const struct spa_fraction maxRate = SPA_FRACTION(60, 1);
 	const struct spa_fraction minRate = SPA_FRACTION(1, 1);
@@ -479,7 +488,7 @@ static void copy_area(PortalVideo* v, rdpShadowSurface* surface, const BYTE* src
 static void process_buffer(PortalVideo* v, struct spa_buffer* buffer)
 {
 	PortalShadow* p = v->owner;
-	if (!v->active || v->failed || !p->common.server->surface || !buffer)
+	if (!v->active || !v->haveFormat || v->failed || !p->common.server->surface || !buffer)
 		return;
 	if (!v->embedded)
 		portal_cursor_update(v, buffer);
@@ -536,6 +545,7 @@ static void process_buffer(PortalVideo* v, struct spa_buffer* buffer)
 	if (!partial)
 		copy_area(v, surface, src, stride, 0, 0, p->width, p->height);
 	v->fullPaint = FALSE;
+	v->fresh = TRUE;
 	LeaveCriticalSection(&surface->lock);
 }
 
@@ -588,6 +598,29 @@ static BOOL iterate(PortalVideo* v, int timeout)
 	return !v->failed && (rc >= 0 || rc == -EINTR);
 }
 
+/* Mutter attaches the EIS absolute pointer and touch viewports only while
+ * the virtual source is streaming. Keep this node live across input setup,
+ * without copying any buffers until portal_video_prime() sets v->active. */
+static BOOL finish_format(PortalShadow* p)
+{
+	PortalVideo* v = p->video;
+	if (!v->haveFormat)
+		return FALSE;
+	if (!p->physical || p->options.kde || p->options.hyprland)
+		return pw_stream_set_active(v->stream, false) >= 0;
+
+	const UINT64 end = GetTickCount64() + 1600;
+	while (pw_stream_get_state(v->stream, nullptr) != PW_STREAM_STATE_STREAMING)
+	{
+		if (GetTickCount64() >= end || !iterate(v, 40) ||
+		    !portal_session_dispatch(p->session, FALSE) || portal_session_locked(p->session) ||
+		    !portal_session_dispatch(p->physical->session, FALSE) ||
+		    portal_session_locked(p->physical->session))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 BOOL portal_video_init(PortalShadow* p)
 {
 	PortalVideo* v = calloc(1, sizeof(*v));
@@ -620,27 +653,30 @@ BOOL portal_video_init(PortalShadow* p)
 	uint8_t storage[1024] = { 0 };
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
 	const struct spa_rectangle size = SPA_RECTANGLE(source->width, source->height);
-	const struct spa_pod* params[] = { portal_stream_format(&b, &size) };
+	/* XDPH changes its producer format immediately on an output modeset.
+	 * Keep the consumer range open, validating exact pixels in on_param_changed. */
+	const struct spa_pod* params[] = { portal_stream_format(&b, &size,
+	                                                       source->dynamic && !source->hyprland) };
 	if (!params[0] ||
 	    pw_stream_connect(v->stream, PW_DIRECTION_INPUT, source->serial ? PW_ID_ANY : source->node,
 	                      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
 	                          PW_STREAM_FLAG_DONT_RECONNECT,
 	                      params, ARRAYSIZE(params)) < 0)
 		return FALSE;
-	const UINT64 end = GetTickCount64() + 10000;
+	const UINT64 end = GetTickCount64() + (source->dynamic ? 3000 : 10000);
 	while (!v->haveFormat && GetTickCount64() < end)
 	{
 		if (!iterate(v, 100) || !portal_session_dispatch(p->session, FALSE))
 			return FALSE;
 	}
-	if (!v->haveFormat || pw_stream_set_active(v->stream, false) < 0)
+	if (!finish_format(p))
 	{
 		WLog_ERR(TAG, "No usable PipeWire format for this output");
 		return FALSE;
 	}
 	p->paddedWidth = p->width;
 	p->paddedHeight = p->height;
-	const char* aspect = getenv("FREERDP_SHADOW_ASPECT");
+	const char* aspect = source->dynamic ? nullptr : getenv("FREERDP_SHADOW_ASPECT");
 	if (aspect && *aspect && !pad_aspect(aspect, &p->paddedWidth, &p->paddedHeight))
 		WLog_WARN(TAG, "Ignoring oversized or invalid aspect ratio");
 	p->content.left = (UINT16)((p->paddedWidth - p->width) / 2);
@@ -680,7 +716,14 @@ BOOL portal_video_dispatch(PortalShadow* p, BOOL active, BOOL refresh)
 			v->cursorPixels = nullptr;
 		}
 	}
-	if (active && refresh)
+	/* A virtual display also feeds the mirror before peer activation and
+	 * during reconnect grace. Give each subscriber a complete first frame. */
+	const BOOL subscribed =
+	    active && (!p->physical || InterlockedCompareExchange(&p->physical->active, 0, 0) > 0);
+	if (subscribed && !v->subscribed)
+		refresh = TRUE;
+	v->subscribed = subscribed;
+	if (subscribed && refresh)
 	{
 		v->cursorResend = TRUE;
 		v->cursorX = v->cursorY = -1;
@@ -701,9 +744,12 @@ BOOL portal_video_dispatch(PortalShadow* p, BOOL active, BOOL refresh)
 	}
 	if (!iterate(v, 0))
 		return FALSE;
+	if (active && p->mirror && !portal_mirror_present(p->mirror, surface, v->pending))
+		return FALSE;
 	if (v->pending && active)
 	{
-		shadow_subsystem_frame_update(&p->common);
+		if (subscribed)
+			shadow_subsystem_frame_update(p->physical ? &p->physical->common : &p->common);
 		EnterCriticalSection(&surface->lock);
 		region16_clear(&surface->invalidRegion);
 		LeaveCriticalSection(&surface->lock);
@@ -718,9 +764,15 @@ void portal_video_uninit(PortalShadow* p)
 	if (!v)
 		return;
 	if (v->stream)
+	{
+		spa_hook_remove(&v->streamListener);
 		pw_stream_destroy(v->stream);
+	}
 	if (v->core)
+	{
+		spa_hook_remove(&v->coreListener);
 		pw_core_disconnect(v->core);
+	}
 	if (v->context)
 		pw_context_destroy(v->context);
 	if (v->loop)
@@ -729,4 +781,61 @@ void portal_video_uninit(PortalShadow* p)
 	free(v->cursorPixels);
 	free(v);
 	p->video = nullptr;
+}
+
+BOOL portal_video_resize(PortalShadow* p, UINT32 w, UINT32 h)
+{
+	PortalVideo* v = p->video;
+	if (!v || !p->physical || v->active || v->failed)
+		return FALSE;
+	if (w == p->width && h == p->height)
+		return TRUE;
+	uint8_t storage[1024] = { 0 };
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
+	const struct spa_rectangle size = SPA_RECTANGLE(w, h);
+	const struct spa_pod* params[] = { portal_stream_format(&b, &size, !p->options.hyprland) };
+	p->options.width = w;
+	p->options.height = h;
+	v->resizing = TRUE;
+	v->haveFormat = FALSE;
+	if (!params[0] || pw_stream_update_params(v->stream, params, ARRAYSIZE(params)) < 0 ||
+	    pw_stream_set_active(v->stream, true) < 0)
+		return FALSE;
+	const UINT64 deadline = GetTickCount64() + 2500;
+	while (!v->haveFormat && GetTickCount64() < deadline)
+	{
+		if (!iterate(v, 40) || !portal_session_dispatch(p->session, FALSE) ||
+		    portal_session_locked(p->session))
+			return FALSE;
+	}
+	v->resizing = FALSE;
+	if (!finish_format(p))
+		return FALSE;
+	p->paddedWidth = w;
+	p->paddedHeight = h;
+	p->content = (RECTANGLE_16){ 0, 0, (UINT16)w, (UINT16)h };
+	return TRUE;
+}
+
+/* Wait for the new head's actual pixels before announcing the new layout.
+ * The first publication is postponed until the peer has been activated. */
+BOOL portal_video_prime(PortalShadow* p)
+{
+	PortalVideo* v = p->video;
+	if (!p->physical || !v || !v->haveFormat || !p->mirror ||
+	    pw_stream_set_active(v->stream, true) < 0)
+		return FALSE;
+	v->fresh = FALSE;
+	v->active = TRUE;
+	v->fullPaint = TRUE;
+	v->haveSequence = FALSE;
+	const UINT64 end = GetTickCount64() + 2000;
+	while (!v->fresh && GetTickCount64() < end)
+	{
+		if (!portal_session_dispatch(p->session, FALSE) || portal_session_locked(p->session) ||
+		    !portal_session_dispatch(p->physical->session, FALSE) ||
+		    portal_session_locked(p->physical->session) || !iterate(v, 40))
+			return FALSE;
+	}
+	return v->fresh && portal_mirror_present(p->mirror, p->common.server->surface, TRUE);
 }

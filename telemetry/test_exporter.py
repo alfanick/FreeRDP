@@ -38,6 +38,9 @@ def sample():
                 ack_hist=list(range(14)), ack_sum_ms=3344, encode_hist=[1]*14, encode_sum_ms=1,
                 frames=1, fps=34, hardware=False, rtt_ms=14, limit_kbps=100000, tcp_sent=4294967297,
                 udp_sent=0, capture_width=3840, surface_height=2756,
+                dynamic_listening=1, dynamic_session=1, dynamic_exact=1, dynamic_grace=0,
+                dynamic_resizes=3, dynamic_fallbacks=1, dynamic_restore_failures=0,
+                dynamic_requested_width=2752, dynamic_requested_height=1976, dynamic_resize_ms=213,
                 devices=dict(speaker_format=0xa106, speaker_bytes=321, speaker_active=1,
                              camera_front_frames=3, camera_front_hw=0, camera_front_bytes=1024,
                              camera_front_active=1, input_keyboard=12, drive_read_bytes=42, drive_write_bytes=21,
@@ -133,6 +136,10 @@ class Telemetry(unittest.TestCase):
                          'console_rdp_frame_ack_seconds_sum 3.344', 'console_rdp_frame_ack_seconds_count 13',
                          'console_rdp_graphics_info{codec="progressive",encoder="software",quality="auto"} 1',
                          'console_rdp_udp_info{state="client_zero_flags"} 1', 'console_rdp_round_trip_time_seconds 0.014',
+                         'console_rdp_dynamic_requested_width_pixels 2752', 'console_rdp_dynamic_exact 1',
+                         'console_rdp_dynamic_resize_duration_seconds 0.213',
+                         'console_rdp_dynamic_resizes_total 3', 'console_rdp_dynamic_fallbacks_total 1',
+                         'console_rdp_dynamic_restore_failures_total 0',
                          'console_rdp_bandwidth_limit_bytes_per_second 12500000'):
                 self.assertIn(line+"\n", body)
             subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)

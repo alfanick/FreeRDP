@@ -31,6 +31,7 @@ jobs:
       - name: Check release inputs and installer
         run: |
           python3 -B packaging/console-rdp/test_setup.py
+          python3 -B packaging/console-rdp/dynamic/test_desktop.py
           packaging/console-rdp/test_upgrade
           packaging/console-rdp/archive "$RUNNER_TEMP/source.tar.gz"
           read -r upstream revision < packaging/console-rdp/UPSTREAM

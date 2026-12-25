@@ -56,6 +56,18 @@ static void dump_security_settings(const rdpSettings* settings)
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <signal.h>
+#ifdef WITH_DYNAMIC_RECOVERY
+#include "../X11/x11_dynamic.h"
+#endif
+static volatile sig_atomic_t terminating;
+
+static void request_shutdown(int sig)
+{
+	(void)sig;
+	terminating = 1;
+}
+
 #include <net/if.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -64,9 +76,8 @@ static void dump_security_settings(const rdpSettings* settings)
  * launcher pins an interface. Direct CLI use can omit it only when the address
  * belongs to exactly one interface. */
 static BOOL console_endpoint(const char* address, UINT16 port, struct sockaddr_storage* endpoint,
-                             socklen_t* size, char device[IF_NAMESIZE])
+                             socklen_t* size, char device[IF_NAMESIZE], const char* requested)
 {
-	const char* requested = getenv("FREERDP_SHADOW_INTERFACE");
 	struct sockaddr_in* v4 = (struct sockaddr_in*)endpoint;
 	struct sockaddr_in6* v6 = (struct sockaddr_in6*)endpoint;
 	if (!address || !port)
@@ -131,12 +142,12 @@ static BOOL console_endpoint(const char* address, UINT16 port, struct sockaddr_s
 	return matched;
 }
 
-static BOOL console_open(freerdp_listener* listener, const char* address, UINT16 port)
+static BOOL open_pinned(freerdp_listener* listener, const char* address, UINT16 port, const char* interface)
 {
 	struct sockaddr_storage addr = { 0 };
 	socklen_t size = 0;
 	char device[IF_NAMESIZE] = { 0 };
-	if (!console_endpoint(address, port, &addr, &size, device))
+	if (!console_endpoint(address, port, &addr, &size, device, interface))
 	{
 		WLog_ERR(TAG, "Specify a local unicast /bind-address on the selected interface "
 		              "(FREERDP_SHADOW_INTERFACE)");
@@ -161,10 +172,18 @@ static BOOL console_open(freerdp_listener* listener, const char* address, UINT16
 	return TRUE;
 }
 
+static BOOL console_open(freerdp_listener* listener, const char* address, UINT16 port)
+{
+	return open_pinned(listener, address, port, getenv("FREERDP_SHADOW_INTERFACE"));
+}
 #endif
 
 int main(int argc, char** argv)
 {
+#ifdef WITH_DYNAMIC_RECOVERY
+	if (argc == 2 && !strcmp(argv[1], "/dynamic-recover"))
+		return x11_dynamic_recover() ? 0 : 1;
+#endif
 	int status = 0;
 	DWORD dwExitCode = 0;
 	COMMAND_LINE_ARGUMENT_A shadow_args[] = {
@@ -379,6 +398,15 @@ int main(int argc, char** argv)
 
 #ifdef __linux__
 	server->listener->Open = console_open;
+	server->OpenDynamic = open_pinned;
+	if (getenv("FREERDP_SHADOW_DYNAMIC_CONTROL"))
+	{
+		struct sigaction action = { 0 };
+		action.sa_handler = request_shutdown;
+		sigemptyset(&action.sa_mask);
+		sigaction(SIGTERM, &action, nullptr);
+		sigaction(SIGINT, &action, nullptr);
+	}
 #endif
 	if ((status = shadow_server_start(server)) < 0)
 	{
@@ -397,6 +425,19 @@ int main(int argc, char** argv)
 	}
 #endif
 
+#ifdef __linux__
+	if (getenv("FREERDP_SHADOW_DYNAMIC_CONTROL"))
+	{
+		while (WaitForSingleObject(server->thread, 200) == WAIT_TIMEOUT)
+		{
+			if (terminating)
+			{
+				(void)SetEvent(server->StopEvent);
+				break;
+			}
+		}
+	}
+#endif
 	(void)WaitForSingleObject(server->thread, INFINITE);
 
 	if (!GetExitCodeThread(server->thread, &dwExitCode))

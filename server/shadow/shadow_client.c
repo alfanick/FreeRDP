@@ -40,6 +40,8 @@
 
 #include "shadow.h"
 #include "shadow_autodetect.h"
+#include "shadow_dynamic.h"
+#include "shadow_disp.h"
 #include "shadow_rfx_dirty.h"
 #include "shadow_detail.h"
 #include "shadow_rdpsnd.h"
@@ -299,6 +301,8 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 	if (server && server->clients)
 		ArrayList_Remove(server->clients, (void*)client);
 
+	free(client->dynamicUser);
+	free(client->dynamicDomain);
 	shadow_client_autodetect_uninit(client);
 	shadow_encoder_free(client->encoder);
 
@@ -564,6 +568,7 @@ static BOOL shadow_client_capabilities(freerdp_peer* peer)
 	subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
+	shadow_dynamic_capture(client);
 	IFCALLRET(subsystem->ClientCapabilities, ret, subsystem, client);
 
 	if (!ret)
@@ -656,6 +661,9 @@ static BOOL shadow_client_adjust_monitors(freerdp_peer* peer)
 	WINPR_ASSERT(client->server);
 	WINPR_ASSERT(client->server->surface);
 
+	shadow_dynamic_capture(client);
+	if (client->dynamicPeer && !client->dynamicPrepared)
+		return TRUE;
 	const rdpShadowSurface* surface = client->server->surface;
 	return shadow_monitor_layout_apply(client->server->settings, surface->width, surface->height,
 	                                   client->context.settings);
@@ -709,7 +717,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	/* Some clients keep sending absolute input in their initial coordinates
 	 * after DesktopResize. Scope this workaround to a matching client size. */
 	const char* grid = getenv("FREERDP_SHADOW_INPUT");
-	if (grid && !server->shareSubRect)
+	if (grid && !server->shareSubRect && !client->dynamicPeer)
 	{
 		const UINT32 width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 		const UINT32 height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
@@ -757,6 +765,13 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 		}
 	}
 
+	/* A failed NLA handshake must never touch the desktop. */
+	if (client->dynamicPeer &&
+	    (!peer->authenticated || !(freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) ||
+	                               freerdp_settings_get_bool(settings, FreeRDP_ExtSecurity))))
+		return FALSE;
+	if (!shadow_dynamic_connect(client))
+		return FALSE;
 	/* Not before the authentication check: the channels start threads and queue PDUs */
 	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
 		return FALSE;
@@ -931,8 +946,6 @@ static BOOL shadow_client_logon(freerdp_peer* peer, const SEC_WINNT_AUTH_IDENTIT
 	char* password = nullptr;
 	rdpSettings* settings = nullptr;
 
-	WINPR_UNUSED(automatic);
-
 	WINPR_ASSERT(peer);
 	WINPR_ASSERT(identity);
 
@@ -984,6 +997,17 @@ static BOOL shadow_client_logon(freerdp_peer* peer, const SEC_WINNT_AUTH_IDENTIT
 	{
 		if (!freerdp_settings_set_string(settings, FreeRDP_Password, password))
 			goto fail;
+	}
+	/* SEC_INFO_PKT may replace the settings later. Retain only the identity
+	 * established by NLA for reconnects, never its credentials. */
+	rdpShadowClient* client = (rdpShadowClient*)peer->context;
+	if (client->dynamicPeer)
+	{
+		if (!automatic)
+			goto fail;
+		client->dynamicUser = user;
+		client->dynamicDomain = domain;
+		user = domain = nullptr;
 	}
 	rc = TRUE;
 fail:
@@ -3053,6 +3077,13 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	}
 
 	EnterCriticalSection(&surface->lock);
+	/* Deferred GFX damage can run outside the subscriber's frame round. Never
+	 * encode a replacement buffer using dimensions from before Reset Graphics. */
+	if (client->dynamicPeer &&
+	    (InterlockedCompareExchange(&client->resizing, 0, 0) ||
+	     surface->width != freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) ||
+	     surface->height != freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight)))
+		goto out;
 	rects = region16_rects(&(surface->invalidRegion), &numRects);
 
 	for (UINT32 index = 0; index < numRects; index++)
@@ -4169,6 +4200,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		WINPR_ASSERT(peer->CheckFileDescriptor);
 		if (!peer->CheckFileDescriptor(peer))
 		{
+			client->transportLost = activeSubscription && !client->context.disconnectUltimatum &&
+			    freerdp_get_last_error(&client->context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED;
 			WLog_ERR(TAG, "Failed to check FreeRDP file descriptor");
 			goto fail;
 		}
@@ -4304,7 +4337,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 		/* an acknowledgement (or a stall), or the output that drained, let the waiting damage
 		 * go: one frame of the surface as it is now, not the frames that were skipped */
-		if ((client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
+		const BOOL changingLayout = InterlockedCompareExchange(&client->resizing, 0, 0) != 0;
+		if (!changingLayout && (client->encoder->gfxHeld || enc->perf.deferred) && client->activated &&
 		    !client->suppressOutput && !shadow_client_output_blocked(client) &&
 		    !shadow_client_gfx_must_wait(client, &gfxstatus))
 		{
@@ -4317,7 +4351,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		}
 		if (client->activated)
 			shadow_client_gfx_stats(client);
-		if (enc->perf.pending && client->activated && !client->inLobby && client->mayView &&
+		if (!changingLayout && enc->perf.pending && client->activated && !client->inLobby && client->mayView &&
 		    !client->suppressOutput && !enc->gfxHeld && gfxstatus.gfxSurfaceCreated &&
 		    client->areGfxCapsReady && !enc->perf.deferred &&
 		    !shadow_client_output_blocked(client) &&
@@ -4414,11 +4448,23 @@ fail:
 		UpdateSubscriber = nullptr;
 	}
 
-	/* The sound thread uses the channels: stop it first */
-	shadow_client_sound_thread_stop(client);
+	/* Finish outstanding geometry work before releasing input devices. */
+	if (client->dynamicPeer)
+		shadow_client_disp_uninit(client);
 #ifdef WITH_SHADOW_TOUCH
 	x11_touch_stop(touch);
 #endif
+	/* Don't retain the user's display through potentially slow drive unmounts
+	 * or media shutdown. The out path also handles early handshake failures. */
+	if (client->dynamicPrepared)
+	{
+		if (!shadow_input_release_keys(client) || !shadow_input_release_buttons(client))
+			WLog_WARN(TAG, "Incomplete input release before display restoration");
+		shadow_dynamic_disconnect(client);
+		client->dynamicPrepared = FALSE;
+	}
+	/* Stop the sound thread before closing its channels. */
+	shadow_client_sound_thread_stop(client);
 #ifdef WITH_SHADOW_LOCATION
 	x11_location_stop(location);
 #endif
@@ -4470,6 +4516,7 @@ out:
 		WLog_WARN(TAG, "not every key the client held could be released");
 	if (!shadow_input_release_buttons(client))
 		WLog_WARN(TAG, "not every mouse button the client held could be released");
+	shadow_dynamic_disconnect(client);
 	WINPR_ASSERT(peer->Disconnect);
 	peer->Disconnect(peer);
 	freerdp_peer_context_free(peer);
@@ -4503,6 +4550,7 @@ BOOL shadow_client_accepted(freerdp_listener* listener, freerdp_peer* peer)
 	client = (rdpShadowClient*)peer->context;
 	WINPR_ASSERT(client);
 
+	client->dynamicPeer = listener != server->listener;
 	client->encoder->perf.tcpFd = acceptedFd;
 #if defined(WITH_RDPEUDP_SERVER)
 	FreeRDP_UdpPeerCallbacks callbacks = WINPR_C_ARRAY_INIT;

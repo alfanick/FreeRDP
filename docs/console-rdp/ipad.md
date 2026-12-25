@@ -34,7 +34,9 @@ See Microsoft's [device, audio and folder redirection guide](https://learn.micro
 
 ## Display and input
 
-Console RDP leaves your monitor's resolution fixed. Enable client-side scaling to fit the session. If your tablet stretches the picture or the pointer reaches one edge too early, run `console-rdp setup` after disconnecting. Choose a display fit matching the initial size requested by the client in landscape.
+To use the entire tablet screen, enable [Dynamic Desktop](dynamic.md) with `rdpctl dynamic yes` on Linux. Add a second PC entry in Windows App using the printed address, usually port 3390. Choose the pixel size you want the desktop to use. Reconnect after rotating if the client does not send a live update.
+
+The regular connection leaves your monitor's resolution fixed. Enable client-side scaling to fit the session. If your tablet stretches the picture or the pointer reaches one edge too early, run `console-rdp setup` after disconnecting. Choose a display fit matching the initial size requested by the client in landscape.
 
 For the tested iPad profile, choose **2752 × 1976 with pointer correction**. On a 3840 × 2160 depth-30 desktop, the server keeps the full picture, adds 298 pixels of padding above and below, and translates absolute input to the desktop. The 2752 × 1976 setting describes the client's coordinate grid. Other iPad sizes can use a custom grid. Native fit is appropriate when scaling and input already match.
 

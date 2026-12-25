@@ -13,11 +13,14 @@
 #include <freerdp/log.h>
 #include <freerdp/server/server-common.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 
 #include "portal_shadow.h"
 #include "portal_input.h"
 #include "portal_clipboard.h"
 #include "portal_video.h"
+#include "portal_mirror.h"
+#include "portal_dynamic.h"
 
 #define TAG SERVER_TAG("shadow.portal")
 
@@ -65,7 +68,8 @@ static BOOL desktop_has(const char* desktop, const char* name)
 
 BOOL portal_shadow_interactive(PortalShadow* p)
 {
-	return value(&p->interactive) > 0 && !value(&p->locked) && !value(&p->stopping);
+	return !value(&p->changing) && value(&p->interactive) > 0 && !value(&p->locked) &&
+	       !value(&p->stopping);
 }
 
 void portal_shadow_wake(PortalShadow* p)
@@ -144,14 +148,24 @@ static DWORD WINAPI run(LPVOID arg)
 	PortalShadow* p = arg;
 	sd_bus* bus = portal_session_bus(p->session);
 	wMessageQueue* queue = p->common.MsgPipe->In;
+	UINT64 dismissUntil = 0;
 	while (!value(&p->stopping))
 	{
-		struct pollfd fds[] = { { p->wakeFd, POLLIN, 0 },
-			                    { portal_session_wayland_fd(p->session), POLLIN, 0 },
-			                    { sd_bus_get_fd(bus), (short)sd_bus_get_events(bus), 0 },
-			                    { portal_input_fd(p), POLLIN, 0 },
-			                    { portal_video_fd(p), POLLIN, 0 },
-			                    { GetEventFileDescriptor(MessageQueue_Event(queue)), POLLIN, 0 } };
+		PortalShadow* virtualHead = p->virtualOutput;
+		sd_bus* virtualBus = virtualHead ? portal_session_bus(virtualHead->session) : nullptr;
+		struct pollfd fds[] = {
+			{ p->wakeFd, POLLIN, 0 },
+			{ portal_session_wayland_fd(p->session), POLLIN, 0 },
+			{ sd_bus_get_fd(bus), (short)sd_bus_get_events(bus), 0 },
+			{ portal_input_fd(p), POLLIN, 0 },
+			{ portal_video_fd(p), POLLIN, 0 },
+			{ GetEventFileDescriptor(MessageQueue_Event(queue)), POLLIN, 0 },
+			{ virtualHead ? portal_session_wayland_fd(virtualHead->session) : -1, POLLIN, 0 },
+			{ virtualBus ? sd_bus_get_fd(virtualBus) : -1,
+			  virtualBus ? (short)sd_bus_get_events(virtualBus) : 0, 0 },
+			{ virtualHead ? portal_input_fd(virtualHead) : -1, POLLIN, 0 },
+			{ virtualHead ? portal_video_fd(virtualHead) : -1, POLLIN, 0 }
+		};
 		int rc = poll(fds, ARRAYSIZE(fds), 500);
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -165,7 +179,42 @@ static DWORD WINAPI run(LPVOID arg)
 		}
 		if (value(&p->stopping))
 			break;
+		if (virtualHead &&
+		    ((fds[6].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+		     !portal_session_dispatch(virtualHead->session, (fds[6].revents & POLLIN) != 0) ||
+		     portal_session_locked(virtualHead->session) || portal_session_locked(p->session)))
+		{
+			/* Lock or revocation withdraws both sessions. */
+			break;
+		}
+		if (virtualHead && !dismissUntil && !portal_mirror_visible(virtualHead->mirror))
+		{
+			/* A local dismissal ends the controlling peer. Stop input and
+			 * capture immediately, then wait for the peer's serialized restore
+			 * after it leaves the encoder. Keep the physical grant alive only
+			 * if this completes promptly, never when either grant is lost. */
+			store(&p->changing, 1);
+			portal_input_disconnect(p);
+			if (value(&p->active) < 1 || !portal_input_dispatch(p) ||
+			    !portal_video_dispatch(virtualHead, FALSE, FALSE) ||
+			    shadow_client_boardcast_quit(p->common.server, 0) < 1)
+				break;
+			dismissUntil = GetTickCount64() + 2500;
+		}
+		portal_dynamic_process(p);
+		if (dismissUntil)
+		{
+			if (p->virtualOutput && GetTickCount64() < dismissUntil)
+				continue;
+			if (p->virtualOutput || p->haveSnapshot)
+				break;
+			dismissUntil = 0;
+		}
+		if (!portal_session_dispatch(p->session, FALSE))
+			break;
 		const BOOL locked = portal_session_locked(p->session);
+		if (locked && p->virtualOutput)
+			break;
 		if (InterlockedExchange(&p->locked, locked) != locked)
 		{
 			/* No compositor-independent unlock API or input bypass. When
@@ -193,8 +242,12 @@ static DWORD WINAPI run(LPVOID arg)
 			if (message.Free)
 				message.Free(&message);
 		}
+		/* The inactive physical remote remains subscribed to PipeWire
+		 * lifecycle notifications. Drain it without publishing its pixels. */
 		if (!portal_clipboard_dispatch(p) ||
-		    !portal_video_dispatch(p, !locked && value(&p->active) > 0, refresh))
+		    (p->virtualOutput && fds[4].revents && !portal_video_dispatch(p, FALSE, FALSE)) ||
+		    !portal_video_dispatch(p->virtualOutput ? p->virtualOutput : p,
+		                           !locked && (p->virtualOutput || value(&p->active) > 0), refresh))
 			break;
 	}
 
@@ -212,6 +265,7 @@ static DWORD WINAPI run(LPVOID arg)
 	}
 	portal_input_disconnect(p);
 	(void)portal_input_dispatch(p);
+	portal_dynamic_shutdown(p);
 	return 0;
 }
 
@@ -245,6 +299,7 @@ static int portal_init(rdpShadowSubsystem* sub)
 		.cancelFd = GetEventFileDescriptor(sub->server->StopEvent)
 	};
 	report(p, "authorizing");
+	p->options = options;
 	p->session = portal_session_open(&options);
 	if (!p->session)
 	{
@@ -253,9 +308,8 @@ static int portal_init(rdpShadowSubsystem* sub)
 		goto fail;
 	}
 	const PortalStream* stream = portal_session_stream(p->session);
-	p->singleOutput = stream->singleOutput;
 
-	if (!portal_video_init(p) || !portal_input_init(p))
+	if (!portal_video_init(p) || !portal_input_init(p) || !portal_dynamic_init(p))
 	{
 		if (portal_session_revoked(p->session) && !portal_session_suspended(p->session))
 			store(&denied, 1);
@@ -321,6 +375,7 @@ static int portal_uninit(rdpShadowSubsystem* sub)
 	portal_stop(sub);
 	if (p->started && !p->failed)
 		report(p, "inactive");
+	portal_dynamic_uninit(p);
 	portal_clipboard_uninit(p);
 	portal_input_uninit(p);
 	portal_video_uninit(p);

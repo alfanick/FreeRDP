@@ -57,6 +57,9 @@ def show(d):
             geometry = (f'   {d["capture_width"]}×{d["capture_height"]} pixels'
                         f'   {d["logical_width"]}×{d["logical_height"]} logical')
         print(f'{d["desktop"]}   {d["input"]} input{geometry}')
+    if d.get("dynamic_listener"):
+        result = "exact" if d["dynamic_exact"] else d["dynamic_reason"]
+        print(f'Dynamic desktop   {d["requested_width"]}×{d["requested_height"]}   {result}   {d["resize_ms"]} ms')
     acc = "hardware" if d["hardware"] else "software"
     print(f'{d["transport"]}   {d["codec"]} ({acc})   {d["fps"]}/{d["target_fps"]} fps   '
           f'{d["quality"]}   {d["sent_kbps"]:,} kbps sent   {d["target_kbps"]:,}/{d["limit_kbps"]:,} kbps target/limit')
@@ -85,6 +88,10 @@ def main():
     sub.add_parser("quality").add_argument("value", choices=["auto", "responsive", "sharp"])
     sub.add_parser("bandwidth").add_argument("value", type=int, metavar="KBPS", help="500 to 100000")
     sub.add_parser("fps").add_argument("value", metavar="FPS", help="auto or a fixed target of 1 to 60")
+    dynamic = sub.add_parser("dynamic", help="Manage the optional client-sized RDP listener")
+    dynamic.add_argument("operation", choices=("yes", "no", "status"))
+    dynamic.add_argument("bind", nargs="?", metavar="IP:PORT",
+                         help="Defaults to the RDP address and the next port")
     telemetry = sub.add_parser("telemetry", help="Manage the optional Prometheus exporter")
     telemetry.add_argument("operation", choices=("on", "off", "status"))
     telemetry.add_argument("bind", nargs="?", metavar="IP:PORT",
@@ -95,6 +102,13 @@ def main():
         argv.insert(0, "--json")
     args = parser.parse_args(argv)
     action = args.action or "status"
+    if action == "dynamic":
+        command = [sys.executable, "-I", "/usr/lib/console-rdp/console-rdp-setup.py", "--dynamic", args.operation]
+        if args.bind is not None:
+            command.append(args.bind)
+        if args.json:
+            command.append("--json")
+        os.execv(sys.executable, command)
     if action == "telemetry":
         if args.operation != "on" and args.bind is not None:
             parser.error("Only telemetry on accepts an address")

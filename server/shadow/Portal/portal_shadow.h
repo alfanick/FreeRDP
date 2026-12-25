@@ -10,15 +10,24 @@
 typedef struct portal_input PortalInput;
 typedef struct portal_clipboard PortalClipboard;
 typedef struct portal_video PortalVideo;
+typedef struct portal_dynamic PortalDynamic;
+typedef struct portal_mirror PortalMirror;
 typedef struct portal_shadow
 {
 	rdpShadowSubsystem common;
 	PortalSession* session;
+	/* The physical capture/grant and the peer input queue are never replaced.
+	 * Only the owner thread accesses the dynamic output and its device state. */
+	struct portal_shadow *virtualOutput, *physical;
+	PortalDynamic* dynamic;
+	PortalMirror* mirror;
+	PortalSessionOptions options;
+	volatile LONG changing;
+	BOOL haveSnapshot;
 	PortalInput* input;
 	int wakeFd;
 	UINT32 width, height;
 	RECTANGLE_16 content;
-	BOOL singleOutput;
 	PortalClipboard* clipboard;
 	PortalVideo* video;
 	HANDLE thread;

@@ -42,6 +42,7 @@
 
 #include "shadow.h"
 #include "shadow_bind.h"
+#include "shadow_dynamic.h"
 #include "shadow_cliprdr.h"
 
 #define TAG SERVER_TAG("shadow")
@@ -968,7 +969,10 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	if (shadow_subsystem_start(server->subsystem) < 0)
 		running = FALSE;
 	if (running)
+	{
+		shadow_dynamic_start(server);
 		shadow_telemetry_start(server);
+	}
 
 	while (running)
 	{
@@ -983,7 +987,16 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 			break;
 		}
 
-		status = WaitForMultipleObjects(nCount, events, FALSE, shadow_telemetry_idle(server));
+		const DWORD dynamicStart = nCount;
+		nCount += shadow_dynamic_events(server, events + nCount, ARRAYSIZE(events) - nCount);
+		const DWORD idle = shadow_telemetry_idle(server);
+		const DWORD dynamicTimeout = shadow_dynamic_timeout(server);
+		status = WaitForMultipleObjects(nCount, events, FALSE, MIN(idle, dynamicTimeout));
+		if (status >= WAIT_OBJECT_0 + dynamicStart && status < WAIT_OBJECT_0 + nCount)
+		{
+			shadow_dynamic_dispatch(server, status - WAIT_OBJECT_0 - dynamicStart);
+			continue;
+		}
 
 		switch (status)
 		{
@@ -1013,18 +1026,31 @@ static DWORD WINAPI shadow_server_thread(LPVOID arg)
 	}
 
 	listener->Close(listener);
-	shadow_subsystem_stop(server->subsystem);
+	if (!server->dynamic)
+		shadow_subsystem_stop(server->subsystem);
 
 	/* Signal to the clients that server is being stopped and wait for them
 	 * to disconnect. */
-	if (shadow_client_boardcast_quit(server, 0))
+	/* The broadcast count only reports successful queue posts. The display
+	 * owner and its locks must survive until the last context detaches. */
+	size_t remaining = ArrayList_Count(server->clients);
+	while (remaining > 0)
 	{
-		while (ArrayList_Count(server->clients) > 0)
+		const int notified = shadow_client_boardcast_quit(server, 0);
+		const BOOL sent = (size_t)notified == remaining;
+		do
 		{
 			Sleep(100);
-		}
+			remaining = ArrayList_Count(server->clients);
+		} while (sent && remaining > 0);
 	}
 
+	/* Dynamic teardown still needs the capture owner and its display connection. */
+	if (server->dynamic)
+	{
+		shadow_dynamic_stop(server);
+		shadow_subsystem_stop(server->subsystem);
+	}
 	ExitThread(0);
 	return 0;
 }

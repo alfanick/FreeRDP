@@ -1,0 +1,9 @@
+{
+  "uuid": "dynamic@console-rdp.alfanick.github.io",
+  "name": "Console RDP Dynamic Desktop",
+  "description": "Move and restore windows when your approved Console RDP virtual display is active.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "session-modes": ["user"],
+  "version": 1,
+  "url": "https://github.com/alfanick/FreeRDP"
+}

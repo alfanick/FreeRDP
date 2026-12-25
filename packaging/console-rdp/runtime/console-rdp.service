@@ -14,7 +14,8 @@ Restart=on-failure
 # Portal access denied or revoked. Ask again only at login or on explicit restart.
 RestartPreventExitStatus=77
 RestartSec=10
-TimeoutStopSec=5
+ExecStopPost=/usr/bin/console-rdp --dynamic recover
+TimeoutStopSec=20
 
 [Install]
 WantedBy=graphical-session.target

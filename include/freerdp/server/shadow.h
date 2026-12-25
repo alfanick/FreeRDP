@@ -197,6 +197,14 @@ extern "C"
 		 *  (PTR_XFLAGS_BUTTON1, PTR_XFLAGS_BUTTON2)
 		 *  @since version 3.36.0 */
 		BYTE buttonsDown;
+		/* Console RDP dynamic listener. Fixed peers leave these fields zeroed. */
+		BOOL dynamicPeer, dynamicPrepared;
+		UINT32 requestedWidth, requestedHeight, requestedMonitors;
+		BOOL requestedLayout;
+		volatile LONG resizing, layoutGeneration, dynamicInput;
+		volatile LONG dynamicClose;
+		BOOL transportLost;
+		char *dynamicUser, *dynamicDomain;
 	};
 
 	struct rdp_shadow_server
@@ -266,6 +274,8 @@ extern "C"
 		/** how many clients hold each button of rdpShadowClient::buttonsDown, guarded by lock
 		 *  @since version 3.36.0 */
 		UINT16 buttonsHeld[5];
+		struct shadow_dynamic* dynamic;
+		BOOL (*OpenDynamic)(freerdp_listener*, const char*, UINT16, const char*);
 	};
 
 	struct rdp_shadow_surface
@@ -361,6 +371,10 @@ extern "C"
 		const char* inputBackend;
 		UINT32 captureWidth, captureHeight;
 		UINT32 logicalWidth, logicalHeight;
+		/* Serialized management calls on an authenticated, exclusive desktop. */
+		BOOL (*DynamicResize)(rdpShadowSubsystem*, UINT32 width, UINT32 height);
+		BOOL (*DynamicRestore)(rdpShadowSubsystem*);
+		BOOL (*DynamicApprove)(rdpShadowSubsystem*);
 	};
 
 /* Definition of message between subsystem and clients */

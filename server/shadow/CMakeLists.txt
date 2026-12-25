@@ -60,6 +60,8 @@ set(SRCS
     shadow_audin.h
     shadow_cliprdr.c
     shadow_cliprdr.h
+    shadow_dynamic.c
+    shadow_dynamic.h
     shadow_disp.c
     shadow_disp.h
     shadow_rdpgfx.c

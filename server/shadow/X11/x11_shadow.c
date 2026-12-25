@@ -49,6 +49,7 @@
 #include <freerdp/codec/region.h>
 
 #include "x11_shadow.h"
+#include "x11_dynamic.h"
 #include "../shadow_subsystem.h"
 
 #define TAG SERVER_TAG("shadow.x11")
@@ -73,6 +74,12 @@ static BOOL x11_shadow_update_virtual_screen(x11ShadowSubsystem* subsystem)
 	if (common->server && (common->server->selectedMonitor == UINT32_MAX))
 		common->useVirtualScreen = TRUE;
 	return TRUE;
+}
+
+static BOOL x11_changing(rdpShadowSubsystem* common)
+{
+	x11ShadowSubsystem* sub = (x11ShadowSubsystem*)common;
+	return sub && InterlockedCompareExchange(&sub->changing, 0, 0);
 }
 
 #ifdef WITH_PAM
@@ -259,6 +266,8 @@ static BOOL x11_shadow_input_keyboard_event(rdpShadowSubsystem* subsystem, rdpSh
                                             UINT16 flags, UINT8 code)
 {
 #ifdef WITH_XTEST
+	if (x11_changing(subsystem) && !(flags & KBD_FLAGS_RELEASE))
+		return TRUE;
 	x11ShadowSubsystem* x11 = (x11ShadowSubsystem*)subsystem;
 	DWORD vkcode = 0;
 	DWORD keycode = 0;
@@ -449,6 +458,8 @@ static BOOL x11_shadow_input_unicode_keyboard_event(WINPR_ATTR_UNUSED rdpShadowS
                                                     WINPR_ATTR_UNUSED UINT16 code)
 {
 #ifdef WITH_XTEST
+	if (x11_changing(subsystem) && !(flags & KBD_FLAGS_RELEASE))
+		return TRUE;
 	if (!client || !subsystem)
 		return FALSE;
 	/* A Unicode press represents text. Send a complete stroke, including
@@ -517,6 +528,9 @@ static BOOL x11_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShado
                                          UINT16 flags, UINT16 x, UINT16 y)
 {
 #ifdef WITH_XTEST
+	if (x11_changing(subsystem) &&
+	    (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_DOWN | PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)))
+		return TRUE;
 	x11ShadowSubsystem* x11 = (x11ShadowSubsystem*)subsystem;
 	unsigned int button = 0;
 	BOOL down = FALSE;
@@ -601,6 +615,9 @@ static BOOL x11_shadow_input_rel_mouse_event(rdpShadowSubsystem* subsystem, rdpS
                                              UINT16 flags, INT16 xDelta, INT16 yDelta)
 {
 #ifdef WITH_XTEST
+	if (x11_changing(subsystem) &&
+	    (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_DOWN | PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)))
+		return TRUE;
 	x11ShadowSubsystem* x11 = (x11ShadowSubsystem*)subsystem;
 	WINPR_ASSERT(x11);
 
@@ -662,6 +679,9 @@ static BOOL x11_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem,
                                                   UINT16 y)
 {
 #ifdef WITH_XTEST
+	if (x11_changing(subsystem) &&
+	    (flags & (PTR_FLAGS_MOVE | PTR_FLAGS_DOWN | PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)))
+		return TRUE;
 	x11ShadowSubsystem* x11 = (x11ShadowSubsystem*)subsystem;
 	UINT button = 0;
 	BOOL down = FALSE;
@@ -907,6 +927,16 @@ static int x11_shadow_query_cursor(x11ShadowSubsystem* subsystem, BOOL getImage)
 WINPR_ATTR_NODISCARD
 static int x11_shadow_handle_xevent(x11ShadowSubsystem* subsystem, XEvent* xevent)
 {
+#ifdef WITH_SHADOW_XRANDR
+	if (subsystem->randrEvents && (xevent->type == subsystem->randrEvents + RRNotify ||
+	                               xevent->type == subsystem->randrEvents + RRScreenChangeNotify))
+	{
+		if (xevent->type == subsystem->randrEvents + RRScreenChangeNotify)
+			XRRUpdateConfiguration(xevent);
+		subsystem->verifyAfter = 0;
+		return 1;
+	}
+#endif
 	if (xevent->type == MotionNotify)
 	{
 	}
@@ -1007,7 +1037,7 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	const char* scale = getenv("FREERDP_SHADOW_SCALE");
 	const char* half = getenv("FREERDP_SHADOW_HALF");
 	const char* aspect = getenv("FREERDP_SHADOW_ASPECT");
-	if (subsystem->depth == 30)
+	if (!subsystem->exact && subsystem->depth == 30)
 	{
 		if (scale && strcmp(scale, "2/3") == 0)
 		{
@@ -1027,7 +1057,8 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	const UINT32 contentHeight = (UINT32)height * num / den;
 	UINT32 remoteWidth = contentWidth;
 	UINT32 remoteHeight = contentHeight;
-	if (aspect && *aspect && !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
+	if (!subsystem->exact && aspect && *aspect &&
+	    !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
 		WLog_WARN(TAG, "Ignoring invalid or oversized FREERDP_SHADOW_ASPECT");
 
 	RECTANGLE_16* rect = &subsystem->content;
@@ -1133,6 +1164,29 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 
 		/* Screen size changed. Refresh monitor definitions and trigger screen resize */
 		subsystem->common.numMonitors = x11_shadow_enum_monitors(subsystem->common.monitors, 16);
+#ifdef WITH_SHADOW_XRANDR
+		/* Xinerama enumeration order can change when the primary is
+		 * resized. Match the selected, verified RandR rectangle. */
+		if (subsystem->pinned.w)
+		{
+			const X11Box p = subsystem->pinned;
+			UINT32 match = UINT32_MAX;
+			for (UINT32 i = 0; i < subsystem->common.numMonitors; i++)
+			{
+				const MONITOR_DEF* m = &subsystem->common.monitors[i];
+				if (m->left == p.x && m->top == p.y && m->right + 1 == p.x + p.w &&
+				    m->bottom + 1 == p.y + p.h)
+				{
+					if (match != UINT32_MAX)
+						return FALSE;
+					match = i;
+				}
+			}
+			if (match == UINT32_MAX)
+				return FALSE;
+			subsystem->common.selectedMonitor = match;
+		}
+#endif
 		rdpShadowServer* server = subsystem->common.server;
 		XLockDisplay(subsystem->display);
 		EnterCriticalSection(&server->surface->lock);
@@ -1172,6 +1226,111 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 	}
 
 	return TRUE;
+}
+
+#ifdef WITH_SHADOW_XRANDR
+/* Only one dynamic client may own a desktop. The capture thread must not
+ * publish any intermediate RandR dimensions or half-reflowed windows. */
+static void x11_set_changing(x11ShadowSubsystem* sub, LONG value)
+{
+	const LONG previous = InterlockedExchange(&sub->changing, value);
+	WINPR_UNUSED(previous);
+}
+
+static BOOL x11_transition(rdpShadowSubsystem* common, UINT32 width, UINT32 height, BOOL restore)
+{
+	x11ShadowSubsystem* sub = (x11ShadowSubsystem*)common;
+	if (!restore && (common->useVirtualScreen || common->selectedMonitor >= common->numMonitors ||
+	                 width > 8192 || height > 8192))
+		return FALSE;
+	x11_set_changing(sub, 1);
+	EnterCriticalSection(&sub->layoutLock);
+	XLockDisplay(sub->display);
+	X11Box verified = { 0 };
+	BOOL ok = FALSE;
+	if (restore)
+		ok = x11_layout_restore(sub->display, &sub->lease, &verified);
+	else
+	{
+		const MONITOR_DEF* m = &common->monitors[common->selectedMonitor];
+		const X11Box selected = { m->left, m->top, (int)common->captureWidth,
+			                      (int)common->captureHeight };
+		ok = x11_layout_resize(sub->display, &sub->lease, selected, (int)width, (int)height,
+		                       &verified);
+	}
+	if (!ok)
+		WLog_WARN(TAG, "Dynamic display %s failed: %s", restore ? "restoration" : "resize",
+		          x11_layout_error());
+	if (ok && verified.w)
+	{
+		sub->exact = !restore;
+		sub->pinned = verified;
+		sub->width = 0; /* A resize can leave the root dimensions unchanged. */
+		ok = x11_shadow_check_resize(sub);
+		if (!ok)
+			WLog_WARN(TAG, "Cannot prepare the verified %dx%d X11 surface at %d,%d", verified.w,
+			          verified.h, verified.x, verified.y);
+		if (restore)
+			sub->pinned = (X11Box){ 0 };
+		sub->verifyAfter = 0;
+		sub->cursorId = 0;
+	}
+	sub->layoutBlocked = !ok;
+	XUnlockDisplay(sub->display);
+	LeaveCriticalSection(&sub->layoutLock);
+	if (ok)
+		x11_set_changing(sub, 0);
+	return ok;
+}
+
+static BOOL x11_resize(rdpShadowSubsystem* sub, UINT32 width, UINT32 height)
+{
+	return x11_transition(sub, width, height, FALSE);
+}
+
+static BOOL x11_restore(rdpShadowSubsystem* sub)
+{
+	return x11_transition(sub, 0, 0, TRUE);
+}
+
+static BOOL x11_validate_head(x11ShadowSubsystem* sub)
+{
+	if (sub->layoutBlocked)
+		return FALSE;
+	if (!sub->lease)
+		return TRUE;
+	/* Other Xlib calls can drain the socket into the event queue. Check
+	 * those RandR notifications before capturing the next frame too. */
+	XEvent event;
+	while (XCheckTypedEvent(sub->display, sub->randrEvents + RRScreenChangeNotify, &event))
+	{
+		XRRUpdateConfiguration(&event);
+		sub->verifyAfter = 0;
+	}
+	while (XCheckTypedEvent(sub->display, sub->randrEvents + RRNotify, &event))
+		sub->verifyAfter = 0;
+	const UINT64 now = GetTickCount64();
+	if (now < sub->verifyAfter)
+		return TRUE;
+	sub->verifyAfter = now + 1000;
+	if (x11_layout_matches(sub->display, sub->lease))
+		return TRUE;
+	sub->layoutBlocked = TRUE;
+	x11_set_changing(sub, 1);
+	WLog_ERR(TAG, "Dynamic monitor layout changed outside Console RDP, stopping capture");
+	if (!shadow_client_boardcast_quit(sub->common.server, 0))
+		WLog_WARN(TAG, "Failed to stop the disconnected monitor subscription");
+	return FALSE;
+}
+#endif
+
+BOOL x11_dynamic_recover(void)
+{
+#ifdef WITH_SHADOW_XRANDR
+	return x11_layout_recover();
+#else
+	return TRUE;
+#endif
 }
 
 WINPR_ATTR_NODISCARD
@@ -1582,12 +1741,12 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 
 			if (count == 1)
 			{
-				rdpShadowClient* client = nullptr;
-				client = (rdpShadowClient*)ArrayList_GetItem(server->clients, 0);
-
-				if (client)
+				ArrayList_Lock(server->clients);
+				rdpShadowClient* client = ArrayList_GetItem(server->clients, 0);
+				if (client && client->encoder)
 					subsystem->common.captureFrameRate =
 					    shadow_encoder_preferred_fps(client->encoder);
+				ArrayList_Unlock(server->clients);
 			}
 
 			{
@@ -1612,7 +1771,18 @@ static int x11_shadow_subsystem_process_message(x11ShadowSubsystem* subsystem, w
 	switch (message->id)
 	{
 		case SHADOW_MSG_IN_REFRESH_REQUEST_ID:
-			shadow_subsystem_frame_update((rdpShadowSubsystem*)subsystem);
+#ifdef WITH_SHADOW_XRANDR
+			/* A queued refresh can predate a live resize. Force a fresh grab
+			 * instead of sending a cleared surface or the previous desktop. */
+			EnterCriticalSection(&subsystem->layoutLock);
+			if (subsystem->lease || x11_changing(&subsystem->common))
+				subsystem->refreshSurface = TRUE;
+			else
+				shadow_subsystem_frame_update(&subsystem->common);
+			LeaveCriticalSection(&subsystem->layoutLock);
+#else
+			shadow_subsystem_frame_update(&subsystem->common);
+#endif
 			break;
 
 		default:
@@ -1688,13 +1858,20 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 
 		if ((status == WAIT_TIMEOUT) || (GetTickCount64() > frameTime))
 		{
+			BOOL failed = FALSE;
+#ifdef WITH_SHADOW_XRANDR
+			EnterCriticalSection(&subsystem->layoutLock);
+			if (x11_validate_head(subsystem) && x11_shadow_check_resize(subsystem))
+#else
 			if (x11_shadow_check_resize(subsystem))
-			{
-				if (x11_shadow_query_cursor(subsystem, FALSE) < 0)
-					break;
-				if (x11_shadow_screen_grab(subsystem) < 0)
-					break;
-			}
+#endif
+				failed = x11_shadow_query_cursor(subsystem, FALSE) < 0 ||
+				         x11_shadow_screen_grab(subsystem) < 0;
+#ifdef WITH_SHADOW_XRANDR
+			LeaveCriticalSection(&subsystem->layoutLock);
+#endif
+			if (failed)
+				break;
 			dwInterval = 1000 / subsystem->common.captureFrameRate;
 			/* Drop missed deadlines instead of repeatedly capturing stale frames. */
 			frameTime = MAX(frameTime + dwInterval, GetTickCount64());
@@ -2059,6 +2236,17 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 	}
 
 	XSelectInput(subsystem->display, subsystem->root_window, SubstructureNotifyMask);
+#ifdef WITH_SHADOW_XRANDR
+	int randrError = 0;
+	if (XRRQueryExtension(subsystem->display, &subsystem->randrEvents, &randrError))
+	{
+		XRRSelectInput(subsystem->display, subsystem->root_window,
+		               RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+		                   RROutputChangeNotifyMask);
+		subsystem->common.DynamicResize = x11_resize;
+		subsystem->common.DynamicRestore = x11_restore;
+	}
+#endif
 	subsystem->cursorMaxWidth = 256;
 	subsystem->cursorMaxHeight = 256;
 	subsystem->cursorPixels =
@@ -2159,6 +2347,17 @@ static int x11_shadow_subsystem_uninit(rdpShadowSubsystem* sub)
 #if defined(WITH_XDAMAGE)
 		x11_shadow_xdamage_uninit(subsystem);
 #endif
+#ifdef WITH_SHADOW_XRANDR
+		if (subsystem->lease)
+		{
+			X11Box box = { 0 };
+			if (!x11_layout_restore(subsystem->display, &subsystem->lease, &box))
+				WLog_ERR(TAG,
+				         "Could not restore the original desktop, keeping the recovery journal");
+			x11_layout_close(subsystem->lease);
+			subsystem->lease = nullptr;
+		}
+#endif
 		x11_shadow_release_image(subsystem);
 		XCloseDisplay(subsystem->display);
 		subsystem->display = nullptr;
@@ -2224,6 +2423,9 @@ static rdpShadowSubsystem* x11_shadow_subsystem_new(void)
 #ifdef WITH_PAM
 	subsystem->common.Authenticate = x11_shadow_pam_authenticate;
 #endif
+#ifdef WITH_SHADOW_XRANDR
+	InitializeCriticalSection(&subsystem->layoutLock);
+#endif
 	subsystem->common.captureBackend = "X11";
 	subsystem->common.inputBackend = "XTest";
 	subsystem->common.SynchronizeEvent = x11_shadow_input_synchronize_event;
@@ -2250,6 +2452,9 @@ static void x11_shadow_subsystem_free(rdpShadowSubsystem* subsystem)
 		return;
 
 	x11_shadow_subsystem_uninit(subsystem);
+#ifdef WITH_SHADOW_XRANDR
+	DeleteCriticalSection(&((x11ShadowSubsystem*)subsystem)->layoutLock);
+#endif
 	free(subsystem);
 }
 

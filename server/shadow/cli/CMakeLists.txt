@@ -23,6 +23,10 @@ set(SRCS shadow.c)
 
 addtargetwithresourcefile(${MODULE_NAME} TRUE "${FREERDP_VERSION}" SRCS)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_SHADOW_X11 AND WITH_SHADOW_SUBSYSTEM AND X11_Xrandr_LIB)
+  target_compile_definitions(freerdp-shadow-cli PRIVATE WITH_DYNAMIC_RECOVERY)
+endif()
+
 if(WITH_SHADOW_PORTAL AND WITH_SHADOW_SUBSYSTEM)
   target_compile_definitions(freerdp-shadow-cli PRIVATE WITH_SHADOW_PORTAL)
 endif()

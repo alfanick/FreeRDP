@@ -13,6 +13,10 @@ typedef struct
 	const char* monitor;
 	const char* stateDir;
 	int cancelFd;
+	/* Dynamic sessions use a separate restore token and one virtual source.
+	 * Only the explicit local approval path may request a new grant. */
+	BOOL dynamic, authorize;
+	UINT32 width, height;
 } PortalSessionOptions;
 
 typedef struct
@@ -20,7 +24,7 @@ typedef struct
 	UINT32 node, devices, cursorMode;
 	UINT64 serial;
 	int x, y, width, height;
-	BOOL clipboard, singleOutput, kde, hyprland;
+	BOOL clipboard, singleOutput, kde, hyprland, dynamic;
 	char mapping[256], connector[256];
 } PortalStream;
 
@@ -53,5 +57,10 @@ int portal_session_take_eis_fd(PortalSession* session);
 int portal_session_wayland_fd(PortalSession* session);
 BOOL portal_session_dispatch(PortalSession* session, BOOL waylandReadable);
 int portal_session_list_monitors(void);
+BOOL portal_session_expect_head(PortalSession* session);
+BOOL portal_session_commit_head(PortalSession* physical, PortalSession* child, UINT32 w, UINT32 h);
+BOOL portal_session_retire_head(PortalSession* session);
+struct wl_display* portal_session_display(PortalSession* session);
+struct wl_output* portal_session_output(PortalSession* session);
 
 #endif /* FREERDP_SHADOW_PORTAL_SESSION_H */

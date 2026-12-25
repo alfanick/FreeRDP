@@ -99,6 +99,8 @@ def transition(sender, event, path):
                 V("(b)", (True,)),
             )
         bus.emit_signal(sender, path, PORTAL + "Session", "Closed", V("(a{sv})", ({},)))
+    elif event == "virtual":
+        display.send_signal(signal.SIGRTMIN + 1)
     elif event == "unplug":
         display.send_signal(signal.SIGUSR1)
     elif event == "hypr_lock":
@@ -130,11 +132,11 @@ def local_unlock():
     return GLib.SOURCE_REMOVE
 
 
-def start(gnome):
+def start(gnome, virtual):
     native = case.startswith("hypr")
     # Reverse the portal's output order to detect index-based selection.
     nodes = [(68, 2560)] if gnome or native else [(68, 2560), (57, 0)]
-    if case == "single":
+    if case == "single" or virtual:
         nodes = [(57, 0)]
     streams = []
     for node, pos in nodes:
@@ -145,6 +147,10 @@ def start(gnome):
             "pipewire-serial": V("t", 12345678901 + node),
             "unknown": V("s", "ignored"),
         }
+        if virtual:
+            properties["source_type"] = V("u", 4)
+            properties["size"] = V("(ii)", (1920, 1080))
+            properties["mapping_id"] = V("s", "Virtual-3")
         if gnome and case != "gnome_legacy":
             properties["mapping_id"] = V("s", "mapped")
         if native:
@@ -169,7 +175,7 @@ def start(gnome):
         "hypr_revoke",
         "hypr_lost",
     ):
-        tokens["hypr" if native else gnome] = token
+        tokens["virtual" if virtual else "hypr" if native else gnome] = token
     result = {
         "devices": V("u", 7),
         "streams": V("a(ua{sv})", streams),
@@ -191,6 +197,8 @@ def handle(conn, sender, _, iface, method, args, invocation):
         if method == "Register":
             assert values[0] == "io.github.alfanick.ConsoleRDP"
             registered.add(sender)
+            if case == "dynamic" and not physical:
+                physical.append(sender)
             if case == "hypr_resume":
                 assert locked
                 GLib.timeout_add(80, local_unlock)
@@ -240,8 +248,12 @@ def handle(conn, sender, _, iface, method, args, invocation):
             session = f"{DESKTOP}/session/{client}/{opts['session_handle_token']}"
             result = {"session_handle": V("s", session)}
         elif method == "SelectDevices":
-            assert opts["types"] == 7
-            previous = tokens.pop(gnome, None)
+            if case == "dynamic" and sender != physical[0]:
+                virtual_senders.add(sender)
+                assert opts["types"] in (3, 7)  # Old libei disables multi-output touch
+            else:
+                assert opts["types"] == 7
+            previous = tokens.pop("virtual" if sender in virtual_senders else gnome, None)
             if case == "legacy_registry":
                 assert (
                     previous
@@ -253,10 +265,11 @@ def handle(conn, sender, _, iface, method, args, invocation):
                     opts.get("restore_token") == previous and opts["persist_mode"] == 2
                 )
         elif method == "SelectSources":
+            virtual = sender in virtual_senders
             assert (
-                opts["multiple"] != (gnome or native)
-                and opts["cursor_mode"] == (2 if native or case == "gnome_resumed" else 4)
-                and opts["types"] == 1
+                opts["multiple"] != (gnome or native or virtual)
+                and opts["cursor_mode"] == (2 if native or virtual or case == "gnome_resumed" else 4)
+                and opts["types"] == (4 if virtual else 1)
             )
             if native:
                 assert opts.get("restore_token") == tokens.pop("hypr", None)
@@ -267,7 +280,7 @@ def handle(conn, sender, _, iface, method, args, invocation):
             if case in ("denied", "hypr_denied"):
                 code = 1
             elif case != "cancel":
-                result = start(gnome)
+                result = start(gnome, sender in virtual_senders)
         # A restored session may race the method reply. Deliberately signal first.
         if method != "Start" or case != "cancel":
             conn.emit_signal(
@@ -374,6 +387,10 @@ def test():
     run("hypr_lost")
     run("hypr_no_lock")
     print("PASS Hyprland ScreenCast, control consent, virtual devices, text clipboard and lock")
+    run("dynamic")
+    assert Path("virtual/kde.token").read_text() == tokens["virtual"]
+    assert kde.read_text() == tokens[False]
+    print("PASS dynamic output grant isolation, exact geometry and retirement")
     run("unplug")
     assert run("list") == "DP-1\t2560x1440\n"
     run("single", "auto")
@@ -386,6 +403,7 @@ if __name__ == "__main__":
     )
     case, registered, tokens, errors = "", set(), {}, []
     waiting, locked = set(), False
+    physical, virtual_senders = [], set()
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     register_interfaces()
     loop = GLib.MainLoop()

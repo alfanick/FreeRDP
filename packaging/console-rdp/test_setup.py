@@ -57,6 +57,64 @@ class SetupTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, XDG_SESSION_TYPE="x11"))
         self.ip = A("eth0", "192.0.2.1")
 
+    def test_dynamic_endpoint(self):
+        ip6 = A("eth1", "fd00::1")
+        addresses = [self.ip, ip6]
+        endpoint = installer.dynamic_endpoint
+        self.assertEqual(endpoint(network, addresses), (self.ip, 3390))
+        self.assertEqual(endpoint(network, addresses, "[fd00::1]:4400"), (ip6, 4400))
+        for bind in ("192.0.2.1:3389", "192.0.2.1:65536", "192.0.2.1:0",
+                     "0.0.0.0:3390", "[::]:3390", "example.org:3390",
+                     "192.0.2.2:3390", "fd00::1:3390"):
+            with self.subTest(bind=bind), self.assertRaises((installer.SetupError, ValueError)):
+                endpoint(network, addresses, bind)
+        with self.assertRaises(installer.SetupError):
+            endpoint(dict(network, PORT="65535"), addresses)
+        with self.assertRaises(installer.SetupError):
+            endpoint(network, addresses + [A("eth2", "fd00::1")], "[fd00::1]:4400")
+
+    def test_dynamic_toggle(self):
+        installer.save_config("network.conf", network)
+        self.assertIsNone(installer.dynamic_saved(network))
+        initial = dict(binding="", listening=False)
+        binding = "192.0.2.1 3390 eth0"
+        enabled = dict(binding=binding, listening=True, reason="none")
+        with patch.object(installer, "addresses", return_value=[self.ip]), \
+             patch.object(installer, "select_backend", return_value="x11"), \
+             patch.object(installer, "dynamic_request",
+                          side_effect=[initial, enabled, enabled, enabled, initial]) as request:
+            self.assertEqual(installer.dynamic_manager("yes")["endpoint"], "192.0.2.1:3390")
+            self.assertEqual(installer.dynamic_saved(network), binding)
+            self.assertEqual((self.config / "dynamic.conf").stat().st_mode & 0o777, 0o600)
+            self.assertTrue(installer.dynamic_manager("yes")["enabled"])
+            self.assertFalse(installer.dynamic_manager("no")["enabled"])
+            self.assertIsNone(installer.dynamic_saved(network))
+            self.assertEqual([x.args[0] for x in request.call_args_list],
+                             ["status", "yes " + binding, "status", "status", "no"])
+
+    def test_dynamic_rollback(self):
+        installer.save_config("network.conf", network)
+        before = dict(binding="192.0.2.1 3390 eth0", listening=True)
+        after = dict(binding="192.0.2.1 4444 eth0", listening=True)
+        with patch.object(installer, "addresses", return_value=[self.ip]), \
+             patch.object(installer, "select_backend", return_value="x11"), \
+             patch.object(installer, "dynamic_request", side_effect=[before, after, before]) as request, \
+             patch.object(installer, "save_config", side_effect=OSError("full")):
+            with self.assertRaises(OSError):
+                installer.dynamic_manager("yes", "192.0.2.1:4444")
+            request.assert_called_with("yes " + before["binding"])
+        self.assertIsNone(installer.dynamic_saved(network))
+
+    def test_dynamic_offline(self):
+        installer.save_config("dynamic.conf", {"BIND": "auto", "INTERFACE": "auto"})
+        with patch.object(installer, "dynamic_request", side_effect=FileNotFoundError):
+            status = installer.dynamic_manager("status")
+            self.assertTrue(status["enabled"])
+            self.assertFalse(status["listening"])
+            with self.assertRaises(installer.SetupError):
+                installer.dynamic_manager("yes")
+            self.assertFalse(installer.dynamic_manager("no")["enabled"])
+
     def wayland(self, desktop="KDE"):
         self.stack.enter_context(
             patch.dict(

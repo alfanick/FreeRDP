@@ -31,7 +31,10 @@ for name in ("setup.sh", "packaging/console-rdp/package", "server/shadow/shadow_
              "packaging/console-rdp/runtime/console-rdp-telemetry.service",
              "packaging/console-rdp/runtime/telemetry.py", "packaging/console-rdp/build-telemetry",
              "telemetry/exporter.c", "telemetry/metrics.c", "telemetry/bind.c", "telemetry/exporter.h",
-             "telemetry/observability.md"):
+             "telemetry/observability.md", "packaging/console-rdp/dynamic/desktop.py",
+             "packaging/console-rdp/dynamic/kwin.js", "packaging/console-rdp/dynamic/gnome/extension.js",
+             "packaging/console-rdp/dynamic/gnome/metadata.json", "server/shadow/shadow_dynamic.c",
+             "docs/console-rdp/dynamic.md"):
     if prefix + name not in actual:
         raise SystemExit(f"Source archive missing {name}")
 PY

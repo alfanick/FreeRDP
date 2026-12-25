@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #endif
 #include "shadow.h"
+#include "shadow_dynamic.h"
 #include "shadow_encoder.h"
 
 #define TAG CLIENT_TAG("shadow.performance")
@@ -357,7 +358,7 @@ static void control(rdpShadowEncoder* e)
 	ShadowPerformance* p = &e->perf;
 	for (unsigned x = 0; p->fd >= 0 && x < 4; x++)
 	{
-		char cmd[64], out[2048];
+		char cmd[64], out[4096];
 		struct sockaddr_un sa = { 0 };
 		socklen_t len = sizeof(sa);
 		const ssize_t n = recvfrom(p->fd, cmd, sizeof(cmd), MSG_TRUNC, (struct sockaddr*)&sa, &len);
@@ -369,6 +370,7 @@ static void control(rdpShadowEncoder* e)
 		cmd[n] = 0;
 		const FreeRDP_MultitransportStats* u = &p->udp;
 		BOOL hw = FALSE;
+		const ShadowDynamicStats dyn = shadow_dynamic_stats(e->server);
 		const rdpShadowSubsystem* desktop = e->client->subsystem;
 		const ShadowDimensions dims = shadow_performance_dimensions(e);
 		const char* backend = shadow_performance_backend(e, &hw);
@@ -399,7 +401,11 @@ static void control(rdpShadowEncoder* e)
 		              "\"udp_gfx\":%" PRIu64 ",\"udp_camera\":%" PRIu64 ",\"udp_speaker\":%" PRIu64
 		              ",\"udp_mic\":%" PRIu64 ",\"desktop\":\"%s\",\"input\":\"%s\","
 		              "\"capture_width\":%u,\"capture_height\":%u,"
-		              "\"logical_width\":%u,\"logical_height\":%u}",
+		              "\"logical_width\":%u,\"logical_height\":%u,"
+		              "\"dynamic_listener\":%s,\"dynamic_exact\":%s,\"dynamic_reason\":\"%s\","
+		              "\"requested_width\":%u,\"requested_height\":%u,\"resize_ms\":%" PRIu64
+		              ",\"resizes\":%" PRIu64 ",\"fallbacks\":%" PRIu64
+		              ",\"restore_failures\":%" PRIu64 "}",
 		              p->requested ? p->requested : "off",
 		              p->negotiated ? p->negotiated : "pending", backend,
 		              p->fallback ? p->fallback : "", p->offers, p->sentCodecId,
@@ -425,7 +431,10 @@ static void control(rdpShadowEncoder* e)
 		              u->gfxBytes, u->cameraBytes, u->audioBytes, u->microphoneBytes,
 		              desktop && desktop->captureBackend ? desktop->captureBackend : "unknown",
 		              desktop && desktop->inputBackend ? desktop->inputBackend : "unknown",
-		              dims.captureWidth, dims.captureHeight, dims.logicalWidth, dims.logicalHeight);
+		              dims.captureWidth, dims.captureHeight, dims.logicalWidth, dims.logicalHeight,
+		              e->client->dynamicPeer ? "true" : "false", dyn.exact ? "true" : "false",
+		              dyn.reason, dyn.width, dyn.height, dyn.elapsed, dyn.changes, dyn.fallbacks,
+		              dyn.failures);
 		if (count > 0 && (size_t)count < sizeof(out))
 			(void)sendto(p->fd, out, (size_t)count, MSG_NOSIGNAL, (struct sockaddr*)&sa, len);
 	}

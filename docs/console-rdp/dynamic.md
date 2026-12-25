@@ -1,0 +1,62 @@
+# Fit the desktop to your RDP client
+
+Dynamic Desktop is **off by default**. It fits the logged-in desktop to one client's pixel dimensions. For example, connect at 2752 × 1976 to use the entire iPad screen. The regular address keeps your original display size and any padding or input correction you configured.
+
+## Enable it
+
+Run as the desktop user after [setup](install.md). On Wayland, disconnect first and approve the extra access on the local desktop.
+
+```sh
+rdpctl dynamic yes
+rdpctl dynamic status
+```
+
+Add another PC in Windows App using the endpoint printed by the command. If the original address is `192.168.1.20:3389`, use `192.168.1.20:3390`. Use the same username, RDP password and verified certificate fingerprint. Choose the desired pixel size in the client. If it supports RDP Display Control, the desktop follows size changes after 250 ms of quiet. Otherwise reconnect to request another size.
+
+The same user process serves both sockets. Both use the same authentication, certificate, sharing preferences and optional UDP policy. There is still **one connection at a time**. The default follows the regular listener's local address and uses its port plus one. Protect the extra port with the same private network and firewall rules. No firewall changes are made for you.
+
+To choose a different local address or port, supply one of these forms. The address must exist on a single interface. A wildcard is rejected. Use an explicit port if the regular port is 65535.
+
+```sh
+rdpctl dynamic yes 192.168.1.20:4400
+rdpctl dynamic yes '[fd00::20]:4400'
+```
+
+`rdpctl dynamic no` removes the saved opt-in and closes the extra listener. An active dynamic peer disconnects and the layout is restored. A regular peer can stay connected. Settings live in `~/.config/console-rdp/dynamic.conf` and survive service restarts.
+
+## What changes locally
+
+- **X11** uses RandR and a window manager supporting EWMH. The server looks for exact dimensions with a refresh rate close to the original and can create a temporary 60 Hz mode. The display may briefly blank during the switch. A second panel aligned below the right edge stays there and keeps its own mode and orientation.
+- **Wayland** uses a temporary, separately approved output in your current session. Your physical monitor shows a live fullscreen copy with the cursor. Any bars needed to preserve the aspect ratio appear on that monitor. Closing the local copy can end the connection. Anyone at the computer can see your work.
+- Floating windows move and scale with the usable work area. Tiled, maximized and fullscreen windows follow the window manager. Apps can impose minimum sizes or snap to character cells. GNOME with workspaces on the primary monitor shares the active workspace and leaves inactive workspaces in place.
+- On clean disconnect, surviving original windows return to their saved positions and sizes, including windows you moved remotely. New floating windows map back proportionally. Closed windows stay closed. After transport loss the layout is held for up to ten seconds for the same authenticated user. A regular connection restores the desktop first.
+
+## Wayland approval
+
+Select one named physical monitor during setup. Run `rdpctl dynamic yes` in that session. Approve window management and the separate virtual display, including remote control where offered. Allow the desktop to remember the selection. If access is revoked, repeat the command to grant it again. On desktops that cannot restore a virtual display grant, use the regular listener.
+
+| Desktop | What to expect |
+| --- | --- |
+| GNOME | The command installs a per-user GNOME Shell extension. If Shell needs to discover it, log out, sign back in and repeat the command. Choose the virtual monitor in the desktop prompt. |
+| KDE Plasma | A temporary KWin script arranges the windows. Use Plasma 6.8 or newer with a portal that offers a virtual monitor. |
+| Hyprland | Approve native input during setup. Use a numbered workspace, close special workspaces and unpin windows first. Select the temporary `CRDP-…` output in the additional screen picker. |
+
+The helper uses Zenity or KDE's KDialog for local consent. GNOME and Plasma also need Python GObject bindings for Gio, PipeWire, and a portal with mapped keyboard and absolute pointer input through EIS. If recommended dependencies were skipped, install `python3-gi gir1.2-glib-2.0 zenity` on Debian or Ubuntu, or `python3-gobject-base zenity` on Fedora. Dynamic touch requires a compatible client, compositor and recent libei. Dynamic Wayland sessions disable the untargeted virtual pen. Hyprland uses keyboard and pointer only for input.
+
+## Check the result
+
+```sh
+rdpctl dynamic status --json
+rdpctl watch
+journalctl --user -u console-rdp.service -n 60
+```
+
+`exact` reports whether the requested size is applied. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
+
+The listener accepts a single display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. When a layout cannot be applied safely, the server tries to restore the original desktop and use the regular display fit. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
+
+Private recovery files in `$XDG_RUNTIME_DIR` let the user service retry after a crash. If you see `restore_failed`, reconnect any missing displays, unlock locally if necessary, then restart `console-rdp.service` as your user. Inspect the journal before changing the layout again. Recovery is scoped to the original graphical session.
+
+## Tested with 0.5.0
+
+Automated Linux FreeRDP connections exercised 2752 × 1976 → 1976 × 2752 → 2752 × 1976 on Cinnamon/X11, GNOME, Plasma and Hyprland VMs. Each test checked received pixels, pointer clicks, keyboard input and restoration. A physical X11 test used a depth-30 3840 × 2160 display at 240 Hz and an inverted 1920 × 480 panel. The main screen reached 2752 × 1976 at 59.97 Hz and returned to 240 Hz. Windows App on iPad was not used for these new resize tests.

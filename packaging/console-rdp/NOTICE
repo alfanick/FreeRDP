@@ -8,6 +8,9 @@ For distribution of the combined binaries linked to GPL-enabled system
 FFmpeg, the GPL version 3 terms also apply. This does not change the
 licenses of the individual source files. FFmpeg, libaom and GPU drivers come from the host.
 
+The optional GNOME Shell extension and KWin script for dynamic desktops
+are licensed under GPL-3.0-or-later. See GPL-3 for the license text.
+
 Corresponding product source, patches and build scripts are in the source
 archive of the matching console-rdp-vVERSION release at
 https://github.com/alfanick/FreeRDP/releases

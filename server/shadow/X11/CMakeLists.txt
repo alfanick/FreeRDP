@@ -40,18 +40,19 @@ if(X11_XTest_FOUND)
   list(APPEND LIBS ${X11_XTest_LIB})
 endif()
 
-# XCursor and XRandr are currently not used so don't link them
+# XCursor is not used here
 #if(X11_Xcursor_FOUND)
 #	add_compile_definitions(WITH_XCURSOR)
 #	include_directories(SYSTEM ${X11_Xcursor_INCLUDE_PATH})
 #	list(APPEND LIBS ${X11_Xcursor_LIB})
 #endif()
 
-#if(X11_Xrandr_FOUND)
-#	add_compile_definitions(WITH_XRANDR)
-#	include_directories(SYSTEM ${X11_Xrandr_INCLUDE_PATH})
-#	list(APPEND LIBS ${X11_Xrandr_LIB})
-#endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_Xrandr_FOUND)
+  add_compile_definitions(WITH_SHADOW_XRANDR)
+  include_directories(SYSTEM ${X11_Xrandr_INCLUDE_PATH})
+  list(APPEND LIBS ${X11_Xrandr_LIB})
+  set(RESIZE_SOURCES x11_layout.c x11_windows.c)
+endif()
 
 find_package(PAM)
 if(PAM_FOUND)
@@ -63,5 +64,11 @@ else()
 endif()
 
 add_compile_definitions(WITH_SHADOW_X11)
-add_library(freerdp-shadow-subsystem-impl STATIC x11_shadow.h x11_shadow.c)
+add_library(freerdp-shadow-subsystem-impl STATIC x11_shadow.h x11_shadow.c ${RESIZE_SOURCES})
 target_link_libraries(freerdp-shadow-subsystem-impl PRIVATE ${LIBS})
+
+if(BUILD_TESTING AND RESIZE_SOURCES)
+  add_executable(TestShadowX11Layout EXCLUDE_FROM_ALL test/TestShadowX11Layout.c)
+  target_link_libraries(TestShadowX11Layout PRIVATE freerdp-shadow-subsystem-impl)
+  add_test(NAME TestShadowX11Layout COMMAND TestShadowX11Layout)
+endif()

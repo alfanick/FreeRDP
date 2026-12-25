@@ -196,6 +196,10 @@
           <p>Yes. The local monitor shows the same desktop you control remotely. Anyone at the keyboard can interact with it too.</p>
         </details>
         <details>
+          <summary>Can I fit the desktop to my tablet screen?</summary>
+          <p>Yes. Run <code>rdpctl dynamic yes</code> on Linux and connect to the extra address it prints. On supported desktops, windows scale to fit and return to their original positions when you disconnect. The regular address keeps its usual size. See <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/dynamic.md">Dynamic Desktop setup</a> for Wayland approval and client settings.</p>
+        </details>
+        <details>
           <summary>Do I need an iPad, a particular GPU or UDP?</summary>
           <p>No. Other native RDP clients work too. TCP and software encoding are available by default. You can switch off UDP and VAAPI acceleration independently, including on AMD GPUs.</p>
           <p>To try <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/docs/console-rdp/install.md#try-a-different-codec">experimental HEVC or AV1</a>, run <code>rdpctl codec auto</code> and reconnect. Our iPad negotiated Progressive.</p>

@@ -76,6 +76,9 @@ Run the following commands from the Linux desktop. The package installs a user u
 | `console-rdp doctor` | Check the local environment, configuration and listener. Add `--json` for scripts. |
 | `console-rdp password` | Set a new RDP password for subsequent logins |
 | `rdpctl status` or `rdpctl watch` | Inspect the desktop, input method, capture and logical dimensions, actual transport, codecs and pending frames |
+| `rdpctl dynamic yes` | Enable [Dynamic Desktop](dynamic.md) at the same address on the next port. Optionally specify an IP and port. |
+| `rdpctl dynamic status` | Check the extra listener, requested size, fallback or restoration |
+| `rdpctl dynamic no` | Disconnect a dynamic session, restore the desktop and remove the extra listener |
 | `rdpctl quality sharp` | Favor detail. Other modes are `responsive` and `auto`. |
 | `rdpctl bandwidth 26000` | Change the target graphics budget in kbit/s |
 | `rdpctl fps auto` | Restore adaptive frame pacing after a fixed target |
@@ -96,6 +99,7 @@ User settings are private under `~/.config/console-rdp/`.
 | `network.conf` | Interface, address policy, port and X11 monitor index |
 | `desktop.conf` | Optional backend selection (`auto` by default), Wayland connector and pen opt-in |
 | `wayland/` | Private portal approval tokens, when supported. Keep this directory private. |
+| `dynamic.conf` | Optional second listener. Absent by default. |
 | `sharing.conf` | Display fit, input options and sharing choices |
 | `performance.conf` | Quality, bandwidth and frame targets, UDP, hardware acceleration and the desktop codec preference |
 | `SAM` | Password verifier. Protect this like the password itself. |

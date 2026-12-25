@@ -687,7 +687,7 @@ def adopt_desktop():
             or values.get("XDG_SEAT", data["Seat"]) != data["Seat"]
         ):
             raise SetupError("The user manager and login session disagree. Run setup locally.")
-        keys = ("DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")
+        keys = ("DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "HYPRLAND_INSTANCE_SIGNATURE")
         env = {k: values.get(k, "") for k in keys}
         if any(not isinstance(v, str) or "\0" in v for v in env.values()):
             raise SetupError("Invalid display environment.")
@@ -751,7 +751,7 @@ def wait_for_desktop(timeout=20):
     """The graphical target can start before the compositor imports its environment."""
     deadline = time.monotonic() + timeout
     wayland = wayland_session()
-    keys = ("XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY")
+    keys = ("XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE")
     while True:
         if wayland:
             name = os.environ.get("WAYLAND_DISPLAY")
@@ -1408,6 +1408,164 @@ def recover_drive_mount(runtime):
         print(f"Skipped Console RDP drive cleanup ({error}).", file=sys.stderr)
 
 
+DYNAMIC = "dynamic.conf"
+
+
+def dynamic_endpoint(network, choices, bind="auto", interface="auto"):
+    primary = resolve(network, choices)
+    if bind == "auto":
+        address, port = primary, int(network["PORT"]) + 1
+    else:
+        match = re.fullmatch(r"(?:\[([0-9a-fA-F:]+)\]|([0-9.]+)):([0-9]{1,5})", bind)
+        if not match:
+            raise SetupError("Expected IPv4:port or [IPv6]:port.")
+        ip = ipaddress.ip_address(match[1] or match[2])
+        if ip.version != (6 if match[1] else 4):
+            raise SetupError("Use brackets only for IPv6.")
+        candidates = [a for a in choices if a.ip == str(ip) and interface in ("auto", a.interface)]
+        if len(candidates) != 1 or ip.is_unspecified or ip.is_multicast:
+            raise SetupError("Select an unambiguous local unicast address.")
+        address, port = candidates[0], int(match[3])
+    if not 1024 <= port <= 65535:
+        raise SetupError("Choose an explicit IP:port with a port between 1024 and 65535.")
+    if address.ip == primary.ip and port == int(network["PORT"]):
+        raise SetupError("The fixed and dynamic endpoints must differ.")
+    return address, port
+
+
+def dynamic_saved(network):
+    path = CONFIG / DYNAMIC
+    if not path.exists() and not path.is_symlink():
+        return None
+    settings = read_config(DYNAMIC, {"BIND", "INTERFACE"})
+    address, port = dynamic_endpoint(network, addresses(), settings["BIND"], settings["INTERFACE"])
+    return f"{address.ip} {port} {address.interface}"
+
+
+def dynamic_request(command):
+    import socket
+    runtime = portal_runtime()
+    server = runtime / "console-rdp-dynamic.sock"
+    info = server.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SetupError("Refusing an unsafe local management socket.")
+    with tempfile.TemporaryDirectory(dir=runtime) as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(190 if command.startswith("yes ") else 16)
+        sock.bind(str(Path(tmp) / "reply"))
+        sock.connect(str(server))
+        sock.send(command.encode("ascii"))
+        result = json.loads(sock.recv(2048))
+        if "error" in result:
+            raise SetupError(result["error"])
+        return result
+
+
+def dynamic_manager(operation, bind=None):
+    desktop = desktop_config()
+    connector = desktop["CONNECTOR"]
+    path = CONFIG / DYNAMIC
+    helper = LIB / "dynamic/desktop.py"
+    if operation == "recover":
+        if wayland_session():
+            if (portal_runtime() / "console-rdp-windows/layout.json").exists():
+                execute(str(helper), "recover", connector)
+        elif (os.environ.get("DISPLAY") and (portal_runtime() / "console-rdp-x11.layout").exists()
+              and shadow().is_file()):
+            execute(str(shadow()), "/dynamic-recover")
+        return
+    private(CONFIG, True)
+    try:
+        previous = dynamic_request("status")
+    except (FileNotFoundError, ConnectionRefusedError):
+        if operation == "yes":
+            raise SetupError("Start the Console RDP desktop service before enabling dynamic mode.") from None
+        previous = {"listening": False, "binding": "", "reason": "service_offline"}
+    result = previous
+    if operation == "yes":
+        network = read_config("network.conf", {"ADDRESS", "INTERFACE", "PORT", "MONITOR"})
+        address, port = dynamic_endpoint(network, addresses(), bind or "auto")
+        if address.kind == "public address":
+            print("Warning: the dynamic RDP listener will use a public address.", file=sys.stderr)
+        endpoint = f"{address.ip} {port} {address.interface}"
+        same = (previous["listening"] and previous.get("binding") == endpoint
+                and previous.get("reason") in ("none", "unsupported_size"))
+        if not same and select_backend(desktop) == "portal":
+            if connector == "auto":
+                raise SetupError("Select a specific display in console-rdp setup first.")
+            print(f"Approve window management for {connector} on the local desktop.", file=sys.stderr)
+            if "HYPRLAND" in os.getenv("XDG_CURRENT_DESKTOP", "").upper():
+                print("In the additional screen picker, choose the temporary CRDP-… output "
+                      "and remember the selection.", file=sys.stderr)
+            else:
+                print("If prompted, choose the virtual display, allow remote control and "
+                      "remember the selection.", file=sys.stderr)
+            execute(str(helper), "approve", connector)
+        settings = {"BIND": f"{address.host}:{port}" if bind else "auto",
+                    "INTERFACE": address.interface if bind else "auto"}
+        if not same:
+            result = dynamic_request("yes " + endpoint)
+        try:
+            save_config(DYNAMIC, settings)
+        except (OSError, SetupError):
+            if not same:
+                dynamic_request("yes " + previous["binding"] if previous["listening"] else "no")
+            raise
+    elif operation == "no":
+        if previous.get("reason") != "service_offline":
+            result = dynamic_request("no")
+        path.unlink(missing_ok=True)
+        deadline = time.monotonic() + 15
+        while result.get("pending") or result.get("exact") or result.get("grace"):
+            if time.monotonic() > deadline:
+                raise SetupError("Listener closed. Still waiting for the desktop to restore.")
+            time.sleep(.1)
+            result = dynamic_request("status")
+        if result.get("restore_failed"):
+            raise SetupError("Listener closed. Check the recovery journal before changing the desktop.")
+        if wayland_session() and (CONFIG / "wayland/dynamic.approval").exists():
+            execute(str(helper), "disable", connector)
+    result["enabled"] = path.exists()
+    if result["binding"]:
+        ip, port, interface = result["binding"].split()
+        result["endpoint"] = f"{Address(interface, ip).host}:{port}"
+    return result
+
+
+def dynamic_cli(argv):
+    parser = argparse.ArgumentParser(prog="rdpctl dynamic")
+    parser.add_argument("operation", choices=("yes", "no", "status", "recover"))
+    parser.add_argument("bind", nargs="?")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.bind and args.operation != "yes":
+        parser.error("Only dynamic yes accepts an address.")
+    os.umask(0o077)
+    os.environ["PATH"] = SYSTEM_PATH
+    try:
+        if args.operation == "yes" and (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
+            adopt_desktop()
+        result = dynamic_manager(args.operation, args.bind)
+        if result is None:
+            return 0
+        if args.json:
+            print(json.dumps(result))
+        else:
+            print("Dynamic desktop", result.get("endpoint") or ("unavailable" if result["enabled"] else "off"))
+            if result.get("pending"):
+                print("Resizing desktop")
+            elif result.get("exact"):
+                print(f'{result["requested_width"]}×{result["requested_height"]}  {result["resize_ms"]} ms')
+            if result.get("grace"):
+                print("Waiting for a reconnect")
+            if result.get("reason") not in (None, "none"):
+                print(result["reason"].replace("_", " "))
+            print("Configuration", CONFIG / DYNAMIC)
+        return 0
+    except (OSError, ValueError, SetupError, subprocess.SubprocessError) as exc:
+        print(f"rdpctl: {exc}", file=sys.stderr)
+        return 1
+
+
 def serve():
     desktop = desktop_config()
     backend = select_backend(desktop)
@@ -1421,6 +1579,14 @@ def serve():
     env = {k: v for k, v in os.environ.items() if not k.startswith(FEATURE)}
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
+    env[FEATURE + "DYNAMIC_CONTROL"] = "1"
+    env[FEATURE + "DYNAMIC_HELPER"] = str(LIB / "dynamic/desktop.py")
+    try:
+        dynamic = dynamic_saved(network)
+        if dynamic:
+            env[FEATURE + "DYNAMIC_BIND"] = dynamic
+    except (OSError, ValueError, SetupError) as exc:
+        print(f"console-rdp: dynamic listener unavailable: {exc}", file=sys.stderr)
     env["XDG_CONFIG_HOME"] = str(CONFIG)
     if backend == "portal":
         try:
@@ -1473,7 +1639,7 @@ def serve():
         if process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=4)
+                process.wait(timeout=16)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -1985,7 +2151,7 @@ def import_display():
         raise SetupError("Run this command from your desktop terminal.")
     keys = [
         k
-        for k in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP")
+        for k in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE")
         if os.environ.get(k)
     ]
     execute("systemctl", "--user", "import-environment", *keys)
@@ -2255,4 +2421,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--dynamic"]:
+        sys.exit(dynamic_cli(sys.argv[2:]))
     sys.exit(main())

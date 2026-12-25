@@ -8,7 +8,13 @@ export XAUTHORITY="$tmp/Xauthority"
 touch "$XAUTHORITY"
 cookie=$(openssl rand -hex 16)
 xauth -f "$XAUTHORITY" add :100 . "$cookie"
-Xvfb -displayfd 3 -extension GLX -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTHORITY" 3>"$tmp/display" &
+size=1280x800x24
+test=client.py
+if [[ ${VM_DYNAMIC_TEST:-0} == 1 ]]; then
+    size=3100x3000x24
+    test=dynamic-client.py
+fi
+Xvfb -displayfd 3 -extension GLX -screen 0 "$size" -nolisten tcp -auth "$XAUTHORITY" 3>"$tmp/display" &
 xvfb=$!
 trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" || true' EXIT
 for i in {1..600}; do
@@ -20,4 +26,4 @@ done
 export DISPLAY=":$(cat "$tmp/display")"
 xauth add "$DISPLAY" . "$cookie"
 export CONSOLE_TEST_XVFB=1 XDG_CONFIG_HOME="$tmp" XDG_CACHE_HOME="$tmp"
-python3 -B "$(dirname "$0")/client.py"
+python3 -B "$(dirname "$0")/$test"

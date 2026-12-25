@@ -55,7 +55,8 @@ in {
         Restart = "on-failure";
         RestartPreventExitStatus = 77;
         RestartSec = 10;
-        TimeoutStopSec = 5;
+        ExecStopPost = "${program} --dynamic recover";
+        TimeoutStopSec = 20;
       };
     };
     # Keep the [Install] section for per-user enablement. NixOS wantedBy

@@ -71,7 +71,7 @@ struct x11_shadow_subsystem
 	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
 	BOOL refreshSurface;
 	BOOL queryFocus;
-	BOOL exact;
+	UINT32 canvasWidth, canvasHeight; /* dynamic RDP size, zero on the regular desktop */
 	volatile LONG changing;
 #ifdef WITH_SHADOW_XRANDR
 	CRITICAL_SECTION layoutLock;

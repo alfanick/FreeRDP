@@ -93,6 +93,29 @@ int main(void)
 	CHECK(at(remote.heads[0].box, 0, 720, 1920, 480));
 	CHECK(at(remote.heads[1].box, 640, 0, 1280, 720));
 	CHECK(remote.width == 1920 && remote.height == 1200);
+	/* A phone can report an odd portrait height, which becomes the scan
+	 * width after rotation. Place the other head against the real edge. */
+	int width = 1004, height = 1873;
+	CHECK(x11_layout_align(RR_Rotate_90, &width, &height));
+	CHECK(width == 1004 && height == 1872);
+	remote = desktop;
+	CHECK(x11_layout_fit(&remote, 1, width, height));
+	CHECK(at(remote.heads[1].box, 916, 0, 1004, 1872));
+	CHECK(at(remote.heads[0].box, 0, 1872, 1920, 480));
+	CHECK(!x11_layout_align(RR_Rotate_270, &width, &height));
+	for (int gap = 1; gap <= 7; gap++)
+	{
+		height = 1872 + gap;
+		CHECK(x11_layout_align(RR_Rotate_270 | RR_Reflect_X, &width, &height));
+		CHECK(width == 1004 && height == 1872);
+	}
+	width = 1878;
+	height = 1005;
+	CHECK(x11_layout_align(RR_Rotate_0, &width, &height));
+	CHECK(width == 1872 && height == 1005);
+	CHECK(!x11_layout_align(RR_Rotate_180, &width, &height));
+	width = 318;
+	CHECK(!x11_layout_align(RR_Rotate_0, &width, &height));
 	remote = desktop;
 	CHECK(!x11_layout_fit(&remote, 2, 800, 600));
 	CHECK(!x11_layout_fit(&remote, 1, 800, 199));

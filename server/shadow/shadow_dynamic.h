@@ -18,7 +18,7 @@ typedef struct
 	UINT32 orientation, appliedWidth, appliedHeight, graphicsWidth, graphicsHeight;
 	UINT64 layouts, duplicates, firstFrameMs;
 	UINT64 elapsed, changes, fallbacks, failures;
-	BOOL listening, exact, pending, grace, failed;
+	BOOL listening, exact, aligned, pending, grace, failed;
 	const char* reason;
 } ShadowDynamicStats;
 

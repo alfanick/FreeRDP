@@ -1091,7 +1091,8 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	const char* scale = getenv("FREERDP_SHADOW_SCALE");
 	const char* half = getenv("FREERDP_SHADOW_HALF");
 	const char* aspect = getenv("FREERDP_SHADOW_ASPECT");
-	if (!subsystem->exact && subsystem->depth == 30)
+	const BOOL dynamic = subsystem->canvasWidth != 0;
+	if (!dynamic && subsystem->depth == 30)
 	{
 		if (scale && strcmp(scale, "2/3") == 0)
 		{
@@ -1111,8 +1112,18 @@ static BOOL x11_shadow_set_geometry(x11ShadowSubsystem* subsystem)
 	const UINT32 contentHeight = (UINT32)height * num / den;
 	UINT32 remoteWidth = contentWidth;
 	UINT32 remoteHeight = contentHeight;
-	if (!subsystem->exact && aspect && *aspect &&
-	    !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
+	if (dynamic)
+	{
+		/* Keep native pixels, damage, cursor and input on the same grid.
+		 * Only the unused edge of an aligned RandR timing needs padding. */
+		remoteWidth = subsystem->canvasWidth;
+		remoteHeight = subsystem->canvasHeight;
+		if (remoteWidth < contentWidth || remoteHeight < contentHeight ||
+		    remoteWidth - contentWidth + (remoteHeight - contentHeight) >= 8 ||
+		    (remoteWidth != contentWidth && remoteHeight != contentHeight))
+			return FALSE;
+	}
+	else if (aspect && *aspect && !x11_shadow_pad_aspect(aspect, &remoteWidth, &remoteHeight))
 		WLog_WARN(TAG, "Ignoring invalid or oversized FREERDP_SHADOW_ASPECT");
 
 	RECTANGLE_16* rect = &subsystem->content;
@@ -1318,7 +1329,8 @@ static BOOL x11_transition(rdpShadowSubsystem* common, UINT32 width, UINT32 heig
 		          x11_layout_error());
 	if (ok && verified.w)
 	{
-		sub->exact = !restore;
+		sub->canvasWidth = restore ? 0 : width;
+		sub->canvasHeight = restore ? 0 : height;
 		sub->pinned = verified;
 		sub->width = 0; /* A resize can leave the root dimensions unchanged. */
 		ok = x11_shadow_check_resize(sub);

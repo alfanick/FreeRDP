@@ -1490,7 +1490,7 @@ def dynamic_manager(operation, bind=None):
             print("Warning: the dynamic RDP listener will use a public address.", file=sys.stderr)
         endpoint = f"{address.ip} {port} {address.interface}"
         same = (previous["listening"] and previous.get("binding") == endpoint
-                and previous.get("reason") in ("none", "unsupported_size"))
+                and previous.get("reason") in ("none", "aligned", "unsupported_size"))
         if not same and select_backend(desktop) == "portal":
             if connector == "auto":
                 raise SetupError("Select a specific display in console-rdp setup first.")
@@ -1517,7 +1517,8 @@ def dynamic_manager(operation, bind=None):
             result = dynamic_request("no")
         path.unlink(missing_ok=True)
         deadline = time.monotonic() + 15
-        while result.get("pending") or result.get("exact") or result.get("grace"):
+        while (result.get("pending") or result.get("exact") or result.get("grace")
+               or result.get("reason") == "aligned"):
             if time.monotonic() > deadline:
                 raise SetupError("Listener closed. Still waiting for the desktop to restore.")
             time.sleep(.1)
@@ -1555,11 +1556,15 @@ def dynamic_cli(argv):
             print("Dynamic desktop", result.get("endpoint") or ("unavailable" if result["enabled"] else "off"))
             if result.get("pending"):
                 print("Resizing desktop")
+            elif result.get("reason") == "aligned":
+                print(f'{result["requested_width"]}×{result["requested_height"]}  '
+                      f'{result["applied_width"]}×{result["applied_height"]} desktop with edge padding  '
+                      f'{result["resize_ms"]} ms')
             elif result.get("exact"):
                 print(f'{result["requested_width"]}×{result["requested_height"]}  {result["resize_ms"]} ms')
             if result.get("grace"):
                 print("Waiting for a reconnect")
-            if result.get("reason") not in (None, "none"):
+            if result.get("reason") not in (None, "none", "aligned"):
                 print(result["reason"].replace("_", " "))
             print("Configuration", CONFIG / DYNAMIC)
         return 0

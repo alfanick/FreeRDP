@@ -26,10 +26,10 @@ DYNAMIC = BASE + 1
 LANDSCAPE = (2752, 1976)
 PORTRAIT = LANDSCAPE[::-1]
 PHONE = (2400, 1080)
+IPHONE = (1004, 1873)
 NATIVE = (3840, 2160)
-# Valid DISP request. The dummy has no such mode and the rotated width
-# would not be divisible by eight for a temporary RandR modeline.
-FALLBACK = (1920, 2756)
+# Beyond every advertised mode on either axis, even after rotation.
+FALLBACK = (1920, 3904)
 
 
 def markers(width, height):
@@ -37,7 +37,7 @@ def markers(width, height):
             (64, height - 64, "b"), (width - 64, height - 64, "rg")]
 
 
-def static_pattern(root, depth):
+def static_pattern(root, depth, sizes=(LANDSCAPE, PORTRAIT, NATIVE, PHONE, PHONE[::-1])):
     # Paint once, before rotating. No application redraw or input event can
     # rescue a lost first frame on a static desktop. The pixmap covers both
     # orientations, including the parts outside the initial screen.
@@ -47,7 +47,7 @@ def static_pattern(root, depth):
     pixmap.fill_rectangle(gc, 0, 0, *size)
     bits = depth // 3
     white = (1 << depth) - 1
-    for w, h in (LANDSCAPE, PORTRAIT, NATIVE, PHONE, PHONE[::-1]):
+    for w, h in sizes:
         # A narrow portrait screen must leave space for the wider lower panel.
         offset = max(0, 1920 - w)
         for x, y, color in markers(w, h):
@@ -64,7 +64,7 @@ def static_pattern(root, depth):
     return overlay
 
 
-def received_pattern(window, width, height):
+def received_pattern(window, width, height, content=None):
     g = window.get_geometry()
     if (g.width, g.height) != (width, height):
         return False
@@ -74,13 +74,14 @@ def received_pattern(window, width, height):
         return all(value > 170 if channel in color else value < 85
                    for value, channel in zip(pixel[:3], "bgr"))
 
-    # A 3840x2160 source fits in a 1920x2756 canvas at exactly half size.
+    # A 3840x2160 source fits in the fallback canvas at exactly half size.
     factor = 2 if (width, height) == FALLBACK else 1
-    sw, sh = NATIVE if factor == 2 else (width, height)
+    sw, sh = NATIVE if factor == 2 else (content or (width, height))
+    left = (width - sw // factor) // 2
     top = (height - sh // factor) // 2
-    if top and not (matches(64, top - 32, "") and matches(64, height - top + 32, "")):
+    if factor == 2 and not (matches(64, top - 32, "") and matches(64, height - top + 32, "")):
         return False
-    if not all(matches(x // factor, top + y // factor, color) for x, y, color in markers(sw, sh)):
+    if not all(matches(left + x // factor, top + y // factor, color) for x, y, color in markers(sw, sh)):
         return False
     cx, cy = width // 2, height // 2
     if not matches(cx, cy, "rgb"):
@@ -156,7 +157,7 @@ EndSection
     for server, args in [
         (":184", ["/usr/lib/xorg/Xorg", ":184", "-config", config, "-logfile", work / "xorg.log",
                   "-novtswitch", "-sharevts"]),
-        (":185", ["Xvfb", ":185", "-screen", "0", "3840x3000x24"])]:
+        (":185", ["Xvfb", ":185", "-screen", "0", "3840x4000x24"])]:
         path = Path("/tmp/.X11-unix/X" + server[1:])
         if path.exists():
             raise RuntimeError("Test display already in use")
@@ -504,6 +505,50 @@ EndSection
     assert proc.poll() is None and restored()
     stop(proc)
     wait(lambda: not (work / "freerdp-shadow-control.sock").exists(), "ordinary disconnect", shadow)
+    # Reproduce the initial size sent by Windows App on iPhone. The dummy
+    # CRTC usually lacks rotation, so the timing then aligns on X.
+    initial = command()
+    proc, window = connect(DYNAMIC, "%dx%d" % IPHONE, True)
+
+    def aligned(size):
+        state = command()
+        if not state["pending"] and (state["requested_width"], state["requested_height"]) == size:
+            assert not state["exact"] and state["reason"] == "aligned", state
+            assert state["fallbacks"] == initial["fallbacks"], state
+            assert state["resizes"] > initial["resizes"], state
+            assert (state["graphics_width"], state["graphics_height"]) == size, state
+            return state["applied_width"], state["applied_height"]
+
+    # Both landscape canvases use one timing but require distinct padding.
+    for size in (IPHONE, (1874, 1004), (1878, 1004)):
+        width, height = size
+        if size != IPHONE:
+            window.configure(width=width, height=height)
+            client_x.sync()
+        sw, sh = wait(lambda: aligned(size), f"aligned layout for {size}", proc, shadow)
+        if size == IPHONE:
+            assert (sw, sh) in ((1004, 1872), (1000, 1873)), (sw, sh)
+        else:
+            assert (sw, sh) == (1872, 1004), (sw, sh)
+        assert layout(sw, sh), screens()
+        overlay = static_pattern(root, depth, [(sw, sh)])
+        server_x.sync()
+        wait(lambda: received_pattern(window, width, height, (sw, sh)),
+             f"unscaled corners and circle at {size}", proc, shadow)
+        window.set_input_focus(X.RevertToParent, X.CurrentTime)
+        client_x.sync()
+        left, top = (width - sw) // 2, (height - sh) // 2
+        offset = max(0, 1920 - sw)
+        # Ignore the last pixel in the padding, accept both picture edges.
+        send_click(width - 1, height - 1)
+        check_click(left, top, (offset, 0))
+        check_click(left + sw - 1, top + sh - 1, (offset + sw - 1, sh - 1))
+        overlay.destroy()
+        server_x.sync()
+    stop(proc)
+    wait(restored, "aligned display disconnect", shadow)
+    assert "console-rdp-" not in run("xrandr", "--current")
+    print("iPhone initial size, aligned live resize, edge clicks and restoration OK", flush=True)
     fallbacks = command()["fallbacks"]
     proc, window = connect(DYNAMIC, "3000x3000")
     state = wait(lambda: fitted((3000, 3000)), "unsupported size fallback", proc, shadow)

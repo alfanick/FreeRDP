@@ -84,6 +84,11 @@ static BOOL restore(Dynamic* d)
 	d->owned = !ok;
 	EnterCriticalSection(&d->statsLock);
 	d->stats.exact = FALSE;
+	if (d->stats.aligned)
+	{
+		d->stats.aligned = FALSE;
+		d->stats.reason = "none";
+	}
 	d->stats.failed = !ok;
 	if (!ok)
 	{
@@ -389,7 +394,7 @@ static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, U
 	}
 	/* DISP width/height are already pixel coordinates in the new orientation.
 	 * Some clients always send orientation zero, including for portrait. */
-	const BOOL reuse = prev.exact && width == prev.width && height == prev.height;
+	const BOOL reuse = (prev.exact || prev.aligned) && width == prev.width && height == prev.height;
 	EnterCriticalSection(&d->statsLock);
 	if (!initial)
 		d->stats.layouts++;
@@ -423,29 +428,34 @@ static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, U
 	const BOOL valid = width >= 200 && height >= 200 && width <= 8192 && height <= 8192 &&
 	                   !(width & 1) && (UINT64)width * height <= 16777216;
 	rdpShadowSubsystem* sub = client->subsystem;
-	BOOL exact = reuse;
+	BOOL matched = reuse;
 	if (valid && !reuse)
 	{
 		d->owned = TRUE;
-		exact = sub->DynamicResize(sub, width, height);
-		if (exact)
+		matched = sub->DynamicResize(sub, width, height);
+		if (matched)
 		{
 			rdpShadowSurface* surface = client->server->surface;
 			EnterCriticalSection(&surface->lock);
-			exact = surface->width == width && surface->height == height;
+			matched = surface->width == width && surface->height == height;
 			LeaveCriticalSection(&surface->lock);
 		}
 	}
-	const BOOL ok = exact || restore(d);
+	const BOOL ok = matched || restore(d);
 	BOOL fitted = FALSE;
-	if (ok && valid && !exact)
+	if (ok && valid && !matched)
 		fitted = shadow_fit_set(client, width, height);
 	else
 		(void)shadow_fit_set(client, 0, 0);
 	rdpShadowSurface* applied = client->server->surface;
 	EnterCriticalSection(&applied->lock);
-	const UINT32 appliedWidth = applied->width;
-	const UINT32 appliedHeight = applied->height;
+	/* An aligned mode owns a real, resized desktop. Its unscaled picture
+	 * occupies all but a few pixels in the requested RDP surface. */
+	const UINT32 cw = sub->captureWidth;
+	const UINT32 ch = sub->captureHeight;
+	const BOOL aligned = matched && cw && ch && (cw != width || ch != height);
+	const UINT32 appliedWidth = aligned ? cw : applied->width;
+	const UINT32 appliedHeight = aligned ? ch : applied->height;
 	LeaveCriticalSection(&applied->lock);
 	const UINT64 elapsed = GetTickCount64() - start;
 	EnterCriticalSection(&d->statsLock);
@@ -453,10 +463,14 @@ static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, U
 	d->stats.pending = ok;
 	d->stats.appliedWidth = appliedWidth;
 	d->stats.appliedHeight = appliedHeight;
-	d->stats.exact = exact;
+	d->stats.exact = matched && !aligned;
+	d->stats.aligned = aligned;
 	if (ok)
-		d->stats.reason = exact ? "none" : valid ? "provider_rejected" : "unsupported_size";
-	if (!exact)
+		d->stats.reason = aligned   ? "aligned"
+		                  : matched ? "none"
+		                  : valid   ? "provider_rejected"
+		                            : "unsupported_size";
+	if (!matched)
 		d->stats.fallbacks++;
 	else if (!reuse)
 		d->stats.changes++;
@@ -465,7 +479,7 @@ static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, U
 	 * layouts need no client-side grid correction. */
 	UINT32 input = 0;
 	const char* grid = getenv("FREERDP_SHADOW_INPUT");
-	if (!exact && !fitted && grid && width > 1 && height > 1 && width <= UINT16_MAX &&
+	if (!matched && !fitted && grid && width > 1 && height > 1 && width <= UINT16_MAX &&
 	    height <= UINT16_MAX)
 	{
 		char size[32] = { 0 };
@@ -477,10 +491,11 @@ static BOOL apply_layout(rdpShadowClient* client, UINT32 width, UINT32 height, U
 	prior = InterlockedExchange(&client->resizing, SHADOW_LAYOUT_REPAINT);
 	WINPR_UNUSED(prior);
 	WLog_INFO(TAG, "Requested %ux%u: %s after %" PRIu64 " ms", width, height,
-	          exact    ? "exact"
-	          : fitted ? "fitted fallback"
-	          : ok     ? "fixed fallback"
-	                   : "restoration failed",
+	          aligned   ? "aligned"
+	          : matched ? "exact"
+	          : fitted  ? "fitted fallback"
+	          : ok      ? "fixed fallback"
+	                    : "restoration failed",
 	          elapsed);
 	LeaveCriticalSection(&d->operation);
 	/* Capture may already have consumed the only damage from the layout

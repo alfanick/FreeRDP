@@ -32,6 +32,12 @@ Use the dynamic port. Console RDP needs the client to send the new pixel dimensi
 - **FreeRDP on Android** — Select **Fit screen** for the connection. The Android client requests an updated monitor layout when the device configuration changes.
 - **Windows App on iPad** — The [iPad display settings](https://learn.microsoft.com/en-us/windows-app/display-settings) control the initial resolution and **Use Full Display**. During testing, Windows App opened Display Control but sent no new layout when the iPad turned. An updating-display message alone does not mean a resize was requested. If the image stretches, reconnect in the desired orientation.
 
+## Phone sizes on X11
+
+Console RDP tries the exact size first. For a temporary display mode, the width of the video signal must be a multiple of eight. In portrait, the server can rotate a landscape signal, so this rule applies to the phone’s **height**. When alignment is the only obstacle, Console RDP rounds that dimension down and centers the desktop in the requested frame. At most seven pixels of padding appear along one axis. Each desktop pixel maps to one RDP pixel.
+
+For example, an iPhone can request **1004 × 1873**. With a compatible display, the server creates a 1872 × 1004 mode at 60 Hz and rotates it. The desktop is 1004 × 1872, and the iPhone receives 1004 × 1873 with a single black row at the bottom. If the display refuses the mode, the server restores the original desktop and scales it to fit.
+
 ## What changes locally
 
 - **X11** uses RandR and a window manager supporting EWMH. The server looks for exact dimensions with a refresh rate close to the original and can create a temporary 60 Hz mode. The display may briefly blank during the switch. A second panel aligned below the right edge stays there and keeps its own mode and orientation.
@@ -69,7 +75,7 @@ rdpctl watch
 journalctl --user -u console-rdp.service -n 60
 ```
 
-`exact` reports whether the requested size is applied. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
+`exact` reports whether the desktop matches the requested size. On X11, `exact: false` with `reason: aligned` means the desktop resized successfully with a few pixels of padding. Compare `applied_width` and `applied_height` with `graphics_width` and `graphics_height` to see the difference. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
 
 The listener accepts one display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. If the desktop refuses a valid size, Console RDP restores the original layout and fits the picture inside the requested canvas. Bars can appear in this fallback. Pointer and touch coordinates follow the visible picture. An invalid size or an unavailable fit uses the regular display geometry. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
 
@@ -92,7 +98,7 @@ Run `rdpctl dynamic status --json` before and after rotating. Compare the follow
 | `layouts`, `duplicates` | Live layouts processed after grouping rapid changes, and how many reused the existing size. Both reset at connection. If `layouts` stays at zero, the server has processed no live resize. |
 | `orientation` | Last valid angle from a live layout, or `null` when absent. Zero can accompany portrait coordinates. |
 | `requested_width`, `requested_height` | Initial or last requested size in pixels. |
-| `applied_width`, `applied_height` | Capture surface after the provider finished, including any padding on the restored desktop. |
+| `applied_width`, `applied_height` | Desktop size before alignment padding. If the server falls back to the original desktop, these fields include any padding configured for the regular port. |
 | `graphics_width`, `graphics_height` | Size of the first frame sent for the last completed resize. They keep the previous size while output is suspended. |
 | `pending`, `first_frame_ms` | A resize stays pending through the first repaint. The timer starts when the server begins applying the layout and ends when it sends that frame. It excludes the settling interval and client display time. |
 

@@ -414,6 +414,17 @@ static void mode_prefix(const Journal* j, char name[64])
 	snprintf(name, 64, "console-rdp-%016" PRIx64 "-", nonce);
 }
 
+/* RandR applies rotation after timing generation. CVT requires a whole
+ * number of eight-pixel cells on the physical horizontal scan line. */
+bool x11_layout_align(Rotation rotation, int* width, int* height)
+{
+	int* scan = (rotation & (RR_Rotate_90 | RR_Rotate_270)) ? height : width;
+	if (*scan < 320 || *scan % 8 == 0)
+		return false;
+	*scan -= *scan % 8;
+	return true;
+}
+
 /* CVT reduced blanking at 60 Hz. The remote peer never supplies timing
  * data. Keep the pixel clock and active scan area within an advertised
  * mode and let RandR and the driver independently validate the result. */
@@ -720,7 +731,23 @@ static bool resize(Display* d, X11Lease** out, X11Box selected, int width, int h
 		return fail("unable to snapshot window layout");
 	target->mode = choose_mode(d, j, width, height, &target->rotation);
 	if (!target->mode)
+	{
+		/* Only align after checking advertised modes. Rebuild all head
+		 * positions from the original geometry to avoid cumulative drift. */
+		if (!x11_layout_align(target->rotation, &width, &height))
+			return fail("no supported timing for this size");
+		next = j->original;
+		if (!x11_layout_fit(&next, j->selected, width, height))
+			return fail("aligned dimensions do not fit monitor topology");
+		target->mode = choose_mode(d, j, width, height, &target->rotation);
+	}
+	if (!target->mode)
 		return fail("no supported timing for this size");
+	if (same_layout(&next, &j->applied))
+	{
+		*result = target->box;
+		return true;
+	}
 	j->pending = next;
 	if (!save(lease))
 		return fail("cannot update recovery journal");

@@ -680,8 +680,7 @@ static bool resize(Display* d, X11Lease** out, X11Box selected, int width, int h
 		return fail("RandR refused the output configuration");
 	j->applied = next;
 	release_modes(d, j, target->mode);
-	/* Allow the window manager to publish its new work areas. */
-	usleep(65000);
+	x11_windows_settle(d, &next, &current);
 	if (!x11_layout_matches(d, lease))
 		return fail("window manager changed the requested geometry");
 	x11_windows_apply(d, &next, &j->windows, &current, j->tag, false);
@@ -723,7 +722,7 @@ static bool restore(Display* d, X11Lease** out, X11Box* result)
 	X11Windows current = { 0 };
 	if (!x11_windows_save(d, &now, &current, NULL) || !apply_layout(d, &now, &j->original))
 		return fail("unable to restore original output configuration");
-	usleep(65000);
+	x11_windows_settle(d, &j->original, &current);
 	X11Layout actual = { 0 };
 	if (!read_layout(d, &actual) || !same_layout(&actual, &j->original))
 		return fail("window manager changed restored geometry");

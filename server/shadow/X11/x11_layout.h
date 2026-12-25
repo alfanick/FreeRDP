@@ -73,4 +73,6 @@ bool x11_tag(Display* d, Window window, const uint8_t tag[16], bool add);
 
 /* Pure placement calculation also used by the regression checks. */
 bool x11_layout_fit(X11Layout* layout, unsigned selected, int width, int height);
+unsigned x11_muffin_tile(unsigned long state, unsigned long constraints);
+void x11_windows_settle(Display* d, const X11Layout* target, const X11Windows* before);
 #endif

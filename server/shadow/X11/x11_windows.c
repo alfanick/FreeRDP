@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -14,6 +15,11 @@ enum
 	MAX_V = 2,
 	FULLSCREEN = 4,
 	MINIMIZED = 8,
+	/* The first four bits are the EWMH flags in the original V1 journal.
+	 * Keep its binary layout and distinguish old, unadjusted client boxes. */
+	TILE_SHIFT = 4,
+	TILE_MASK = 0xf0,
+	MUFFIN_FRAME = 0x100,
 };
 
 static const char* const states[] = { "_NET_WM_STATE_MAXIMIZED_HORZ",
@@ -148,19 +154,87 @@ static X11Box usable(Display* d, X11Box monitor, const DesktopAreas* a, unsigned
 	return monitor;
 }
 
-static void frame(Display* d, Window id, int* left, int* top, int* horizontal, int* vertical)
+/* Identify the running WM, regardless of the desktop shell or distribution.
+ * The supporting window must point back to itself, per EWMH. */
+static bool muffin(Display* d)
+{
+	Window wm = None, check = None;
+	if (values(d, DefaultRootWindow(d), "_NET_SUPPORTING_WM_CHECK", XA_WINDOW, &wm, 1) != 1 ||
+	    !wm || values(d, wm, "_NET_SUPPORTING_WM_CHECK", XA_WINDOW, &check, 1) != 1 || wm != check)
+		return false;
+	const Atom version = XInternAtom(d, "_MUFFIN_VERSION", True);
+	const Atom utf8 = XInternAtom(d, "UTF8_STRING", True);
+	if (!version || !utf8)
+		return false;
+	Atom type = None;
+	int format = 0;
+	unsigned long n = 0, left = 0;
+	unsigned char* data = NULL;
+	const bool found = XGetWindowProperty(d, wm, version, 0, 16, False, utf8, &type, &format, &n,
+	                                      &left, &data) == Success &&
+	                   type == utf8 && format == 8 && n > 0 && !left;
+	XFree(data);
+	return found;
+}
+
+/* Muffin publishes pairs of tiled/resizable bits in clockwise order from
+ * the top. Only a fixed tiled edge anchors the window to the monitor.
+ * A resizable edge may join another tile or be free. Ordinary single-axis
+ * maximization fixes two opposite edges, never two adjacent ones. */
+unsigned x11_muffin_tile(unsigned long flags, unsigned long constraints)
+{
+	if ((flags & (MAX_H | MAX_V | FULLSCREEN)) != MAX_V || constraints > 0xff)
+		return 0;
+	unsigned fixed = 0;
+	for (unsigned i = 0; i < 4; i++, constraints >>= 2)
+	{
+		const unsigned pair = constraints & 3;
+		if (!pair)
+			return 0;
+		if (pair == 1)
+			fixed |= 1u << i;
+	}
+	switch (fixed)
+	{
+		case 3:
+		case 6:
+		case 9:
+		case 12: /* corners */
+		case 7:
+		case 11:
+		case 13:
+		case 14: /* sides */
+			return fixed << TILE_SHIFT;
+		default:
+			return 0;
+	}
+}
+
+static void frame(Display* d, Window id, bool visible, int* left, int* top, int* horizontal,
+                  int* vertical)
 {
 	unsigned long a[4] = { 0 };
 	if (values(d, id, "_NET_FRAME_EXTENTS", XA_CARDINAL, a, 4) != 4 || a[0] > 4096 || a[1] > 4096 ||
 	    a[2] > 4096 || a[3] > 4096)
 		memset(a, 0, sizeof(a));
-	*left = (int)a[0];
-	*top = (int)a[2];
-	*horizontal = (int)(a[0] + a[1]);
-	*vertical = (int)(a[2] + a[3]);
+	/* Server decorations are outside the client. GTK shadows are inside it.
+	 * Signed extents let the same conversion work in both directions. */
+	int sign = 1;
+	if (visible && !(a[0] | a[1] | a[2] | a[3]))
+	{
+		if (values(d, id, "_GTK_FRAME_EXTENTS", XA_CARDINAL, a, 4) == 4 && a[0] <= 4096 &&
+		    a[1] <= 4096 && a[2] <= 4096 && a[3] <= 4096)
+			sign = -1;
+		else
+			memset(a, 0, sizeof(a));
+	}
+	*left = sign * (int)a[0];
+	*top = sign * (int)a[2];
+	*horizontal = sign * (int)(a[0] + a[1]);
+	*vertical = sign * (int)(a[2] + a[3]);
 }
 
-static unsigned long state(Display* d, Window id)
+static unsigned long state(Display* d, Window id, bool native)
 {
 	Atom list[32];
 	unsigned long flags = 0;
@@ -172,10 +246,17 @@ static unsigned long state(Display* d, Window id)
 			if (list[i] == atom)
 				flags |= 1ul << bit;
 	}
+	if (native)
+	{
+		flags |= MUFFIN_FRAME;
+		unsigned long edges;
+		if ((flags & MAX_V) && values(d, id, "_GTK_EDGE_CONSTRAINTS", XA_CARDINAL, &edges, 1) == 1)
+			flags |= x11_muffin_tile(flags, edges);
+	}
 	return flags;
 }
 
-static bool geometry(Display* d, Window id, X11Box* box)
+static bool geometry(Display* d, Window id, bool visible, X11Box* box)
 {
 	XWindowAttributes attr;
 	Window unused = None;
@@ -183,7 +264,9 @@ static bool geometry(Display* d, Window id, X11Box* box)
 	if (!XGetWindowAttributes(d, id, &attr) || attr.override_redirect ||
 	    !XTranslateCoordinates(d, id, DefaultRootWindow(d), 0, 0, &x, &y, &unused))
 		return false;
-	frame(d, id, &left, &top, &h, &v);
+	frame(d, id, visible, &left, &top, &h, &v);
+	if (attr.width + h < 1 || attr.height + v < 1)
+		return false;
 	*box = (X11Box){ x - left, y - top, attr.width + h, attr.height + v };
 	return true;
 }
@@ -199,6 +282,7 @@ bool x11_windows_save(Display* d, const X11Layout* screen, X11Windows* windows,
 	if (n > CRDP_WINDOWS)
 		return false;
 	const DesktopAreas a = areas(d);
+	const bool native = muffin(d);
 	windows->count = 0;
 	values(d, root, "_NET_CURRENT_DESKTOP", XA_CARDINAL, &windows->desktop, 1);
 	values(d, root, "_NET_ACTIVE_WINDOW", XA_WINDOW, &windows->focus, 1);
@@ -211,10 +295,10 @@ bool x11_windows_save(Display* d, const X11Layout* screen, X11Windows* windows,
 		    type != XInternAtom(d, "_NET_WM_WINDOW_TYPE_DIALOG", False) &&
 		    type != XInternAtom(d, "_NET_WM_WINDOW_TYPE_UTILITY", False))
 			continue;
-		if (!geometry(d, p.id, &p.box))
+		if (!geometry(d, p.id, native, &p.box))
 			continue;
 		values(d, p.id, "_NET_WM_DESKTOP", XA_CARDINAL, &p.desktop, 1);
-		p.state = state(d, p.id);
+		p.state = state(d, p.id, native);
 		int64_t best = -1;
 		for (unsigned h = 0; h < screen->count; h++)
 		{
@@ -232,6 +316,67 @@ bool x11_windows_save(Display* d, const X11Layout* screen, X11Windows* windows,
 		windows->items[windows->count++] = p;
 	}
 	return true;
+}
+
+static int64_t milliseconds(void)
+{
+	struct timespec ts = { 0 };
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* RandR completes before Muffin publishes panel reservations and applies
+ * its tile constraints. Wait outside the X server grab. A client minimum
+ * size can prevent a perfect fit, but must not veto the display mode. */
+void x11_windows_settle(Display* d, const X11Layout* target, const X11Windows* before)
+{
+	if (!muffin(d))
+	{
+		usleep(65000);
+		return;
+	}
+	X11Box frames[CRDP_WINDOWS] = { 0 };
+	X11Box work[CRDP_HEADS] = { 0 };
+	const int64_t start = milliseconds();
+	int64_t changed = start;
+	for (;;)
+	{
+		bool stable = true;
+		const DesktopAreas a = areas(d);
+		for (unsigned h = 0; h < target->count; h++)
+		{
+			const X11Box box = usable(d, target->heads[h].box, &a, before->desktop);
+			if (memcmp(&box, &work[h], sizeof(box)))
+				stable = false;
+			work[h] = box;
+		}
+		for (unsigned i = 0; i < before->count; i++)
+		{
+			const X11Placement* p = &before->items[i];
+			if (!(p->state & TILE_MASK) || (p->state & MINIMIZED) ||
+			    (p->desktop != before->desktop && p->desktop != 0xfffffffful))
+				continue;
+			X11Box box;
+			if (!geometry(d, p->id, true, &box))
+				continue;
+			if (memcmp(&box, &frames[i], sizeof(box)))
+				stable = false;
+			frames[i] = box;
+			const X11Box area = work[p->head];
+			const unsigned fixed = (p->state & TILE_MASK) >> TILE_SHIFT;
+			if (((fixed & 1) && box.y != area.y) ||
+			    ((fixed & 2) && box.x + box.w != area.x + area.w) ||
+			    ((fixed & 4) && box.y + box.h != area.y + area.h) ||
+			    ((fixed & 8) && box.x != area.x))
+				stable = false;
+		}
+		const int64_t now = milliseconds();
+		if (!stable)
+			changed = now;
+		if (now - start >= 350 || now - changed >= 48)
+			return;
+		usleep(12000);
+	}
 }
 
 static void message(Display* d, Window id, const char* name, long a, long b, long c, long e, long f)
@@ -267,10 +412,10 @@ static int dimension(int requested, int base, int min, int max, int inc)
 	return value;
 }
 
-static void move_window(Display* d, Window id, X11Box target, X11Box work, bool exact)
+static void move_window(Display* d, Window id, X11Box target, X11Box work, bool exact, bool visible)
 {
 	int left, top, h, v;
-	frame(d, id, &left, &top, &h, &v);
+	frame(d, id, visible, &left, &top, &h, &v);
 	long hintsMask = 0;
 	XSizeHints s = { 0 };
 	XGetWMNormalHints(d, id, &s, &hintsMask);
@@ -295,6 +440,13 @@ static void move_window(Display* d, Window id, X11Box target, X11Box work, bool 
 	        target.y + top, width, height);
 }
 
+/* Muffin represents every snap, even a corner, as vertically maximized.
+ * If the user detached one, restore its visible box as a floating window. */
+static unsigned long restore_flags(const X11Placement* p)
+{
+	return (p->state & TILE_MASK) ? p->state & ~(unsigned long)MAX_V : p->state;
+}
+
 /* Respect the WM's placement contract. The first pass returns windows to
  * their workspaces and clears state flags the user changed while remote. */
 void x11_windows_apply(Display* d, const X11Layout* target, const X11Windows* windows,
@@ -302,6 +454,16 @@ void x11_windows_apply(Display* d, const X11Layout* target, const X11Windows* wi
 {
 	const Window root = DefaultRootWindow(d);
 	const DesktopAreas a = areas(d);
+	const bool native = muffin(d);
+	bool snapped[CRDP_WINDOWS] = { false };
+	if (native)
+	{
+		/* Consult the live layout on every transition, including recovery.
+		 * A user may have changed dividers, snapped a previously floating
+		 * window, or opened a new tiled window since the original snapshot. */
+		for (unsigned i = 0; i < current->count; i++)
+			snapped[i] = (state(d, current->items[i].id, true) & TILE_MASK) != 0;
+	}
 	bool wait = false;
 	if (restore)
 	{
@@ -315,9 +477,11 @@ void x11_windows_apply(Display* d, const X11Layout* target, const X11Windows* wi
 				message(d, p->id, "_NET_WM_DESKTOP", (long)p->desktop, 2, 0, 0, 0);
 			if ((prev->state & MINIMIZED) && !(p->state & MINIMIZED))
 				XMapWindow(d, p->id);
+			if (snapped[i])
+				continue;
 			for (unsigned bit = 0; bit < 3; bit++)
 			{
-				if ((prev->state & ~p->state) & (1ul << bit))
+				if ((prev->state & ~restore_flags(p)) & (1ul << bit))
 				{
 					message(d, p->id, "_NET_WM_STATE", 0, (long)XInternAtom(d, states[bit], False),
 					        0, 2, 0);
@@ -336,20 +500,29 @@ void x11_windows_apply(Display* d, const X11Layout* target, const X11Windows* wi
 		const bool original = p && x11_tag(d, p->id, tag, false);
 		if (!original)
 			p = prev;
-		const X11Box work = usable(d, target->heads[p->head].box, &a, p->desktop);
 		const bool exact = original && restore;
-		const unsigned long flags = exact ? p->state : prev->state;
+		const unsigned long flags = exact ? restore_flags(p) : prev->state;
+		if (snapped[i])
+		{
+			if (exact && (flags & MINIMIZED) && !(prev->state & MINIMIZED))
+				XIconifyWindow(d, p->id, DefaultScreen(d));
+			continue;
+		}
+		if (!exact && (p->state & TILE_MASK))
+			p = prev;
+		const bool visible = (p->state & MUFFIN_FRAME) != 0;
+		const X11Box work = usable(d, target->heads[p->head].box, &a, p->desktop);
 		const X11Box box = exact ? p->box : x11_window_map(p->box, p->work, work);
 		X11Box actual;
-		if (!geometry(d, p->id, &actual))
+		if (!geometry(d, p->id, visible, &actual))
 			continue;
 		if (!(flags & FULLSCREEN) && (flags & (MAX_H | MAX_V)) != (MAX_H | MAX_V) &&
 		    memcmp(&box, &actual, sizeof(box)))
-			move_window(d, p->id, box, work, exact);
+			move_window(d, p->id, box, work, exact, visible);
 		if (!exact)
 			continue;
 		for (unsigned bit = 0; bit < 3; bit++)
-			if ((p->state & ~prev->state) & (1ul << bit))
+			if ((flags & ~prev->state) & (1ul << bit))
 				message(d, p->id, "_NET_WM_STATE", 1, (long)XInternAtom(d, states[bit], False), 0,
 				        2, 0);
 		if ((flags & MINIMIZED) && !(prev->state & MINIMIZED))

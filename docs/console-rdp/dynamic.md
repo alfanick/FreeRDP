@@ -29,7 +29,17 @@ rdpctl dynamic yes '[fd00::20]:4400'
 - **X11** uses RandR and a window manager supporting EWMH. The server looks for exact dimensions with a refresh rate close to the original and can create a temporary 60 Hz mode. The display may briefly blank during the switch. A second panel aligned below the right edge stays there and keeps its own mode and orientation.
 - **Wayland** uses a temporary, separately approved output in your current session. Your physical monitor shows a live fullscreen copy with the cursor. Any bars needed to preserve the aspect ratio appear on that monitor. Closing the local copy can end the connection. Anyone at the computer can see your work.
 - Floating windows move and scale with the usable work area. Tiled, maximized and fullscreen windows follow the window manager. Apps can impose minimum sizes or snap to character cells. GNOME with workspaces on the primary monitor shares the active workspace and leaves inactive workspaces in place.
-- On clean disconnect, surviving original windows return to their saved positions and sizes, including windows you moved remotely. New floating windows map back proportionally. Closed windows stay closed. After transport loss the layout is held for up to ten seconds for the same authenticated user. A regular connection restores the desktop first.
+- On clean disconnect, original floating windows return to their saved positions and sizes, including windows you moved remotely. New floating windows map back proportionally. Closed windows stay closed. After transport loss the layout is held for up to ten seconds for the same authenticated user. A regular connection restores the desktop first.
+
+## Tiling with Muffin on X11
+
+Snap a browser to the right half of the screen and two terminals to the top and bottom left corners. When the desktop resizes, the browser keeps half of the usable space and each terminal keeps a quarter. The desktop panel stays outside that space. Console RDP accounts for invisible window padding, such as a browser's drop shadow, when positioning the visible edges.
+
+Console RDP detects the running Muffin window manager and reads its X11 tile constraints. This works across distributions without an extension or extra setup. Other X11 window managers keep their existing placement behavior.
+
+- **Adjust a divider or snap a window to another edge.** Muffin keeps the new split and tile positions through later resizes and disconnect. This also applies to windows you snap during the session.
+- **Drag an original tile free.** If you leave it floating, it returns to the area it occupied before the connection and stays floating.
+- **Connect with a small screen.** If an app's minimum size prevents an exact split, the desktop keeps the requested resolution and Muffin adjusts the windows. A display mode the monitor cannot use can still trigger the usual fallback.
 
 ## Wayland approval
 
@@ -56,6 +66,12 @@ journalctl --user -u console-rdp.service -n 60
 The listener accepts a single display, 200–8192 pixels per side, even width and at most 16,777,216 pixels. When a layout cannot be applied safely, the server tries to restore the original desktop and use the regular display fit. Check `reason` for `unsupported_size` or `provider_rejected`. A missing or ambiguous monitor, a refused mode or a revoked permission can prevent the change. If restoration itself fails, the server ends the attempt and keeps recovery state.
 
 Private recovery files in `$XDG_RUNTIME_DIR` let the user service retry after a crash. If you see `restore_failed`, reconnect any missing displays, unlock locally if necessary, then restart `console-rdp.service` as your user. Inspect the journal before changing the layout again. Recovery is scoped to the original graphical session.
+
+## Tested with 0.5.1
+
+On Muffin 6.8.9, isolated tests covered side-by-side and stacked halves, four corners, all four arrangements of three tiles, 70/30 and 60/40 splits, and mixed window states. They checked native snap constraints and visible edges across landscape and portrait resizes, divider changes, detaching, minimum sizes and recovery after a crash.
+
+A Linux FreeRDP client also exercised a physical 4K desktop with a 48-pixel panel. At 2752 × 1976, the two left tiles measured 1376 × 964 each and the right tile measured 1376 × 1928. The desktop returned to 3840 × 2160 at 240 Hz with all six managed windows, their stacking order, focus and the inverted secondary display restored.
 
 ## Tested with 0.5.0
 

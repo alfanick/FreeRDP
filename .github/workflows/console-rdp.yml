@@ -42,10 +42,16 @@ jobs:
           for script in setup.sh packaging/console-rdp/*; do
             if [[ -f $script ]] && head -1 "$script" | grep -q '^#!.*bash'; then bash -n "$script"; fi
           done
-      - name: Test the native telemetry endpoint with Prometheus
+      - name: Test X11 placement and Muffin snap detection
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsystemd-dev libjson-c-dev
+          sudo apt-get install -y --no-install-recommends libx11-dev libxrandr-dev libsystemd-dev libjson-c-dev
+          cd server/shadow/X11
+          cc -O2 -Wall -Wextra -Werror test/TestShadowX11Layout.c x11_layout.c x11_windows.c \
+            -lX11 -lXrandr -o "$RUNNER_TEMP/test-layout"
+          "$RUNNER_TEMP/test-layout"
+      - name: Test the native telemetry endpoint with Prometheus
+        run: |
           work="$RUNNER_TEMP/metrics"
           mkdir "$work"
           # Extract just the tools without starting a system Prometheus service.

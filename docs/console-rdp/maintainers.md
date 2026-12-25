@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.5.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.5.1 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -195,6 +195,16 @@ are available from [Debian](https://sources.debian.org/src/ffmpeg/),
 [Ubuntu](https://launchpad.net/ubuntu/+source/ffmpeg) and
 [Fedora](https://packages.fedoraproject.org/pkgs/ffmpeg/ffmpeg-free/).
 Keep the required sources available for the lifetime of the release.
+
+## Muffin layout regression tests
+
+The release workflow compiles and runs `TestShadowX11Layout` without a display. Before publishing changes to X11 placement, also run the real window manager in an isolated namespace on a host with Muffin, bubblewrap, Xorg, its dummy video driver, X11 and RandR development headers, a C compiler, xauth, xrandr, dbus-run-session and Python Xlib.
+
+```sh
+python3 -B server/shadow/X11/test/test_muffin.py
+```
+
+Pass `--dummy /path/to/dummy_drv.so` to use an extracted driver. The test creates a private X server and session bus, resizes two simulated displays and inspects window-manager messages and final frames. No active desktop session is required.
 
 ## Release
 

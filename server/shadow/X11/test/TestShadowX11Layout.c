@@ -22,6 +22,38 @@ static bool at(X11Box box, int x, int y, int width, int height)
 
 int main(void)
 {
+	/* Real _GTK_EDGE_CONSTRAINTS observed on a two-corners-plus-right
+	 * layout. All three have MAXIMIZED_VERT, including the corner tiles. */
+	const unsigned maxV = 2;
+	CHECK(x11_muffin_tile(maxV, 109) == 0x90);
+	CHECK(x11_muffin_tile(maxV, 90) == 0xc0);
+	CHECK(x11_muffin_tile(maxV, 149) == 0x70);
+	/* Any unfixed edge can be shared with another tile or be free. */
+	for (unsigned edges = 0; edges <= 0xff; edges++)
+	{
+		unsigned fixed = 0;
+		bool valid = true;
+		for (unsigned k = 0; k < 4; k++)
+		{
+			const unsigned tiled = 1u << (2 * k);
+			const unsigned resizable = 2u << (2 * k);
+			if (!(edges & (tiled | resizable)))
+				valid = false;
+			else if (!(edges & resizable))
+				fixed |= 1u << k;
+		}
+		/* A snap has adjacent fixed edges and at least one unfixed edge. */
+		const bool adjacent = (fixed & (fixed >> 1)) || (fixed & 9) == 9;
+		const unsigned expected = valid && adjacent && fixed != 15 ? fixed << 4 : 0;
+		CHECK(x11_muffin_tile(maxV, edges) == expected);
+		CHECK(x11_muffin_tile(maxV | 8, edges) == expected); /* minimized */
+		CHECK(!x11_muffin_tile(0, edges));
+		CHECK(!x11_muffin_tile(1, edges));
+		CHECK(!x11_muffin_tile(3, edges));
+		CHECK(!x11_muffin_tile(maxV | 4, edges));
+	}
+	CHECK(!x11_muffin_tile(maxV, 0x100 | 109));
+
 	const X11Layout desktop = {
 		.width = 3840,
 		.height = 2640,

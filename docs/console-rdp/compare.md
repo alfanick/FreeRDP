@@ -4,13 +4,13 @@
 
 ## What the fork adds
 
-Console RDP 0.5.0 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
+Console RDP 0.5.1 builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
 
 | Task | Upstream X11 Shadow | Console RDP |
 | --- | --- | --- |
 | Share a running desktop | Shares an X display | Adds an approved Wayland monitor on KDE Plasma, GNOME or Hyprland, a per-user graphical-login service, guided setup and signed packages |
 | Keep a 10-bit monitor | The [X11 capture path](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/X11/x11_shadow.c) accepts depths 24 and 32 | Adds little-endian XRGB2101010 capture at depth 30. Converts a copy for the client and leaves the monitor unchanged. |
-| Fit the current desktop | The upstream X11 backend shares the existing display geometry | [Dynamic Desktop](dynamic.md) adds a second port, proportional window placement, live rotation and disconnect recovery |
+| Fit the current desktop | The upstream X11 backend shares the existing display geometry | [Dynamic Desktop](dynamic.md) adds a second port, live resizing and disconnect recovery. It scales floating windows and preserves [native tiling with Muffin on X11](dynamic.md#tiling-with-muffin-on-x11). |
 | Use a tablet | Keyboard input including Unicode, mouse and pointer updates | Adds optional aspect padding, pointer correction, a composited cursor, multitouch and pen input |
 | Keep scrolling responsive | [Shadow](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow/shadow_client.c) handles graphics negotiation and frame acknowledgements. FreeRDP provides AVC, Progressive, ZGFX and optional HEVC and AV1 support. | Adjusts frame pacing, bitrate and tile quality from delivery feedback. Copies scrolling regions and restores detail after motion. Use `rdpctl` to tune the current session or select a [codec preference](install.md#try-a-different-codec) for the next one. |
 | Connect over UDP | Experimental [reliable server tunnels](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/libfreerdp/core/multitransport_server.c), [Soft-Sync](https://github.com/FreeRDP/FreeRDP/blob/8f9b706b36396b012128da5f82bdd4ef53b8a658/libfreerdp/core/server_tunnel.c) and network measurements | Pins the interface and remote host, moves graphics and eligible dynamic media channels, measures delivery by channel and keeps a quick reconnect on TCP after tunnel loss |

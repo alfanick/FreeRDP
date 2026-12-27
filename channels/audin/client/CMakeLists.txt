@@ -61,7 +61,9 @@ if(WITH_IOSAUDIO)
   add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "ios" "")
 endif()
 
-if(EMSCRIPTEN)
+if(WITH_WEB_NATIVE OR WITH_CLIENT_WEB)
+  add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "web" "")
+elseif(EMSCRIPTEN)
   add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "emscripten" "")
 endif()
 

@@ -67,6 +67,11 @@
     </svg>
     <h1>Console RDP</h1>
     <p id="status">Starting the web client…</p>
+    <form id="join" autocomplete="off" hidden>
+      <input id="words" type="password" autocomplete="off" autocorrect="off" autocapitalize="none"
+        spellcheck="false" maxlength="64" aria-label="Four words" placeholder="Four words" required>
+      <button type="submit">Connect</button>
+    </form>
     <button id="fallback" hidden></button>
     <button id="reconnect" hidden>Reconnect</button>
   </section>

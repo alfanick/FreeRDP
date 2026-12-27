@@ -13,12 +13,13 @@ from urllib.parse import urlsplit
 
 root = Path(os.environ["FIXTURE"])
 state = root / "mapping"
+saved = {"TCP": {"443": {"HTTPS": True}}} if (root / "busy").exists() else {}
 args = sys.argv[1:]
 
 
 async def proxy():
     public = args[0] == "funnel"
-    port = "10000" if public else "7443"
+    port = "10000" if public else "443"
     assert args[:2] == ["funnel" if public else "serve", "--https=" + port]
     upstream = urlsplit(args[2])
     assert (
@@ -54,7 +55,7 @@ async def proxy():
             "AllowFunnel": {host: public},
         }
         tmp = root / "mapping.tmp"
-        tmp.write_text(json.dumps({"Foreground": {"temporary": config}}))
+        tmp.write_text(json.dumps({**saved, "Foreground": {"temporary": config}}))
         tmp.replace(state)
         await done.wait()
         state.unlink()
@@ -75,6 +76,6 @@ if args == ["status", "--self", "--peers=false", "--json"]:
         )
     )
 elif args == ["serve", "status", "--json"]:
-    print(state.read_text() if state.exists() else "{}")
+    print(state.read_text() if state.exists() else json.dumps(saved))
 else:
     asyncio.run(proxy())

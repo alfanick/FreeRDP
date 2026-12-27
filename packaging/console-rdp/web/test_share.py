@@ -34,11 +34,11 @@ def wait(probe, process):
     raise TimeoutError("Timed out waiting for test application")
 
 
-def paint(work, env, link):
+def paint(work, env, link, manual):
     # Chrome connects to the mock's random loopback port while retaining
     # the original HTTPS origin for the relay's host and WebSocket checks.
     port = (work / "port").read_text()
-    profile = work / "browser"
+    profile = work / ("manual" if manual else "browser")
     flags = [
         "chromium",
         "--headless",
@@ -71,7 +71,21 @@ def paint(work, env, link):
                 if msg.get("id") == 1:
                     return msg["result"]
 
-        cdp("Page.navigate", url=link)
+        def js(code):
+            return cdp("Runtime.evaluate", expression=code, returnByValue=True)["result"].get("value")
+
+        base, words = link.split("#")
+        cdp("Page.navigate", url=base if manual else link)
+        if manual:
+            wait(lambda: js("document.getElementById('join')?.hidden === false"), chrome)
+
+            def submit(value):
+                js(f"document.getElementById('words').value = {json.dumps(value)}; "
+                   "document.getElementById('join').requestSubmit()")
+
+            submit("invalid words for test")
+            wait(lambda: js("document.getElementById('status').textContent.includes('incorrect')"), chrome)
+            submit(words.replace("-", " ").upper())
 
         def stats():
             result = cdp(
@@ -85,6 +99,8 @@ def paint(work, env, link):
 
         frame = wait(stats, chrome)
         assert frame["viewer"] and frame["transport"] == "websocket"
+        assert frame["mode"] == "auto" and js("location.href") == base
+        assert js("document.getElementById('words').value") == ""
         print(
             "Browser painted a remote frame over WSS",
             frame["width"],
@@ -112,6 +128,10 @@ def test(work):
         GNUPGHOME=str(work / "gpg"),
         LANG="C.UTF-8",
     )
+    # Keep host listeners out of the simulated node's port selection.
+    ss = work / "ss"
+    ss.write_text("#!/bin/sh\nexit 0\n")
+    ss.chmod(0o700)
     cli = work / "tailscale"
     shutil.copy(here / "mock_tailscale.py", cli)
     cli.chmod(0o700)
@@ -265,7 +285,9 @@ cp "$FIXTURE/$(basename "${!#}")" .
         check(True, "Checks passed")
         assert prefix + "x11.tar.xz" in fetched.read_text()
         for public in (False, True):
-            args = ["--funnel", "--fixed"] if public else []
+            if public:
+                (work / "busy").touch()
+            args = ["--funnel", "--fixed"] if public else ["--mode", "auto"]
             output = work / "stdout"
             with output.open("w") as out:
                 proc = sp.Popen(
@@ -284,13 +306,12 @@ cp "$FIXTURE/$(basename "${!#}")" .
                     )
                     link = result[1]
                     assert re.fullmatch(
-                        r"https://demo.test:"
-                        + ("10000" if public else "7443")
-                        + r"/\?mode=viewer-ws&share=[a-z]+(?:-[a-z]+){3}#[\w-]{43}",
+                        r"https://demo\.test"
+                        + (":10000" if public else "")
+                        + r"/#[a-z]+(?:-[a-z]+){3}",
                         link,
                     )
-                    if not public:
-                        paint(work, env, link)
+                    paint(work, env, link, manual=public)
                 finally:
                     proc.send_signal(signal.SIGTERM if public else signal.SIGINT)
                     proc.wait(timeout=45)

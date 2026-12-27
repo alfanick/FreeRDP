@@ -28,7 +28,7 @@ import (
 
 type options struct {
 	console                                  console
-	portal, helper, setup, connector, share  string
+	portal, helper, setup, connector         string
 	packaged, check, fixed                   bool
 	local, funnel, buildOnly                 bool
 	port, monitor                            int
@@ -40,7 +40,7 @@ func parseOptions() (options, error) {
 	var version bool
 	flag.Func("log-level", "enable diagnostics: error, warn, info, debug or trace", o.console.level.set)
 	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
-	flag.StringVar(&o.mode, "mode", "viewer-ws", "link mode: viewer-ws, viewer, wasm, udp, websocket")
+	flag.StringVar(&o.mode, "mode", "auto", "link mode: auto, viewer-ws, viewer, wasm, udp, websocket")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
 	if productVersion != "" {
 		if err := o.packagedPaths(); err != nil {
@@ -72,12 +72,12 @@ func parseOptions() (options, error) {
 		return o, errors.New("invalid arguments, see --help")
 	}
 	switch o.mode {
-	case "viewer-ws", "viewer", "wasm", "udp", "websocket":
+	case "auto", "viewer-ws", "viewer", "wasm", "udp", "websocket":
 	default:
 		return o, errors.New("unknown --mode, see --help")
 	}
-	if o.funnel && o.mode != "viewer-ws" {
-		return o, errors.New("--funnel requires --mode viewer-ws")
+	if o.funnel && o.mode != "auto" && o.mode != "viewer-ws" {
+		return o, errors.New("--funnel supports auto and viewer-ws only")
 	}
 	if o.local && o.funnel {
 		return o, errors.New("--local and --funnel are mutually exclusive")
@@ -219,26 +219,94 @@ func (o options) mapping() (string, string) {
 	return "serve", servePort
 }
 
-func (o options) demoURL(origin *url.URL, token string) string {
+func (o options) demoURL(origin *url.URL, words string) string {
 	link := *origin
 	link.Path = "/"
-	if o.funnel {
-		link.RawQuery = "mode=viewer-ws"
-	} else if o.mode != "" {
+	link.RawQuery = ""
+	if !o.funnel && o.mode != "" && o.mode != "auto" {
 		link.RawQuery = url.Values{"mode": {o.mode}}.Encode()
 	}
-	if o.share != "" {
-		q := link.Query()
-		q.Set("share", o.share)
-		link.RawQuery = q.Encode()
-	}
-	link.Fragment = token
+	// Fragments stay out of HTTP request paths and proxy access logs.
+	link.Fragment = words
 	return link.String()
+}
+
+// The daemon keys its mappings by explicit host:port, but browsers omit
+// the default HTTPS port in both the Host and Origin headers.
+func httpsPort(origin *url.URL) string {
+	if port := origin.Port(); port != "" {
+		return port
+	}
+	return "443"
+}
+
+// A listener on the node address (or a wildcard) may exist independently
+// of Tailscale Serve. Check it without binding ports or connecting to apps.
+func hostListeners(ctx context.Context, addresses []string) map[string]bool {
+	ports := make(map[string]bool)
+	deadline, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(deadline, "ss", "-Hltn").Output()
+	if err != nil {
+		return ports
+	}
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		addr, port, err := net.SplitHostPort(fields[3])
+		if err != nil {
+			continue
+		}
+		addr, _, _ = strings.Cut(addr, "%")
+		if addr == "*" || net.ParseIP(addr).IsUnspecified() || slices.Contains(addresses, addr) {
+			ports[port] = true
+		}
+	}
+	return ports
+}
+
+func selectOrigin(dns, fallback string, conf serveConfig, listeners map[string]bool, caps map[string]json.RawMessage) (*url.URL, error) {
+	// A Funnel rule applies to the entire HTTPS port, including other
+	// paths. Never share a port with an existing foreground or saved app.
+	for _, port := range []string{"443", fallback} {
+		if conf.busy(port) || listeners[port] {
+			continue
+		}
+		if fallback == funnelPort && !funnelAllowed(caps, port) {
+			continue
+		}
+		host := dns
+		if port != "443" {
+			host = net.JoinHostPort(dns, port)
+		}
+		return &url.URL{Scheme: "https", Host: host}, nil
+	}
+	return nil, fmt.Errorf("HTTPS ports 443 and %s are already configured or unavailable. Existing mappings are unchanged", fallback)
+}
+
+func funnelAllowed(caps map[string]json.RawMessage, port string) bool {
+	restricted := false
+	for capability := range caps {
+		if !strings.HasPrefix(capability, "https://tailscale.com/cap/funnel-ports?") {
+			continue
+		}
+		restricted = true
+		if u, err := url.Parse(capability); err == nil {
+			for _, ports := range u.Query()["ports"] {
+				if slices.Contains(strings.Split(ports, ","), port) {
+					return true
+				}
+			}
+		}
+	}
+	return !restricted
 }
 
 // Keep Serve and Funnel in the foreground. When the CLI exits tailscaled
 // removes just that binding. Never reset, edit or persist the node's config.
-func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
+func tailnet(ctx context.Context, fallback string) (*url.URL, net.IP, error) {
 	var status struct {
 		BackendState string
 		CertDomains  []string
@@ -265,7 +333,7 @@ func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
 	if status.CertDomains != nil && !slices.Contains(status.CertDomains, dns) {
 		return nil, nil, errors.New("Tailscale HTTPS is unavailable for this device. Check MagicDNS and HTTPS certificates")
 	}
-	if port == funnelPort && status.Self.CapMap != nil {
+	if fallback == funnelPort && status.Self.CapMap != nil {
 		if _, ok := status.Self.CapMap["funnel"]; !ok {
 			return nil, nil, errors.New("this device lacks Tailscale Funnel permission. Check the tailnet policy or use a private share")
 		}
@@ -274,10 +342,8 @@ func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
 	if err := tailscaleJSON(ctx, &conf, "serve", "status", "--json"); err != nil {
 		return nil, nil, err
 	}
-	if conf.busy(port) {
-		return nil, nil, fmt.Errorf("Tailscale port %s is already configured, leaving it untouched", port)
-	}
-	return &url.URL{Scheme: "https", Host: net.JoinHostPort(dns, port)}, ip, nil
+	origin, err := selectOrigin(dns, fallback, conf, hostListeners(ctx, status.Self.TailscaleIPs), status.Self.CapMap)
+	return origin, ip, err
 }
 
 func serve(ctx context.Context, o options, t target, out io.Writer) error {
@@ -298,7 +364,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	self := net.IPv4(127, 0, 0, 1)
 	var stopped <-chan struct{}
 	if !o.local {
-		mode, port := o.mapping()
+		mode, fallback := o.mapping()
 		if o.funnel {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, funnelLifetime)
@@ -308,10 +374,12 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 			}
 			log.Print("PUBLIC Funnel selected. Anyone with the full URL can control the desktop. Automatic shutdown in 30 minutes.")
 		}
-		origin, self, err = tailnet(ctx, port)
+		origin, self, err = tailnet(ctx, fallback)
 		if err != nil {
 			return err
 		}
+		port := httpsPort(origin)
+		mappingHost := net.JoinHostPort(origin.Hostname(), port)
 		backend := "http://" + listener.Addr().String()
 		cli, err := startChild(exec.Command("tailscale", mode, "--https="+port, backend))
 		if err != nil {
@@ -335,7 +403,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 			if err = tailscaleJSON(ctx, &conf, "serve", "status", "--json"); err != nil {
 				return err
 			}
-			if conf.pointsTo(origin.Host, backend, o.funnel) {
+			if conf.pointsTo(mappingHost, backend, o.funnel) {
 				break
 			}
 			if conf.busy(port) {
@@ -346,7 +414,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	serverCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := &relay{
-		ctx: serverCtx, origin: origin, token: secret(), backend: t, console: o.console,
+		ctx: serverCtx, origin: origin, token: shareWords(), backend: t, console: o.console,
 		assets: assets, public: o.funnel, workerArgv: []string{o.worker()},
 	}
 	if !o.funnel {
@@ -361,15 +429,14 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	failed := make(chan error, 1)
 	go func() { failed <- httpd.Serve(listener) }()
 	if !o.local {
-		o.share = shareName()
 		scope := "Private tailnet"
 		if o.funnel {
 			scope = "Public Funnel (30 minutes)"
 		}
-		fmt.Fprintf(out, "Share  %s\nAccess %s\n", o.share, scope)
+		fmt.Fprintf(out, "Access %s\n", scope)
 	}
 	link := o.demoURL(origin, r.token)
-	log.Print("Anyone with this link can control the desktop and use sound and clipboard. Ctrl+C to stop.")
+	log.Print("Anyone with the four words and address can control the desktop and use sound and clipboard. Ctrl+C to stop.")
 	fmt.Fprintln(out, "URL", link)
 	if info, _ := os.Stdout.Stat(); !o.local || (info != nil && info.Mode()&os.ModeCharDevice != 0) {
 		qr, err := qrcode.New(link, qrcode.Medium)

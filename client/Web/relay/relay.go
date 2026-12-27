@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -48,6 +49,20 @@ func equal(a, b string) bool {
 	return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+// A single budget covers all origins and endpoints of this share. Serve and
+// Funnel proxy requests over loopback, so a per-address limit is unreliable.
+// Each failure delays a full refill by five seconds. Success neither consumes
+// the budget nor resets it. No client data is stored.
+const (
+	guessBurst    = 8
+	guessInterval = 5 * time.Second
+)
+
+type guessBudget struct {
+	mu     sync.Mutex
+	fullAt time.Time
+}
+
 type relay struct {
 	console    console
 	public     bool
@@ -55,6 +70,7 @@ type relay struct {
 	ctx        context.Context
 	origin     *url.URL
 	token      string
+	guesses    guessBudget
 	backend    target
 	workerArgv []string
 	assets     *os.Root
@@ -116,6 +132,44 @@ func (r *relay) find(id string) *session {
 	return nil
 }
 
+func (r *relay) authorize(req *http.Request) int {
+	candidate, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if req.Method != http.MethodPost || !ok || candidate == "" || len(candidate) > 128 || r.token == "" {
+		return http.StatusUnauthorized
+	}
+
+	// A connected viewer proves possession of a separate 256-bit session ID.
+	// Keep its stats, close and diagnostics available through a flood.
+	active := false
+	switch req.URL.Path {
+	case "/api/stats", "/api/close", "/api/diagnostic":
+		if id := req.Header.Get("X-RDP-Session"); id != "" {
+			active = r.find(id) != nil
+		}
+	}
+
+	// Check budget before comparing the phrase and charge any failure under
+	// the same lock. A rejected request never advances the refill deadline.
+	b := &r.guesses
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if !active && b.fullAt.Sub(now) > (guessBurst-1)*guessInterval {
+		return http.StatusTooManyRequests
+	}
+	got, want := sha256.Sum256([]byte(candidate)), sha256.Sum256([]byte(r.token))
+	if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+		return http.StatusOK
+	}
+	if !active {
+		if b.fullAt.Before(now) {
+			b.fullAt = now
+		}
+		b.fullAt = b.fullAt.Add(guessInterval)
+	}
+	return http.StatusUnauthorized
+}
+
 func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
@@ -133,7 +187,11 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Permissions-Policy", "microphone=(self), camera=(self), geolocation=(self), clipboard-read=(self), clipboard-write=(self)")
 	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(r.origin.String(), "http", "ws", 1))
-	if !strings.EqualFold(req.Host, r.origin.Host) || (req.Header.Get("Origin") != "" && req.Header.Get("Origin") != r.origin.String()) {
+	hostOK := strings.EqualFold(req.Host, r.origin.Host)
+	if r.origin.Scheme == "https" && r.origin.Port() == "" {
+		hostOK = hostOK || strings.EqualFold(req.Host, r.origin.Host+":443")
+	}
+	if !hostOK || (req.Header.Get("Origin") != "" && req.Header.Get("Origin") != r.origin.String()) {
 		http.Error(w, "wrong origin", http.StatusForbidden)
 		return
 	}
@@ -223,8 +281,13 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.websocket(w, req)
 		return
 	}
-	if req.Method != http.MethodPost || !equal(req.Header.Get("Authorization"), "Bearer "+r.token) {
-		http.Error(w, "missing or expired access link", http.StatusUnauthorized)
+	if code := r.authorize(req); code != http.StatusOK {
+		message := "missing or expired access link"
+		if code == http.StatusTooManyRequests {
+			h.Set("Retry-After", strconv.Itoa(int(guessInterval/time.Second)))
+			message = "too many attempts, retry later"
+		}
+		http.Error(w, message, code)
 		return
 	}
 	if path == "/api/diagnostic" {
@@ -293,7 +356,12 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			Answer   *webrtc.SessionDescription `json:"answer,omitempty"`
 			Devices  bool                       `json:"devices,omitempty"`
 			LogLevel string                     `json:"log_level,omitempty"`
-		}{credentials, s.id, answer, msg.Devices, levels[r.console.level]}); err != nil {
+			WebRTC   bool                       `json:"webrtc,omitempty"`
+		}{
+			target: credentials, Session: s.id, Answer: answer,
+			Devices: msg.Devices, LogLevel: levels[r.console.level],
+			WebRTC: !r.public && r.api != nil && msg.Viewer && kind == "websocket",
+		}); err != nil {
 			s.stop("offer-response")
 		}
 		return

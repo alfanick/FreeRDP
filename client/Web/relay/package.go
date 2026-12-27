@@ -3,11 +3,9 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,22 +38,6 @@ func (o options) worker() string {
 	return workerPath
 }
 
-// A public mnemonic. Authorization always requires the independent 256-bit secret.
-func shareName() string {
-	const adjectives = "amber azure bright calm clear cool coral crisp deep early fair fast fresh gentle golden green happy hidden indigo ivory jade kind late light little lunar mellow misty narrow olive orange pale peach pink quiet red round royal ruby sandy silver snowy soft solar still sunny swift tall tiny warm wild windy winter yellow young"
-	const nouns = "apple bay beach birch brook canyon cedar cloud coast comet crane delta dolphin eagle elm fern field finch forest fox frog grove hawk heron hill island lagoon lake leaf maple marsh meadow moon oak ocean otter owl panda park pine plum pond quartz rabbit rain reef ridge river rock rose sail sea seal sky snow sparrow star stone sun tiger trail tree valley wave willow wolf"
-	words := make([]string, 4)
-	for i, list := range []string{adjectives, nouns, adjectives, nouns} {
-		choices := strings.Fields(list)
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(choices))))
-		if err != nil {
-			panic(err)
-		}
-		words[i] = choices[n.Int64()]
-	}
-	return strings.Join(words, "-")
-}
-
 func preflight(ctx context.Context, o options) error {
 	if os.Geteuid() == 0 {
 		return errors.New("run as your regular desktop user")
@@ -66,11 +48,12 @@ func preflight(ctx context.Context, o options) error {
 			return fmt.Errorf("%s is required. Install it and retry", tool)
 		}
 	}
-	_, port := o.mapping()
-	if _, _, err := tailnet(ctx, port); err != nil {
+	_, fallback := o.mapping()
+	origin, _, err := tailnet(ctx, fallback)
+	if err != nil {
 		return err
 	}
-	log.Printf("✓ Tailscale connected · port %s available", port)
+	log.Printf("✓ Tailscale connected · port %s available", httpsPort(origin))
 	shadow, desktop := o.shadow, "X11"
 	if waylandSession() {
 		shadow, desktop = o.portal, "Wayland"

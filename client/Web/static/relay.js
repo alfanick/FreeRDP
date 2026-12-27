@@ -72,6 +72,7 @@ export class Relay {
         response.status === 403 ? 'Use the original desktop link.' :
         'The relay could not open the desktop. Check the launcher.');
       error.refused = response.status < 500;
+      error.access = response.status === 401 || response.status === 429;
       throw error;
     }
     if (!closing) return response.json();

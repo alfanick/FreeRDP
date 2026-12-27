@@ -23,10 +23,17 @@ curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash -s -- --check
 curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash -s -- --funnel
 ```
 
-The four words identify this run. The random secret after `#` grants access.
-Keep the **entire link and QR code private**. Ctrl+C closes the share and
-removes the temporary download. Closing a browser session lets you reconnect
-with the original link until the launcher stops.
+From 0.7.1 the four words after `#` are the whole access key. For example,
+`https://desktop.example/#amber-fox-quiet-panda` opens the desktop in
+automatic mode. You can also open the host address and type the words with
+spaces or hyphens. The browser clears the fragment before connecting and
+sends the words in the authorization header. **Keep the words, link and QR
+code private.** The launcher limits incorrect guesses across all clients
+to a burst of eight, then one more every five seconds.
+
+Ctrl+C closes the share and removes the temporary download. Closing a
+browser session lets you reconnect with the original link until the
+launcher stops.
 
 The script first checks for an installed web package of the matching
 version. Otherwise it verifies the signed release manifest, downloads the web
@@ -128,8 +135,9 @@ A plain page refresh loses the secret because the page clears its URL.
 **The URL grants control of the real desktop, including sound and clipboard access.**
 Treat the QR code like a password. Do not send terminal output to shared
 logs. One browser may connect at a time. The secret is reusable during
-that launcher run. Private mode uses Tailscale Serve on HTTPS 7443,
-requires tailnet connectivity and stops if the port is already configured.
+that launcher run. Private mode uses Tailscale Serve on HTTPS 443 when
+available and falls back to 7443 if occupied. Existing Serve and Funnel
+mappings stay separate, including services mounted on a different path.
 The site never asks you to enter the installed server password.
 
 The launcher prints the private link and QR code, then a short connection
@@ -182,7 +190,8 @@ synchronizes future selections.
 
 | Command | RDP endpoint | Desktop traffic between browser and host |
 | --- | --- | --- |
-| `./run_web` or `--mode viewer-ws` | Local FreeRDP worker | WebSocket over HTTPS, lightweight viewer |
+| `./run_web` or `--mode auto` | Local FreeRDP worker | WebSocket first, WebRTC on private WebSocket setup failure |
+| `./run_web --mode viewer-ws` | Local FreeRDP worker | WebSocket over HTTPS, lightweight viewer |
 | `./run_web --mode viewer` | Local FreeRDP worker | WebRTC ordered data channel over UDP, WebSocket fallback |
 | `./run_web --mode websocket` | Full FreeRDP in WASM | RDP stream over WebSocket |
 | `./run_web --mode wasm` | Full FreeRDP in WASM | RDP stream over ordered WebRTC, WebSocket fallback |
@@ -191,7 +200,7 @@ synchronizes future selections.
 Try the default for a small download on Wi-Fi. For a difficult mobile link,
 also try `--mode websocket`. See the [measured comparison](bench/README.md)
 for typing delays, scrolling, bandwidth and video results. The launcher
-writes the selected mode into the URL, so changing modes needs no iPad
+omits the mode by default and adds it for explicit private overrides. Changing modes needs no iPad
 configuration. If WebRTC setup fails, the relay can open a WebSocket.
 RDP-UDP is negotiated independently and may stay on TCP. Loss of an
 established channel can require reconnecting.
@@ -290,7 +299,8 @@ still arrive late. See [the shaped-link tests](bench/README.md#relay-feedback).
 ```
 
 This explicitly asks [Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel)
-to expose a public HTTPS endpoint on 10000 for up to 30 minutes. Anyone
+to expose a public HTTPS endpoint for up to 30 minutes. It tries 443 first
+and uses 10000 if 443 is occupied or disallowed. Anyone
 on the internet with the complete URL can control the desktop. There is
 no identity check on the recipient. Close the terminal process promptly
 after use. This needs Funnel eligibility, host policy and an unused port.
@@ -309,7 +319,9 @@ relay, so WebRTC UDP does not prove a direct physical network route.
 
 ## Architecture
 
-* The Go relay creates a new 256-bit URL secret, a temporary NLA identity
+* The Go relay draws four independent words from a list of 7,772 entries
+  for each launch. It creates a separate 256-bit session ID for each
+  connection, a temporary NLA identity
   and a pinned certificate. It starts the selected Shadow backend in
   a private per-run directory. Both its ordinary and dynamic sockets bind
   to loopback. The browser cannot supply the RDP destination. The launcher

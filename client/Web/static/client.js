@@ -5,13 +5,13 @@ import { fullRange } from './color.js';
 import { enableInput } from './input.js';
 
 let devices;
-const token = location.hash.slice(1);
+let token = location.hash.slice(1);
 history.replaceState(null, '', location.pathname + location.search);
 const query = new URLSearchParams(location.search);
 const requestedMode = query.get('mode');
-const mode = ['viewer-ws', 'wasm', 'stream', 'udp', 'auto', 'websocket'].includes(requestedMode)
-  ? requestedMode : 'viewer';
-const viewer = mode === 'viewer' || mode === 'viewer-ws';
+const mode = ['viewer', 'viewer-ws', 'wasm', 'stream', 'udp', 'websocket'].includes(requestedMode)
+  ? requestedMode : 'auto';
+const viewer = mode === 'auto' || mode === 'viewer' || mode === 'viewer-ws';
 const tiles = viewer && query.get('tiles') !== 'off' && window.crossOriginIsolated &&
   typeof SharedArrayBuffer === 'function' && typeof WebAssembly === 'object';
 const codec = ['h264', 'progressive'].includes(query.get('codec')) ? query.get('codec') : 'auto';
@@ -460,7 +460,6 @@ async function viewerClient(callbacks) {
 }
 
 async function start() {
-  if (!token) return end('Open the full link printed by run_web.', true, false);
   if (!isSecureContext)
     return end('Use a trusted HTTPS link or localhost.', true, false);
   if (!viewer && (!window.crossOriginIsolated || typeof SharedArrayBuffer !== 'function')) {
@@ -505,8 +504,8 @@ async function start() {
   const requested = await display.initialSize();
   if (finished || !requested) return;
   const [width, height] = requested;
-  const transport = mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
-    mode === 'auto' || mode === 'udp' ? 'auto' : 'stream';
+  const transport = mode === 'auto' ? 'viewer-auto' : mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
+    mode === 'udp' ? 'auto' : 'stream';
   const offer = browserHints();
   if (support) Object.assign(offer, { devices: true, camera_avc: support.avc });
   if (viewer) Object.assign(offer, { viewer, width, height, avc, hevc, tiles });
@@ -529,4 +528,47 @@ async function start() {
   startStats();
 }
 
-start().catch(error => end(error.refused ? error.message : 'Connection failed. Check run_web and try again.', true));
+// Opening just the host allows entry without putting the phrase in a URL.
+// The field has no name and the form never performs a browser submission.
+function join(message = 'Enter the four words from the sharing computer.') {
+  token = '';
+  state('waiting', message);
+  const form = byId('join');
+  const input = byId('words');
+  form.hidden = false;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const words = input.value.trim().toLowerCase().split(/[\s-]+/);
+    if (words.length !== 4 || !words.every(word => /^[a-z]{3,9}$/.test(word))) {
+      state('waiting', 'Enter four words separated by spaces or hyphens.');
+      return;
+    }
+    token = words.join('-');
+    input.value = '';
+    input.blur();
+    form.hidden = true;
+    // A rejected full-client offer may already have WebAssembly threads.
+    // Reload on a manual retry so they finish before creating another pool.
+    if (!viewer && client) return reload();
+    state('connecting', 'Opening the desktop link…');
+    connect();
+  };
+}
+
+async function connect() {
+  try {
+    await start();
+  } catch (error) {
+    if (error.access && !finished && !relay?.session) {
+      clearTimeout(startupTimer);
+      await relay?.close();
+      relay = null;
+      if (viewer) client = null;
+      return join(error.message);
+    }
+    await end(error.refused ? error.message : 'Connection failed. Check the launcher and try again.', true);
+  }
+}
+
+if (token) connect();
+else join();

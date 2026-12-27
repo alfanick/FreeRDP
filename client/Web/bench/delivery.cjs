@@ -191,7 +191,10 @@ async function testPage(browser) {
   try {
     await page.route('**/*', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
-      if (path === '/api/offer') return route.fulfill({ json: { session: 'test' } });
+      if (path === '/api/offer') {
+        const authorized = req.headers().authorization === 'Bearer amber-fox-quiet-panda';
+        return authorized ? route.fulfill({ json: { session: 'test' } }) : route.fulfill({ status: 401 });
+      }
       if (path === '/api/close' || path === '/api/diagnostic') return route.fulfill({ status: 204 });
       if (path === '/api/stats') {
         samples.push(req.postDataJSON());
@@ -209,7 +212,12 @@ async function testPage(browser) {
         body: asset(path === '/' ? 'index.html' : path.slice(1))
       });
     });
-    await page.goto('http://127.0.0.1/?mode=viewer-ws&codec=progressive&tiles=off#synthetic');
+    await page.goto('http://127.0.0.1/?codec=progressive&tiles=off');
+    await page.fill('#words', 'four wrong words here');
+    await page.press('#words', 'Enter');
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('incorrect'));
+    await page.fill('#words', 'Amber FOX quiet panda');
+    await page.click('#join button');
     await page.waitForFunction(() => window.consoleRDPStats?.sample_ms > 0, null, { timeout: 5000 });
     const first = await page.evaluate(() => {
       document.getElementById('stats-button').click();
@@ -217,6 +225,9 @@ async function testPage(browser) {
         .map(id => document.getElementById(id).textContent);
       return { stats: window.consoleRDPStats, text };
     });
+    assert.equal(first.stats.mode, 'auto');
+    assert.equal(await page.inputValue('#words'), '');
+    assert.equal(page.url(), 'http://127.0.0.1/?codec=progressive&tiles=off');
     assert.equal(samples[0].received, stream.length);
     assert.equal(samples[0].datagrams, 0);
     assert.equal(samples[0].decode_queue, 0);

@@ -27,8 +27,8 @@ func TestFunnelMapping(t *testing.T) {
 		t.Fatal("wrong Funnel mode")
 	}
 	u := &url.URL{Scheme: "https", Host: "demo.test:10000"}
-	if public.demoURL(u, "cap") != "https://demo.test:10000/?mode=viewer-ws#cap" {
-		t.Fatal("public link missing native viewer mode")
+	if public.demoURL(u, "cap") != "https://demo.test:10000/#cap" {
+		t.Fatal("public link should use automatic mode")
 	}
 	if private.demoURL(u, "cap") != "https://demo.test:10000/#cap" {
 		t.Fatal("private link changed")
@@ -107,7 +107,7 @@ func TestFunnelOnlyViewer(t *testing.T) {
 }
 
 // PATH contains only this fixture. No installed CLI or node settings are used.
-// Require foreground operation, the fixed public port and a loopback backend.
+// Require foreground operation, the alternate public port and a loopback backend.
 func TestMockForegroundFunnel(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -121,7 +121,7 @@ case "$*" in
    echo '{"BackendState":"Running","Self":{"DNSName":"demo.test.","TailscaleIPs":["100.64.1.1"]}}' ;;
  "serve status --json")
    if [ -f busy ]; then
-     echo '{"TCP":{"10000":{"HTTPS":true}}}'
+     echo '{"TCP":{"443":{"HTTPS":true},"10000":{"HTTPS":true}}}'
    elif [ -s endpoint ]; then
      read -r url <endpoint
      printf '{"Foreground":{"mock":{"TCP":{"10000":{"HTTPS":true}},"Web":{"demo.test:10000":{"Handlers":{"/":{"Proxy":"%s"}}}},"AllowFunnel":{"demo.test:10000":true}}}}\n' "$url"
@@ -139,7 +139,7 @@ esac
 	public := options{funnel: true, assets: dir}
 	check(t, os.WriteFile("busy", nil, 0600))
 	if err := serve(t.Context(), public, target{}, io.Discard); err == nil || !strings.Contains(err.Error(), "already configured") {
-		t.Fatal("did not reject existing 10000 binding")
+		t.Fatal("did not reject occupied ports")
 	}
 	if _, err := os.Stat("endpoint"); !os.IsNotExist(err) {
 		t.Fatal("changed an occupied port")

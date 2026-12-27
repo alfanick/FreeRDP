@@ -103,6 +103,21 @@ body:not([data-state=connected]) #key-panel,
 }
 .logo { width: 56px; height: 56px; color: var(--accent); stroke-width: 3; }
 h1 { margin: 18px 0 4px; font-size: 30px; letter-spacing: -.04em; font-weight: 650; }
+#join { display: flex; gap: 8px; margin-top: 20px; width: min(27em, 100%); }
+#words {
+  flex: 1;
+  min-width: 0;
+  padding: 0 12px;
+  border: 1px solid #44505d;
+  border-radius: 9px;
+  background: #101922;
+  color: inherit;
+  font: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#words:focus { outline: 2px solid var(--accent); }
+#join button { padding: 0 16px; background: var(--accent); color: #0c1016; font-weight: 600; }
 #status { max-width: 32em; margin: 0; color: #b3c0cc; }
 [data-state=connecting] #status::before {
   content: '';

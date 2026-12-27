@@ -100,7 +100,9 @@ func viewerInput(b []byte) bool {
 		return false
 	}
 	switch binary.LittleEndian.Uint16(b) {
-	case 1, 5, 6:
+	case 1, 6:
+		return true
+	case 5: // Presentation ACK. All uint16 depths fit in RDP after scaling by 64.
 		return true
 	case 2: // Set-1 scan, release and extended flags only.
 		return binary.LittleEndian.Uint16(b[2:])&^0x8100 == 0 && binary.LittleEndian.Uint16(b[4:]) <= 255

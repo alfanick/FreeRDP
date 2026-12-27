@@ -115,7 +115,7 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
             "/bind-address:127.0.0.1", "/sec:nla", f"/sam-file:{work}/SAM", "+auth",
             "+may-view", "+may-interact", "/max-connections:1",
             env=dict(os.environ, DISPLAY=display, FREERDP_SHADOW_ADAPTIVE="1",
-                     FREERDP_SHADOW_KBPS="250000",
+                     FREERDP_SHADOW_KBPS="250000", FREERDP_SHADOW_CONTROL="1",
                      FREERDP_SHADOW_INTERFACE="lo", FREERDP_SHADOW_CURSOR="1",
                      FREERDP_SHADOW_EXPERIMENTAL_CODEC="hevc" if flags == 3 else "off",
                      FREERDP_SHADOW_UDP="0"),
@@ -139,6 +139,16 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
             print("ok: rejected mismatched SHA-256 pin")
             return
 
+        def queue_depth():
+            endpoint = work / "freerdp-shadow-control.sock"
+            if not endpoint.is_socket():
+                return None
+            probe.sendto(b"status", str(endpoint))
+            return json.loads(probe.recv(8192))["client_queue"]
+
+        probe = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        probe.bind(str(work / "probe"))
+        probe.settimeout(2)
         seen, events = set(), []
         frames = 0
         deadline = time.monotonic() + 10
@@ -165,7 +175,12 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
                     raise RuntimeError("missing Annex B prefix")
             if op == 8:
                 frames += 1
-                send(local, struct.pack("<HH", 5, 0) + msg[1:])
+                # Check the actual RDP ACK received by Shadow, including the
+                # original viewer's zero field after a nonempty queue.
+                blocks = 513 if frames == 1 else 0
+                send(local, struct.pack("<HH", 5, blocks) + msg[1:])
+                if frames <= 2:
+                    await_ready(server, lambda: queue_depth() == blocks * 64, "observe viewer queue")
                 if frames == 1:
                     send(local, struct.pack("<4H", 1, 0x800, 100, 160))
                     for kind, flags_in, code in [(2, 0, 0x1E), (2, 0x100, 0x4B), (3, 0, ord("b"))]:
@@ -186,7 +201,7 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
             raise RuntimeError("invalid worker key press summary")
         if X.MotionNotify not in events or min(events.count(X.KeyPress), events.count(X.KeyRelease)) < 3:
             raise RuntimeError("missing synthetic pointer or keyboard events")
-        print(f"ok: X11 depth {depth}, flags {flags}, opcodes {sorted(seen)}, input and disconnect")
+        print(f"ok: X11 depth {depth}, flags {flags}, opcodes {sorted(seen)}, ACK queue, input and disconnect")
 
 
 def main():

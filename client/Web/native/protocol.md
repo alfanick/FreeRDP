@@ -35,11 +35,23 @@ Each message is four unsigned 16-bit values, `type, flags, x, y`.
 | 2 scan code | 0x100 extended, 0x8000 release | scan code | 0 |
 | 3 Unicode | 0x8000 release | UTF-16 unit | 0 |
 | 4 resize | 0 | width, even | height |
-| 5 presented | 0 | low half of frame ID | high half |
+| 5 presented | decode queue in 64-byte blocks | low half of frame ID | high half |
 | 6 disconnect | 0 | 0 | 0 |
 
 Dimensions are 200–8192 pixels each with at most 16,777,216 pixels in total.
 The worker tracks pressed keys and buttons for release on disconnect.
+
+At presentation ACK time, count the payload bytes of complete drawing
+commands (opcodes 2–6 and 11) still waiting to be dispatched in the browser.
+Exclude length prefixes, partial records, the command being processed,
+decoded surfaces, cursor updates and control messages. Round down to whole
+64-byte blocks and cap at 65,535 blocks. Zero is compatible with earlier
+viewers and means no reportable backlog.
+
+The worker converts each snapshot back to bytes for the matching
+[`RDPGFX_FRAME_ACKNOWLEDGE_PDU.queueDepth`](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0241e258-77ef-4a58-b426-5039ed6296ce).
+It never adds network buffers or earlier snapshots. The maximum value is
+4,194,240 bytes, well below the RDP suspend-acknowledgement sentinel.
 
 For viewer sessions, `/api/stats` includes `key_presses`. It counts valid type 2
 and 3 press records after the relay writes them to the worker socket. Repeats
@@ -86,8 +98,8 @@ python3 -B client/Web/native/test_worker.py build-web/native/baseline
 
 The check uses a private network namespace, an authenticated Xvfb display,
 temporary certificates and disposable credentials. It validates the pin,
-keyboard and pointer events, both Progressive paths, and H.264. Pass
-`--hevc` to also require an HEVC-capable server.
+keyboard and pointer events, queue depth reported by Shadow, both
+Progressive paths and H.264. Pass `--hevc` to also require an HEVC-capable server.
 
 ## Desktop color regression check
 

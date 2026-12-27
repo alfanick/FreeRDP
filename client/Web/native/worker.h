@@ -49,5 +49,5 @@ static inline BOOL valid_size(UINT32 width, UINT32 height)
 BOOL emit(const BYTE* header, size_t headerLen, const void* data, size_t size);
 BOOL graphics_open(RdpgfxClientContext* gfx, BYTE flags);
 void graphics_close(void);
-BOOL graphics_ack(UINT32 id);
+BOOL graphics_ack(UINT32 id, UINT32 depth);
 BOOL graphics_flush(void);

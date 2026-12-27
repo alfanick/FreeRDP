@@ -202,7 +202,8 @@ static BOOL dispatch(rdpInput* input, const BYTE* p)
 			web.height = y;
 			return TRUE;
 		case 5:
-			return graphics_ack(get32(p + 4));
+			/* Zero remains QUEUE_DEPTH_UNAVAILABLE for older viewers. */
+			return graphics_ack(get32(p + 4), flags * 64u);
 		case 6:
 			web.stop = TRUE;
 			return TRUE;

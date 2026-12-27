@@ -16,7 +16,7 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// Synthetic pointer, ordinary and extended key pairs, UTF-16 pair and frame ACK.
+// Synthetic pointer, ordinary and extended key pairs, UTF-16 pair and frame ACKs.
 var viewerEvents = [][]byte{
 	{1, 0, 0, 0, 5, 0, 6, 0},
 	{2, 0, 0, 0, 30, 0, 0, 0},
@@ -25,7 +25,9 @@ var viewerEvents = [][]byte{
 	{2, 0, 0, 129, 75, 0, 0, 0},
 	{3, 0, 0, 0, 196, 1, 0, 0},
 	{3, 0, 0, 128, 196, 1, 0, 0},
-	{5, 0, 0, 0, 12, 0, 0, 0},
+	{5, 0, 0, 0, 12, 0, 0, 0},     // Original viewer, no depth estimate.
+	{5, 0, 1, 2, 13, 0, 0, 0},     // 513 blocks.
+	{5, 0, 255, 255, 14, 0, 0, 0}, // Saturated depth.
 }
 
 // Exercise the real inherited FD and process lifetime with an isolated worker.

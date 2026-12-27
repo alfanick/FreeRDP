@@ -30,7 +30,10 @@ static struct
 	BYTE flags;
 	BOOL building;
 	UINT32 id, decoded;
-	UINT32 ids[256];
+	struct
+	{
+		UINT32 id, depth;
+	} pending[256];
 	unsigned sent, shown, queued;
 } frames;
 
@@ -86,9 +89,9 @@ static UINT end_frame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* p)
 {
 	pthread_mutex_lock(&frameLock);
 	const BOOL valid = frames.gfx == gfx && frames.building && frames.id == p->frameId &&
-	                   frames.queued - frames.sent < ARRAYSIZE(frames.ids);
+	                   frames.queued - frames.sent < ARRAYSIZE(frames.pending);
 	if (valid)
-		frames.ids[frames.queued++ % ARRAYSIZE(frames.ids)] = p->frameId;
+		frames.pending[frames.queued++ % ARRAYSIZE(frames.pending)].id = p->frameId;
 	frames.building = FALSE;
 	pthread_mutex_unlock(&frameLock);
 	BYTE msg[5] = { WEB_END_FRAME };
@@ -96,13 +99,17 @@ static UINT end_frame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* p)
 	return valid && emit(msg, sizeof(msg), NULL, 0) ? CHANNEL_RC_OK : ERROR_INVALID_DATA;
 }
 
-BOOL graphics_ack(UINT32 id)
+BOOL graphics_ack(UINT32 id, UINT32 depth)
 {
 	pthread_mutex_lock(&frameLock);
-	const BOOL valid = frames.gfx && frames.shown != frames.queued &&
-	                   frames.ids[frames.shown % ARRAYSIZE(frames.ids)] == id;
+	const size_t slot = frames.shown % ARRAYSIZE(frames.pending);
+	const BOOL valid = frames.gfx && frames.shown != frames.queued && frames.pending[slot].id == id;
 	if (valid)
+	{
+		/* A snapshot per presented frame, never a sum over outstanding frames. */
+		frames.pending[slot].depth = depth;
 		frames.shown++;
+	}
 	pthread_mutex_unlock(&frameLock);
 	return valid;
 }
@@ -113,9 +120,10 @@ BOOL graphics_flush(void)
 	pthread_mutex_lock(&frameLock);
 	while (frames.gfx && !frames.building && frames.sent != frames.shown)
 	{
+		const size_t slot = frames.sent % ARRAYSIZE(frames.pending);
 		const RDPGFX_FRAME_ACKNOWLEDGE_PDU ack = {
-			.queueDepth = QUEUE_DEPTH_UNAVAILABLE,
-			.frameId = frames.ids[frames.sent % ARRAYSIZE(frames.ids)],
+			.queueDepth = frames.pending[slot].depth,
+			.frameId = frames.pending[slot].id,
 			.totalFramesDecoded = ++frames.decoded
 		};
 		if (frames.gfx->FrameAcknowledge(frames.gfx, &ack) != CHANNEL_RC_OK)

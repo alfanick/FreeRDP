@@ -76,10 +76,15 @@ export class Viewer {
     this.header = new Uint8Array(4);
     this.pending = Promise.resolve();
     this.offset = this.queued = this.count = this.timestamp = 0;
+    this.pendingGraphics = 0;
     this.draws = [];
     this.surfaces = [];
     this.retained = 0;
   }
+
+  // Only complete drawing commands waiting for the decoder. The allocation
+  // guard also reserves missing bytes of a split record and decoded surfaces.
+  get decodeQueue() { return this.closed ? 0 : this.pendingGraphics; }
 
   // The first text update often follows video. Fetch and compile in parallel
   // with the handshake so that a keystroke never starts a cold download.
@@ -117,7 +122,11 @@ export class Viewer {
         const packet = this.payload || part;
         this.payload = null;
         this.length = this.offset = 0;
+        const op = packet[0];
+        const graphics = ((op >= 2 && op <= 6) || op === 11) ? packet.length : 0;
+        this.pendingGraphics += graphics;
         this.pending = this.pending.then(() => {
+          this.pendingGraphics -= graphics;
           this.queued -= packet.length;
           this.count--;
           if (!this.closed) return this.command(packet);
@@ -155,7 +164,11 @@ export class Viewer {
     if (this.closed) return;
     this.ui.frame();
     // ACK after the presentation opportunity, never on receiving bytes.
-    requestAnimationFrame(() => setTimeout(() => this.send(5, 0, id, id >>> 16), 0));
+    requestAnimationFrame(() => setTimeout(() => {
+      // Sample at ACK time, after any subsequent decodes have drained.
+      const blocks = Math.min(0xffff, Math.floor(this.decodeQueue / 64));
+      this.send(5, blocks, id, id >>> 16);
+    }, 0));
   }
 
   send(type, flags = 0, x = 0, y = 0) {

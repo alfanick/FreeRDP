@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Regression test for partially presented scroll copies on a slow link.
+// Regression tests for atomic scroll copies and browser decode feedback.
 // Requires Node.js 20+ and Playwright. From the repository root:
 //   deps=$(mktemp -d)
 //   npm install --prefix "$deps" playwright
@@ -95,6 +95,65 @@ async function exercise(deliveries) {
   return { acks, errors, samples };
 }
 
+async function queueFeedback() {
+  const { Viewer } = await import('/viewer.js');
+  const context = document.createElement('canvas').getContext('2d');
+  const errors = [], depths = [];
+  let ack;
+  const viewer = new Viewer({
+    context, painted() {}, frame() {}, webCursor() {},
+    webStatus(code, message) { if (code === 'error') errors.push(message); },
+    webSend(udp, bytes) {
+      const msg = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+      depths.push([msg.getUint32(4, true), msg.getUint16(2, true), viewer.decodeQueue]);
+      ack();
+    }
+  });
+  function send(op, length, delivered = length) {
+    const bytes = new Uint8Array(delivered + 4);
+    const header = new DataView(bytes.buffer);
+    header.setUint32(0, length, true);
+    bytes[4] = op;
+    if (op === 6) {
+      header.setUint16(9, 1, true);
+      header.setUint16(11, 1, true);
+    } else if (op === 7) {
+      header.setUint16(5, 64, true);
+      header.setUint16(7, 64, true);
+    }
+    viewer.receive(bytes);
+  }
+  function present(id) {
+    const receipt = new Promise(resolve => { ack = resolve; });
+    viewer.present(id);
+    return receipt;
+  }
+  // Delay dispatch after presenting a frame, as if the next decoder were busy.
+  let resume;
+  viewer.pending = new Promise(resolve => { resume = resolve; });
+  const first = present(5);
+  send(7, 9 + 4 * 64 * 64); // Cursor data is separate from graphics.
+  for (let i = 0; i < 10; i++) send(6, 13);
+  await first;
+  resume();
+  await viewer.pending;
+  const drained = viewer.decodeQueue; // Fills retained until the next presentation.
+  await present(6);
+
+  // A split command reserves a large buffer. Charge only complete commands
+  // and saturate the 16-bit field instead of wrapping a large backlog to zero.
+  const size = 4 * 1024 * 1024;
+  send(11, size, 1024);
+  await present(7);
+  viewer.pending = new Promise(resolve => { resume = resolve; });
+  viewer.receive(new Uint8Array(size - 1024));
+  await present(8);
+  viewer._web_eof();
+  resume();
+  await viewer.pending;
+  return { errors, depths, drained, closed: viewer.decodeQueue };
+}
+
 async function test(name) {
   assert(['chromium', 'webkit', 'firefox'].includes(name), 'Unsupported browser: ' + name);
   const browser = await playwright[name].launch({ executablePath: process.env['WEB_' + name.toUpperCase()] });
@@ -114,8 +173,8 @@ async function test(name) {
       }
     });
     await page.goto(origin);
-    const { samples, errors, acks } = await Promise.race([
-      page.evaluate(exercise, deliveries),
+    const [{ samples, errors, acks }, queue] = await Promise.race([
+      Promise.all([page.evaluate(exercise, deliveries), page.evaluate(queueFeedback)]),
       new Promise((_, reject) => {
         watchdog = setTimeout(() => reject(new Error(name + ' stalled during presentation')), 10000);
       })
@@ -127,7 +186,11 @@ async function test(name) {
         assert.deepEqual(markers, [expected, expected], name + ' exposed a partial frame in phase ' + phase);
     }
     assert.deepEqual(acks, [[frames[0], 1, 1], [frames[1], 2, 2]]);
-    console.log(name + ' passed atomic scroll presentation and frame ACKs');
+    assert.deepEqual(queue, {
+      errors: [], drained: 0, closed: 0,
+      depths: [[5, 2, 130], [6, 0, 0], [7, 0, 0], [8, 65535, 4 * 1024 * 1024]]
+    });
+    console.log(name + ' passed atomic scroll presentation, ACK ordering and decode queue feedback');
   } finally {
     clearTimeout(watchdog);
     await browser.close();

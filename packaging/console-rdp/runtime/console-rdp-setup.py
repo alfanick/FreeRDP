@@ -906,6 +906,7 @@ def hyprland_grant(desktop, sharing, *, temporary=False):
                 "--text=" + text,
             ],
             stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL if temporary else None,
             timeout=120,
             env=dict(os.environ, LC_ALL="C.UTF-8", GDK_BACKEND="wayland"),
         )

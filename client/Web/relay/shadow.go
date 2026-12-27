@@ -113,21 +113,13 @@ func claimLayout(runtime string) (*os.File, error) {
 	if err != nil || !filepath.IsAbs(runtime) || !st.IsDir() || !private(st) {
 		return nil, errors.New("XDG_RUNTIME_DIR must be a private desktop runtime directory")
 	}
-	path := filepath.Join(runtime, layout)
-	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	f, err := layoutLock(filepath.Join(runtime, layout+".lock"), true)
 	if err != nil {
 		return nil, err
 	}
-	st, err = f.Stat()
-	if err != nil || !st.Mode().IsRegular() || !private(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 || syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if err := idleDesktop(runtime); err != nil {
 		f.Close()
-		return nil, errors.New("desktop layout in use, disconnect the dynamic client first")
-	}
-	for _, name := range []string{layout, "freerdp-shadow-control.sock"} {
-		if _, err = os.Lstat(filepath.Join(runtime, name)); !errors.Is(err, os.ErrNotExist) {
-			f.Close()
-			return nil, errors.New("installed Console RDP appears active or recovery is pending")
-		}
+		return nil, err
 	}
 	return f, nil
 }
@@ -171,7 +163,17 @@ func shadowRequest(ctx context.Context, dir, name, command string, result any) b
 		return false
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(350 * time.Millisecond))
+	if os.Chmod(path, 0600) != nil {
+		return false
+	}
+	timeout := 350 * time.Millisecond
+	if strings.HasPrefix(command, "yes ") {
+		// The virtual display picker waits for an explicit local decision.
+		timeout = 190 * time.Second
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		defer stop()
+	}
+	_ = c.SetDeadline(time.Now().Add(timeout))
 	if ctx.Err() != nil {
 		return false
 	}
@@ -189,7 +191,7 @@ func listenerReady(dir, bind string) bool {
 		Binding       string
 		RestoreFailed bool `json:"restore_failed"`
 	}
-	return shadowStatus(dir, "console-rdp-dynamic.sock", &st) && st.Listening && st.Binding == bind && !st.RestoreFailed
+	return shadowStatus(dir, "console-rdp-dynamic.sock", &st) && st.Listening == (bind != "") && st.Binding == bind && !st.RestoreFailed
 }
 
 func shadowEnv(dir, display, bind string) []string {
@@ -198,7 +200,7 @@ func shadowEnv(dir, display, bind string) []string {
 		key, _, _ := strings.Cut(item, "=")
 		if strings.HasPrefix(key, "FREERDP_") || strings.HasPrefix(key, "WLOG_") ||
 			strings.HasPrefix(key, "PULSE_") || strings.HasPrefix(key, "PIPEWIRE_") ||
-			key == "WEB_TEST_RUNTIME" || key == "DISPLAY" || key == "XDG_RUNTIME_DIR" || key == "XDG_CONFIG_HOME" {
+			key == "WEB_TEST_RUNTIME" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "XDG_RUNTIME_DIR" || key == "XDG_CONFIG_HOME" {
 			continue
 		}
 		env = append(env, item)
@@ -224,34 +226,64 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		}
 		return run(ctx, t)
 	}
-	if !regexp.MustCompile(`^:[0-9]+(\.[0-9]+)?$`).MatchString(o.display) {
+	portal := o.packaged && !o.local && waylandSession()
+	if !portal && !regexp.MustCompile(`^:[0-9]+(\.[0-9]+)?$`).MatchString(o.display) {
 		return errors.New("a local X11 DISPLAY is required")
 	}
 	runtime := ""
-	var lock *os.File
+	var locks []*os.File
+	var info desktopInfo
 	if !o.local {
 		runtime = os.Getenv("XDG_RUNTIME_DIR")
-		var err error
-		lock, err = claimLayout(runtime)
+		lock, err := claimLayout(runtime)
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
+		locks = append(locks, lock)
+		if portal {
+			lease, err := portalLease()
+			if err != nil {
+				return err
+			}
+			if lease != nil {
+				defer lease.Close()
+				locks = append(locks, lease)
+			}
+			windowDir := filepath.Join(runtime, windows)
+			if err := os.Mkdir(windowDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			if !desktopRuntime(windowDir) {
+				return errors.New("unsafe window management directory")
+			}
+			lease, err = layoutLock(filepath.Join(windowDir, "lock"), true)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+			locks = append(locks, lease)
+		}
+		if err := retryRecovery(o, runtime, portal); err != nil {
+			return err
+		}
+		if portal {
+			info, err = probeDesktop(ctx, o, "select")
+			if err != nil {
+				return err
+			}
+		}
 	}
 	dir, err := os.MkdirTemp(runtime, "crdp-web-")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if _, err := os.Lstat(filepath.Join(dir, layout)); !errors.Is(err, os.ErrNotExist) {
-			os.Remove(filepath.Join(dir, "SAM"))
-			os.RemoveAll(filepath.Join(dir, "freerdp"))
-			log.Printf("Layout recovery still pending. Preserved private journal in %s", dir)
-			return
+	defer cleanupDesktop(o, dir, portal)
+	if !o.local {
+		if err := os.WriteFile(filepath.Join(dir, ownerFile), []byte(desktopID(o, portal)), 0600); err != nil {
+			return err
 		}
-		os.RemoveAll(dir)
-	}()
-	o.console.printf(logDebug, "Starting private X11 shadow")
+	}
 	dynamic, err := loopbackPort()
 	if err != nil {
 		return err
@@ -263,18 +295,43 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 	if base == dynamic {
 		return errors.New("ephemeral port collision, retry")
 	}
-	t, err := credentials(dir, dynamic)
+	bind := fmt.Sprintf("127.0.0.1 %d lo", dynamic)
+	// Virtual output grants require the physical session first. A startup
+	// binding would bypass the explicit "yes" approval transaction.
+	startup := bind
+	port := dynamic
+	if portal || o.fixed {
+		startup = ""
+		port = base
+	}
+	t, err := credentials(dir, port)
 	if err != nil {
 		return err
 	}
 	t.runtime = dir
-	bind := fmt.Sprintf("127.0.0.1 %d lo", dynamic)
-	cmd := exec.Command(o.shadow,
+	binary := o.shadow
+	args := []string{"/subsystem:X11", "/monitors:" + strconv.Itoa(o.monitor)}
+	env := shadowEnv(dir, o.display, startup)
+	if portal {
+		unregister, err := portalIdentity(ctx, runtime, dir)
+		if err != nil {
+			return err
+		}
+		defer unregister()
+		binary = o.portal
+		args = []string{"/subsystem:portal"}
+		env, err = info.portalEnv(env, o, runtime, dir)
+		if err != nil {
+			return err
+		}
+		log.Printf("Approve screen and remote control on %s. Select only %s.", info.Platform, info.Monitor)
+	}
+	args = append(args,
 		"/bind-address:127.0.0.1", "/port:"+strconv.Itoa(base),
-		"/subsystem:X11", "/monitors:"+strconv.Itoa(o.monitor),
 		"/sec:nla", "+auth", "/sam-file:"+filepath.Join(dir, "SAM"),
 		"+may-view", "+may-interact", "/max-connections:1", "/log-level:WARN")
-	cmd.Env = shadowEnv(dir, o.display, bind)
+	cmd := exec.Command(binary, args...)
+	cmd.Env = env
 	desktop := runtime
 	if o.local {
 		// Headless tests must explicitly supply a private synthetic runtime.
@@ -294,45 +351,70 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		defer forwardLocation(ctx, desktop, dir)()
 	}
 	o.console.watch(cmd, "Shadow")
-	if lock != nil {
-		cmd.ExtraFiles = []*os.File{lock}
-	}
+	cmd.ExtraFiles = locks
 	child, err := startChild(cmd)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		child.stop()
-		if _, err := os.Lstat(filepath.Join(dir, layout)); err == nil {
-			recovery, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			recoverCmd := exec.CommandContext(recovery, o.shadow, "/dynamic-recover")
-			recoverCmd.Env = cmd.Env
-			o.console.watch(recoverCmd, "Layout recovery")
-			if err = recoverCmd.Run(); err != nil {
-				o.console.printf(logError, "Layout recovery failed")
-			}
-		}
-	}()
-	deadline := time.After(10 * time.Second)
-	for !listenerReady(dir, bind) {
+	defer child.stop()
+	timeout := 10 * time.Second
+	if portal {
+		timeout = 200 * time.Second
+	}
+	deadline := time.After(timeout)
+	for !listenerReady(dir, startup) || (portal && !portalReady(dir, info.Monitor)) {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-child.done:
-			return errors.New("shadow exited during startup, check the selected X11 monitor and display permissions or retry with --log-level debug")
+			return errors.New("shadow exited during startup, check the selected monitor and display permissions or retry with --log-level debug")
 		case <-deadline:
-			return errors.New("dynamic loopback listener unavailable")
+			return errors.New("timed out waiting for the loopback listener and desktop approval")
 		case <-time.After(80 * time.Millisecond):
+		}
+	}
+	if portal && !o.fixed {
+		ok, err := info.enableDynamic(ctx, o, dir, bind, cmd.Env)
+		if err != nil {
+			return err
+		}
+		if ok {
+			t.Port = dynamic
+		}
+		if !portalReady(dir, info.Monitor) || (!ok && !listenerReady(dir, "")) {
+			return errors.New("desktop changed during virtual monitor approval")
+		}
+	}
+	if !o.local {
+		if err := idleDesktop(runtime); err != nil {
+			return err
+		}
+		if t.Port == base {
+			log.Print("Sharing at the existing desktop size")
+		} else {
+			log.Print("Dynamic resizing available")
 		}
 	}
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
-		select {
-		case <-child.done:
-			cancel()
-		case <-childCtx.Done():
+		// A previously idle installed service may gain a client after we start.
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-child.done:
+				cancel()
+				return
+			case <-childCtx.Done():
+				return
+			case <-tick.C:
+				if !o.local && idleDesktop(runtime) != nil {
+					log.Print("Another desktop session became active. Closing the web share.")
+					cancel()
+					return
+				}
+			}
 		}
 	}()
 	err = run(childCtx, t)

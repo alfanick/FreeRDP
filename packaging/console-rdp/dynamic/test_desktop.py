@@ -149,6 +149,27 @@ class Isolated(unittest.TestCase):
         self.action("disable")
         self.assertFalse(self.approval.exists())
 
+    def test_temporary_approval_keeps_gnome_unchanged(self):
+        os.environ["XDG_CURRENT_DESKTOP"] = "GNOME"
+        args = argparse.Namespace(operation="approve", connector="DP-1", values=[])
+        self.shell.call.return_value = {}
+        with self.assertRaises(desktop.Failure):
+            desktop.run(args, self.root, self.root, temporary=True)
+        self.consent.assert_not_called()
+        self.shell.call.return_value = {"state": 1}
+        desktop.run(args, self.root, self.root, temporary=True)
+        self.consent.assert_called_once_with("GNOME", "DP-1", True)
+        self.assertTrue((self.root / "dynamic.approval").is_file())
+        self.assertFalse(self.approval.exists())
+        self.assertFalse(desktop.app_data().exists())
+        self.shell.extension.assert_not_called()
+        args.operation = "snapshot"
+        desktop.run(args, self.root, self.root, temporary=True)
+        self.assertTrue(self.journal.exists())
+        args.operation = "recover"
+        desktop.run(args, self.root, self.root, temporary=True)
+        self.assertFalse(self.journal.exists())
+
     def test_live_rotation_preserves_edits_and_new_windows(self):
         area = [0, 0, 1280, 800]
         original = dict(id="old", output="DP-1", rect=[100, 100, 400, 350])

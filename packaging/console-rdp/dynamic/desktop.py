@@ -100,12 +100,13 @@ def install_extension():
             staging.replace(dest / name)
 
 
-def consent(desktop, connector):
+def consent(desktop, connector, temporary=False):
     text = (f"Let Console RDP fit {connector} to remote clients?\n\n"
             f"While connected, the {desktop} integration can move and resize application windows, "
             "create a virtual monitor and display a local copy. It will restore your layout "
             "on disconnect. Screen and input approval is separate.\n\n"
-            "This permission remains until you run rdpctl dynamic no.")
+            + ("Access ends when the web share stops." if temporary else
+               "This permission remains until you run rdpctl dynamic no."))
     if desktop == "KDE" and shutil.which("kdialog"):
         args = ["kdialog", "--title", "Console RDP", "--yesno", text]
     else:
@@ -113,6 +114,7 @@ def consent(desktop, connector):
         args = ["zenity", "--question", "--default-cancel", "--no-markup", "--title=Console RDP",
                 "--ok-label=Allow", "--cancel-label=Deny", "--text=" + text]
     reply = subprocess.run(args, stdin=subprocess.DEVNULL, timeout=120,
+                           stderr=subprocess.DEVNULL if temporary else None,
                            env=dict(os.environ, GDK_BACKEND="wayland", QT_QPA_PLATFORM="wayland"))
     check(reply.returncode == 0, "Local dynamic desktop approval declined")
 
@@ -468,14 +470,15 @@ class Hyprland:
             raise Failure("Virtual output remained active")
 
 
-def run(args, runtime, directory):
+def run(args, runtime, directory, temporary=False):
     op, source = args.operation, check_output(args.connector)
     journal = directory / "layout.json"
     state = load(journal)
     if op in ("restore", "recover") and not state:
         return
     system = backend()
-    approval = load(APPROVAL)
+    approval_path = directory / "dynamic.approval" if temporary else APPROVAL
+    approval = load(approval_path)
     valid = approval and approval.get("desktop") == system and approval.get("source") == source
     restoring = op in ("restore", "recover")
     if not restoring and op not in ("approve", "disable"):
@@ -483,20 +486,24 @@ def run(args, runtime, directory):
     if op in ("disable", "approve", "snapshot"):
         check(not state, "Finish restoring the previous layout first")
     if op == "disable":
-        APPROVAL.unlink(missing_ok=True)
-        if system == "GNOME" and valid:
+        approval_path.unlink(missing_ok=True)
+        if system == "GNOME" and valid and not temporary:
             Shell(system).extension(False)
         return
     adapter = Hyprland(runtime) if system == "HYPRLAND" else Shell(system)
     if op == "approve":
+        if system == "GNOME" and temporary:
+            info = adapter.call("org.gnome.Shell.Extensions", "/org/gnome/Shell/Extensions",
+                                "org.gnome.Shell.Extensions", "GetExtensionInfo", "(s)", UUID)
+            check(info and info.get("state") == 1, "The GNOME dynamic display extension is not active")
         if not valid:
-            consent(system, source)
-        if system == "GNOME":
+            consent(system, source, temporary)
+        if system == "GNOME" and not temporary:
             install_extension()
         if not valid:
-            APPROVAL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            save(APPROVAL, {"desktop": system, "source": source, "name": "CRDP-" + secrets.token_hex(8)})
-        if system == "GNOME":
+            approval_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            save(approval_path, {"desktop": system, "source": source, "name": "CRDP-" + secrets.token_hex(8)})
+        if system == "GNOME" and not temporary:
             adapter.extension(True)
     if op in ("approve", "probe", "snapshot"):
         scene = adapter.read(source)
@@ -571,10 +578,20 @@ def main():
     directory = runtime / "console-rdp-windows"
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory)
+    # The web launcher isolates Shadow sockets, approvals and journals. The
+    # compositor still expects its GNOME nonce and Hyprland IPC in the login
+    # runtime directory, whose layout lock the launcher owns throughout.
+    desktop = os.getenv("FREERDP_SHADOW_WEB_DESKTOP_RUNTIME")
+    if desktop:
+        check(runtime.parent == Path(desktop) and runtime.name.startswith("crdp-web-"),
+              "Invalid temporary desktop runtime")
+        runtime = Path(desktop)
+        private(runtime)
+        os.environ["XDG_RUNTIME_DIR"] = desktop
     with os.fdopen(
             os.open(directory / "lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600), "r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args, runtime, directory)
+        run(args, runtime, directory, bool(desktop))
 
 
 if __name__ == "__main__":

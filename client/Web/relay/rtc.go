@@ -39,9 +39,19 @@ func (r *relay) answer(req context.Context, s *session, sdp string) *webrtc.Sess
 		return nil
 	}
 	context.AfterFunc(s.ctx, func() { pc.Close() })
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		s.diag.mu.Lock()
+		if s.ctx.Err() == nil {
+			s.diag.ice = state.String()
+		}
+		s.diag.mu.Unlock()
+	})
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
-			s.cancel()
+		switch state {
+		case webrtc.PeerConnectionStateFailed:
+			s.stop("rtc-failed")
+		case webrtc.PeerConnectionStateClosed:
+			s.stop("rtc-closed")
 		}
 	})
 	pc.OnDataChannel(s.channel)
@@ -86,13 +96,26 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 	}
 	c, err := s.dial(network)
 	if err != nil {
+		s.note(udp, failure("backend-dial", err))
 		dc.Close()
 		if !udp {
 			s.cancel()
 		}
 		return
 	}
+	dc.OnError(func(err error) {
+		s.diag.mu.Lock()
+		defer s.diag.mu.Unlock()
+		if s.ctx.Err() == nil {
+			if udp {
+				s.diag.udpFault = failure("channel", err)
+			} else {
+				s.diag.streamFault = failure("channel", err)
+			}
+		}
+	})
 	dc.OnClose(func() {
+		s.note(udp, "channel-closed")
 		c.Close()
 		if !udp {
 			s.cancel()
@@ -100,6 +123,9 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 	})
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
 		if m.IsString || !s.write(c, m.Data, udp) {
+			if m.IsString {
+				s.note(udp, "channel-nonbinary")
+			}
 			c.Close()
 			if !udp {
 				s.cancel()
@@ -119,9 +145,16 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 	dc.OnOpen(func() {
 		if !udp {
 			s.opened.Store(true)
+		} else {
+			s.diag.mu.Lock()
+			s.diag.udpOpened = true
+			s.diag.mu.Unlock()
 		}
 		go s.pump(c, udp, func(b []byte) error {
 			for dc.BufferedAmount() > 256<<10 {
+				s.diag.mu.Lock()
+				s.diag.pressure++
+				s.diag.mu.Unlock()
 				select {
 				case <-ready:
 				case <-s.ctx.Done():

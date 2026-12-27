@@ -72,6 +72,7 @@ type session struct {
 	opened, tcp, udp           atomic.Bool
 	tcpRx, tcpTx, udpRx, udpTx atomic.Uint64
 	lastLayout                 atomic.Value
+	diag                       diagnostics
 }
 
 func (r *relay) reserve(kind string, native *worker) *session {
@@ -88,10 +89,10 @@ func (r *relay) reserve(kind string, native *worker) *session {
 	r.current = s
 	timer := time.AfterFunc(30*time.Second, func() {
 		if !s.opened.Load() {
-			s.cancel()
+			s.stop("open-timeout")
 		}
 	})
-	context.AfterFunc(ctx, func() { timer.Stop() })
+	context.AfterFunc(ctx, func() { timer.Stop(); s.report() })
 	return s
 }
 
@@ -210,6 +211,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "missing or expired access link", http.StatusUnauthorized)
 		return
 	}
+	if path == "/api/diagnostic" {
+		r.diagnostic(w, req)
+		return
+	}
 	var msg struct {
 		viewerOffer
 		Type    string `json:"type"`
@@ -257,7 +262,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if kind == "webrtc" {
 			answer = r.answer(req.Context(), s, msg.SDP)
 			if answer == nil {
-				s.cancel()
+				s.stop("rtc-offer")
 				http.Error(w, "unable to establish WebRTC", http.StatusBadGateway)
 				return
 			}
@@ -268,7 +273,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			Session string                     `json:"session"`
 			Answer  *webrtc.SessionDescription `json:"answer,omitempty"`
 		}{credentials, s.id, answer}); err != nil {
-			s.cancel()
+			s.stop("offer-response")
 		}
 		return
 	}
@@ -276,7 +281,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	switch path {
 	case "/api/close":
 		if s != nil {
-			s.cancel()
+			s.stop("api-close")
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case "/api/stats":
@@ -294,6 +299,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			stats["key_presses"] = s.worker.keyPresses.Load()
 		}
 		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
+			s.sample(status)
 			// A perfectly sized GFX canvas can still be showing a scaled
 			// fallback. Report the source and target once per layout change.
 			// Shadow publishes the request before changing the capture area.
@@ -357,6 +363,7 @@ func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
 	}
 	c, err := s.dial("tcp4")
 	if err != nil {
+		s.note(false, failure("backend-dial", err))
 		return
 	}
 	s.opened.Store(true)
@@ -367,7 +374,15 @@ func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
 	})
 	for {
 		typ, b, err := ws.Read(s.ctx)
-		if err != nil || typ != websocket.MessageBinary || !s.write(c, b, false) {
+		if err != nil {
+			s.note(false, failure("ws-read", err))
+			return
+		}
+		if typ != websocket.MessageBinary {
+			s.note(false, "ws-nonbinary")
+			return
+		}
+		if !s.write(c, b, false) {
 			return
 		}
 	}
@@ -387,21 +402,25 @@ func (s *session) dial(network string) (net.Conn, error) {
 
 func (s *session) write(c net.Conn, b []byte, udp bool) bool {
 	if len(b) == 0 || udp && len(b) > 2048 {
+		s.note(udp, "message-size")
 		return false
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if udp {
 		n, err := c.Write(b)
 		if err != nil || n != len(b) {
+			s.note(true, failure("backend-write", err))
 			return false
 		}
 		s.udpTx.Add(uint64(n))
 	} else {
 		if s.worker != nil {
 			if !s.worker.writeInput(c, b) {
+				s.note(false, "viewer-input")
 				return false
 			}
-		} else if writeFull(c, b) != nil {
+		} else if err := writeFull(c, b); err != nil {
+			s.note(false, failure("backend-write", err))
 			return false
 		}
 		s.tcpTx.Add(uint64(len(b)))
@@ -426,7 +445,8 @@ func (s *session) pump(c net.Conn, udp bool, send func([]byte) error) {
 			if udp && n > 2048 {
 				continue
 			}
-			if send(b[:n]) != nil {
+			if err := send(b[:n]); err != nil {
+				s.note(udp, failure("browser-send", err))
 				return
 			}
 			if udp {
@@ -436,6 +456,7 @@ func (s *session) pump(c net.Conn, udp bool, send func([]byte) error) {
 			}
 		}
 		if err != nil {
+			s.note(udp, failure("backend-read", err))
 			return
 		}
 	}

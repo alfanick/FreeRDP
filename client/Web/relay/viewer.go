@@ -183,7 +183,8 @@ func (r *relay) shutdown() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s := r.current; s != nil {
-		s.cancel()
+		s.stop("relay-shutdown")
+		s.report()
 		s.worker.wait()
 	}
 }

@@ -58,7 +58,8 @@ export class Relay {
     const closing = path === 'close';
     const response = await fetch('/api/' + path, {
       method: 'POST',
-      headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json',
+        ...(body.session ? { 'X-RDP-Session': body.session } : {}) },
       body: JSON.stringify(body), signal,
       redirect: 'error',
       cache: 'no-store',
@@ -66,8 +67,10 @@ export class Relay {
     });
     if (!response.ok) {
       const error = new Error(response.status === 409 ? 'The desktop already has a web client.' :
-        [401, 403].includes(response.status) ? 'Open the full link printed by run_web.' :
-        'The relay could not open the desktop. Check run_web.');
+        response.status === 401 ? 'The four words are incorrect or expired.' :
+        response.status === 429 ? 'Too many attempts. Try again in 5 seconds.' :
+        response.status === 403 ? 'Use the original desktop link.' :
+        'The relay could not open the desktop. Check the launcher.');
       error.refused = response.status < 500;
       throw error;
     }
@@ -75,7 +78,8 @@ export class Relay {
   }
 
   async connect(mode, options = {}) {
-    if (mode !== 'websocket' && window.RTCPeerConnection) {
+    const automatic = mode === 'viewer-auto';
+    if (!automatic && mode !== 'websocket' && window.RTCPeerConnection) {
       try {
         return await this.rtc(mode === 'auto' && !options.viewer, options);
       } catch (error) {
@@ -88,9 +92,25 @@ export class Relay {
     if (this.stopped) return this.release();
     const url = new URL('/api/ws', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.stream = new WebSocket(url);
-    this.listen(this.stream, false);
-    await waitFor(this.stream, 'open', () => this.stream.readyState === WebSocket.OPEN, 10000);
+    // Only a private viewer offer can authorize the alternate transport.
+    // After sending the one-use key the desktop may already be live, so
+    // never reconnect on a later channel failure without a user gesture.
+    try {
+      const stream = this.stream = new WebSocket(url);
+      this.listen(stream, false);
+      await waitFor(stream, 'open', () => stream.readyState === WebSocket.OPEN, 10000);
+    } catch (error) {
+      await this.release();
+      if (this.stopped || !automatic || !options.viewer || offer.webrtc !== true ||
+          !window.RTCPeerConnection) throw error;
+      try {
+        return await this.rtc(false, options);
+      } catch (rtcError) {
+        await this.release();
+        throw rtcError;
+      }
+    }
+    if (this.stopped) return;
     this.delivery.started ??= performance.now();
     this.stream.send(this.session);
     this.stream.onerror = () => this.fail(false, 'ws-error');
@@ -292,7 +312,7 @@ export class Relay {
       this.pc.close();
     }
     this.stream = this.datagrams = this.pc = null;
-    // Failed WebRTC attempts must not contaminate WebSocket fallback.
+    // Start a new transport with fresh delivery measurements.
     this.delivery = { received: 0, datagrams: 0 };
     if (this.session) {
       const session = this.session;

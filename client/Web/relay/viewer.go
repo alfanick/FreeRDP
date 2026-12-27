@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const viewerChannel = "viewer-v1"
+const workerPath = "build-web/web-native"
+
+type viewerOffer struct {
+	Viewer bool   `json:"viewer"`
+	Width  uint16 `json:"width"`
+	Height uint16 `json:"height"`
+	AVC    bool   `json:"avc"`
+	HEVC   bool   `json:"hevc"`
+}
+
+func validSize(w, h uint16) bool {
+	return w >= 200 && h >= 200 && w <= 8192 && h <= 8192 && w%2 == 0 && uint32(w)*uint32(h) <= 16777216
+}
+
+// The local worker is the only RDP client in viewer mode. Only the private
+// socketpair carries these credentials, never the command line or browser.
+type worker struct {
+	argv    []string
+	runtime string
+	init    []byte
+	mu      sync.Mutex
+	done    chan struct{}
+}
+
+func newWorker(argv []string, t target, v viewerOffer) (*worker, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("worker not configured")
+	}
+	if !validSize(v.Width, v.Height) {
+		return nil, errors.New("unsupported viewer dimensions")
+	}
+	hello := make([]byte, 8) // Init packet type 0, protocol v1.
+	if v.AVC {
+		hello[1] |= 1
+	}
+	if v.HEVC {
+		hello[1] |= 2
+	}
+	binary.LittleEndian.PutUint16(hello[2:], v.Width)
+	binary.LittleEndian.PutUint16(hello[4:], v.Height)
+	binary.LittleEndian.PutUint16(hello[6:], uint16(t.Port))
+	for _, field := range []string{"127.0.0.1", t.Username, t.Password, t.SHA256} {
+		if strings.IndexByte(field, 0) >= 0 {
+			return nil, errors.New("invalid worker configuration")
+		}
+		hello = append(hello, field...)
+		hello = append(hello, 0)
+	}
+	return &worker{argv: argv, init: hello, runtime: t.runtime}, nil
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func writePacket(w io.Writer, b []byte) error {
+	buf := binary.LittleEndian.AppendUint32(make([]byte, 0, len(b)+4), uint32(len(b)))
+	return writeFull(w, append(buf, b...))
+}
+
+// Control messages occupy the first six type IDs. Future redirected channels
+// can extend the envelope without exposing additional worker FDs or ports.
+func viewerInput(b []byte) bool {
+	if len(b) != 8 {
+		return false
+	}
+	switch binary.LittleEndian.Uint16(b) {
+	case 1, 2, 3, 5, 6:
+		return true
+	case 4:
+		return validSize(binary.LittleEndian.Uint16(b[4:]), binary.LittleEndian.Uint16(b[6:]))
+	default:
+		return false
+	}
+}
+
+func (w *worker) start(ctx context.Context) (net.Conn, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx.Err() != nil || w.done != nil {
+		return nil, errors.New("worker no longer available")
+	}
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	local := os.NewFile(uintptr(pair[0]), "relay")
+	remote := os.NewFile(uintptr(pair[1]), "viewer")
+	defer local.Close()
+	defer remote.Close()
+	c, err := net.FileConn(local)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, w.argv[0], w.argv[1:]...)
+	cmd.ExtraFiles = []*os.File{remote}
+	if w.runtime != "" {
+		// Keep any native client files out of the installed user's profile.
+		cmd.Env = append(os.Environ(), "HOME="+w.runtime, "XDG_CONFIG_HOME="+w.runtime, "XDG_CACHE_HOME="+w.runtime, "XDG_RUNTIME_DIR="+w.runtime)
+	}
+	cmd.Stderr = os.Stderr
+	// Give the worker EOF first, then bound the wait for native teardown.
+	cmd.Cancel = func() error { c.Close(); return nil }
+	cmd.WaitDelay = 3 * time.Second
+	if err = cmd.Start(); err != nil {
+		c.Close()
+		return nil, err
+	}
+	w.done = make(chan struct{})
+	go func() { _ = cmd.Wait(); close(w.done) }()
+	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err = writePacket(c, w.init); err != nil {
+		c.Close()
+		return nil, err
+	}
+	_ = c.SetReadDeadline(time.Now().Add(25 * time.Second))
+	return c, nil
+}
+
+func (w *worker) wait() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done != nil {
+		<-w.done
+	}
+}
+
+func (r *relay) shutdown() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.current; s != nil {
+		s.cancel()
+		s.worker.wait()
+	}
+}

@@ -228,8 +228,9 @@ func serve(ctx context.Context, o options, t target) error {
 	defer cancel()
 	r := &relay{
 		ctx: serverCtx, origin: origin, token: secret(), backend: t,
-		assets: assets, api: rtcAPI(o.local, self),
+		assets: assets, api: rtcAPI(o.local, self), workerArgv: []string{workerPath},
 	}
+	defer r.shutdown()
 	httpd := &http.Server{
 		Handler: r, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 12 * time.Second,
 		WriteTimeout: 40 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,

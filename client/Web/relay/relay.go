@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The browser runs the RDP client. This process only moves bytes between a
-// single authorized browser and one preselected loopback shadow instance.
+// One authorized browser and one preselected loopback shadow. The browser
+// runs FreeRDP in WASM, or delegates RDP to a local worker in viewer mode.
 package main
 
 import (
@@ -48,14 +48,15 @@ func equal(a, b string) bool {
 }
 
 type relay struct {
-	ctx     context.Context
-	origin  *url.URL
-	token   string
-	backend target
-	assets  *os.Root
-	api     *webrtc.API
-	mu      sync.Mutex
-	current *session
+	ctx        context.Context
+	origin     *url.URL
+	token      string
+	backend    target
+	workerArgv []string
+	assets     *os.Root
+	api        *webrtc.API
+	mu         sync.Mutex
+	current    *session
 }
 
 type session struct {
@@ -64,18 +65,22 @@ type session struct {
 	id, transport              string
 	started                    time.Time
 	addr                       string
+	worker                     *worker
 	opened, tcp, udp           atomic.Bool
 	tcpRx, tcpTx, udpRx, udpTx atomic.Uint64
 }
 
-func (r *relay) reserve(kind string) *session {
+func (r *relay) reserve(kind string, native *worker) *session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.current != nil && r.current.ctx.Err() == nil {
 		return nil
 	}
+	if r.current != nil {
+		r.current.worker.wait()
+	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &session{ctx: ctx, cancel: cancel, id: secret(), transport: kind, started: time.Now(), addr: r.backend.addr()}
+	s := &session{ctx: ctx, cancel: cancel, id: secret(), transport: kind, started: time.Now(), addr: r.backend.addr(), worker: native}
 	r.current = s
 	timer := time.AfterFunc(30*time.Second, func() {
 		if !s.opened.Load() {
@@ -171,6 +176,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var msg struct {
+		viewerOffer
 		Type    string `json:"type"`
 		SDP     string `json:"sdp"`
 		Session string `json:"session"`
@@ -187,7 +193,23 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "expected offer or websocket", http.StatusBadRequest)
 			return
 		}
-		s := r.reserve(kind)
+		var native *worker
+		var credentials *target
+		if msg.Viewer {
+			var err error
+			native, err = newWorker(r.workerArgv, r.backend, msg.viewerOffer)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if st, err := os.Stat(native.argv[0]); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+				http.Error(w, "native viewer worker unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		} else {
+			credentials = &r.backend
+		}
+		s := r.reserve(kind, native)
 		if s == nil {
 			http.Error(w, "session already in use", http.StatusConflict)
 			return
@@ -203,10 +225,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		h.Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(struct {
-			target
+			*target
 			Session string                     `json:"session"`
 			Answer  *webrtc.SessionDescription `json:"answer,omitempty"`
-		}{r.backend, s.id, answer}); err != nil {
+		}{credentials, s.id, answer}); err != nil {
 			s.cancel()
 		}
 		return
@@ -226,7 +248,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		h.Set("Content-Type", "application/json")
 		var status map[string]json.RawMessage
 		stats := map[string]any{
-			"transport": s.transport, "uptime": int(time.Since(s.started).Seconds()),
+			"viewer": s.worker != nil, "transport": s.transport, "uptime": int(time.Since(s.started).Seconds()),
 			"tcpRx": s.tcpRx.Load(), "tcpTx": s.tcpTx.Load(), "udpRx": s.udpRx.Load(), "udpTx": s.udpTx.Load(),
 		}
 		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
@@ -267,13 +289,21 @@ func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer s.cancel()
-	ws.SetReadLimit(64 << 10)
+	if s.worker != nil {
+		ws.SetReadLimit(8)
+	} else {
+		ws.SetReadLimit(64 << 10)
+	}
 	c, err := s.dial("tcp4")
 	if err != nil {
 		return
 	}
 	s.opened.Store(true)
-	go s.pump(c, false, func(b []byte) error { return ws.Write(s.ctx, websocket.MessageBinary, b) })
+	go s.pump(c, false, func(b []byte) error {
+		deadline, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		defer cancel()
+		return ws.Write(deadline, websocket.MessageBinary, b)
+	})
 	for {
 		typ, b, err := ws.Read(s.ctx)
 		if err != nil || typ != websocket.MessageBinary || !s.write(c, b, false) {
@@ -283,6 +313,9 @@ func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *session) dial(network string) (net.Conn, error) {
+	if s.worker != nil {
+		return s.worker.start(s.ctx)
+	}
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	c, err := dialer.DialContext(s.ctx, network, s.addr)
 	if err == nil {
@@ -296,14 +329,21 @@ func (s *session) write(c net.Conn, b []byte, udp bool) bool {
 		return false
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	n, err := c.Write(b)
-	if err != nil || n != len(b) {
-		return false
-	}
 	if udp {
+		n, err := c.Write(b)
+		if err != nil || n != len(b) {
+			return false
+		}
 		s.udpTx.Add(uint64(n))
 	} else {
-		s.tcpTx.Add(uint64(n))
+		if s.worker != nil {
+			if !viewerInput(b) || writePacket(c, b) != nil {
+				return false
+			}
+		} else if writeFull(c, b) != nil {
+			return false
+		}
+		s.tcpTx.Add(uint64(len(b)))
 	}
 	return true
 }
@@ -313,10 +353,15 @@ func (s *session) pump(c net.Conn, udp bool, send func([]byte) error) {
 		defer s.cancel()
 	}
 	defer c.Close()
+	first := s.worker != nil
 	b := make([]byte, chunk)
 	for {
 		n, err := c.Read(b)
 		if n > 0 {
+			if first {
+				_ = c.SetReadDeadline(time.Time{})
+				first = false
+			}
 			if udp && n > 2048 {
 				continue
 			}

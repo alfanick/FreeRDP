@@ -67,7 +67,11 @@ func (r *relay) answer(req context.Context, s *session, sdp string) *webrtc.Sess
 }
 
 func (s *session) channel(dc *webrtc.DataChannel) {
-	udp := dc.Label() == "rdp-udp"
+	label := "rdp"
+	if s.worker != nil {
+		label = viewerChannel
+	}
+	udp := s.worker == nil && dc.Label() == "rdp-udp"
 	retry := dc.MaxRetransmits()
 	network := "tcp4"
 	if udp {
@@ -76,7 +80,7 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 			return
 		}
 		network = "udp4"
-	} else if dc.Label() != "rdp" || !dc.Ordered() || retry != nil || dc.MaxPacketLifeTime() != nil || !s.tcp.CompareAndSwap(false, true) {
+	} else if dc.Label() != label || !dc.Ordered() || retry != nil || dc.MaxPacketLifeTime() != nil || !s.tcp.CompareAndSwap(false, true) {
 		dc.Close()
 		return
 	}

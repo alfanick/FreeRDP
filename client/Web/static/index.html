@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0c1016">
+  <meta name="referrer" content="no-referrer">
+  <title>Console RDP</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="freerdp.js"></script>
+  <script type="module" src="client.js"></script>
+</head>
+<body data-state="connecting">
+  <main id="viewport">
+    <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
+    <textarea id="typing" aria-label="Type on remote desktop" tabindex="-1"
+      autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
+  </main>
+  <section id="message" role="status">
+    <svg class="logo" viewBox="0 0 56 56" aria-hidden="true">
+      <rect x="4" y="7" width="48" height="35" rx="7"/>
+      <path d="M16 19l6 5.5-6 5.5M28 30h10M28 43v6m-10 0h20"/>
+    </svg>
+    <h1>Console RDP</h1>
+    <p id="status">Starting the web client…</p>
+    <button id="reconnect" hidden>Reconnect</button>
+  </section>
+  <aside id="controls" aria-label="Session controls" hidden>
+    <button id="toggle" title="Session controls" aria-label="Session controls"
+            aria-expanded="false" aria-controls="tools">
+      <span></span>
+    </button>
+    <div id="tools" hidden>
+      <nav>
+        <button id="keyboard" title="Show keyboard" aria-label="Show keyboard">
+          <svg viewBox="0 0 24 24"><rect x="1.5" y="5" width="21" height="14" rx="2"/>
+            <path d="M5 9h.2M8.5 9h.2M12 9h.2M15.5 9h.2M19 9h.2M5 12h.2M8.5 12h.2M12 12h.2M15.5 12h.2M19 12h.2M8 15h8"/></svg>
+        </button>
+        <button id="stats-button" title="Connection details" aria-label="Connection details"
+                aria-controls="stats" aria-expanded="false">
+          <svg viewBox="0 0 24 24"><path d="M2 13h5l3-9 4 16 3-9 2 2h3"/></svg>
+        </button>
+        <button id="fullscreen" title="Toggle fullscreen" aria-label="Toggle fullscreen">
+          <svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+        </button>
+        <button id="disconnect" title="Disconnect" aria-label="Disconnect">
+          <svg viewBox="0 0 24 24"><path d="M12 2v9M6 5.6a9 9 0 1 0 12 0"/></svg>
+        </button>
+      </nav>
+      <dl id="stats" hidden>
+        <dt>Browser link</dt><dd id="transport"></dd>
+        <dt>RDP transport</dt><dd id="rdp"></dd>
+        <dt>Round trip</dt><dd id="rtt"></dd>
+        <dt>Graphics</dt><dd id="codec"></dd>
+        <dt>Encoder</dt><dd id="encoder"></dd>
+        <dt>Decoder</dt><dd id="decoder"></dd>
+        <dt>Display</dt><dd id="resolution"></dd>
+        <dt>Frames</dt><dd id="fps"></dd>
+        <dt>Receiving</dt><dd id="rate"></dd>
+      </dl>
+    </div>
+  </aside>
+  <noscript>Enable JavaScript to connect to Console RDP.</noscript>
+</body>
+</html>

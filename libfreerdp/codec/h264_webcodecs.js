@@ -26,7 +26,12 @@
 function h264_wc_copy_rgb(frame, t, order)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
-	const tmp = new Uint8Array(frame.allocationSize());
+	/* An RGB frame at 4K needs 32 MiB. Reuse this buffer across a decoder's
+	 * sequential jobs instead of creating a fresh allocation on every update. */
+	const size = frame.allocationSize();
+	if (!t.slot.rgb || t.slot.rgb.length < size)
+		t.slot.rgb = new Uint8Array(size);
+	const tmp = t.slot.rgb;
 	return frame.copyTo(tmp).then((layout) => {
 		const heap = HEAPU8;
 		const [ri, gi, bi] = order;
@@ -158,9 +163,12 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 	cs >>>= 0;
 	maxWidth >>>= 0;
 	maxHeight >>>= 0;
+	const name = UTF8ToString(codec);
 	const finish = (r) => {
 		HEAP32[rc >>> 2] = r;
 		_freerdp_h264_wc_finish(ctx);
+		if (r < 0)
+			Module['webDecoderError']?.(name);
 	};
 	const reg = Module.freerdpH264;
 	const d = reg?.decoders.get(handle);
@@ -171,16 +179,25 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 	{
 		if (!key)
 			return finish(0); /* WebCodecs must start with a key frame: drop until one arrives */
-		d.decoder = new VideoDecoder({
+		const preference = Module['webHardware']?.[name.slice(0, 4)] ?
+		                       "prefer-hardware" : "no-preference";
+		let reported = false;
+		const decoder = new VideoDecoder({
 			output: (frame) => {
 			    const p = d.pending;
-			    d.pending = null;
-			    if (!p)
+			    /* Output from a timed-out decoder must never complete the next job. */
+			    if (!p || decoder !== d.decoder)
 			    {
 				    frame.close();
 				    return;
 			    }
+			    d.pending = null;
 			    clearTimeout(p.timer);
+			    if (!reported)
+			    {
+				    reported = true;
+				    Module['webDecoder']?.(name, frame.format, preference);
+			    }
 			    const w = frame.visibleRect.width, h = frame.visibleRect.height;
 			    HEAP32[p.dim >>> 2] = w;
 			    HEAP32[(p.dim >>> 2) + 1] = h;
@@ -204,6 +221,8 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 			            });
 			},
 			error: (e) => {
+			    if (decoder !== d.decoder)
+				    return;
 			    console.error("[h264-webcodecs] decoder error", e);
 			    const p = d.pending;
 			    d.pending = null;
@@ -214,24 +233,28 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 			    }
 			}
 		});
+		d.decoder = decoder;
 		try
 		{
 			/* no description: the stream is Annex B with in-band SPS/PPS */
 			d.decoder.configure({
-				codec: UTF8ToString(codec),
+				codec: name,
 				optimizeForLatency: true,
-				hardwareAcceleration: "no-preference"
+				hardwareAcceleration: preference
 			});
 		}
 		catch (e)
 		{
 			console.error("[h264-webcodecs] configure", e);
+			if (decoder.state !== "closed")
+				decoder.close();
 			d.decoder = null;
 			return finish(-2);
 		}
 	}
 
 	d.pending = {
+		slot: d,
 		y,
 		u,
 		v,
@@ -248,7 +271,11 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 		        if (d.pending)
 		        {
 			        d.pending = null;
+			        if (d.decoder.state !== "closed")
+				        d.decoder.close();
+			        d.decoder = null;
 			        finish(0);
+			        Module['webDecoderError']?.(name);
 		        }
 		    },
 		    1000)
@@ -276,6 +303,8 @@ function h264_wc_js_copy(ctx, handle, y, u, v, ys, cs, gbr, rc)
 	const finish = (r) => {
 		HEAP32[rc >>> 2] = r;
 		_freerdp_h264_wc_finish(ctx);
+		if (r < 0)
+			Module['webDecoderError']?.();
 	};
 	const reg = Module.freerdpH264;
 	const d = reg?.decoders.get(handle);
@@ -284,7 +313,7 @@ function h264_wc_js_copy(ctx, handle, y, u, v, ys, cs, gbr, rc)
 		return finish(-1);
 	d.frame = null;
 	Promise.resolve()
-	    .then(() => h264_wc_copy(frame, { y, u, v, ys, cs, gbr }))
+	    .then(() => h264_wc_copy(frame, { y, u, v, ys, cs, gbr, slot: d }))
 	    .then(
 	        (r) => {
 		        frame.close();

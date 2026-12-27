@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+import { Relay } from './relay.js';
+import { enableInput } from './input.js';
+
+const token = location.hash.slice(1);
+history.replaceState(null, '', location.pathname + location.search);
+const query = new URLSearchParams(location.search);
+const mode = ['stream', 'websocket'].includes(query.get('mode')) ? query.get('mode') : 'auto';
+const codec = ['h264', 'progressive'].includes(query.get('codec')) ? query.get('codec') : 'auto';
+const byId = id => document.getElementById(id);
+const canvas = byId('screen'), viewport = byId('viewport');
+const context = canvas.getContext('2d', { alpha: false });
+const controls = byId('controls');
+const stats = {
+  state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
+  width: 0, height: 0, fps: 0, tcpRx: 0, tcpTx: 0, udpRx: 0, udpTx: 0, uptime: 0,
+  format: '', preference: '', mbps: 0, encoder: '', hardware: null,
+  udp_gfx: 0, udp_ready: false, rdp_transport: '', negotiated_codec: '', rtt_ms: null
+};
+let client, relay, scratch, image, releaseKeys, resizeTimer, interval, startupTimer, stopTimer;
+let receivePtr = 0, finished = false, cleanup, requested = [];
+
+function publish() {
+  window.consoleRDPStats = Object.freeze({ ...stats });
+  if (byId('stats').hidden) return;
+  byId('transport').textContent = stats.transport === 'webrtc' ? 'WebRTC' : 'WebSocket';
+  byId('rdp').textContent = stats.udp ? 'TCP + UDP' :
+    stats.udp_ready ? 'UDP ready' : stats.rdp_transport || (relay?.datagrams ? 'Unconfirmed' : 'TCP');
+  byId('codec').textContent = stats.codec || stats.negotiated_codec || 'Negotiating…';
+  byId('encoder').textContent = stats.encoder === 'hardware' ? 'Hardware' :
+    stats.encoder ? stats.encoder + (stats.hardware ? ' · HW' : '') : '—';
+  byId('rtt').textContent = stats.rtt_ms === null ? '—' : stats.rtt_ms + ' ms';
+  byId('decoder').textContent = stats.format ? 'WebCodecs · ' + stats.format : 'WASM';
+  byId('resolution').textContent = stats.width + ' × ' + stats.height;
+  byId('fps').textContent = stats.fps + ' fps';
+  byId('rate').textContent = stats.mbps.toFixed(2) + ' Mbps';
+}
+
+function state(code, text) {
+  if (finished) return;
+  document.body.dataset.state = stats.state = code;
+  byId('status').textContent = text;
+  controls.hidden = code !== 'connected';
+  publish();
+}
+
+async function end(message, failed = false, retry = true) {
+  if (finished) return cleanup;
+  releaseKeys?.();
+  if (stopTimer) state('disconnected', 'Disconnected from the desktop.');
+  else state(failed ? 'error' : 'disconnected', message);
+  finished = true;
+  clearTimeout(stopTimer);
+  clearTimeout(startupTimer);
+  clearTimeout(resizeTimer);
+  clearInterval(interval);
+  client?._web_stop();
+  cleanup = relay?.close();
+  client?._web_eof();
+  if (receivePtr) client._free(receivePtr);
+  receivePtr = 0;
+  canvas.width = 0;
+  scratch = image = null;
+  await cleanup;
+  byId('reconnect').hidden = !retry;
+}
+
+function reload() {
+  history.replaceState(null, '', location.pathname + (query.size ? '?' + query : '') + '#' + token);
+  location.reload();
+}
+
+async function decoderFailed(name) {
+  if (finished || stopTimer || codec === 'progressive') return;
+  // A browser may accept a probe and reject the actual stream profile. Retry
+  // at most once per codec, always with a fresh WASM runtime and RDP session.
+  const fallback = name?.startsWith('hvc') && codec === 'auto' ? 'h264' : 'progressive';
+  query.set('codec', fallback);
+  await end('Retrying with a compatible decoder…', false, false);
+  reload();
+}
+
+function toggle(show) {
+  byId('tools').hidden = !show;
+  byId('toggle').setAttribute('aria-expanded', String(show));
+  if (!show && !finished) canvas.focus({ preventScroll: true });
+}
+
+byId('toggle').onclick = () => toggle(byId('tools').hidden);
+byId('stats-button').onclick = () => {
+  const panel = byId('stats');
+  panel.hidden = !panel.hidden;
+  byId('stats-button').setAttribute('aria-expanded', String(!panel.hidden));
+  publish();
+};
+byId('disconnect').onclick = () => {
+  // Let FreeRDP send its disconnect before closing the underlying channels.
+  // Shadow can then restore the local desktop without a reconnect grace period.
+  if (finished || stopTimer) return;
+  releaseKeys?.();
+  state('disconnecting', 'Disconnecting…');
+  stopTimer = setTimeout(() => end(), 1500);
+  client._web_stop();
+};
+byId('reconnect').onclick = reload;
+byId('keyboard').onclick = () => toggle(false);
+const root = document.documentElement;
+byId('fullscreen').hidden = !(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+byId('fullscreen').onclick = async () => {
+  toggle(false);
+  try {
+    if (document.fullscreenElement || document.webkitFullscreenElement)
+      await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else await (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
+  } catch { /* The browser can decline fullscreen without interrupting RDP. */ }
+};
+canvas.addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
+window.addEventListener('pagehide', () => end('Disconnected from the desktop.'));
+
+// Shadow accepts even widths, a maximum of 8192 per side and 16 MiPixels.
+// Stay within a 4K pixel budget to bound memory on mobile browsers.
+function displaySize() {
+  const w = Math.max(1, viewport.clientWidth), h = Math.max(1, viewport.clientHeight);
+  const scale = Math.min(devicePixelRatio || 1, 8192 / Math.max(w, h), Math.sqrt(3840 * 2160 / (w * h)));
+  return [w, h].map(d => Math.max(200, 2 * Math.round(d * scale / 2)));
+}
+
+function fit() {
+  if (!canvas.width || !canvas.height) return;
+  const scale = Math.min(viewport.clientWidth / canvas.width, viewport.clientHeight / canvas.height);
+  canvas.style.width = canvas.width * scale + 'px';
+  canvas.style.height = canvas.height * scale + 'px';
+}
+
+function resize() {
+  fit();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (finished || !stats.paints || document.activeElement === byId('typing')) return;
+    const [width, height] = displaySize();
+    if (width === requested[0] && height === requested[1]) return;
+    requested = [width, height];
+    client._web_display(width, height);
+  }, 400);
+}
+window.addEventListener('resize', resize);
+byId('typing').addEventListener('blur', resize);
+
+function webResize(w, h) {
+  if (finished || w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) return;
+  canvas.width = stats.width = w;
+  canvas.height = stats.height = h;
+  fit();
+  publish();
+}
+
+function webPaint(x, y, w, h, stride, ptr) {
+  if (finished || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > canvas.width || y + h > canvas.height) return;
+  // ImageData does not accept shared WASM memory. Copy just the dirty rows
+  // while the worker holds the GDI surface and reuse one packed backing store.
+  const heap = client.HEAPU8, row = w * 4, size = row * h;
+  if (ptr < 0 || stride < row || ptr + (h - 1) * stride + row > heap.length) return;
+  if (image?.width !== w || image.height !== h) {
+    if (!scratch || scratch.length < size) scratch = new Uint8ClampedArray(size);
+    image = new ImageData(scratch.subarray(0, size), w, h);
+  }
+  if (stride === row) scratch.set(heap.subarray(ptr, ptr + size));
+  else for (let i = 0; i < h; i++, ptr += stride) scratch.set(heap.subarray(ptr, ptr + row), i * row);
+  context.putImageData(image, x, y);
+  if (++stats.paints === 1) {
+    clearTimeout(startupTimer);
+    state('connected', '');
+    releaseKeys = enableInput(client, canvas, byId('typing'), byId('keyboard'));
+    resize();
+  }
+}
+
+function webCursor(w, h, x, y, ptr) {
+  if (finished) return;
+  if (w <= 0 || h <= 0 || w > 128 || h > 128) {
+    canvas.style.cursor = w === 0 ? 'none' : 'default';
+    return;
+  }
+  const cursor = document.createElement('canvas');
+  cursor.width = w;
+  cursor.height = h;
+  const pixels = new Uint8ClampedArray(client.HEAPU8.slice(ptr, ptr + w * h * 4).buffer);
+  cursor.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0);
+  canvas.style.cursor = 'url(' + cursor.toDataURL() + ') ' + x + ' ' + y + ', default';
+}
+
+function webStatus(code, text) {
+  if (code === 'disconnected' || code === 'error') {
+    end(text || 'The RDP session ended.', code === 'error');
+  } else if (!stats.paints) state('connecting', code === 'connected' ? 'Waiting for the first frame…' : text);
+}
+
+function webStats(json) {
+  if (finished) return;
+  const info = typeof json === 'string' ? JSON.parse(json) : json;
+  stats.codec = info.codec;
+  stats.frames = info.frames;
+  publish();
+}
+
+function startStats() {
+  let last = performance.now(), frames = 0, rx = 0, polling = false;
+  interval = setInterval(async () => {
+    if (polling || document.hidden) return;
+    polling = true;
+    try {
+      const report = await relay.stats();
+      if (finished) return;
+      for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
+                           'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms']) {
+        if (field in report) stats[field] = report[field];
+      }
+      // An open channel or a UDP handshake alone does not carry desktop frames.
+      stats.udp = stats.udp_gfx > 0;
+      const now = performance.now(), elapsed = Math.max(1, now - last);
+      stats.fps = Math.round((stats.frames - frames) * 1000 / elapsed);
+      stats.mbps = (stats.tcpRx + stats.udpRx - rx) * 8 / (elapsed * 1000);
+      last = now;
+      frames = stats.frames;
+      rx = stats.tcpRx + stats.udpRx;
+      publish();
+    } catch { /* Telemetry is optional. */ }
+    finally { polling = false; }
+  }, 1000);
+}
+
+function receive(udp, bytes) {
+  if (finished || !receivePtr) return;
+  if (udp && bytes.length > 2048) return;
+  for (let i = 0; i < bytes.length; i += 16384) {
+    const chunk = bytes.subarray(i, i + 16384);
+    client.HEAPU8.set(chunk, receivePtr);
+    client._web_receive(Number(udp), receivePtr, chunk.length);
+  }
+}
+
+async function probe(name, hardware) {
+  if (codec === 'progressive' || typeof VideoDecoder !== 'function' ||
+      typeof EncodedVideoChunk !== 'function') return false;
+  const [codedWidth, codedHeight] = displaySize();
+  for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
+    try {
+      const support = await VideoDecoder.isConfigSupported({
+        codec: name, codedWidth, codedHeight, hardwareAcceleration, optimizeForLatency: true
+      });
+      if (support.supported) {
+        hardware[name.slice(0, 4)] = hardwareAcceleration === 'prefer-hardware';
+        return true;
+      }
+    } catch { /* Try the browser default, then Progressive. */ }
+  }
+  return false;
+}
+
+async function start() {
+  if (!token) return end('Open the full link printed by run_web.', true, false);
+  if (!isSecureContext || !crossOriginIsolated || typeof SharedArrayBuffer !== 'function')
+    return end('Use a trusted HTTPS link or localhost. This browser needs cross-origin isolation for WebAssembly threads.', true, false);
+  if (!context || typeof createFreeRDP !== 'function')
+    return end('Could not load Console RDP. Check the web build.', true);
+  startupTimer = setTimeout(() => end('Timed out waiting for the desktop.', true), 45000);
+  const webHardware = {};
+  relay = new Relay(token, receive, udp => {
+    if (udp) client._web_udp_eof();
+    else end('Lost the connection to the desktop.', true);
+  });
+  const [module, avc, hevc] = await Promise.all([
+    createFreeRDP({
+      webHardware, webPaint, webResize, webCursor, webStatus, webStats,
+      webSend: (udp, bytes) => relay.send(udp, bytes),
+      webDecoder: (name, format, preference) => {
+        stats.format = format;
+        stats.preference = preference;
+      },
+      webDecoderError: decoderFailed,
+      onAbort: () => end('The WebAssembly client stopped.', true)
+    }),
+    probe('avc1.42e01f', webHardware),
+    codec === 'auto' && probe('hvc1.1.6.L93.B0', webHardware)
+  ]);
+  if (finished) return;
+  client = module;
+  receivePtr = client._malloc(16384);
+  if (!receivePtr) return end('Could not allocate the receive buffer.', true);
+  state('connecting', 'Opening the desktop link…');
+  const target = await relay.connect(mode);
+  if (finished) return;
+  stats.transport = relay.pc ? 'webrtc' : 'websocket';
+  requested = displaySize();
+  const flags = (avc ? 1 : 0) | (hevc ? 2 : 0) | (relay.datagrams ? 4 : 0);
+  const ok = client.ccall('web_start', 'number',
+    ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'string'],
+    [...requested, flags, target.username, target.password, target.hostname, target.port, target.sha256]);
+  if (!ok) return end('Could not start the RDP session.', true);
+  startStats();
+}
+
+start().catch(error => end(error.refused ? error.message : 'Connection failed. Check run_web and try again.', true));

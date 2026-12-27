@@ -14,6 +14,38 @@
 <body data-state="connecting">
   <main id="viewport">
     <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
+    <aside id="stats" aria-label="Connection details" hidden>
+      <header>
+        <strong><span id="resolution"></span> · <span id="fps"></span></strong>
+        <button id="more-stats" aria-label="More statistics" title="More statistics" aria-controls="extra-stats" aria-expanded="false">
+          <svg viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></svg>
+        </button>
+        <button id="close-stats" aria-label="Close connection details" title="Close">
+          <svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <dl>
+        <dt>Link</dt><dd><span id="transport"></span> · <span id="rdp"></span></dd>
+        <dt>Video</dt><dd><span id="codec"></span> · <span id="encoder"></span></dd>
+        <dt title="Round trip and time until a frame is acknowledged">RTT / ACK</dt><dd><span id="rtt"></span> / <span id="frame-ack"></span></dd>
+        <dt title="Browser payload rate and adaptive graphics target">In / target</dt><dd><span id="rate"></span> / <span id="send-target"></span></dd>
+        <dt title="Filtered delivery rate and confidence. A quiet desktop may be below capacity.">Estimate</dt><dd id="link-model"></dd>
+        <dt title="Outstanding payload from earlier reports plus bytes waiting to decode">Backlog</dt>
+        <dd><span id="relay-backlog"></span><svg id="traffic" viewBox="0 0 68 14" role="img" aria-label="Recent received bitrate, scaled to the visible peak"><path/></svg></dd>
+      </dl>
+      <dl id="extra-stats" hidden>
+        <dt>RDP client</dt><dd id="endpoint"></dd>
+        <dt title="Browser HTTP round trip less time spent probing the server">HTTP RTT</dt><dd id="relay-rtt"></dd>
+        <dt>RTT source</dt><dd id="rtt-label"></dd>
+        <dt>Budget</dt><dd id="relay-budget"></dd>
+        <dt>Forecast</dt><dd id="forecast"></dd>
+        <dt>Present p90</dt><dd id="present"></dd>
+        <dt>Decoder</dt><dd id="decoder"></dd>
+        <dt>Desktop</dt><dd id="layout"></dd>
+        <dt title="Browser key presses and committed edits, including on-page keys">Input events</dt><dd id="input-events"></dd>
+        <dt title="Key presses sent by this page and accepted by the viewer relay">Sent · relay</dt><dd id="input-delivery"></dd>
+      </dl>
+    </aside>
   </main>
   <aside id="key-panel" aria-label="Remote keyboard">
     <label for="typing">Type on desktop<small id="key-count"></small></label>
@@ -54,26 +86,6 @@
           <svg viewBox="0 0 24 24"><path d="M12 2v9M6 5.6a9 9 0 1 0 12 0"/></svg>
         </button>
       </nav>
-      <dl id="stats" hidden>
-        <dt>RDP client</dt><dd id="endpoint"></dd>
-        <dt>Browser link</dt><dd id="transport"></dd>
-        <dt title="Estimated HTTP round trip to the web relay after subtracting its desktop probe time">Relay round trip</dt><dd id="relay-rtt"></dd>
-        <dt>RDP transport</dt><dd id="rdp"></dd>
-        <dt id="rtt-label">RDP round trip</dt><dd id="rtt"></dd>
-        <dt>Graphics</dt><dd id="codec"></dd>
-        <dt>Encoder</dt><dd id="encoder"></dd>
-        <dt>Decoder</dt><dd id="decoder"></dd>
-        <dt>RDP display</dt><dd id="resolution"></dd>
-        <dt>Desktop</dt><dd id="layout"></dd>
-        <dt title="Browser key presses and committed edits, including on-page keys">Input events</dt><dd id="input-events"></dd>
-        <dt title="Key presses sent by this page and accepted by the viewer relay">Sent · relay</dt><dd id="input-delivery"></dd>
-        <dt>Frames</dt><dd id="fps"></dd>
-        <dt title="Payload bytes arriving at this browser across both channels">Receiving</dt><dd id="rate"></dd>
-        <dt title="Current adaptive graphics bitrate target">Send target</dt><dd id="send-target"></dd>
-        <dt title="Estimated. Includes data sent before the previous report that has yet to arrive, plus bytes waiting to decode.">Relay backlog</dt><dd id="relay-backlog"></dd>
-        <dt title="Time until the RDP client acknowledges a frame">Frame ACK</dt><dd id="frame-ack"></dd>
-        <dt title="Temporary relay bitrate limit. Auto leaves the server ceiling in control.">Relay budget</dt><dd id="relay-budget"></dd>
-      </dl>
     </div>
   </aside>
   <noscript>Enable JavaScript to connect to Console RDP.</noscript>

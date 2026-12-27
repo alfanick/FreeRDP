@@ -130,6 +130,7 @@ h1 { margin: 18px 0 4px; font-size: 30px; letter-spacing: -.04em; font-weight: 6
 #reconnect:hover, #fallback:hover { background: #98f4e3; }
 #fallback:not([hidden]) + #reconnect { margin-top: 8px; background: #26323e; color: inherit; }
 #controls {
+  z-index: 2;
   position: fixed;
   left: 50%;
   top: env(safe-area-inset-top);
@@ -161,16 +162,55 @@ h1 { margin: 18px 0 4px; font-size: 30px; letter-spacing: -.04em; font-weight: 6
 nav { display: flex; gap: 5px; justify-content: center; }
 #disconnect { color: #ff9089; }
 #stats {
+  position: absolute;
+  z-index: 1;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  width: min(258px, 92vw);
+  max-height: calc(100% - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  color: white;
+  background: #080b0fdb;
+  border-radius: 6px;
+  box-shadow: 0 1px 8px #0004;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font: 12px/16px system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
   text-align: left;
-  margin: 5px 0 0;
-  border-top: 1px solid #2a3848;
+}
+#stats header {
+  display: flex;
+  align-items: center;
+  position: sticky;
+  top: 0;
+  background: #10141a;
+  padding-left: 10px;
+}
+#stats strong { flex: 1; color: var(--accent); white-space: nowrap; }
+#stats button { min-width: 32px; min-height: 30px; border-radius: 5px; }
+#stats button svg { width: 16px; height: 16px; }
+#more-stats[aria-expanded=true] svg { transform: rotate(180deg); }
+#stats dl {
+  margin: 0;
+  border-top: 1px solid #ffffff20;
   display: grid;
   grid-template-columns: auto 1fr;
-  width: min(286px, 85vw);
-  gap: 8px;
-  padding: 12px;
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
+  gap: 1px 9px;
+  padding: 6px 10px;
+}
+#traffic {
+  float: right;
+  width: 68px;
+  height: 14px;
+  margin: 1px 0 0 8px;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+@media (max-width: 620px) {
+  #stats {
+    top: calc(32px + env(safe-area-inset-top));
+    max-height: calc(100% - 42px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
 }
 dt { color: #b3c0cc; }
 dd { margin: 0; text-align: right; overflow-wrap: anywhere; }

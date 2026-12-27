@@ -19,6 +19,7 @@ const canvas = byId('screen'), viewport = byId('viewport');
 const context = canvas.getContext('2d', { alpha: false });
 const controls = byId('controls');
 const keyboardStats = { events: 0, sent: 0 };
+const rates = [];
 const stats = {
   mode, viewer, tiles: false, state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
   width: 0, height: 0, fps: 0, tcpRx: 0, tcpTx: 0, udpRx: 0, udpTx: 0, uptime: 0,
@@ -52,13 +53,19 @@ function publish() {
   byId('endpoint').textContent = viewer ? 'Native gateway' : 'Browser · WASM';
   byId('transport').textContent = stats.transport === 'webrtc' ? 'WebRTC' : 'WebSocket';
   byId('relay-rtt').textContent = stats.relay_rtt_ms === null ? '—' : stats.relay_rtt_ms + ' ms';
-  byId('rtt-label').textContent = viewer ? 'Local RDP RTT' : 'RDP round trip';
+  byId('rtt-label').textContent = stats.relay_live ? 'Filtered browser link' : viewer ? 'Local RDP' : 'RDP';
   byId('rdp').textContent = stats.udp ? 'TCP + UDP' :
     stats.udp_ready ? 'UDP ready' : stats.rdp_transport || (relay?.datagrams ? 'Unconfirmed' : 'TCP');
   byId('codec').textContent = stats.codec || stats.negotiated_codec || 'Negotiating…';
   byId('encoder').textContent = stats.encoder === 'hardware' ? 'Hardware' :
     stats.encoder ? stats.encoder + (stats.hardware ? ' · HW' : '') : '—';
-  byId('rtt').textContent = stats.rtt_ms === null ? '—' : stats.rtt_ms + ' ms';
+  const rtt = stats.relay_live ? stats.filter_rtt_ms : stats.rtt_ms;
+  byId('rtt').textContent = rtt ? rtt + ' ms' : '—';
+  const bound = stats.delivery_kbps === 0 ? 'Last ' : stats.relay_limited ? '≥ ' : '≈ ';
+  byId('link-model').textContent = stats.relay_live && stats.filter_kbps ?
+    bound + bitrate(stats.filter_kbps) + ' · ' + stats.confidence_pct + '%' : '—';
+  byId('forecast').textContent = stats.relay_live ? stats.forecast_ms + ' ms' : '—';
+  byId('present').textContent = Number.isFinite(stats.present_ms) ? stats.present_ms + ' ms' : '—';
   byId('decoder').textContent = stats.format ? 'WebCodecs · ' + stats.format :
     stats.tiles ? 'Progressive · WASM' : viewer ? 'Canvas' : 'WASM';
   byId('resolution').textContent = stats.width + ' × ' + stats.height;
@@ -156,12 +163,27 @@ function toggle(show) {
 }
 
 byId('toggle').onclick = () => toggle(byId('tools').hidden);
-byId('stats-button').onclick = () => {
+function showStats(show) {
   const panel = byId('stats');
-  panel.hidden = !panel.hidden;
-  byId('stats-button').setAttribute('aria-expanded', String(!panel.hidden));
+  panel.hidden = !show;
+  byId('stats-button').setAttribute('aria-expanded', String(show));
+  toggle(false);
+  focusSession();
   publish();
+}
+function focusSession() {
+  const target = byId('key-panel').classList.contains('open') ? byId('typing') : canvas;
+  target.focus({ preventScroll: true });
+}
+byId('stats-button').onclick = () => showStats(byId('stats').hidden);
+byId('close-stats').onclick = () => showStats(false);
+byId('more-stats').onclick = () => {
+  const extra = byId('extra-stats');
+  extra.hidden = !extra.hidden;
+  byId('more-stats').setAttribute('aria-expanded', String(!extra.hidden));
+  focusSession();
 };
+byId('stats').addEventListener('mousedown', event => event.preventDefault());
 byId('disconnect').onclick = () => {
   // Let FreeRDP send its disconnect before closing the underlying channels.
   // Shadow can then restore the local desktop without a reconnect grace period.
@@ -287,7 +309,10 @@ function startStats() {
                            'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms',
                            'capture_width', 'capture_height', 'requested_width', 'requested_height',
                            'dynamic_exact', 'dynamic_reason', 'resize_ms', 'key_presses', 'probe_ms',
-                           'target_kbps', 'relay_queue_bytes', 'ack_ms', 'relay_limit_kbps']) {
+                           'target_kbps', 'relay_queue_bytes', 'ack_ms', 'relay_limit_kbps',
+                           'relay_live', 'filter_kbps', 'filter_rtt_ms', 'pressure', 'safe_kbps',
+                           'forecast_ms', 'confidence_pct', 'delivery_kbps', 'relay_sctp_ms',
+                           'relay_cwnd', 'relay_rwnd', 'relay_buffered', 'relay_limited']) {
         if (field in report) stats[field] = report[field];
       }
       // An open channel or a UDP handshake alone does not carry desktop frames.
@@ -298,6 +323,11 @@ function startStats() {
       const elapsed = Math.max(1, sample.sample_ms - last);
       if (!last || elapsed >= 900) {
         stats.mbps = (delivered - rx) * 8 / (elapsed * 1000);
+        rates.push(stats.mbps);
+        if (rates.length > 23) rates.shift();
+        const scale = 13 / Math.max(0.01, ...rates);
+        byId('traffic').firstElementChild.setAttribute('d', rates.map((rate, i) =>
+          'M' + (67 - (rates.length - 1 - i) * 3) + ' 14v-' + Math.max(1, Math.round(rate * scale))).join(''));
         last = sample.sample_ms;
         rx = delivered;
       }

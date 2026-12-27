@@ -198,6 +198,8 @@ async function testPage(browser) {
         await new Promise(resolve => setTimeout(resolve, 75));
         return route.fulfill({ json: {
           tcpRx: 9000000, udpRx: 1000000, probe_ms: 15, ack_ms: 92,
+          relay_live: 1, relay_limited: 1, delivery_kbps: 3900, filter_kbps: 4500,
+          filter_rtt_ms: 84, confidence_pct: 68, forecast_ms: 17,
           target_kbps: 12600, relay_queue_bytes: 2048, relay_limit_kbps: samples.length === 1 ? 0 : 4500
         } });
       }
@@ -230,6 +232,31 @@ async function testPage(browser) {
     assert(samples[1].sample_ms - samples[0].sample_ms < 800, 'expected faster busy-link sampling');
     await page.waitForFunction(last => window.consoleRDPStats.sample_ms > last, samples[1].sample_ms);
     assert(samples[2].sample_ms - samples[1].sample_ms >= 900, 'expected idle cadence');
+    // The stats readout is pinned to the desktop, independent of the toolbar.
+    assert.equal(await page.textContent('#link-model'), '≥ 4.50 Mbps · 68%');
+    assert.equal(await page.textContent('#rtt'), '84 ms');
+    const rect = await page.locator('#stats').boundingBox();
+    assert(rect && rect.height < 170 && rect.width < 270, JSON.stringify(rect));
+    assert(await page.isHidden('#extra-stats'));
+    await page.click('#screen', { position: { x: 80, y: 150 } });
+    await page.keyboard.press('a');
+    await page.click('#more-stats');
+    assert(await page.isVisible('#extra-stats'));
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
+    await page.keyboard.press('b');
+    await page.click('#toggle');
+    await page.click('#keyboard');
+    assert(await page.isVisible('#stats'));
+    assert(await page.isHidden('#tools'));
+    await page.click('#hide-keys');
+    assert(await page.isVisible('#stats'));
+    await page.waitForFunction(() => window.consoleRDPStats.input_sent >= 2);
+    await page.click('#close-stats');
+    assert(await page.isHidden('#stats'));
+    await page.click('#toggle');
+    await page.click('#stats-button');
+    assert(await page.isVisible('#stats'));
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
     await page.evaluate(() => window.setHidden(true));
     const count = samples.length;
     await page.waitForTimeout(1100);

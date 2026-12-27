@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the Console RDP project, 2026.
 """Reproduce typing, motion and image tests on a private, shaped RDP connection.
 
 Run python3 -B server/shadow/test/TestShadowPredictive.py BUILD --link typical
@@ -14,6 +15,8 @@ changes. The default server fixture is a depth-30, 1920x1080 desktop.
 For a before/after comparison pin --client-build to the same tree. Use
 --mode auto on each build, --mode sharp for a sharper baseline, --mode
 ewma for the simple estimator, and --mode off to check legacy behavior.
+Use --codec avc420 for AVC420 with Progressive updates, --kbps to set the
+bandwidth ceiling, and --link 5g for 150 ms RTT with jitter and packet loss.
 
 Typing p50/p95 measure XTEST key down to a visible line through that glyph, in ms.
 Exact % measures pixel-identical glyph cells 400 ms after the final echo.
@@ -57,6 +60,7 @@ LINKS = {
     "wifi": (15, 100, 50, 0, 0),
     "good": (70, 30, 10, 0, 0),
     "typical": (150, 8, 3, 0, 0),
+    "5g": (150, 8, 3, 4, 0.1),
     "weak": (300, 2, 0.5, 0, 0),
     "unstable": (80, 20, 5, 4, 0.1),
 }
@@ -131,6 +135,9 @@ def movie_frame(index, w, h):
 
 
 class Lab:
+    server = SERVER
+    peer = "192.0.2.2"
+
     def __init__(self, args, stack, work):
         self.args = args
         self.width, self.height = map(int, args.size.split("x"))
@@ -138,10 +145,18 @@ class Lab:
         # The right-hand variant places the competitor first in raster order.
         self.active = (960, 384) if args.right else (128, 128)
         self.other = (128, 128) if args.right else (1024, 384)
+        if self.width == 1280:
+            self.active = (self.width - args.keys * 20 - 32, 544) if args.right else (128, 128)
+            self.other = (64, 64) if args.right else (704, 352)
+        self.avc = getattr(args, "graphics_codec", "progressive") == "avc420"
         self.work = work
         self.stack = stack
-        self.output = csv.DictWriter(sys.stdout, fieldnames=FIELDS, lineterminator="\n")
+        fields = FIELDS.copy()
+        if self.avc:
+            fields.insert(fields.index("transport") + 1, "codec")
+        self.output = csv.DictWriter(sys.stdout, fieldnames=fields, lineterminator="\n")
         self.output.writeheader()
+        self.collapsed = self.recovered = False
         if args.samples:
             self.samples = csv.writer(stack.enter_context(args.samples.open("w", newline="", buffering=1)))
             self.samples.writerow(["link", "mode", "scene", "index", "time_s", "latency_ms"])
@@ -206,7 +221,7 @@ class Lab:
         self.ns = ["nsenter", "-n", "-t", str(peer.pid)]
         run("ip", "link", "add", "down0", "type", "veth", "peer", "name", "up0")
         run("ip", "link", "set", "up0", "netns", str(peer.pid))
-        for prefix, dev, ip in [([], "down0", SERVER), (self.ns, "up0", "192.0.2.2")]:
+        for prefix, dev, ip in [([], "down0", self.server), (self.ns, "up0", self.peer)]:
             run(*prefix, "ip", "link", "set", "lo", "up")
             run(*prefix, "ip", "addr", "add", ip + "/30", "dev", dev)
             run(*prefix, "ip", "link", "set", dev, "mtu", "1280", "up")
@@ -257,7 +272,7 @@ class Lab:
             os.environ,
             DISPLAY=source,
             FREERDP_SHADOW_ADAPTIVE="1",
-            FREERDP_SHADOW_KBPS="100000",
+            FREERDP_SHADOW_KBPS=str(getattr(args, "kbps", 100000)),
             FREERDP_SHADOW_CONTROL="1",
             FREERDP_SHADOW_INTERFACE="down0",
             FREERDP_SHADOW_QUALITY="sharp" if args.mode == "sharp" else "auto",
@@ -270,7 +285,7 @@ class Lab:
             build / "server/shadow/cli/freerdp-shadow-cli",
             f"/port:{PORT}",
             "/monitors:0",
-            f"/bind-address:{SERVER}",
+            f"/bind-address:{self.server}",
             "/sec:nla",
             f"/sam-file:{sam}",
             "+auth",
@@ -280,10 +295,11 @@ class Lab:
             env=env,
         )
         await_ready(self.shadow, lambda: b"%down0" in run("ss", "-lnt", f"sport = :{PORT}"))
+        avc = "on" if self.avc else "off"
         self.client = self.start(
             *self.ns,
             client / "client/X11/xfreerdp",
-            f"/v:{SERVER}:{PORT}",
+            f"/v:{self.server}:{PORT}",
             "/u:tester",
             "/d:",
             "/from-stdin",
@@ -293,7 +309,7 @@ class Lab:
             "-clipboard",
             "/multitransport:udp",
             *self.client_options(),
-            "/gfx:AVC420:off,AVC444:off,progressive:on,HEVC:off,AV1:off",
+            f"/gfx:AVC420:{avc},AVC444:off,progressive:on,HEVC:off,AV1:off",
             stdin=subprocess.PIPE,
             env=dict(os.environ, DISPLAY=viewer),
         )
@@ -323,8 +339,10 @@ class Lab:
                     break
             s = self.status()
             if self.view and s["frames"] and (not args.udp or s["udp_ready"]):
-                if s["codec"] != "Progressive":
+                if not self.avc and s["codec"] != "Progressive":
                     raise RuntimeError("expected Progressive")
+                if self.avc and s["negotiated_codec"] != "AVC":
+                    raise RuntimeError(f"expected AVC420, got {s['negotiated_codec']}")
                 if s["quality"] != env["FREERDP_SHADOW_QUALITY"]:
                     raise RuntimeError(f"unexpected quality setting {s['quality']}")
                 if "predictive" in s and s["predictive"] != env["FREERDP_SHADOW_PREDICTIVE"]:
@@ -352,6 +370,10 @@ class Lab:
         return CLOCK(), cpu, int(stats[8]), int(stats[0])
 
     def begin(self):
+        # Short typing scenes can end during a simulated outage.
+        if self.collapsed and not self.recovered:
+            self.shape(*LINKS["unstable"])
+        self.collapsed = self.recovered = False
         self.initial = self.status()
         self.before = self.counters()
         return self.before[0]
@@ -379,6 +401,11 @@ class Lab:
         )
         for field, key in [("frames", "frames"), ("copies", "moves"), ("refined", "refined")]:
             row[field] = s[key] - self.initial[key]
+        if self.avc:
+            # The last update may use Progressive even on an AVC connection.
+            if s["negotiated_codec"] != "AVC":
+                raise RuntimeError("lost AVC420 negotiation")
+            row["codec"] = s["codec"]
         if self.args.udp and (s["transport"] != "UDP" or not s["udp_gfx"]):
             raise RuntimeError("lost UDP graphics transport")
         if "predictive" in s:
@@ -434,6 +461,16 @@ class Lab:
         self.source.sync()
         return source
 
+    def change_link(self, elapsed):
+        if self.args.link != "unstable":
+            return
+        if elapsed >= 1.1 and not self.collapsed:
+            self.shape(400, 2, 0.5, 12, 0.4)
+            self.collapsed = True
+        if elapsed >= 2.7 and not self.recovered:
+            self.shape(*LINKS["unstable"])
+            self.recovered = True
+
     def typing(self, scene):
         # Distinct glyphs are only painted by handling remote KeyPress events.
         # Require a contiguous line, including multiple echoes in one frame.
@@ -451,6 +488,8 @@ class Lab:
         glyphs = self.pixmap(image)
         # Deliberately place a dense, updating text pane inside the same window.
         competing = self.pixmap(text_image(w, 1450)) if mixed else None
+        px, py = self.other
+        competitor = min(px, self.width - w), min(py, self.height - h)
         x, y = self.active
         self.clear()
         pressed, latencies = [], []
@@ -480,16 +519,11 @@ class Lab:
                 self.source.flush()
             frame = int(elapsed * speed)
             if mixed and frame != last_frame and elapsed < count * 0.12 + 0.9:
-                self.app.copy_area(self.gc, competing, 0, (frame * 341) % 910, w, h, *self.other)
+                self.app.copy_area(self.gc, competing, 0, (frame * 341) % 910, w, h, *competitor)
                 self.source.flush()
                 last_frame = frame
-            if self.args.link == "unstable" and mixed:
-                if last_frame >= 13 and not hasattr(self, "collapsed"):
-                    self.shape(400, 2, 0.5, 12, 0.4)
-                    self.collapsed = True
-                if last_frame >= 32 and not hasattr(self, "recovered"):
-                    self.shape(*LINKS["unstable"])
-                    self.recovered = True
+            if mixed:
+                self.change_link(elapsed)
             if len(latencies) < len(pressed):
                 echo = rgb(self.view, x, y, count * 20, 32)
                 stamp = CLOCK()
@@ -523,6 +557,8 @@ class Lab:
         width, lines = 512, 22
         h = lines * 28
         x, y = self.active
+        if self.width == 1280:
+            x, y = (704 if self.args.right else 128), 64
         scene = "stream" if stream else "stable"
         panel = text_image(width, h)
         expected = np.asarray(panel)
@@ -628,6 +664,7 @@ class Lab:
         times, lags = [], []
         start = self.begin()
         while CLOCK() - start < self.args.seconds:
+            self.change_link(CLOCK() - start)
             due = min(n, int((CLOCK() - start) * 30) + 1)
             if due > index:
                 index = due
@@ -637,10 +674,11 @@ class Lab:
                 self.mark(index, h)
                 self.source.flush()
             if panel is not None:
-                # An independently timed dashboard outside the video rectangle.
+                # An independent dashboard. Overlay the right side on a small display.
                 frame = int((CLOCK() - start) * 12)
                 if frame > last_panel:
-                    self.app.copy_area(self.gc, panel, 0, (frame * 341) % 910, 512, 320, 1344, 192)
+                    panel_x = min(1344, self.width - 512)
+                    self.app.copy_area(self.gc, panel, 0, (frame * 341) % 910, 512, 320, panel_x, 192)
                     self.source.flush()
                     last_panel = frame
             top, bottom = self.marker(8), self.marker(h - 8)
@@ -704,11 +742,12 @@ class Lab:
         w, h = 512, 384
         image = still_image(w, h)
         pixmap = self.pixmap(image)
-        self.begin()
+        start = self.begin()
         self.app.copy_area(self.gc, pixmap, 0, 0, w, h, 0, 0)
         self.source.flush()
         until = CLOCK() + 10
         while True:
+            self.change_link(CLOCK() - start)
             panel = rgb(self.view, 0, 0, w, h)
             if panel[:16, :16].mean() > 30 and panel[-16:, -16:].mean() > 30:
                 break
@@ -718,6 +757,7 @@ class Lab:
         initial = psnr(panel, np.asarray(image))
         # New damage every 200 ms elsewhere should not starve a still panel.
         for i in range(self.args.seconds * 5):
+            self.change_link(CLOCK() - start)
             self.gc.change(foreground=(1 << self.depth) - 1 if i % 2 == 0 else 0)
             self.app.fill_rectangle(self.gc, 1024, 20, 12, 24)
             self.source.flush()
@@ -727,7 +767,7 @@ class Lab:
         pixmap.free()
 
 
-def main():
+def main(lab_type=Lab):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -738,7 +778,11 @@ def main():
     )
     parser.add_argument("--link", choices=LINKS, default="typical")
     parser.add_argument(
-        "--size", choices=["1920x1080", "2752x1976", "2752x2064", "3840x2160"], default="1920x1080"
+        "--codec", dest="graphics_codec", choices=("progressive", "avc420"), default="progressive"
+    )
+    parser.add_argument("--kbps", type=int, default=100000, help="Server bandwidth ceiling in kbit/s")
+    parser.add_argument(
+        "--size", choices=["1280x720", "1920x1080", "2752x1976", "2752x2064", "3840x2160"], default="1920x1080"
     )
     parser.add_argument("--udp", action="store_true")
     parser.add_argument("--right", action="store_true", help="Place typing to the right of background motion")
@@ -754,17 +798,19 @@ def main():
     )
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not 500 <= args.kbps <= 0xFFFFFFFF // 1000:
+        parser.error("expected a bandwidth ceiling of 500 to 4294967 kbit/s")
     if not 1 <= args.keys <= 48 or not 3 <= args.seconds <= 34:
         parser.error("expected 1-48 keystrokes and 3-34 seconds per scene")
     ns = os.readlink("/proc/self/ns/net")
     if not args.parent_net:
         os.execvp(
-            "unshare", ["unshare", "-Urn", sys.executable, "-B", __file__, *sys.argv[1:], "--parent-net", ns]
+            "unshare", ["unshare", "-Urn", sys.executable, "-B", sys.argv[0], *sys.argv[1:], "--parent-net", ns]
         )
     if ns == args.parent_net or run("ip", "-o", "link", "show").count(b"\n") != 1:
         raise RuntimeError("the benchmark requires a private network namespace")
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
-        lab = Lab(args, stack, Path(work))
+        lab = lab_type(args, stack, Path(work))
         for scene in args.scenes:
             if scene in ("typing", "mixed", "busy"):
                 lab.typing(scene)

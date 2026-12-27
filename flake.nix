@@ -12,6 +12,7 @@
         let pkgs = nixpkgs.legacyPackages.${system};
         in rec {
           console-rdp = pkgs.callPackage ./nix/package.nix { };
+          console-rdp-web = pkgs.callPackage ./nix/web.nix { inherit console-rdp; };
           default = console-rdp;
         });
       nixosModules.default = import ./nix/module.nix;

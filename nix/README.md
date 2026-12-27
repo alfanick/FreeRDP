@@ -24,6 +24,27 @@ your NixOS configuration.
 Run `~/.local/bin/console-rdp uninstall` before switching to the system module
 to remove the old local links. Uninstall keeps your settings and credentials.
 
+## Optional browser sharing
+
+From a checkout or unpacked, verified source release that includes the web
+package, run these commands in a desktop terminal.
+
+```bash
+nix run .#console-rdp-web -- --check
+nix run .#console-rdp-web
+```
+
+The web flake output brings its matching server, independent of any installed
+version. The default package and the NixOS module remain server-only. Nix can
+build and cache the browser assets locally. The binary-only `share.sh` helper
+directs NixOS users here.
+
+Start with Tailscale running and signed in. The launcher asks for local
+desktop permissions where needed and prints a private link. For a public,
+30-minute session use `nix run .#console-rdp-web -- --funnel`. Anyone with the
+full link can control the desktop. Keep the terminal open and press Ctrl+C
+to stop. See the [web client guide](../client/Web/README.md) for details.
+
 ## Manage the package and unit with NixOS
 
 Add the project to your existing flake inputs and import its module into

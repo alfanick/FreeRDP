@@ -11,7 +11,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -36,6 +36,20 @@ jobs:
           test -x "$profile/bin/rdp-location"
           test -f "$profile/lib/systemd/user/console-rdp.service"
           test -f "$profile/share/applications/io.github.alfanick.ConsoleRDP.desktop"
+          test ! -e "$profile/bin/console-rdp-web"
+      - name: Build optional web package against the same server
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/console-rdp-$(cat packaging/console-rdp/VERSION)"
+          web=$(nix build -L --no-link --print-out-paths --no-update-lock-file "path:$src#console-rdp-web")
+          test "$(readlink -f "$web/lib/console-rdp")" = "$(readlink -f "$RUNNER_TEMP/profile/lib/console-rdp")"
+          "$web/bin/console-rdp-web" --help > "$RUNNER_TEMP/web-help" 2>&1
+          grep -Fxq '  -check' "$RUNNER_TEMP/web-help"
+          test -s "$web/share/doc/console-rdp-web/go-modules.txt"
+          "$web/lib/console-rdp-web/web-native" --check
+          for asset in index.html freerdp.wasm.br opus.wasm.br tiles.wasm.br; do
+            test -s "$web/lib/console-rdp-web/dist/$asset"
+          done
 
   desktop:
     strategy:

@@ -20,6 +20,11 @@
 include(CMakeDependentOption)
 include(InstallFreeRDPDesktop)
 
+cmake_dependent_option(WITH_CLIENT_WEB "Build the experimental browser client" OFF "EMSCRIPTEN" OFF)
+if(WITH_CLIENT_WEB)
+  add_subdirectory(Web)
+endif()
+
 if(WITH_CLIENT_COMMON)
   add_subdirectory(common)
 endif()

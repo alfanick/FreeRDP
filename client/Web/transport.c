@@ -146,7 +146,7 @@ static BOOL web_send(BOOL udp, const void* data, size_t length)
 			return 0;
 		}
 	}, udp, data, length);
-	// clang-format on
+// clang-format on
 }
 
 static int stream_read(WINPR_ATTR_UNUSED void* ctx, void* data, int length)
@@ -213,9 +213,42 @@ static BOOL stream_close(WINPR_ATTR_UNUSED void* ctx)
 	return !event || CloseHandle(event);
 }
 
+// The reliable UDP worker sends many small acknowledgements. Never stall
+// that worker behind a frame presentation on the browser thread.
+static atomic_uint outstanding;
+
+EMSCRIPTEN_KEEPALIVE void web_sent(void* data)
+{
+	free(data);
+	atomic_fetch_sub(&outstanding, 1);
+}
+
 static BOOL datagram_send(WINPR_ATTR_UNUSED void* ctx, const BYTE* data, size_t length)
 {
-	return !atomic_load(&web.datagrams.closed) && web_send(TRUE, data, length);
+	if (atomic_load(&web.datagrams.closed) || length > UDP_BYTES)
+		return FALSE;
+	// A saturated queue is packet loss. The inner transport can retransmit.
+	if (atomic_fetch_add(&outstanding, 1) >= 256)
+	{
+		atomic_fetch_sub(&outstanding, 1);
+		return TRUE;
+	}
+	void* copy = malloc(length);
+	if (!copy)
+	{
+		atomic_fetch_sub(&outstanding, 1);
+		return FALSE;
+	}
+	memcpy(copy, data, length);
+	// clang-format off
+	MAIN_THREAD_ASYNC_EM_ASM({
+		try {
+			if (!Module['webSend'](true, HEAPU8.slice($0, $0 + $1)))
+				_web_udp_eof();
+		} finally { _web_sent($0); }
+	}, copy, length);
+// clang-format on
+return TRUE;
 }
 
 static int datagram_receive(WINPR_ATTR_UNUSED void* ctx, BYTE* data, size_t capacity)
@@ -249,10 +282,12 @@ static rdpTransportLayer* stream_connect(rdpTransport* transport,
 		return nullptr;
 	if (web.udp)
 	{
+		/* Keep each RDP-UDP packet within one Pion SCTP DATA chunk (MTU 1191
+		 * including the SCTP headers). 1132 is the RDPEUDP protocol minimum. */
 		const rdpTransportDatagramIo io = { .Send = datagram_send,
 			                                .Receive = datagram_receive,
 			                                .Wait = datagram_wait,
-			                                .maxMtu = 1200 };
+			                                .maxMtu = 1132 };
 		if (!freerdp_set_datagram_io(transport, &io))
 			return nullptr;
 	}

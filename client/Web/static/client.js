@@ -257,6 +257,26 @@ async function probe(name, hardware) {
   return false;
 }
 
+// A failed streaming fetch can strand Emscripten's worker bootstrap. Load
+// once before creating the pool and retry incomplete transfers on a lossy link.
+async function fetchClient() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 14000);
+    try {
+      const response = await fetch('freerdp.wasm', { signal: abort.signal, redirect: 'error' });
+      if (!response.ok) throw new Error('WASM download failed');
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length < 8 || bytes[0] || bytes[1] !== 97 || bytes[2] !== 115 || bytes[3] !== 109)
+        throw new Error('Invalid WASM asset');
+      return bytes;
+    } catch (error) {
+      if (attempt === 2 || finished) throw error;
+      state('connecting', 'Retrying the client download…');
+    } finally { clearTimeout(timer); }
+  }
+}
+
 async function start() {
   if (!token) return end('Open the full link printed by run_web.', true, false);
   if (!isSecureContext || !crossOriginIsolated || typeof SharedArrayBuffer !== 'function')
@@ -271,6 +291,7 @@ async function start() {
   });
   const [module, avc, hevc] = await Promise.all([
     createFreeRDP({
+      wasmBinary: await fetchClient(),
       webHardware, webPaint, webResize, webCursor, webStatus, webStats,
       webSend: (udp, bytes) => relay.send(udp, bytes),
       webDecoder: (name, format, preference) => {

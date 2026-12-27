@@ -35,6 +35,7 @@ func validSize(w, h uint16) bool {
 // The local worker is the only RDP client in viewer mode. Only the private
 // socketpair carries these credentials, never the command line or browser.
 type worker struct {
+	console    console
 	argv       []string
 	runtime    string
 	init       []byte
@@ -149,7 +150,7 @@ func (w *worker) start(ctx context.Context) (net.Conn, error) {
 		// Keep any native client files out of the installed user's profile.
 		cmd.Env = append(os.Environ(), "HOME="+w.runtime, "XDG_CONFIG_HOME="+w.runtime, "XDG_CACHE_HOME="+w.runtime, "XDG_RUNTIME_DIR="+w.runtime)
 	}
-	cmd.Stderr = os.Stderr
+	w.console.watch(cmd, "Viewer")
 	// Give the worker EOF first, then bound the wait for native teardown.
 	cmd.Cancel = func() error { c.Close(); return nil }
 	cmd.WaitDelay = 3 * time.Second

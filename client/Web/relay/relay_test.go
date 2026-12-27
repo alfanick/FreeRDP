@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -274,7 +275,10 @@ func TestLockAndServeConflicts(t *testing.T) {
 
 func TestShadowUDPStats(t *testing.T) {
 	r := fixture(t)
-	o := post(t, r, "offer", map[string]string{"type": "websocket"}, 200)
+	var output bytes.Buffer
+	r.console.logger = log.New(&output, "", 0)
+	o := post(t, r, "offer", map[string]string{"type": "websocket", "browser": "safari", "os": "ipados"}, 200)
+	r.find(o.Session).opened.Store(true)
 	request := map[string]string{"session": o.Session}
 	if post(t, r, "stats", request, 200).UDPGfx != nil {
 		t.Fatal("absence of data reported as UDP")
@@ -292,6 +296,9 @@ func TestShadowUDPStats(t *testing.T) {
 		}
 	}()
 	stats := post(t, r, "stats", request, 200)
+	if output.String() != "Connected · Safari on iPadOS · WebSocket · RDP over TCP · HEVC (hardware encoder)\n" {
+		t.Fatalf("unexpected connection message %q", output.String())
+	}
 	if stats.CaptureWidth != 3840 || stats.RequestedWidth != 2752 || stats.DynamicReason != "provider_rejected" {
 		t.Fatal("lost actual capture geometry on fallback")
 	}

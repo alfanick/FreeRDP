@@ -232,7 +232,7 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		}
 		os.RemoveAll(dir)
 	}()
-	log.Printf("Private shadow runtime %s", dir)
+	o.console.printf(logDebug, "Starting private X11 shadow")
 	dynamic, err := loopbackPort()
 	if err != nil {
 		return err
@@ -256,6 +256,7 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		"/sec:nla", "+auth", "/sam-file:"+filepath.Join(dir, "SAM"),
 		"+may-view", "+may-interact", "/max-connections:1", "/log-level:WARN")
 	cmd.Env = shadowEnv(dir, o.display, bind)
+	o.console.watch(cmd, "Shadow")
 	if lock != nil {
 		cmd.ExtraFiles = []*os.File{lock}
 	}
@@ -270,9 +271,9 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 			defer cancel()
 			recoverCmd := exec.CommandContext(recovery, o.shadow, "/dynamic-recover")
 			recoverCmd.Env = cmd.Env
-			recoverCmd.Stderr = os.Stderr
+			o.console.watch(recoverCmd, "Layout recovery")
 			if err = recoverCmd.Run(); err != nil {
-				log.Printf("Recovery failed: %v", err)
+				o.console.printf(logError, "Layout recovery failed")
 			}
 		}
 	}()
@@ -282,7 +283,7 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		case <-ctx.Done():
 			return nil
 		case <-child.done:
-			return errors.New("shadow exited during startup")
+			return errors.New("shadow exited during startup, check the selected X11 monitor and display permissions or retry with --log-level debug")
 		case <-deadline:
 			return errors.New("dynamic loopback listener unavailable")
 		case <-time.After(80 * time.Millisecond):

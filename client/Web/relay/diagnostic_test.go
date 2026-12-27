@@ -15,7 +15,7 @@ import (
 
 func TestBrowserDiagnostic(t *testing.T) {
 	r := fixture(t)
-	s := r.reserve("websocket", nil)
+	s := r.reserve("websocket", nil, "Test browser")
 	request := func(token, session, origin, contentType, body string, expected int) {
 		t.Helper()
 		req := httptest.NewRequest("POST", r.origin.String()+"/api/diagnostic", strings.NewReader(body))

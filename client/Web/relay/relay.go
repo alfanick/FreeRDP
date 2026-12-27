@@ -10,7 +10,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
-	"log"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -49,6 +49,7 @@ func equal(a, b string) bool {
 }
 
 type relay struct {
+	console    console
 	public     bool
 	pendingWS  atomic.Int32
 	ctx        context.Context
@@ -63,6 +64,8 @@ type relay struct {
 }
 
 type session struct {
+	console                    console
+	device                     string
 	ctx                        context.Context
 	cancel                     context.CancelFunc
 	id, transport              string
@@ -75,7 +78,7 @@ type session struct {
 	diag                       diagnostics
 }
 
-func (r *relay) reserve(kind string, native *worker) *session {
+func (r *relay) reserve(kind string, native *worker, device string) *session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ctx.Err() != nil || r.current != nil && r.current.ctx.Err() == nil {
@@ -85,7 +88,12 @@ func (r *relay) reserve(kind string, native *worker) *session {
 		r.current.worker.wait()
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &session{ctx: ctx, cancel: cancel, id: secret(), transport: kind, started: time.Now(), addr: r.backend.addr(), worker: native}
+	s := &session{ctx: ctx, cancel: cancel, id: secret(), transport: kind, started: time.Now(),
+		addr: r.backend.addr(), worker: native, device: device, console: r.console}
+	if native != nil {
+		native.console = r.console
+	}
+	s.console.printf(logTrace, "Opening %s session over %s", s.mode(), kind)
 	r.current = s
 	timer := time.AfterFunc(30*time.Second, func() {
 		if !s.opened.Load() {
@@ -220,6 +228,8 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Type    string `json:"type"`
 		SDP     string `json:"sdp"`
 		Session string `json:"session"`
+		Browser string `json:"browser"`
+		OS      string `json:"os"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 64<<10)).Decode(&msg); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -253,7 +263,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		} else {
 			credentials = &r.backend
 		}
-		s := r.reserve(kind, native)
+		s := r.reserve(kind, native, clientLabel(req.UserAgent(), msg.Browser, msg.OS))
 		if s == nil {
 			http.Error(w, "session already in use", http.StatusConflict)
 			return
@@ -270,9 +280,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		h.Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(struct {
 			*target
-			Session string                     `json:"session"`
-			Answer  *webrtc.SessionDescription `json:"answer,omitempty"`
-		}{credentials, s.id, answer}); err != nil {
+			Session  string                     `json:"session"`
+			Answer   *webrtc.SessionDescription `json:"answer,omitempty"`
+			LogLevel string                     `json:"log_level,omitempty"`
+		}{credentials, s.id, answer, levels[r.console.level]}); err != nil {
 			s.stop("offer-response")
 		}
 		return
@@ -299,7 +310,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			stats["key_presses"] = s.worker.keyPresses.Load()
 		}
 		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
-			s.sample(status)
+			s.announce(status)
+			if s.console.level >= logInfo {
+				s.sample(status)
+			}
 			// A perfectly sized GFX canvas can still be showing a scaled
 			// fallback. Report the source and target once per layout change.
 			// Shadow publishes the request before changing the capture area.
@@ -310,12 +324,12 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				status["dynamic_exact"] = json.RawMessage("false")
 				status["dynamic_reason"] = json.RawMessage(`"resizing"`)
 			}
-			if len(status["requested_width"]) != 0 && len(status["capture_width"]) != 0 {
-				layout := string(status["requested_width"]) + "x" + string(status["requested_height"]) +
-					", capture " + string(status["capture_width"]) + "x" + string(status["capture_height"]) +
-					", exact=" + string(status["dynamic_exact"]) + ", reason=" + string(status["dynamic_reason"])
+			if s.console.level >= logDebug && len(status["requested_width"]) != 0 && len(status["capture_width"]) != 0 {
+				layout := fmt.Sprintf("%dx%d, capture %dx%d, exact=%t",
+					number(status, "requested_width"), number(status, "requested_height"),
+					number(status, "capture_width"), number(status, "capture_height"), string(status["dynamic_exact"]) == "true")
 				if s.lastLayout.Swap(layout) != layout {
-					log.Printf("Display request %s, graphics=%s, encoder=%s", layout, status["negotiated_codec"], status["encoder"])
+					s.console.printf(logDebug, "Display request %s", layout)
 				}
 			}
 			// Count real RDP graphics bytes only. A browser-side datagram or
@@ -367,6 +381,7 @@ func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	s.opened.Store(true)
+	s.console.printf(logTrace, "WebSocket stream open")
 	go s.pump(c, false, func(b []byte) error {
 		deadline, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 		defer cancel()

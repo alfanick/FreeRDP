@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"mime"
 	"net"
 	"net/http"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +23,7 @@ type diagnostics struct {
 	source, udpSource, ice     string
 	streamFault, udpFault      string
 	udpOpened, browserReported bool
+	announced, announcedUDP    bool
 	pressure                   uint64
 	shadow                     string
 	sampled, ended             time.Time
@@ -85,17 +84,10 @@ func (s *session) sample(status map[string]json.RawMessage) {
 	if status["udp_ready"] == nil && status["udp_gfx"] == nil {
 		return
 	}
-	number := func(key string) uint64 {
-		value, err := strconv.ParseUint(string(status[key]), 10, 64)
-		if err != nil {
-			return 0
-		}
-		return value
-	}
 	summary := fmt.Sprintf("udp_ready=%t udp_version=%d udp_media=%t udp_sent=%d udp_received=%d udp_gfx=%d udp_camera=%d udp_speaker=%d udp_mic=%d retransmits=%d queued_bytes=%d pending_frames=%d",
-		string(status["udp_ready"]) == "true", number("udp_version"), string(status["udp_media"]) == "true",
-		number("udp_sent"), number("udp_received"), number("udp_gfx"), number("udp_camera"),
-		number("udp_speaker"), number("udp_mic"), number("retransmits"), number("queued_bytes"), number("pending_frames"))
+		string(status["udp_ready"]) == "true", number(status, "udp_version"), string(status["udp_media"]) == "true",
+		number(status, "udp_sent"), number(status, "udp_received"), number(status, "udp_gfx"), number(status, "udp_camera"),
+		number(status, "udp_speaker"), number(status, "udp_mic"), number(status, "retransmits"), number(status, "queued_bytes"), number(status, "pending_frames"))
 	s.diag.mu.Lock()
 	s.diag.shadow, s.diag.sampled = summary, time.Now()
 	s.diag.mu.Unlock()
@@ -120,8 +112,24 @@ func (s *session) summary() string {
 }
 
 func (s *session) report() {
-	if line := s.summary(); line != "" {
-		log.Print(line)
+	line := s.summary()
+	if line == "" || s.console.level == normal {
+		return
+	}
+	if s.console.level >= logInfo {
+		s.console.printf(logInfo, "%s", line)
+		return
+	}
+	d := &s.diag
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch d.source {
+	case "", "api-close", "relay-shutdown", "channel-closed", "rtc-closed":
+	default:
+		s.console.printf(logError, "Web session ended: %s", d.source)
+	}
+	if d.udpSource != "" && d.udpSource != "channel-closed" {
+		s.console.printf(logWarn, "RDP datagram channel ended: %s", d.udpSource)
 	}
 }
 
@@ -166,7 +174,11 @@ func (r *relay) diagnostic(w http.ResponseWriter, req *http.Request) {
 	d.browserReported = true
 	d.mu.Unlock()
 	if logCode {
-		log.Printf("Web browser diagnostic mode=%s transport=%s code=%s", s.mode(), s.transport, body)
+		level := logError
+		if string(body) == "pagehide" || string(body) == "user-close" {
+			level = logInfo
+		}
+		s.console.printf(level, "Web browser diagnostic mode=%s transport=%s code=%s", s.mode(), s.transport, body)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

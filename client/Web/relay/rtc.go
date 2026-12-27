@@ -4,11 +4,13 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/netip"
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -16,6 +18,9 @@ import (
 // tests even the ICE sockets are loopback-only.
 func rtcAPI(local bool, self net.IP) *webrtc.API {
 	var cfg webrtc.SettingEngine
+	// Pion can otherwise print unfiltered peer addresses even without an
+	// explicit log level. The relay reports fixed transport states below.
+	cfg.LoggerFactory = &logging.DefaultLoggerFactory{Writer: io.Discard}
 	cfg.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	cfg.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	cfg.SetIncludeLoopbackCandidate(local)
@@ -43,6 +48,7 @@ func (r *relay) answer(req context.Context, s *session, sdp string) *webrtc.Sess
 		s.diag.mu.Lock()
 		if s.ctx.Err() == nil {
 			s.diag.ice = state.String()
+			s.console.printf(logTrace, "WebRTC ICE %s", state.String())
 		}
 		s.diag.mu.Unlock()
 	})
@@ -143,6 +149,7 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 		}
 	})
 	dc.OnOpen(func() {
+		s.console.printf(logTrace, "WebRTC channel open, datagrams=%t", udp)
 		if !udp {
 			s.opened.Store(true)
 		} else {

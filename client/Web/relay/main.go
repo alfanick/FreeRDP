@@ -26,6 +26,7 @@ import (
 )
 
 type options struct {
+	console                                  console
 	local, funnel, buildOnly                 bool
 	port, monitor                            int
 	display, shadow, relayOnly, assets, mode string
@@ -33,6 +34,7 @@ type options struct {
 
 func parseOptions() (options, error) {
 	var o options
+	flag.Func("log-level", "enable diagnostics: error, warn, info, debug or trace", o.console.level.set)
 	flag.BoolVar(&o.local, "local", false, "isolated tests only, HTTP on 127.0.0.1, no Tailscale")
 	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
 	flag.IntVar(&o.port, "port", 0, "local test HTTP port (default random)")
@@ -84,8 +86,6 @@ type child struct {
 func startChild(cmd *exec.Cmd) (*child, error) {
 	c := &child{cmd: cmd, done: make(chan struct{})}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	serverCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := &relay{
-		ctx: serverCtx, origin: origin, token: secret(), backend: t,
+		ctx: serverCtx, origin: origin, token: secret(), backend: t, console: o.console,
 		assets: assets, public: o.funnel, workerArgv: []string{workerPath},
 	}
 	if !o.funnel {
@@ -321,7 +321,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	}
 	defer r.shutdown()
 	httpd := &http.Server{
-		Handler: r, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 12 * time.Second,
+		Handler: r, ErrorLog: log.New(io.Discard, "", 0), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 12 * time.Second,
 		WriteTimeout: 40 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 	}
 	defer httpd.Close()

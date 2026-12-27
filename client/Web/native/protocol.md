@@ -1,0 +1,83 @@
+# Native viewer protocol v1
+
+The relay opens a connected Unix stream socket on descriptor 3 of a new
+`web-native` worker for each viewer. The worker opens one NLA connection to
+a certificate-pinned Shadow server on IPv4 loopback. Browser-facing security
+and transport belong to the relay. This version enables graphics and display control only.
+
+All integers are little endian. Each record has a 32-bit payload length
+excluding that length field. Read the ordered stream across arbitrary chunk
+boundaries. The relay adds the prefix to the browser's 8-byte input messages.
+Commands and frames may span many transport chunks.
+
+## Relay initialization
+
+The first record is private to the relay and worker. Its first byte is 0
+for version 1. A flags byte follows, then three 16-bit values for initial
+width, height and port. Four NUL-terminated ASCII strings follow, in order,
+for `127.0.0.1`, user, password and the hexadecimal SHA-256 certificate
+fingerprint. Maximum payload length is 1024 bytes. Never forward this record
+to the viewer.
+
+Flag values 1, 2 and 4 enable AVC420, HEVC420 and raw Progressive respectively.
+They can be combined. Progressive with native decoding and compressed
+opaque RGBA updates is the fallback. A later protocol version can select
+another initialization opcode. Reserve separate commands and explicit
+capability negotiation for future device channels.
+
+## Viewer input
+
+Each message is four unsigned 16-bit values, `type, flags, x, y`.
+
+| Type | Flags | x | y |
+| --- | --- | --- | --- |
+| 1 pointer | RDP pointer flags | desktop x | desktop y |
+| 2 scan code | 0x100 extended, 0x8000 release | scan code | 0 |
+| 3 Unicode | 0x8000 release | UTF-16 unit | 0 |
+| 4 resize | 0 | width, even | height |
+| 5 presented | 0 | low half of frame ID | high half |
+| 6 disconnect | 0 | 0 | 0 |
+
+Dimensions are 200–8192 pixels each with at most 16,777,216 pixels in total.
+The worker tracks pressed keys and buttons for release on disconnect.
+
+## Worker output
+
+Payloads start with one opcode byte. All remaining numeric fields are
+unsigned 16-bit unless specified. Coordinates are desktop pixels. Rectangles
+use exclusive right and bottom edges. The maximum packet is 68 MiB.
+
+| Opcode | Fields |
+| --- | --- |
+| 1 create desktop | width, height |
+| 2 AVC420, 3 HEVC420 | x, y, width, height, rect count, that many (left, top, right, bottom) rectangles, original Annex B bytes |
+| 4 pixels | x, y, width, height, zlib-wrapped DEFLATE of RGBA rows with no stride padding |
+| 5 copy | source x, source y, width, height, destination x, destination y |
+| 6 fill | x, y, width, height, then four RGBA bytes |
+| 7 cursor | width, height, hotspot x, hotspot y, uncompressed RGBA bytes. Width 0 hides, 65535 restores the default arrow |
+| 8 end frame | frame ID (32-bit) |
+| 9 connected | no other fields |
+| 10 error | UTF-8 text |
+| 11 Progressive | surface ID, width, height, frame ID (32-bit), original Progressive payload |
+
+Recreate the decoder state on every opcode 1, including equal-size surface
+replacements. Composite in command order. Source and destination of a copy
+can overlap. Apply video only to its dirty rectangles. Return one ordered
+presentation acknowledgement per end-frame ID after drawing. The worker
+forwards only matching acknowledgements to RDP and bounds the queue at
+256 outstanding frames. Input and cursor updates may occur between frames.
+
+## Isolated regression check
+
+Build the native worker with `bash client/Web/build-host.sh` and the X11
+[reference server](../bench/native.md). With those dependencies available,
+including OpenSSL and Xvfb, run from the repository root.
+
+```bash
+python3 -B client/Web/native/test_worker.py build-web/native/baseline
+```
+
+The check uses a private network namespace, an authenticated Xvfb display,
+temporary certificates and disposable credentials. It validates the pin,
+keyboard and pointer events, both Progressive paths, and H.264. Pass
+`--hevc` to also require an HEVC-capable server.

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -34,11 +35,12 @@ func validSize(w, h uint16) bool {
 // The local worker is the only RDP client in viewer mode. Only the private
 // socketpair carries these credentials, never the command line or browser.
 type worker struct {
-	argv    []string
-	runtime string
-	init    []byte
-	mu      sync.Mutex
-	done    chan struct{}
+	argv       []string
+	runtime    string
+	init       []byte
+	mu         sync.Mutex
+	done       chan struct{}
+	keyPresses atomic.Uint64
 }
 
 func newWorker(argv []string, t target, v viewerOffer) (*worker, error) {
@@ -97,13 +99,30 @@ func viewerInput(b []byte) bool {
 		return false
 	}
 	switch binary.LittleEndian.Uint16(b) {
-	case 1, 2, 3, 5, 6:
+	case 1, 5, 6:
 		return true
+	case 2: // Set-1 scan, release and extended flags only.
+		return binary.LittleEndian.Uint16(b[2:])&^0x8100 == 0 && binary.LittleEndian.Uint16(b[4:]) <= 255
+	case 3: // UTF-16 code unit, release flag only.
+		return binary.LittleEndian.Uint16(b[2:])&^0x8000 == 0
 	case 4:
 		return validSize(binary.LittleEndian.Uint16(b[4:]), binary.LittleEndian.Uint16(b[6:]))
 	default:
 		return false
 	}
+}
+
+// The counter belongs to this viewer alone. Count only valid presses once
+// their entire record reached the worker socket. No input contents are saved.
+func (w *worker) writeInput(dst io.Writer, b []byte) bool {
+	if !viewerInput(b) || writePacket(dst, b) != nil {
+		return false
+	}
+	typ := binary.LittleEndian.Uint16(b)
+	if (typ == 2 || typ == 3) && binary.LittleEndian.Uint16(b[2:])&0x8000 == 0 {
+		w.keyPresses.Add(1)
+	}
+	return true
 }
 
 func (w *worker) start(ctx context.Context) (net.Conn, error) {

@@ -41,6 +41,13 @@ Each message is four unsigned 16-bit values, `type, flags, x, y`.
 Dimensions are 200–8192 pixels each with at most 16,777,216 pixels in total.
 The worker tracks pressed keys and buttons for release on disconnect.
 
+For viewer sessions, `/api/stats` includes `key_presses`. It counts valid type 2
+and 3 press records after the relay writes them to the worker socket. Repeats
+and individual UTF-16 units each count once. At disconnect the worker prints
+one total for presses accepted by FreeRDP while input was active. Neither
+counter proves a desktop application received the input. Diagnostics include
+no key values, characters or individual event times.
+
 ## Worker output
 
 Payloads start with one opcode byte. All remaining numeric fields are

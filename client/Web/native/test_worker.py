@@ -123,11 +123,12 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
         await_ready(server, lambda: b"%lo" in run("ss", "-lnt", f"sport = :{PORT}"))
         local, child = socket.socketpair()
         stack.callback(local.close)
+        log = stack.enter_context(tempfile.TemporaryFile())
         with child:
             worker = start(
                 sys.executable, "-c",
                 "import os,sys; os.dup2(int(sys.argv[1]), 3); os.execl(sys.argv[2], sys.argv[2])",
-                str(child.fileno()), binary, pass_fds=(child.fileno(),),
+                str(child.fileno()), binary, pass_fds=(child.fileno(),), stderr=log,
             )
         local.settimeout(5)
         fields = ["127.0.0.1", "tester", password, pin, ""]
@@ -138,7 +139,7 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
             print("ok: rejected mismatched SHA-256 pin")
             return
 
-        seen, events = set(), set()
+        seen, events = set(), []
         frames = 0
         deadline = time.monotonic() + 10
         while frames < 4 and time.monotonic() < deadline:
@@ -166,19 +167,25 @@ def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
                 frames += 1
                 send(local, struct.pack("<HH", 5, 0) + msg[1:])
                 if frames == 1:
-                    for event in [(1, 0x800, 100, 160), (2, 0, 0x1E, 0), (2, 0x8000, 0x1E, 0)]:
-                        send(local, struct.pack("<4H", *event))
+                    send(local, struct.pack("<4H", 1, 0x800, 100, 160))
+                    for kind, flags_in, code in [(2, 0, 0x1E), (2, 0x100, 0x4B), (3, 0, ord("b"))]:
+                        for release in (0, 0x8000):
+                            send(local, struct.pack("<4H", kind, flags_in | release, code, 0))
                 app.draw_text(gc, 20, 80, f"RDP test {frames}")
                 app.fill_rectangle(gc, 30 * frames, 100, 90, 8 if charts else 320)
                 source.sync()
                 while source.pending_events():
-                    events.add(source.next_event().type)
+                    events.append(source.next_event().type)
         send(local, struct.pack("<4H", 6, 0, 0, 0))
         expected = {0: 4, 1: 2, 3: 3, 4: 11}[flags]
         if worker.wait(timeout=5) or frames < 4 or not {1, 9, expected} <= seen:
             raise RuntimeError(f"flags {flags}: incomplete session, saw {seen}")
-        if not {X.MotionNotify, X.KeyPress, X.KeyRelease} <= events:
-            raise RuntimeError(f"missing input event, saw {events}")
+        log.seek(0)
+        totals = [line.strip() for line in log if line.startswith(b"web-native: key_presses=")]
+        if totals != [b"web-native: key_presses=3"]:
+            raise RuntimeError("invalid worker key press summary")
+        if X.MotionNotify not in events or min(events.count(X.KeyPress), events.count(X.KeyRelease)) < 3:
+            raise RuntimeError("missing synthetic pointer or keyboard events")
         print(f"ok: X11 depth {depth}, flags {flags}, opcodes {sorted(seen)}, input and disconnect")
 
 

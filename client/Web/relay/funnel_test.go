@@ -73,12 +73,12 @@ func TestFunnelOnlyViewer(t *testing.T) {
 	} {
 		post(t, r, "offer", offer, 403)
 	}
-	for _, name := range []string{"freerdp.js", "freerdp.wasm", "SAM", "tiles.wasm", "tiles.js", "viewport.js", "color.js"} {
+	for _, name := range []string{"freerdp.js", "freerdp.wasm", "SAM", "tiles.wasm", "tiles.js", "viewport.js", "color.js", "keys.css", "keys.js"} {
 		check(t, os.WriteFile(filepath.Join(r.assets.Name(), name), []byte("asset"), 0600))
 		req := httptest.NewRequest("GET", r.origin.String()+"/"+name, nil)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if (w.Code == 200) != (strings.HasPrefix(name, "tiles.") || name == "viewport.js" || name == "color.js") {
+		if (w.Code == 200) != (strings.HasPrefix(name, "tiles.") || name == "viewport.js" || name == "color.js" || name == "keys.css" || name == "keys.js") {
 			t.Fatalf("unexpected %d for %s", w.Code, name)
 		}
 	}

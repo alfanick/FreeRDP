@@ -140,7 +140,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		if r.public {
 			switch name {
-			case "index.html", "client.js", "viewer.js", "input.js", "relay.js", "viewport.js", "color.js", "style.css", "tiles.js", "tiles.wasm":
+			case "index.html", "client.js", "viewer.js", "input.js", "keys.js", "keys.css", "relay.js", "viewport.js", "color.js", "style.css", "tiles.js", "tiles.wasm":
 			default:
 				http.NotFound(w, req)
 				return
@@ -290,6 +290,9 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			"viewer": s.worker != nil, "transport": s.transport, "uptime": int(time.Since(s.started).Seconds()),
 			"tcpRx": s.tcpRx.Load(), "tcpTx": s.tcpTx.Load(), "udpRx": s.udpRx.Load(), "udpTx": s.udpTx.Load(),
 		}
+		if s.worker != nil {
+			stats["key_presses"] = s.worker.keyPresses.Load()
+		}
 		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
 			// A perfectly sized GFX canvas can still be showing a scaled
 			// fallback. Report the source and target once per layout change.
@@ -395,7 +398,7 @@ func (s *session) write(c net.Conn, b []byte, udp bool) bool {
 		s.udpTx.Add(uint64(n))
 	} else {
 		if s.worker != nil {
-			if !viewerInput(b) || writePacket(c, b) != nil {
+			if !s.worker.writeInput(c, b) {
 				return false
 			}
 		} else if writeFull(c, b) != nil {

@@ -83,6 +83,7 @@ type response struct {
 	Session                    string
 	Answer                     *webrtc.SessionDescription
 	TCPRx, TCPTx, UDPRx, UDPTx uint64
+	KeyPresses                 *uint64 `json:"key_presses"`
 	UDPGfx                     *uint64 `json:"udp_gfx"`
 	RDPTransport               string  `json:"rdp_transport"`
 	CaptureWidth               uint32  `json:"capture_width"`
@@ -242,7 +243,7 @@ func TestWebRTC(t *testing.T) {
 	}
 	body := map[string]string{"session": o.Session}
 	stats := post(t, r, "stats", body, 200)
-	if int(stats.TCPRx) != len(tx) || stats.TCPTx != stats.TCPRx || int(stats.UDPTx) != len(datagram) || stats.UDPRx != stats.UDPTx {
+	if stats.KeyPresses != nil || int(stats.TCPRx) != len(tx) || stats.TCPTx != stats.TCPRx || int(stats.UDPTx) != len(datagram) || stats.UDPRx != stats.UDPTx {
 		t.Fatal("invalid counters")
 	}
 	post(t, r, "close", body, 204)

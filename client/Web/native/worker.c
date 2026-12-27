@@ -4,6 +4,7 @@
 #include "worker.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -45,6 +46,7 @@ static struct
 	DispClientContext* display;
 	BOOL canResize;
 	UINT16 width, height;
+	UINT64 keyPresses;
 	BOOL keys[2][256];
 	BYTE unicode[UINT16_MAX + 1];
 	UINT16 buttons, x, y;
@@ -182,13 +184,17 @@ static BOOL dispatch(rdpInput* input, const BYTE* p)
 		case 2:
 			if (x > UINT8_MAX || (flags & ~(KBD_FLAGS_RELEASE | KBD_FLAGS_EXTENDED)))
 				return FALSE;
+			if (!freerdp_input_send_keyboard_event(input, flags, x))
+				return FALSE;
 			web.keys[!!(flags & KBD_FLAGS_EXTENDED)][x] = !(flags & KBD_FLAGS_RELEASE);
-			return freerdp_input_send_keyboard_event(input, flags, x);
+			break;
 		case 3:
 			if (flags & ~KBD_FLAGS_RELEASE)
 				return FALSE;
+			if (!freerdp_input_send_unicode_keyboard_event(input, flags, x))
+				return FALSE;
 			web.unicode[x] = !(flags & KBD_FLAGS_RELEASE);
-			return freerdp_input_send_unicode_keyboard_event(input, flags, x);
+			break;
 		case 4:
 			if (!valid_size(x, y) || (x & 1))
 				return FALSE;
@@ -203,6 +209,11 @@ static BOOL dispatch(rdpInput* input, const BYTE* p)
 		default:
 			return FALSE;
 	}
+	/* FreeRDP can report success for skipped events during reactivation. */
+	if (!(flags & KBD_FLAGS_RELEASE) && freerdp_is_active_state(input->context) &&
+	    !freerdp_settings_get_bool(input->context->settings, FreeRDP_SuspendInput))
+		web.keyPresses++;
+	return TRUE;
 }
 
 static BOOL read_input(rdpContext* context)
@@ -461,7 +472,10 @@ int main(void)
 out:
 	SecureZeroMemory(&config, sizeof(config));
 	if (active)
+	{
 		release_input(ctx->input);
+		fprintf(stderr, "web-native: key_presses=%" PRIu64 "\n", web.keyPresses);
+	}
 	if (failure && !web.stop)
 	{
 		const BYTE error = WEB_ERROR;

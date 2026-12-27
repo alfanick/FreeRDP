@@ -16,6 +16,18 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+// Synthetic pointer, ordinary and extended key pairs, UTF-16 pair and frame ACK.
+var viewerEvents = [][]byte{
+	{1, 0, 0, 0, 5, 0, 6, 0},
+	{2, 0, 0, 0, 30, 0, 0, 0},
+	{2, 0, 0, 128, 30, 0, 0, 0},
+	{2, 0, 0, 1, 75, 0, 0, 0},
+	{2, 0, 0, 129, 75, 0, 0, 0},
+	{3, 0, 0, 0, 196, 1, 0, 0},
+	{3, 0, 0, 128, 196, 1, 0, 0},
+	{5, 0, 0, 0, 12, 0, 0, 0},
+}
+
 // Exercise the real inherited FD and process lifetime with an isolated worker.
 func TestWorkerProcess(t *testing.T) {
 	if os.Args[len(os.Args)-1] != "worker-test" {
@@ -42,9 +54,10 @@ func TestWorkerProcess(t *testing.T) {
 	if len(fields) != 5 || string(fields[0]) != "127.0.0.1" || len(fields[2]) != 43 {
 		t.Fatal("invalid credentials")
 	}
-	input := read()
-	if !bytes.Equal(input, []byte{1, 0, 0, 0, 5, 0, 6, 0}) {
-		t.Fatal("bad input packet")
+	for _, want := range viewerEvents {
+		if !bytes.Equal(read(), want) {
+			t.Fatal("bad input packet")
+		}
 	}
 	check(t, writePacket(fd, bytes.Repeat([]byte{0x25}, chunk*3+1)))
 	// A cancelled browser session must close FD 3.
@@ -98,7 +111,10 @@ func viewerBridge(t *testing.T, rtc, public bool) {
 		t.Fatal("unexpected viewer bootstrap")
 	}
 	post(t, r, "offer", params, 409)
-	mouse := []byte{1, 0, 0, 0, 5, 0, 6, 0}
+	body := map[string]string{"session": o.Session}
+	if count := post(t, r, "stats", body, 200).KeyPresses; count == nil || *count != 0 {
+		t.Fatal("expected a fresh key counter")
+	}
 	if rtc {
 		check(t, pc.SetRemoteDescription(*o.Answer))
 		select {
@@ -106,13 +122,17 @@ func viewerBridge(t *testing.T, rtc, public bool) {
 		case <-ctx.Done():
 			t.Fatal("open timeout")
 		}
-		check(t, dc.Send(mouse))
+		for _, evt := range viewerEvents {
+			check(t, dc.Send(evt))
+		}
 	} else {
 		ws, _, err := websocket.Dial(ctx, "ws://"+r.origin.Host+"/api/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{r.origin.String()}}})
 		check(t, err)
 		defer ws.CloseNow()
 		check(t, ws.Write(ctx, websocket.MessageText, []byte(o.Session)))
-		check(t, ws.Write(ctx, websocket.MessageBinary, mouse))
+		for _, evt := range viewerEvents {
+			check(t, ws.Write(ctx, websocket.MessageBinary, evt))
+		}
 		go func() {
 			for {
 				_, data, err := ws.Read(ctx)
@@ -138,9 +158,8 @@ func viewerBridge(t *testing.T, rtc, public bool) {
 	if binary.LittleEndian.Uint32(result) != chunk*3+1 || !bytes.Equal(result[4:], bytes.Repeat([]byte{0x25}, chunk*3+1)) {
 		t.Fatal("bad fragmented stream")
 	}
-	body := map[string]string{"session": o.Session}
 	stats := post(t, r, "stats", body, 200)
-	if stats.TCPTx != 8 || stats.TCPRx != uint64(len(result)) || stats.UDPRx != 0 {
+	if stats.KeyPresses == nil || *stats.KeyPresses != 3 || stats.TCPTx != uint64(8*len(viewerEvents)) || stats.TCPRx != uint64(len(result)) || stats.UDPRx != 0 {
 		t.Fatal("incorrect viewer stats")
 	}
 	if rtc {
@@ -178,3 +197,24 @@ func TestViewerInput(t *testing.T) {
 		t.Fatal("valid resize rejected")
 	}
 }
+
+func TestViewerRejectKey(t *testing.T) {
+	w := &worker{}
+	for _, bad := range [][]byte{
+		{2, 0, 0, 2, 30, 0, 0, 0}, // Invalid scan flags.
+		{2, 0, 0, 0, 30, 1, 0, 0}, // Scan code outside the permitted range.
+		{3, 0, 0, 1, 42, 0, 0, 0}, // Invalid Unicode flags.
+	} {
+		if w.writeInput(io.Discard, bad) {
+			t.Fatal("invalid key event accepted")
+		}
+	}
+	// A short write must not count a delivered press.
+	if w.writeInput(shortWriter{}, viewerEvents[1]) || w.keyPresses.Load() != 0 {
+		t.Fatal("counted an undelivered key")
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write([]byte) (int, error) { return 0, nil }

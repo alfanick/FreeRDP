@@ -5,17 +5,22 @@ import { enableInput } from './input.js';
 const token = location.hash.slice(1);
 history.replaceState(null, '', location.pathname + location.search);
 const query = new URLSearchParams(location.search);
-const mode = ['stream', 'websocket'].includes(query.get('mode')) ? query.get('mode') : 'auto';
+const requestedMode = query.get('mode');
+const mode = ['viewer-ws', 'wasm', 'stream', 'udp', 'auto', 'websocket'].includes(requestedMode)
+  ? requestedMode : 'viewer';
+const viewer = mode === 'viewer' || mode === 'viewer-ws';
+const tiles = viewer && query.get('tiles') !== 'off' && window.crossOriginIsolated &&
+  typeof SharedArrayBuffer === 'function' && typeof WebAssembly === 'object';
 const codec = ['h264', 'progressive'].includes(query.get('codec')) ? query.get('codec') : 'auto';
 const byId = id => document.getElementById(id);
 const canvas = byId('screen'), viewport = byId('viewport');
 const context = canvas.getContext('2d', { alpha: false });
 const controls = byId('controls');
 const stats = {
-  state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
+  mode, viewer, tiles: false, state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
   width: 0, height: 0, fps: 0, tcpRx: 0, tcpTx: 0, udpRx: 0, udpTx: 0, uptime: 0,
   format: '', preference: '', mbps: 0, encoder: '', hardware: null,
-  udp_gfx: 0, udp_ready: false, rdp_transport: '', negotiated_codec: '', rtt_ms: null
+  udp_gfx: 0, udp_ready: false, rdp_transport: '', negotiated_codec: '', rtt_ms: null, relay_rtt_ms: null
 };
 let client, relay, scratch, image, releaseKeys, resizeTimer, interval, startupTimer, stopTimer;
 let receivePtr = 0, finished = false, cleanup, requested = [];
@@ -23,14 +28,18 @@ let receivePtr = 0, finished = false, cleanup, requested = [];
 function publish() {
   window.consoleRDPStats = Object.freeze({ ...stats });
   if (byId('stats').hidden) return;
+  byId('endpoint').textContent = viewer ? 'Native gateway' : 'Browser · WASM';
   byId('transport').textContent = stats.transport === 'webrtc' ? 'WebRTC' : 'WebSocket';
+  byId('relay-rtt').textContent = stats.relay_rtt_ms === null ? '—' : stats.relay_rtt_ms + ' ms';
+  byId('rtt-label').textContent = viewer ? 'Local RDP RTT' : 'RDP round trip';
   byId('rdp').textContent = stats.udp ? 'TCP + UDP' :
     stats.udp_ready ? 'UDP ready' : stats.rdp_transport || (relay?.datagrams ? 'Unconfirmed' : 'TCP');
   byId('codec').textContent = stats.codec || stats.negotiated_codec || 'Negotiating…';
   byId('encoder').textContent = stats.encoder === 'hardware' ? 'Hardware' :
     stats.encoder ? stats.encoder + (stats.hardware ? ' · HW' : '') : '—';
   byId('rtt').textContent = stats.rtt_ms === null ? '—' : stats.rtt_ms + ' ms';
-  byId('decoder').textContent = stats.format ? 'WebCodecs · ' + stats.format : 'WASM';
+  byId('decoder').textContent = stats.format ? 'WebCodecs · ' + stats.format :
+    stats.tiles ? 'Progressive · WASM' : viewer ? 'Canvas' : 'WASM';
   byId('resolution').textContent = stats.width + ' × ' + stats.height;
   byId('fps').textContent = stats.fps + ' fps';
   byId('rate').textContent = stats.mbps.toFixed(2) + ' Mbps';
@@ -73,10 +82,17 @@ function reload() {
 async function decoderFailed(name) {
   if (finished || stopTimer || codec === 'progressive') return;
   // A browser may accept a probe and reject the actual stream profile. Retry
-  // at most once per codec, always with a fresh WASM runtime and RDP session.
+  // at most once per codec, always with a fresh decoder and RDP session.
   const fallback = name?.startsWith('hvc') && codec === 'auto' ? 'h264' : 'progressive';
   query.set('codec', fallback);
   await end('Retrying with a compatible decoder…', false, false);
+  reload();
+}
+
+async function tileFailed() {
+  if (finished || stopTimer || !tiles) return;
+  query.set('tiles', 'off');
+  await end('Retrying with server-side tile decoding…', false, false);
   reload();
 }
 
@@ -154,11 +170,11 @@ function webResize(w, h) {
   publish();
 }
 
-function webPaint(x, y, w, h, stride, ptr) {
+function webPaint(x, y, w, h, stride, ptr, heap = client.HEAPU8) {
   if (finished || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > canvas.width || y + h > canvas.height) return;
   // ImageData does not accept shared WASM memory. Copy just the dirty rows
   // while the worker holds the GDI surface and reuse one packed backing store.
-  const heap = client.HEAPU8, row = w * 4, size = row * h;
+  const row = w * 4, size = row * h;
   if (ptr < 0 || stride < row || ptr + (h - 1) * stride + row > heap.length) return;
   if (image?.width !== w || image.height !== h) {
     if (!scratch || scratch.length < size) scratch = new Uint8ClampedArray(size);
@@ -167,6 +183,13 @@ function webPaint(x, y, w, h, stride, ptr) {
   if (stride === row) scratch.set(heap.subarray(ptr, ptr + size));
   else for (let i = 0; i < h; i++, ptr += stride) scratch.set(heap.subarray(ptr, ptr + row), i * row);
   context.putImageData(image, x, y);
+  if (viewer) stats.tiles = true;
+  painted(viewer ? 'Progressive' : '');
+}
+
+function painted(codec) {
+  if (finished) return;
+  if (codec && (codec !== 'Progressive' || !stats.format)) stats.codec = codec;
   if (++stats.paints === 1) {
     clearTimeout(startupTimer);
     state('connected', '');
@@ -184,7 +207,8 @@ function webCursor(w, h, x, y, ptr) {
   const cursor = document.createElement('canvas');
   cursor.width = w;
   cursor.height = h;
-  const pixels = new Uint8ClampedArray(client.HEAPU8.slice(ptr, ptr + w * h * 4).buffer);
+  const pixels = viewer ? new Uint8ClampedArray(ptr.buffer, ptr.byteOffset, w * h * 4) :
+    new Uint8ClampedArray(client.HEAPU8.slice(ptr, ptr + w * h * 4).buffer);
   cursor.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0);
   canvas.style.cursor = 'url(' + cursor.toDataURL() + ') ' + x + ' ' + y + ', default';
 }
@@ -209,8 +233,12 @@ function startStats() {
     if (polling || document.hidden) return;
     polling = true;
     try {
+      const sent = performance.now();
       const report = await relay.stats();
       if (finished) return;
+      // This includes server processing. The gateway's RDP ping is local
+      // and cannot describe the HTTP or WebRTC path from this browser.
+      stats.relay_rtt_ms = Math.round(performance.now() - sent);
       for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
                            'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms']) {
         if (field in report) stats[field] = report[field];
@@ -230,7 +258,9 @@ function startStats() {
 }
 
 function receive(udp, bytes) {
-  if (finished || !receivePtr) return;
+  if (finished) return;
+  if (viewer) return client.receive(bytes);
+  if (!receivePtr) return;
   if (udp && bytes.length > 2048) return;
   for (let i = 0; i < bytes.length; i += 16384) {
     const chunk = bytes.subarray(i, i + 16384);
@@ -277,42 +307,74 @@ async function fetchClient() {
   }
 }
 
+function loadScript(url) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = url;
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.append(script);
+  });
+}
+
+// Keep both full-client WASM assets off the viewer's request path.
+async function wasmClient(callbacks) {
+  const [wasmBinary] = await Promise.all([fetchClient(), loadScript('freerdp.js')]);
+  return createFreeRDP({ ...callbacks, wasmBinary,
+    onAbort: () => end('The WebAssembly client stopped.', true) });
+}
+
+async function viewerClient(callbacks) {
+  const { Viewer } = await import('./viewer.js');
+  return new Viewer({
+    ...callbacks, context, painted, loadScript, tileFailed, tiles,
+    frame: () => { stats.frames++; }
+  });
+}
+
 async function start() {
   if (!token) return end('Open the full link printed by run_web.', true, false);
-  if (!isSecureContext || !crossOriginIsolated || typeof SharedArrayBuffer !== 'function')
+  if (!isSecureContext)
+    return end('Use a trusted HTTPS link or localhost.', true, false);
+  if (!viewer && (!crossOriginIsolated || typeof SharedArrayBuffer !== 'function'))
     return end('Use a trusted HTTPS link or localhost. This browser needs cross-origin isolation for WebAssembly threads.', true, false);
-  if (!context || typeof createFreeRDP !== 'function')
-    return end('Could not load Console RDP. Check the web build.', true);
+  if (!context || (viewer && typeof DecompressionStream !== 'function'))
+    return end('This browser lacks canvas or compressed image support. Update the browser and try again.', true);
   startupTimer = setTimeout(() => end('Timed out waiting for the desktop.', true), 45000);
   const webHardware = {};
   relay = new Relay(token, receive, udp => {
     if (udp) client._web_udp_eof();
     else end('Lost the connection to the desktop.', true);
   });
+  const callbacks = {
+    webHardware, webPaint, webResize, webCursor, webStatus, webStats,
+    webSend: (udp, bytes) => relay.send(udp, bytes),
+    webDecoder: (name, format, preference) => {
+      stats.format = format || 'VideoFrame';
+      stats.preference = preference;
+    },
+    webDecoderError: decoderFailed
+  };
   const [module, avc, hevc] = await Promise.all([
-    createFreeRDP({
-      wasmBinary: await fetchClient(),
-      webHardware, webPaint, webResize, webCursor, webStatus, webStats,
-      webSend: (udp, bytes) => relay.send(udp, bytes),
-      webDecoder: (name, format, preference) => {
-        stats.format = format;
-        stats.preference = preference;
-      },
-      webDecoderError: decoderFailed,
-      onAbort: () => end('The WebAssembly client stopped.', true)
-    }),
+    viewer ? viewerClient(callbacks) : wasmClient(callbacks),
     probe('avc1.42e01f', webHardware),
     codec === 'auto' && probe('hvc1.1.6.L93.B0', webHardware)
   ]);
   if (finished) return;
   client = module;
-  receivePtr = client._malloc(16384);
-  if (!receivePtr) return end('Could not allocate the receive buffer.', true);
+  if (!viewer) {
+    receivePtr = client._malloc(16384);
+    if (!receivePtr) return end('Could not allocate the receive buffer.', true);
+  }
   state('connecting', 'Opening the desktop link…');
-  const target = await relay.connect(mode);
+  requested = displaySize();
+  const [width, height] = requested;
+  const transport = mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
+    mode === 'auto' || mode === 'udp' ? 'auto' : 'stream';
+  const target = await relay.connect(transport, viewer ? { viewer, width, height, avc, hevc, tiles } : {});
   if (finished) return;
   stats.transport = relay.pc ? 'webrtc' : 'websocket';
-  requested = displaySize();
+  if (viewer) return startStats();
   const flags = (avc ? 1 : 0) | (hevc ? 2 : 0) | (relay.datagrams ? 4 : 0);
   const ok = client.ccall('web_start', 'number',
     ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'string'],

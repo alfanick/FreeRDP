@@ -8,7 +8,6 @@
   <title>Console RDP</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
-  <script defer src="freerdp.js"></script>
   <script type="module" src="client.js"></script>
 </head>
 <body data-state="connecting">
@@ -49,9 +48,11 @@
         </button>
       </nav>
       <dl id="stats" hidden>
+        <dt>RDP client</dt><dd id="endpoint"></dd>
         <dt>Browser link</dt><dd id="transport"></dd>
+        <dt title="Time for the browser’s HTTP statistics request, including relay processing">Relay round trip</dt><dd id="relay-rtt"></dd>
         <dt>RDP transport</dt><dd id="rdp"></dd>
-        <dt>Round trip</dt><dd id="rtt"></dd>
+        <dt id="rtt-label">RDP round trip</dt><dd id="rtt"></dd>
         <dt>Graphics</dt><dd id="codec"></dd>
         <dt>Encoder</dt><dd id="encoder"></dd>
         <dt>Decoder</dt><dd id="decoder"></dd>

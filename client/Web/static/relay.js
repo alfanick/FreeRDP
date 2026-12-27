@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The relay transports RDP bytes. Browser WebRTC and RDP multitransport
-// are separate layers. Only the second data channel carries RDP datagrams.
+// Viewer commands share an ordered channel. The optional WASM client
+// transports RDP bytes and can request a second channel for RDP datagrams.
 const CHUNK = 16384;
 const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUE = 8 * HIGH_WATER;
@@ -54,52 +54,56 @@ export class Relay {
     if (!closing) return response.json();
   }
 
-  async connect(mode) {
+  async connect(mode, options = {}) {
     if (mode !== 'websocket' && window.RTCPeerConnection) {
       try {
-        return await this.rtc(mode === 'auto');
+        return await this.rtc(mode === 'auto' && !options.viewer, options);
       } catch (error) {
         await this.release();
         if (error.refused || this.stopped) throw error;
       }
     }
-    const offer = await this.request('offer', { type: 'websocket' });
+    const offer = await this.request('offer', { type: 'websocket', ...options });
     this.session = offer.session;
     if (this.stopped) return this.release();
     const url = new URL('/api/ws', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     this.stream = new WebSocket(url);
-    this.stream.binaryType = 'arraybuffer';
+    this.listen(this.stream, false);
     await waitFor(this.stream, 'open', () => this.stream.readyState === WebSocket.OPEN, 10000);
     this.stream.send(this.session);
-    this.install(this.stream, false);
+    this.stream.onerror = this.stream.onclose = () => this.fail();
     return offer;
   }
 
-  async rtc(udp) {
+  async rtc(udp, options) {
     const pc = this.pc = new RTCPeerConnection({ iceServers: [] });
-    const stream = this.stream = pc.createDataChannel('rdp', { ordered: true });
-    if (udp) this.datagrams = pc.createDataChannel('rdp-udp', { ordered: false, maxRetransmits: 0 });
+    const stream = this.stream = pc.createDataChannel(options.viewer ? 'viewer-v1' : 'rdp', { ordered: true });
+    // A gateway can already be sending its first frame during the open event.
+    this.listen(stream, false);
+    if (udp) {
+      this.datagrams = pc.createDataChannel('rdp-udp', { ordered: false, maxRetransmits: 0 });
+      this.listen(this.datagrams, true);
+    }
     await pc.setLocalDescription(await pc.createOffer());
     await waitFor(pc, 'icegatheringstatechange', () => pc.iceGatheringState === 'complete', 5000);
-    const offer = await this.request('offer', { type: 'offer', sdp: pc.localDescription.sdp });
+    const offer = await this.request('offer', { type: 'offer', sdp: pc.localDescription.sdp, ...options });
     this.session = offer.session;
     if (this.stopped) return this.release();
     await pc.setRemoteDescription(offer.answer);
     await Promise.all([stream, this.datagrams].filter(Boolean).map(channel =>
       waitFor(channel, 'open', () => channel.readyState === 'open', 10000)));
-    this.install(stream, false);
-    if (this.datagrams) this.install(this.datagrams, true);
+    stream.onerror = stream.onclose = () => this.fail();
+    if (this.datagrams) this.datagrams.onerror = this.datagrams.onclose = () => this.fail(true);
     pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.fail(); };
     return offer;
   }
 
-  install(channel, udp) {
+  listen(channel, udp) {
     channel.binaryType = 'arraybuffer';
     channel.onmessage = ({ data }) => {
       if (!this.stopped && data instanceof ArrayBuffer) this.receive(udp, new Uint8Array(data));
     };
-    channel.onerror = channel.onclose = () => this.fail(udp);
   }
 
   fail(udp = false) {

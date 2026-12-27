@@ -1,0 +1,62 @@
+#devices {
+  position: fixed;
+  left: max(6px, env(safe-area-inset-left));
+  top: calc(44px + env(safe-area-inset-top));
+  z-index: 3;
+  pointer-events: none;
+  max-width: min(272px, 90vw);
+  font-size: 13px;
+}
+body:not([data-state=connected]) #devices { display: none; }
+#sound, .request {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  flex-wrap: wrap;
+  pointer-events: auto;
+  margin-bottom: 5px;
+  border: 1px solid #415261;
+  color: white;
+  border-radius: 12px;
+  background: #101821f5;
+}
+#sound, .request button { padding: 6px 11px; min-height: 36px; min-width: 36px; }
+#sound {
+  position: fixed;
+  top: env(safe-area-inset-top);
+  right: calc(50% + 34px);
+  background: #101821ce;
+  border-radius: 0 0 9px 9px;
+  gap: 6px;
+  padding: 7px;
+}
+body:has(#tools:not([hidden])) #sound {
+  right: auto;
+  left: max(4px, env(safe-area-inset-left));
+}
+@media (max-width: 540px) {
+  body:has(#tools:not([hidden])) #sound span, body:has(#stats:not([hidden])) #sound span { display: none; }
+  body:has(#stats:not([hidden])) #sound { right: auto; left: max(4px, env(safe-area-inset-left)); }
+  #sound { font-size: 12px; }
+}
+#sound svg { width: 18px; height: 18px; }
+#sound.on .silent, #sound:not(.on) .waves { display: none; }
+#sound.on { color: var(--accent); }
+#requests { max-height: 72vh; overflow: auto; }
+.request.pending { padding: 10px; gap: 7px; box-shadow: 0 4px 24px #0007; }
+.request p { margin: 0 3px 4px; }
+.request.pending button:first-of-type { color: #101821; background: var(--accent); font-weight: 600; }
+.request.active button:first-of-type, .request.starting button { color: #ffa9a4; }
+.request.quiet { font-size: 12px; }
+#sharing { font-size: 13px; padding: 6px; width: min(276px, 86vw); }
+#sharing label, #sharing div { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+#sharing input { flex: 1; accent-color: var(--accent); }
+#sharing button { background: #26323e; padding: 6px; flex: 1; margin: 7px 0; }
+#sharing small { display: block; color: #c6d9e8; }
+#sharing #device-note { color: #ffcf8b; }
+
+/* Leave the controls accessible when a reader appears during a transfer. */
+body:has(#tools:not([hidden])) #requests {
+  margin-top: min(32vh, 222px);
+  max-height: calc(62vh - 44px);
+}

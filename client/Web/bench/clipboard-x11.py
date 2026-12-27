@@ -45,6 +45,8 @@ def main():
             return proc
 
         display, _ = xvfb(start, "1280x720x24")
+        if browser == "chromium":
+            os.environ["CLIP_BROWSER_DISPLAY"] = xvfb(start, "1280x720x24")[0]
         os.environ["DISPLAY"] = display
         relay = start(os.getenv("WEB_RELAY", "build-web/web-relay"), "--no-build", "--local",
                       "--display", display, "--mode", mode, "--port", "0",

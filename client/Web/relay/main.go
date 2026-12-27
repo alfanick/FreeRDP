@@ -328,7 +328,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	failed := make(chan error, 1)
 	go func() { failed <- httpd.Serve(listener) }()
 	link := o.demoURL(origin, r.token)
-	log.Print("Keep this link private. It grants screen and input access while run_web is running. Ctrl+C to stop.")
+	log.Print("Keep this link private. It grants desktop control, sound and clipboard access while run_web is running. Ctrl+C to stop.")
 	fmt.Fprintln(out, "URL", link)
 	if info, _ := os.Stdout.Stat(); !o.local || (info != nil && info.Mode()&os.ModeCharDevice != 0) {
 		qr, err := qrcode.New(link, qrcode.Medium)

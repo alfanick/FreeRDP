@@ -85,6 +85,7 @@ type response struct {
 	Answer                     *webrtc.SessionDescription
 	TCPRx, TCPTx, UDPRx, UDPTx uint64
 	KeyPresses                 *uint64 `json:"key_presses"`
+	UDPCamera                  *uint64 `json:"udp_camera"`
 	UDPGfx                     *uint64 `json:"udp_gfx"`
 	RDPTransport               string  `json:"rdp_transport"`
 	CaptureWidth               uint32  `json:"capture_width"`
@@ -302,7 +303,7 @@ func TestShadowUDPStats(t *testing.T) {
 	if stats.CaptureWidth != 3840 || stats.RequestedWidth != 2752 || stats.DynamicReason != "provider_rejected" {
 		t.Fatal("lost actual capture geometry on fallback")
 	}
-	if stats.RDPTransport != "UDP" || stats.UDPGfx == nil || *stats.UDPGfx != 4981237654 || stats.UDPRx != 0 {
+	if stats.RDPTransport != "UDP" || stats.UDPGfx == nil || *stats.UDPGfx != 4981237654 || stats.UDPRx != 0 || stats.UDPCamera == nil || *stats.UDPCamera != 108 {
 		t.Fatal("RDP graphics bytes must come from the shadow control socket")
 	}
 }

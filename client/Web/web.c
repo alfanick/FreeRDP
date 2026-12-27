@@ -7,6 +7,7 @@
 #include <freerdp/addin.h>
 #include <freerdp/client.h>
 #include <freerdp/channels/channels.h>
+#include "devices.h"
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/disp.h>
@@ -154,6 +155,7 @@ static UINT surface(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COMMAND* cmd)
 
 static void connected(void* data, const ChannelConnectedEventArgs* e)
 {
+	web_devices_channel(e->name, e->pInterface);
 	rdpContext* ctx = data;
 	if (!strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME))
 	{
@@ -177,6 +179,7 @@ static void connected(void* data, const ChannelConnectedEventArgs* e)
 
 static void disconnected(void* data, const ChannelDisconnectedEventArgs* e)
 {
+	web_devices_channel(e->name, NULL);
 	rdpContext* ctx = data;
 	if (!strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) && ctx->gdi && e->pInterface)
 		gdi_graphics_pipeline_uninit(ctx->gdi, e->pInterface);
@@ -307,7 +310,8 @@ static BOOL load_channels(freerdp* instance)
 	const char* disp[] = { DISP_CHANNEL_NAME };
 	PVIRTUALCHANNELENTRY entry = freerdp_channels_load_static_addin_entry(
 	    "drdynvc", NULL, NULL, FREERDP_ADDIN_CHANNEL_STATIC | FREERDP_ADDIN_CHANNEL_ENTRYEX);
-	return entry && freerdp_client_add_dynamic_channel(s, 1, gfx) &&
+	return entry && web_devices_load(ctx, (BYTE)web.flags) &&
+	       freerdp_client_add_dynamic_channel(s, 1, gfx) &&
 	       freerdp_client_add_dynamic_channel(s, 1, disp) &&
 	       freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, TRUE) &&
 	       freerdp_channels_client_load_ex(ctx->channels, s,
@@ -372,6 +376,7 @@ static void* run(void* arg)
 	UINT64 next = 0;
 	while (!web.stop && !freerdp_shall_disconnect_context(ctx))
 	{
+		web_devices_tick();
 		HANDLE handles[MAXIMUM_WAIT_OBJECTS];
 		DWORD n = freerdp_get_event_handles(ctx, handles, ARRAYSIZE(handles));
 		if (!n || WaitForMultipleObjects(n, handles, FALSE, 8) == WAIT_FAILED || !input(ctx) ||
@@ -393,6 +398,7 @@ out:
 	{
 		if (web.stop && !failure)
 			freerdp_set_last_error(ctx, FREERDP_ERROR_CONNECT_CANCELLED);
+		web_devices_stop();
 		freerdp_disconnect(rdp);
 		PubSub_UnsubscribeChannelConnected(ctx->pubSub, connected);
 		PubSub_UnsubscribeChannelDisconnected(ctx->pubSub, disconnected);

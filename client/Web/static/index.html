@@ -9,6 +9,8 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="keys.css">
+  <link rel="stylesheet" href="devices.css">
+  <link rel="stylesheet" href="clipboard.css">
   <script type="module" src="client.js"></script>
 </head>
 <body data-state="connecting">
@@ -34,6 +36,10 @@
         <dd><span id="relay-backlog"></span><svg id="traffic" viewBox="0 0 68 14" role="img" aria-label="Recent received bitrate, scaled to the visible peak"><path/></svg></dd>
       </dl>
       <dl id="extra-stats" hidden>
+        <dt>Media path</dt><dd id="media-route"></dd>
+        <dt>Playback</dt><dd id="sound-info"></dd>
+        <dt>Microphone</dt><dd id="mic-info"></dd>
+        <dt>Camera</dt><dd id="camera-info"></dd>
         <dt>RDP client</dt><dd id="endpoint"></dd>
         <dt title="Browser HTTP round trip less time spent probing the server">HTTP RTT</dt><dd id="relay-rtt"></dd>
         <dt>RTT source</dt><dd id="rtt-label"></dd>
@@ -64,6 +70,15 @@
     <button id="fallback" hidden></button>
     <button id="reconnect" hidden>Reconnect</button>
   </section>
+  <aside id="devices" aria-label="Browser sharing" hidden>
+    <button id="sound" title="Enable sound" aria-label="Enable sound">
+      <svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Z"/>
+        <path class="waves" d="M15 9q3 3 0 6m3-9q6 6 0 12"/>
+        <path class="silent" d="m16 10 5 5m0-5-5 5"/></svg>
+      <span>Enable sound</span>
+    </button>
+    <div id="requests" aria-live="polite"></div>
+  </aside>
   <aside id="controls" aria-label="Session controls" hidden>
     <button id="toggle" title="Session controls" aria-label="Session controls"
             aria-expanded="false" aria-controls="tools">
@@ -86,6 +101,17 @@
           <svg viewBox="0 0 24 24"><path d="M12 2v9M6 5.6a9 9 0 1 0 12 0"/></svg>
         </button>
       </nav>
+      <section id="sharing" hidden>
+        <label>Volume <input id="volume" type="range" min="0" max="100" value="100"></label>
+        <div role="group" aria-label="Copy clipboard">
+          <button id="to-desktop" title="Copy this device’s clipboard to the desktop">↑ To desktop</button>
+          <button id="from-desktop" title="Copy the desktop clipboard to this device">↓ From desktop</button>
+        </div>
+        <small id="copy-result" role="status">Copy the clipboard, then paste in the app.</small>
+        <button id="mic-resume" hidden>Review microphone request</button>
+        <button id="camera-resume" hidden>Review camera request</button>
+        <small id="device-note"></small>
+      </section>
     </div>
   </aside>
   <noscript>Enable JavaScript to connect to Console RDP.</noscript>

@@ -4,6 +4,7 @@ import { viewportController } from './viewport.js';
 import { fullRange } from './color.js';
 import { enableInput } from './input.js';
 
+let devices;
 const token = location.hash.slice(1);
 history.replaceState(null, '', location.pathname + location.search);
 const query = new URLSearchParams(location.search);
@@ -93,6 +94,7 @@ function state(code, text) {
 
 async function end(message, failed = false, retry = true) {
   if (finished) return cleanup;
+  devices?.close();
   releaseKeys?.();
   if (stopTimer) state('disconnected', 'Disconnected from the desktop.');
   else state(failed ? 'error' : 'disconnected', message);
@@ -189,6 +191,7 @@ byId('disconnect').onclick = () => {
   // Shadow can then restore the local desktop without a reconnect grace period.
   if (finished || stopTimer) return;
   relay.diagnostic('user-close');
+  devices?.close();
   releaseKeys?.();
   state('disconnecting', 'Disconnecting…');
   stopTimer = setTimeout(() => end(), 1500);
@@ -207,6 +210,7 @@ byId('fullscreen').onclick = async () => {
 };
 canvas.addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
 window.addEventListener('pagehide', () => {
+  devices?.close();
   relay?.diagnostic('pagehide');
   end('Disconnected from the desktop.');
 });
@@ -306,6 +310,7 @@ function startStats() {
       stats.datagrams = sample.datagrams;
       stats.decode_queue = sample.decode_queue ?? null;
       for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
+                           'udp_media', 'udp_camera', 'udp_mic', 'udp_speaker',
                            'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms',
                            'capture_width', 'capture_height', 'requested_width', 'requested_height',
                            'dynamic_exact', 'dynamic_reason', 'resize_ms', 'key_presses', 'probe_ms',
@@ -343,6 +348,7 @@ function startStats() {
       const backedUp = report.relay_queue_bytes >= 262144 || sample.decode_queue >= 131072;
       if (backedUp || (busy && (sample.ice_rtt_ms ?? http) >= 35)) period = 350;
       previous = delivered;
+      devices?.feedback(report);
       publish();
     } catch { /* Telemetry is optional. */ }
     finally {
@@ -473,6 +479,7 @@ async function start() {
     else end('Lost the connection to the desktop.', true);
   });
   const callbacks = {
+    webDevice: (...args) => devices?.receive(...args),
     webFullRange: fullRange, webHardware, webPaint, webResize, webCursor, webStatus, webStats,
     webSend: (udp, bytes) => relay.send(udp, bytes),
     webDiagnostic: code => relay.diagnostic(code),
@@ -482,10 +489,11 @@ async function start() {
     },
     webDecoderError: decoderFailed
   };
-  const [module, avc, hevc] = await Promise.all([
+  const [module, avc, hevc, support] = await Promise.all([
     viewer ? viewerClient(callbacks) : wasmClient(callbacks),
     probe('avc1.42e01f', webHardware),
-    codec === 'auto' && probe('hvc1.1.6.L93.B0', webHardware)
+    codec === 'auto' && probe('hvc1.1.6.L93.B0', webHardware),
+    import('./devices.js').then(async m => ({ ...m, avc: await m.cameraAvcSupported() })).catch(() => null)
   ]);
   if (finished) return;
   client = module;
@@ -500,12 +508,16 @@ async function start() {
   const transport = mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
     mode === 'auto' || mode === 'udp' ? 'auto' : 'stream';
   const offer = browserHints();
+  if (support) Object.assign(offer, { devices: true, camera_avc: support.avc });
   if (viewer) Object.assign(offer, { viewer, width, height, avc, hevc, tiles });
   const target = await relay.connect(transport, offer);
   if (finished) return;
   stats.transport = relay.pc ? 'webrtc' : 'websocket';
+  if (support && target.devices)
+    devices = support.connectDevices({ viewer, client, relay, stats, focusSession });
   if (viewer) return startStats();
-  const flags = (avc ? 1 : 0) | (hevc ? 2 : 0) | (relay.datagrams ? 4 : 0);
+  const flags = (avc ? 1 : 0) | (hevc ? 2 : 0) | (relay.datagrams ? 4 : 0) |
+    (devices ? 8 : 0) | (devices && support.avc ? 16 : 0);
   const ok = client.ccall('web_start', 'number',
     ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'string', 'string'],
     [...requested, flags, target.username, target.password, target.hostname, target.port, target.sha256,

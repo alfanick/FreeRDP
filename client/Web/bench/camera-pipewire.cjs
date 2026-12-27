@@ -78,7 +78,9 @@ async function check() {
         assert.equal(await page.evaluate(() => window.consoleRDPStats.camera_codec), 'MJPEG');
       console.log('PipeWire 1080p output, source', await page.evaluate(() => {
         const s = window.consoleRDPStats;
-        return [s.transport,s.rdp_transport,s.camera_codec,s.camera_width,s.camera_height,s.camera_fps,s.camera_kbps];
+        return { link: s.transport, rdp: s.rdp_transport, udpReady: s.udp_ready,
+          cameraUdpBytes: s.udp_camera, codec: s.camera_codec,
+          width: s.camera_width, height: s.camera_height, fps: s.camera_fps, kbps: s.camera_kbps };
       }));
     } else {
       await page.evaluate(() => {

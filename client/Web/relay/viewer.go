@@ -20,12 +20,14 @@ const viewerChannel = "viewer-v1"
 const workerPath = "build-web/web-native"
 
 type viewerOffer struct {
-	Viewer bool   `json:"viewer"`
-	Width  uint16 `json:"width"`
-	Height uint16 `json:"height"`
-	AVC    bool   `json:"avc"`
-	HEVC   bool   `json:"hevc"`
-	Tiles  bool   `json:"tiles"`
+	Devices   bool   `json:"devices"`
+	CameraAVC bool   `json:"camera_avc"`
+	Viewer    bool   `json:"viewer"`
+	Width     uint16 `json:"width"`
+	Height    uint16 `json:"height"`
+	AVC       bool   `json:"avc"`
+	HEVC      bool   `json:"hevc"`
+	Tiles     bool   `json:"tiles"`
 }
 
 func validSize(w, h uint16) bool {
@@ -35,6 +37,7 @@ func validSize(w, h uint16) bool {
 // The local worker is the only RDP client in viewer mode. Only the private
 // socketpair carries these credentials, never the command line or browser.
 type worker struct {
+	devices    *devicePipes
 	console    console
 	argv       []string
 	runtime    string
@@ -61,6 +64,14 @@ func newWorker(argv []string, t target, v viewerOffer) (*worker, error) {
 	if v.Tiles {
 		hello[1] |= 4
 	}
+	var devices *devicePipes
+	if v.Devices {
+		devices = &devicePipes{ready: make(chan struct{})}
+		hello[1] |= 8
+		if v.CameraAVC {
+			hello[1] |= 16
+		}
+	}
 	binary.LittleEndian.PutUint16(hello[2:], v.Width)
 	binary.LittleEndian.PutUint16(hello[4:], v.Height)
 	binary.LittleEndian.PutUint16(hello[6:], uint16(t.Port))
@@ -71,7 +82,7 @@ func newWorker(argv []string, t target, v viewerOffer) (*worker, error) {
 		hello = append(hello, field...)
 		hello = append(hello, 0)
 	}
-	return &worker{argv: argv, init: hello, runtime: t.runtime}, nil
+	return &worker{devices: devices, argv: argv, init: hello, runtime: t.runtime}, nil
 }
 
 func writeFull(w io.Writer, b []byte) error {
@@ -93,8 +104,7 @@ func writePacket(w io.Writer, b []byte) error {
 	return writeFull(w, append(buf, b...))
 }
 
-// Control messages occupy the first six type IDs. Future redirected channels
-// can extend the envelope without exposing additional worker FDs or ports.
+// Only these six input types travel on the graphics socket.
 func viewerInput(b []byte) bool {
 	if len(b) != 8 {
 		return false
@@ -148,6 +158,18 @@ func (w *worker) start(ctx context.Context) (net.Conn, error) {
 	}
 	cmd := exec.CommandContext(ctx, w.argv[0], w.argv[1:]...)
 	cmd.ExtraFiles = []*os.File{remote}
+	if d := w.devices; d != nil {
+		for i := range d.conns {
+			socket, err := d.pair(i)
+			if err != nil {
+				d.close()
+				c.Close()
+				return nil, err
+			}
+			defer socket.Close()
+			cmd.ExtraFiles = append(cmd.ExtraFiles, socket)
+		}
+	}
 	if w.runtime != "" {
 		// Keep any native client files out of the installed user's profile.
 		cmd.Env = append(os.Environ(), "HOME="+w.runtime, "XDG_CONFIG_HOME="+w.runtime, "XDG_CACHE_HOME="+w.runtime, "XDG_RUNTIME_DIR="+w.runtime)
@@ -157,11 +179,15 @@ func (w *worker) start(ctx context.Context) (net.Conn, error) {
 	cmd.Cancel = func() error { c.Close(); return nil }
 	cmd.WaitDelay = 3 * time.Second
 	if err = cmd.Start(); err != nil {
+		w.devices.close()
 		c.Close()
 		return nil, err
 	}
 	w.done = make(chan struct{})
-	go func() { _ = cmd.Wait(); close(w.done) }()
+	if w.devices != nil {
+		close(w.devices.ready)
+	}
+	go func() { _ = cmd.Wait(); w.devices.close(); close(w.done) }()
 	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if err = writePacket(c, w.init); err != nil {
 		c.Close()

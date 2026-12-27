@@ -226,17 +226,6 @@ static UINT location_send_base_location3d(IWTSVirtualChannel* channel,
 	WINPR_ASSERT(channel);
 	WINPR_ASSERT(pdu);
 
-	if (pdu->source)
-		WLog_DBG(TAG,
-		         "latitude=%lf, longitude=%lf, altitude=%" PRId32
-		         ", speed=%lf, heading=%lf, haccuracy=%lf, source=%" PRIu8,
-		         pdu->latitude, pdu->longitude, pdu->altitude, pdu->speed ? *pdu->speed : FP_NAN,
-		         pdu->heading ? *pdu->heading : FP_NAN,
-		         pdu->horizontalAccuracy ? *pdu->horizontalAccuracy : FP_NAN, *pdu->source);
-	else
-		WLog_DBG(TAG, "latitude=%lf, longitude=%lf, altitude=%" PRId32, pdu->latitude,
-		         pdu->longitude, pdu->altitude);
-
 	if (!location_write_header(s, PDUTYPE_BASE_LOCATION3D, pdu->source ? 25 : 12))
 		return ERROR_OUTOFMEMORY;
 

@@ -16,6 +16,7 @@ if [[ ${1:-} != --inside ]]; then
         809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
     fetch https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2 \
         b99a0b86c0ba9360ec7e78c4f1e43b1cbdf1e6936c8fa0f6835c0cd694a495a1
+    bash client/Web/build-opus.sh --fetch
     podman run --rm --network=none -v "$PWD:/src:ro" -v "$PWD/build-web:/src/build-web:rw" \
         -w /src -e JOBS="${JOBS:-12}" docker.io/emscripten/emsdk@sha256:52549e68ad6dd0f3509ff378bc1a5d317d40030c8991919cada0dad95d85e00c \
         bash client/Web/build.sh --inside
@@ -25,6 +26,8 @@ if [[ ${1:-} != --inside ]]; then
 fi
 base="$PWD/build-web"
 prefix="$base/deps"
+bash client/Web/build-opus.sh --inside
+cp "$base/opus/"{opus.wasm,opus-LICENSE.txt} "$base/dist/"
 export CFLAGS="-pthread -Oz -flto -ffunction-sections -fdata-sections"
 export CXXFLAGS="$CFLAGS"
 export LDFLAGS="-pthread -flto"

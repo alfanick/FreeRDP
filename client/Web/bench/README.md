@@ -239,3 +239,55 @@ the script returns failure if any trial failed. Running
 `python3 client/Web/bench/compare.py` alone prints the checked-in table.
 See [the worker tests](../native/protocol.md#isolated-regression-check)
 and the invocation at the top of [atomic.cjs](atomic.cjs) for focused checks.
+
+## Device tests
+
+Build first with `./run_web --build-only`. Use Node.js 20+, Playwright
+and its browser binaries as described in [atomic.cjs](atomic.cjs).
+The `WEB_CHROMIUM`, `WEB_FIREFOX` and `WEB_WEBKIT` variables can override
+the executable paths. From the repository root, run
+
+```sh
+for test in audio clipboard camera; do
+  node "client/Web/bench/$test.cjs" chromium firefox webkit
+done
+node client/Web/bench/devices.cjs chromium firefox webkit
+node client/Web/bench/audio-session.cjs viewer-ws viewer websocket wasm udp
+WEB_FORCE_OPUS_WASM=1 node client/Web/bench/audio-session.cjs viewer-ws websocket
+WEB_CAMERA_HD=1 python3 -B client/Web/bench/camera-pipewire.py viewer-ws udp
+WEB_FORCE_MJPEG=1 python3 -B client/Web/bench/camera-pipewire.py websocket
+for mode in viewer-ws viewer websocket wasm udp; do
+  python3 -B client/Web/bench/clipboard-x11.py chromium "$mode"
+done
+```
+
+The first group uses generated content, browser API fixtures and an isolated
+origin. The three standalone C test files in this directory have build commands
+in their headers. For the session tests, install Xvfb, xauth, x11-utils, xclip,
+PipeWire, WirePlumber, pipewire-pulse, PulseAudio and GStreamer with pipewiresrc.
+The camera and clipboard scripts require unprivileged user and network
+namespaces. Use a disposable display and a private media runtime as in the
+scripts. Do not point `WEB_TEST_RUNTIME` at a logged-in desktop.
+
+* **devices.cjs** runs two synthetic location requests, including the quiet
+  repeat button, then hides the page during a third. A late fix must be
+  ignored. No real position is queried. The test exercises both the Unix
+  socket bridge and the RDP location channel.
+* **audio-session.cjs** checks 440 Hz speaker playback and 660 Hz microphone
+  return, delivery through a private PipeWire reader, muting, tab changes,
+  reapproval and release. It runs Chromium with a null speaker sink.
+* **camera-pipewire.py** waits through the desktop's initial frame timeout,
+  checks motion from a fake lens and verifies that a second consumer cycle
+  needs permission. The HD option also checks source promotion. Chromium
+  emulates one lens, so the test checks front and back constraints separately.
+* **clipboard-x11.py** exercises both directions with Unicode, HTML and a large
+  PNG. Chromium uses the browser clipboard API in an isolated context with
+  a second X display. Other engines use a simulated clipboard. The desktop
+  end uses X selections in every case.
+
+In a 1280×720 regression run with the device controls enabled and no active
+capture, the gateway viewer presented 30 fps for scrolling and video on LAN.
+On the shaped 5G profile it presented 13.5 fps for scrolling and 14 fps for
+video. Both profiles showed zero marker mismatch in these five-second scenes.
+These are single synthetic graphics runs. They do not measure simultaneous
+camera upload or real cellular performance.

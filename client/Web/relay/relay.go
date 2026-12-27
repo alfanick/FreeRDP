@@ -131,7 +131,8 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h.Set("Cross-Origin-Embedder-Policy", "require-corp")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(r.origin.String(), "http", "ws", 1))
+	h.Set("Permissions-Policy", "microphone=(self), camera=(self), geolocation=(self), clipboard-read=(self), clipboard-write=(self)")
+	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(r.origin.String(), "http", "ws", 1))
 	if !strings.EqualFold(req.Host, r.origin.Host) || (req.Header.Get("Origin") != "" && req.Header.Get("Origin") != r.origin.String()) {
 		http.Error(w, "wrong origin", http.StatusForbidden)
 		return
@@ -152,7 +153,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		if r.public {
 			switch name {
-			case "index.html", "client.js", "viewer.js", "input.js", "keys.js", "keys.css", "relay.js", "viewport.js", "color.js", "style.css", "tiles.js", "tiles.wasm":
+			case "devices.js", "devices.css", "audio.js", "audio-worklet.js", "camera.js", "clipboard.js", "clipboard.css", "opus.wasm", "opus-LICENSE.txt", "index.html", "client.js", "viewer.js", "input.js", "keys.js", "keys.css", "relay.js", "viewport.js", "color.js", "style.css", "tiles.js", "tiles.wasm":
 			default:
 				http.NotFound(w, req)
 				return
@@ -192,6 +193,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			break
 		}
 		http.ServeContent(w, req, name, st.ModTime(), f)
+		return
+	}
+	if name, ok := strings.CutPrefix(path, "/api/devices/"); ok {
+		r.deviceSocket(w, req, name)
 		return
 	}
 	if path == "/api/ws" {
@@ -286,8 +291,9 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			*target
 			Session  string                     `json:"session"`
 			Answer   *webrtc.SessionDescription `json:"answer,omitempty"`
+			Devices  bool                       `json:"devices,omitempty"`
 			LogLevel string                     `json:"log_level,omitempty"`
-		}{credentials, s.id, answer, levels[r.console.level]}); err != nil {
+		}{credentials, s.id, answer, msg.Devices, levels[r.console.level]}); err != nil {
 			s.stop("offer-response")
 		}
 		return
@@ -312,6 +318,9 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		if s.worker != nil {
 			stats["key_presses"] = s.worker.keyPresses.Load()
+			if d := s.worker.devices; d != nil {
+				stats["camera_upload_bytes"] = d.cameraBytes.Load()
+			}
 		}
 		if status := s.measure(r.backend.runtime, msg.browserSample, stats); status != nil {
 			s.announce(status)
@@ -338,7 +347,8 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			// Count real RDP graphics bytes only. A browser-side datagram or
 			// a successful UDP handshake doesn't establish graphics routing.
-			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms", "target_kbps", "ack_ms",
+			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "udp_media", "udp_camera", "udp_mic", "udp_speaker",
+				"negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms", "target_kbps", "ack_ms",
 				"relay_live", "relay_rtt_ms", "filter_rtt_ms", "filter_kbps", "safe_kbps", "forecast_ms", "confidence_pct", "pressure",
 				"relay_sctp_ms", "relay_cwnd", "relay_rwnd", "relay_buffered", "relay_limited",
 				"capture_width", "capture_height", "requested_width", "requested_height", "dynamic_exact", "dynamic_reason", "resize_ms"} {

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Sourced from both builds at the repository root.
-options=()
+options=(-DWITH_RDPECAM_WEB=ON)
 for ch in channels/*/ChannelOptions.cmake; do
     ch=${ch%/*}
     ch=${ch#*/}
     case "$ch" in
-        drdynvc|disp|rdpgfx) options+=("-DCHANNEL_${ch^^}=ON");;
+        drdynvc|disp|rdpgfx|rdpsnd|audin|rdpecam|location|cliprdr) options+=("-DCHANNEL_${ch^^}=ON" "-DCHANNEL_${ch^^}_CLIENT=ON");;
         *) options+=("-DCHANNEL_${ch^^}=OFF");;
     esac
 done

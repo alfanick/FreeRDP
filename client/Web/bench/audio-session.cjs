@@ -164,17 +164,34 @@ async function run(mode) {
     await ready(() => matched >= 3, '660 Hz at the desktop reader');
     await page.waitForFunction(() => consoleRDPStats.mic_kbps > 12 && consoleRDPStats.speaker_kbps > 20);
     const observed = await page.evaluate(() => {
-      const { speaker_kbps, mic_kbps, speaker_codec, mic_codec, transport, viewer, udp_ready } = consoleRDPStats;
-      return { speaker_kbps, mic_kbps, speaker_codec, mic_codec, transport, viewer, udp_ready };
+      const { speaker_kbps, mic_kbps, speaker_codec, mic_codec, transport, viewer, udp_ready, udp_speaker, udp_mic } = consoleRDPStats;
+      return { speaker_kbps, mic_kbps, speaker_codec, mic_codec, transport, viewer, udp_ready, udp_speaker, udp_mic };
     });
     assert.equal(observed.viewer, mode.startsWith('viewer'));
     if (process.env.WEB_FORCE_OPUS_WASM === '1') {
       assert.equal(observed.speaker_codec, 'Opus WASM');
       assert.equal(observed.mic_codec, 'Opus WASM');
     }
+    // A tab change must destroy the active audio graph. The reader remains
+    // open. Returning to the page must require a new explicit approval.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      if (!window.released()) throw new Error('Microphone survived hide');
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.click('#toggle');
+    await page.click('#mic-resume');
+    await page.waitForSelector('#mic-approve');
+    assert.equal(await page.evaluate(() => window.captures), 1);
+    await page.click('#toggle');
+    await page.click('#mic-approve');
+    const before = matched;
+    await ready(() => matched >= before + 5, 'capture after fresh approval');
     await stop(reader);
     await page.waitForFunction(() => window.released());
-    assert.equal(await page.evaluate(() => window.captures), 1);
+    assert.equal(await page.evaluate(() => window.captures), 2);
     await page.locator('#sound').click();
     await page.waitForFunction(() => consoleRDPStats.speaker_state === 'muted');
     await page.waitForFunction(() => consoleRDPStats.speaker_kbps === 0);

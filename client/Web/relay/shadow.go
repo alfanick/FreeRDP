@@ -196,12 +196,15 @@ func shadowEnv(dir, display, bind string) []string {
 	env := []string{"XDG_RUNTIME_DIR=" + dir, "XDG_CONFIG_HOME=" + dir, "DISPLAY=" + display}
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(key, "FREERDP_") || strings.HasPrefix(key, "WLOG_") || key == "DISPLAY" || key == "XDG_RUNTIME_DIR" || key == "XDG_CONFIG_HOME" {
+		if strings.HasPrefix(key, "FREERDP_") || strings.HasPrefix(key, "WLOG_") ||
+			strings.HasPrefix(key, "PULSE_") || strings.HasPrefix(key, "PIPEWIRE_") ||
+			key == "WEB_TEST_RUNTIME" || key == "DISPLAY" || key == "XDG_RUNTIME_DIR" || key == "XDG_CONFIG_HOME" {
 			continue
 		}
 		env = append(env, item)
 	}
 	for _, v := range []string{
+		"CLIPBOARD=rich", "LOCATION=1",
 		"INTERFACE=lo", "DYNAMIC_CONTROL=1", "DYNAMIC_BIND=" + bind,
 		"ADAPTIVE=1", "QUALITY=auto", "FPS=30", "MAX_FPS=60", "KBPS=" + strconv.Itoa(webCeiling),
 		// Bound frames already committed to an ordered browser stream on a handoff.
@@ -272,6 +275,24 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		"/sec:nla", "+auth", "/sam-file:"+filepath.Join(dir, "SAM"),
 		"+may-view", "+may-interact", "/max-connections:1", "/log-level:WARN")
 	cmd.Env = shadowEnv(dir, o.display, bind)
+	desktop := runtime
+	if o.local {
+		// Headless tests must explicitly supply a private synthetic runtime.
+		desktop = os.Getenv("WEB_TEST_RUNTIME")
+		test, _ := os.Stat(desktop)
+		host, _ := os.Stat(os.Getenv("XDG_RUNTIME_DIR"))
+		if test == nil || (host != nil && os.SameFile(test, host)) {
+			desktop = ""
+		}
+	}
+	if desktopRuntime(desktop) {
+		cmd.Env = append(cmd.Env, "PULSE_SERVER=unix:"+filepath.Join(desktop, "pulse/native"),
+			"PIPEWIRE_RUNTIME_DIR="+desktop,
+			"FREERDP_SHADOW_AUDIO=1", "FREERDP_SHADOW_MICROPHONE=1",
+			"FREERDP_SHADOW_CAMERA=pipewire", "FREERDP_SHADOW_CAMERA_DEVICE=all",
+			"FREERDP_SHADOW_CAMERA_SIZE=1920x1080")
+		defer forwardLocation(ctx, desktop, dir)()
+	}
 	o.console.watch(cmd, "Shadow")
 	if lock != nil {
 		cmd.ExtraFiles = []*os.File{lock}

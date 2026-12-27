@@ -20,6 +20,7 @@
 #include <freerdp/addin.h>
 #include <freerdp/client.h>
 #include <freerdp/channels/channels.h>
+#include "../devices.h"
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/disp.h>
@@ -95,7 +96,7 @@ static BOOL handshake(Config* c)
 	c->width = get16(buf + 2);
 	c->height = get16(buf + 4);
 	c->port = get16(buf + 6);
-	if (buf[0] || (c->flags & ~7u) || !valid_size(c->width, c->height) || (c->width & 1) ||
+	if (buf[0] || (c->flags & ~31u) || !valid_size(c->width, c->height) || (c->width & 1) ||
 	    !c->port)
 		goto out;
 	const char* fields[4];
@@ -295,6 +296,7 @@ static UINT caps(DispClientContext* disp, UINT32 monitors, UINT32 a, UINT32 b)
 
 static void connected(WINPR_ATTR_UNUSED void* data, const ChannelConnectedEventArgs* e)
 {
+	web_devices_channel(e->name, e->pInterface);
 	if (!strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) && !graphics_open(e->pInterface, web.flags))
 		web.failed = true;
 	if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME) && e->pInterface)
@@ -308,6 +310,7 @@ static void connected(WINPR_ATTR_UNUSED void* data, const ChannelConnectedEventA
 
 static void disconnected(WINPR_ATTR_UNUSED void* data, const ChannelDisconnectedEventArgs* e)
 {
+	web_devices_channel(e->name, NULL);
 	if (!strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME))
 		graphics_close();
 	if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME))
@@ -375,7 +378,8 @@ static BOOL load_channels(freerdp* instance)
 	const char* disp[] = { DISP_CHANNEL_NAME };
 	PVIRTUALCHANNELENTRY entry = freerdp_channels_load_static_addin_entry(
 	    "drdynvc", NULL, NULL, FREERDP_ADDIN_CHANNEL_STATIC | FREERDP_ADDIN_CHANNEL_ENTRYEX);
-	return entry && freerdp_client_add_dynamic_channel(s, 1, gfx) &&
+	return entry && web_devices_load(ctx, (BYTE)web.flags) &&
+	       freerdp_client_add_dynamic_channel(s, 1, gfx) &&
 	       freerdp_client_add_dynamic_channel(s, 1, disp) &&
 	       freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, TRUE) &&
 	       freerdp_channels_client_load_ex(ctx->channels, s,
@@ -455,6 +459,7 @@ int main(void)
 	failure = NULL;
 	while (!web.stop && !freerdp_shall_disconnect_context(ctx))
 	{
+		web_devices_tick();
 		HANDLE events[MAXIMUM_WAIT_OBJECTS];
 		DWORD n = freerdp_get_event_handles(ctx, events, ARRAYSIZE(events) - 1);
 		if (!n || n >= ARRAYSIZE(events))
@@ -486,6 +491,7 @@ out:
 	{
 		if (active && web.stop)
 			freerdp_set_last_error(ctx, FREERDP_ERROR_CONNECT_CANCELLED);
+		web_devices_stop();
 		freerdp_disconnect(rdp);
 		PubSub_UnsubscribeChannelConnected(ctx->pubSub, connected);
 		PubSub_UnsubscribeChannelDisconnected(ctx->pubSub, disconnected);

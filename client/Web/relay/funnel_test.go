@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,12 +74,15 @@ func TestFunnelOnlyViewer(t *testing.T) {
 	} {
 		post(t, r, "offer", offer, 403)
 	}
-	for _, name := range []string{"freerdp.js", "freerdp.wasm", "SAM", "tiles.wasm", "tiles.js", "viewport.js", "color.js", "keys.css", "keys.js"} {
+	allowed := []string{"tiles.wasm", "tiles.js", "viewport.js", "color.js", "keys.css", "keys.js",
+		"devices.js", "devices.css", "audio.js", "audio-worklet.js", "opus.wasm", "opus-LICENSE.txt",
+		"camera.js", "clipboard.js", "clipboard.css"}
+	for _, name := range append(allowed, "freerdp.js", "freerdp.wasm", "SAM") {
 		check(t, os.WriteFile(filepath.Join(r.assets.Name(), name), []byte("asset"), 0600))
 		req := httptest.NewRequest("GET", r.origin.String()+"/"+name, nil)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if (w.Code == 200) != (strings.HasPrefix(name, "tiles.") || name == "viewport.js" || name == "color.js" || name == "keys.css" || name == "keys.js") {
+		if (w.Code == 200) != slices.Contains(allowed, name) {
 			t.Fatalf("unexpected %d for %s", w.Code, name)
 		}
 	}

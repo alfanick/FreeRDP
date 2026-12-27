@@ -17,13 +17,13 @@ existing RDP client and run
 
 Scan the QR code or open the entire printed link, including the fragment.
 The page connects immediately. Tap the small handle at the top for the
-soft keyboard, connection details, fullscreen and disconnect. A single
+soft keyboard, volume, clipboard, connection details, fullscreen and disconnect. A single
 finger controls the mouse. Use Disconnect for an orderly layout restore.
 Ctrl+C in the launching terminal stops sharing and expires the link.
 Use the original link to open another tab after disconnecting the first.
 A plain page refresh loses the secret because the page clears its URL.
 
-**The URL grants keyboard, pointer and screen access to your actual desktop.**
+**The URL grants control of the real desktop, including sound and clipboard access.**
 Treat the QR code like a password. Do not send terminal output to shared
 logs. One browser may connect at a time. The secret is reusable during
 that launcher run. Private mode uses Tailscale Serve on HTTPS 7443,
@@ -40,6 +40,41 @@ For diagnostics run `./run_web --mode udp --log-level debug`. The available
 levels are `error`, `warn`, `info`, `debug` and `trace`. The relay uses short
 failure categories and transport counters. Keep launch output private at
 every level because the URL and QR code grant access to the session.
+
+### Sound and sharing
+
+All five modes expose the same controls. The optional public link uses the
+gateway viewer. Anyone holding that link can hear desktop audio and request
+desktop clipboard data. Only share it with someone you trust.
+
+| Control | What to expect |
+| --- | --- |
+| Speaker | Tap the desktop or press a key to start playback. Use **Enable sound** if the browser needs a separate tap. Tap the speaker to mute or unmute. The top menu has a volume slider. |
+| Microphone | Start recording from the remote microphone in a desktop app. Choose **Allow once** in the viewer, then grant browser access if prompted. |
+| Camera | Open the remote camera in a desktop app. Choose **Allow once**. The front camera is preferred. **Flip** switches lenses on the same virtual camera when the device supports it. |
+| Location | A desktop request offers one fresh fix. Repeated requests show a small **Share location once** button. Each tap permits one fix. A request expires in about 18 seconds. |
+| Clipboard | Copy first, open the top menu, choose **To desktop** or **From desktop**, then paste in the receiving app. Recopy desktop content after connecting. Browser restrictions may require a manual text transfer. |
+
+Microphone and camera requests follow desktop readers. Opening the link
+doesn't ask for either device. Each start needs a tap even if the browser
+remembers permission. Multiple desktop apps can share the active stream.
+Use **Stop** at any time. When the last reader leaves, the server closes the
+request. If you declined, close and reopen the device in the desktop app
+to request it again.
+
+Hiding the tab stops capture and outstanding location work. If a reader
+is still open on return, open the menu and review its request to approve
+again. Sound can continue if the browser allows background playback.
+Disconnecting closes all devices. The expanded statistics panel shows
+playback rate and queue, microphone rate, camera height, frame rate and bitrate.
+**Media path** names the channels with recorded RDP-UDP bytes during the
+session. The gateway viewer always carries browser media over WebSocket.
+
+Clipboard limits are 64 KiB of Unicode text, 1 MiB of sanitized HTML and
+8 MiB of PNG data up to 12 megapixels. Rich text keeps basic formatting and
+drops scripts, attributes, styles and URLs. Browser offers expire after
+two idle minutes or on tab hide. Copying never simulates a paste or
+synchronizes future selections.
 
 ### Choosing a path
 
@@ -207,18 +242,37 @@ relay, so WebRTC UDP does not prove a direct physical network route.
   settle before display control sends a new layout. Pointer mapping
   accounts for scaling and any letterboxing during the transition.
 
-### Future devices
+### How device redirection works
 
-Only display control, graphics and their dynamic channel transport are
-selected by the build profile. Speakers, microphone, camera, location,
-clipboard and true multitouch are absent. Keep RDP channel negotiation in
-FreeRDP for the next phase. The gateway can translate RDPSND, AUDIN,
-RDPECAM, RDPELocation and CLIPRDR into separate browser streams. Each
-needs explicit consent where applicable, independent flow control and
-teardown on disconnect. The browser should request devices only when
-needed. Do not put camera buffers or bulk clipboard transfers ahead of
-input or audio. A public WSS connection will need a separate latency and
-permission review for those channels.
+The experimental launcher uses the existing Shadow configuration options for
+RDPSND, AUDIN, RDPECAM, RDPELocation and CLIPRDR. It directs desktop media to
+the user's PulseAudio socket and PipeWire runtime. For location, a same-user
+Unix socket forwards a local request to the temporary server's private runtime.
+The launcher leaves an existing location endpoint alone. If another session
+owns it, this demo cannot provide the default location source.
+
+The native gateway runs the RDP channels in the host worker. Three independent
+WebSockets carry audio, camera, and clipboard with location. They use the same
+origin and session as the main connection, even if the desktop uses WebRTC.
+The WASM client runs the same channel code inside the tab. Its devices share the
+negotiated RDP transport. The UDP indicator confirms the graphics route only.
+[Worker framing and limits](native/protocol.md#browser-devices) describe the
+handoff. There is still one pointer and no native multitouch.
+
+Speakers use stereo Opus at 48 kHz. The existing server can select 96 or 48 kbps.
+Voice uses mono Opus at about 32 kbps. A separate AudioWorklet primes playback
+with 40 ms and caps queued audio at 150 ms. Browsers without working native
+Opus load [libopus](./build-opus.sh) on demand. The build includes its license.
+Muting stops browser playback. In full WASM mode the encrypted RDP stream can
+still carry speaker packets.
+
+Camera capture starts at a 720p target. The browser prefers H.264 and can send
+MJPEG when it cannot encode H.264. With a capable camera and enough headroom,
+H.264 targets up to 1080p30. The browser watches frame acknowledgements, pending
+bytes, and reported network pressure. It sheds camera frames and lowers the
+target before spending more bandwidth, then waits for sustained headroom to
+increase detail. A neutral frame keeps the desktop reader alive while consent
+is pending. The browser opens no camera for those frames.
 
 ## Build and verify
 
@@ -251,10 +305,10 @@ Measured cold assets with this build, in bytes
 
 | Client | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| Viewer including tile decoder | 367,025 | 132,260 | 112,995 |
-| Full FreeRDP including page | 3,154,759 | 1,299,613 | 1,072,112 |
+| Viewer including tile decoder | 653,698 | 277,038 | 241,174 |
+| Full FreeRDP including page | 3,549,737 | 1,491,859 | 1,238,428 |
 
-Sizes exclude the host worker, relay, HTTP headers and session traffic.
+Sizes include the optional Opus download and license. They exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`
 for per-file sizes. The full client's graphics and input code is shared
 with the viewer where possible. Desktop Chromium, Firefox and Linux WebKit

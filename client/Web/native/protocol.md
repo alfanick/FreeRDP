@@ -3,7 +3,7 @@
 The relay opens a connected Unix stream socket on descriptor 3 of a new
 `web-native` worker for each viewer. The worker opens one NLA connection to
 a certificate-pinned Shadow server on IPv4 loopback. Browser-facing security
-and transport belong to the relay. This version enables graphics and display control only.
+and transport belong to the relay. Device support is negotiated per connection.
 
 All integers are little endian. Each record has a 32-bit payload length
 excluding that length field. Read the ordered stream across arbitrary chunk
@@ -21,9 +21,32 @@ to the viewer.
 
 Flag values 1, 2 and 4 enable AVC420, HEVC420 and raw Progressive respectively.
 They can be combined. Progressive with native decoding and compressed
-opaque RGBA updates is the fallback. A later protocol version can select
-another initialization opcode. Reserve separate commands and explicit
-capability negotiation for future device channels.
+opaque RGBA updates is the fallback. Flag 8 requests browser redirection.
+Flag 16 adds AVC camera input when redirection is enabled.
+
+## Browser devices
+
+When flag 8 is set the relay passes three additional Unix stream sockets
+to the worker. Each socket uses the same little-endian 32-bit length prefix.
+The message itself has an 8-bit opcode, a 32-bit generation or transfer ID
+and a payload. A browser WebSocket message carries one such record without
+the length prefix. The first WebSocket message must be the session ID as
+text. Only one connection per socket per session is accepted. WASM calls
+the shared handlers directly through a bounded queue.
+
+| FD | WebSocket path | Browser to RDP endpoint | Endpoint to browser |
+| --- | --- | --- | --- |
+| 4 | `/api/devices/audio` | 1 listen, 2 mute, 6 microphone packet, 7 stop | 3 speaker packet, 4 microphone requested, 5 cancelled |
+| 5 | `/api/devices/camera` | 18 frame with sequence number, 19 pause | 16 start with codec, 17 stop, 20 cumulative ACK and keyframe request |
+| 6 | `/api/devices/transfer` | 33 offer data, 34 request formats, 37 cancel, 50 location fix | 32 clipboard formats, 35 data, 36 accepted, 38 failed, 39 unavailable, 48 location requested, 49 cancelled |
+
+Opus packets are at most 1275 bytes. A camera access unit is bounded at
+2 MiB and the encoder waits for credit after six outstanding frames.
+Clipboard bundles use three 32-bit lengths followed by text, HTML and PNG
+data in that order. The total record limit for transfer payloads is 10 MiB.
+A fix contains two little-endian binary64 values and a signed 32-bit altitude.
+It is accepted once for the current location request. Payloads stay out of
+statistics and diagnostics.
 
 ## Viewer input
 

@@ -155,7 +155,12 @@ export function createAudio({ send, state, stats }) {
     const resumed = context.resume();
     ready ??= context.audioWorklet.addModule('/audio-worklet.js')
       .catch(error => { ready = null; throw error; });
-    return Promise.all([resumed, ready]);
+    // Some autoplay policies leave resume() pending indefinitely.
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Tap to enable audio')), 6000);
+    });
+    return Promise.race([Promise.all([resumed, ready]), deadline]).finally(() => clearTimeout(timer));
   }
 
   function mute(value = true) {
@@ -219,6 +224,16 @@ export function createAudio({ send, state, stats }) {
     state('mic', 'idle');
   }
 
+  // Keep a live desktop request across a tab switch, never the grant or
+  // the stream. A later AUDIN Close invalidates this placeholder too.
+  function pause() {
+    if (!mic || closed) return;
+    const id = mic.id;
+    stop(false);
+    mic = { id };
+    state('mic', 'paused');
+  }
+
   async function approve() {
     const m = mic;
     if (closed || !m || m.approved || document.hidden) return;
@@ -238,7 +253,7 @@ export function createAudio({ send, state, stats }) {
         .then(stream => {
           if (mic !== m || document.hidden) {
             release(stream);
-            if (mic === m) stop();
+            if (mic === m) pause();
             return;
           }
           m.stream = stream;
@@ -262,7 +277,7 @@ export function createAudio({ send, state, stats }) {
       m.node.port.onmessage = ({ data }) => {
         if (mic !== m) return;
         m.node.port.postMessage(true);
-        if (document.hidden) return stop();
+        if (document.hidden) return pause();
         voiceDrops += data.drops;
         try {
           if (context.currentTime - data.at > 0.12 || !encoder.write(data.pcm)) voiceDrops++;
@@ -288,10 +303,10 @@ export function createAudio({ send, state, stats }) {
       lastRequest = id;
       stop(false);
       mic = { id };
-      if (document.hidden || !navigator.mediaDevices?.getUserMedia) {
+      if (!navigator.mediaDevices?.getUserMedia) {
         stop();
         if (!document.hidden) state('mic', 'unavailable', 'No microphone API.');
-      } else state('mic', 'pending');
+      } else state('mic', document.hidden ? 'paused' : 'pending');
     } else if (op === CANCEL && !bytes.length && mic?.id === id) stop(false);
   }
 
@@ -304,5 +319,5 @@ export function createAudio({ send, state, stats }) {
     context?.close().catch(() => {});
   }
 
-  return { receive, start, mute, volume, approve, deny: () => stop(), stop: () => stop(), close };
+  return { receive, start, mute, volume, approve, pause, deny: () => stop(), stop: () => stop(), close };
 }

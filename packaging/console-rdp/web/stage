@@ -5,7 +5,7 @@
 set -euo pipefail
 build=$1/web
 root=$2
-assets=build-web/package
+assets="build-web/package"
 app=$root/usr/lib/console-rdp-web
 doc=$root/usr/share/doc/console-rdp-web
 for file in index.html freerdp.wasm tiles.wasm opus.wasm; do
@@ -33,5 +33,6 @@ ldd -r "$app/web-native" > "$build/closure"
 if grep -E 'not found|undefined symbol|lib(freerdp|winpr|X11|wayland)|/build/' "$build/closure"; then
   exit 1
 fi
+test "$("$root/usr/bin/console-rdp-web" --version)" = "$(cat packaging/console-rdp/VERSION)"
 "$root/usr/bin/console-rdp-web" --help
 "$app/web-native" --check

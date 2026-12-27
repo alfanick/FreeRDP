@@ -17,11 +17,11 @@ if [[ ${1:-} != --inside ]]; then
     fetch https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2 \
         b99a0b86c0ba9360ec7e78c4f1e43b1cbdf1e6936c8fa0f6835c0cd694a495a1
     bash client/Web/build-opus.sh --fetch
-    podman run --rm --network=none -v "$PWD:/src:ro" -v "$PWD/build-web:/src/build-web:rw" \
+    "${WEB_CONTAINER_ENGINE:-podman}" run --rm --network=none -v "$PWD:/src:ro" -v "$PWD/build-web:/src/build-web:rw" \
         -w /src -e JOBS="${JOBS:-12}" docker.io/emscripten/emsdk@sha256:52549e68ad6dd0f3509ff378bc1a5d317d40030c8991919cada0dad95d85e00c \
         bash client/Web/build.sh --inside
     cp client/Web/static/* build-web/dist/
-    python3 client/Web/size.py build-web/dist
+    "${WEB_PYTHON:-python3}" client/Web/size.py build-web/dist
     exit
 fi
 base="$PWD/build-web"

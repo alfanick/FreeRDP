@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the architecture-independent assets once. Native jobs supply the worker.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+version=$(cat packaging/console-rdp/VERSION)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+export CGO_ENABLED=0 GOOS=linux GOTOOLCHAIN=go1.26.8
+root=$PWD/build-web
+out=$root/package
+if [[ ${1:-} != --reuse ]]; then
+  bash client/Web/build.sh
+fi
+# Discard stale assets, including obsolete scripts from a previous local build.
+rm -rf "$out/licenses" "$out/dist"
+mkdir -p "$out/licenses"
+cp -a "$root/dist" "$out/"
+cp "$root/openssl/LICENSE.txt" "$out/licenses/openssl.txt"
+cp "$root/zlib/LICENSE" "$out/licenses/zlib.txt"
+cp "$root/opus/opus-LICENSE.txt" "$out/licenses/opus.txt"
+{
+  sed -nE 's@^ +fetch .*/openssl-([0-9.]+)\.tar\.gz .*@openssl \1@p;s@^ +fetch .*/zlib/tar.gz/refs/tags/v([0-9.]+) .*@zlib \1@p' client/Web/build.sh
+  sed -nE 's/^archive=opus-([0-9.]+)\.tar\.gz$/opus \1/p' client/Web/build-opus.sh
+} > "$out/licenses/wasm-modules.txt"
+[[ $(wc -l < "$out/licenses/wasm-modules.txt") == 3 ]]
+cd client/Web/relay
+go mod verify
+license=$(go env GOROOT)/LICENSE
+if [[ ! -r $license ]]; then license=/usr/share/doc/golang-1.26-go/copyright; fi
+cp "$license" "$out/licenses/go.txt"
+# Record the actual linked modules, including transitives.
+go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . |
+  LC_ALL=C sort -u | while read -r mod ver dir; do
+    [[ -n $mod ]] || continue
+    file="$out/licenses/${mod//\//_}.txt"
+    find "$dir"/LICENSE* -type f -print0 | sort -z | xargs -0 cat > "$file"
+    test -s "$file"
+    printf '%s %s\n' "$mod" "$ver"
+  done > "$out/licenses/go-modules.txt"
+for arch in amd64 arm64; do
+  GOARCH=$arch go build -mod=readonly -trimpath -buildvcs=false \
+    -ldflags="-s -w -X main.productVersion=$version" -o "$out/web-relay-$arch" .
+done
+cp "$out/web-relay-$(go env GOHOSTARCH)" "$out/web-relay"

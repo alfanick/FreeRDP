@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,6 +28,8 @@ import (
 
 type options struct {
 	console                                  console
+	portal, helper, setup, connector, share  string
+	packaged, check, fixed                   bool
 	local, funnel, buildOnly                 bool
 	port, monitor                            int
 	display, shadow, relayOnly, assets, mode string
@@ -34,29 +37,44 @@ type options struct {
 
 func parseOptions() (options, error) {
 	var o options
+	var version bool
 	flag.Func("log-level", "enable diagnostics: error, warn, info, debug or trace", o.console.level.set)
-	flag.BoolVar(&o.local, "local", false, "isolated tests only, HTTP on 127.0.0.1, no Tailscale")
 	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
-	flag.IntVar(&o.port, "port", 0, "local test HTTP port (default random)")
 	flag.StringVar(&o.mode, "mode", "viewer-ws", "link mode: viewer-ws, viewer, wasm, udp, websocket")
-	flag.BoolVar(&o.buildOnly, "build-only", false, "compile the demo without starting a server")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
-	flag.StringVar(&o.display, "display", "", "isolated local X11 test display, e.g. :91")
-	flag.StringVar(&o.shadow, "shadow", "build-web/shadow/server/shadow/cli/freerdp-shadow-cli", "path to Console RDP X11 shadow")
-	flag.StringVar(&o.relayOnly, "relay-only", "", "private test credentials JSON for an existing isolated loopback shadow")
-	flag.StringVar(&o.assets, "assets", "build-web/dist", "directory of built browser assets")
-	flag.Bool("no-build", false, "reuse compiled browser assets")
+	if productVersion != "" {
+		if err := o.packagedPaths(); err != nil {
+			return o, err
+		}
+		flag.BoolVar(&version, "version", false, "print the installed product version")
+		flag.BoolVar(&o.check, "check", false, "check runtime and Tailscale without sharing")
+		flag.BoolVar(&o.fixed, "fixed", false, "share at the existing desktop size")
+		flag.StringVar(&o.connector, "connector", "", "Wayland monitor connector")
+	} else {
+		flag.BoolVar(&o.local, "local", false, "isolated tests only, HTTP on 127.0.0.1, no Tailscale")
+		flag.IntVar(&o.port, "port", 0, "local test HTTP port (default random)")
+		flag.BoolVar(&o.buildOnly, "build-only", false, "compile the demo without starting a server")
+		flag.StringVar(&o.display, "display", "", "isolated local X11 test display, e.g. :91")
+		flag.StringVar(&o.shadow, "shadow", "build-web/shadow/server/shadow/cli/freerdp-shadow-cli", "path to Console RDP X11 shadow")
+		flag.StringVar(&o.relayOnly, "relay-only", "", "private test credentials JSON for an existing isolated loopback shadow")
+		flag.StringVar(&o.assets, "assets", "build-web/dist", "directory of built browser assets")
+		flag.Bool("no-build", false, "reuse compiled browser assets")
+	}
 	flag.Parse()
+	if version {
+		fmt.Println(productVersion)
+		o.buildOnly = true
+	}
 	if o.buildOnly {
 		return o, nil
 	}
 	if flag.NArg() != 0 || o.port < 0 || o.port > 65535 || o.monitor < 0 {
-		return o, errors.New("invalid arguments, see ./run_web --help")
+		return o, errors.New("invalid arguments, see --help")
 	}
 	switch o.mode {
 	case "viewer-ws", "viewer", "wasm", "udp", "websocket":
 	default:
-		return o, errors.New("unknown --mode, see ./run_web --help")
+		return o, errors.New("unknown --mode, see --help")
 	}
 	if o.funnel && o.mode != "viewer-ws" {
 		return o, errors.New("--funnel requires --mode viewer-ws")
@@ -68,7 +86,7 @@ func parseOptions() (options, error) {
 		if o.display != "" || o.relayOnly != "" || o.port != 0 {
 			return o, errors.New("--display, --port and --relay-only require --local")
 		}
-		if os.Getenv("XDG_SESSION_TYPE") == "wayland" {
+		if !o.packaged && os.Getenv("XDG_SESSION_TYPE") == "wayland" {
 			return o, errors.New("the demo shadow requires an X11 session")
 		}
 		o.display = os.Getenv("DISPLAY")
@@ -209,6 +227,11 @@ func (o options) demoURL(origin *url.URL, token string) string {
 	} else if o.mode != "" {
 		link.RawQuery = url.Values{"mode": {o.mode}}.Encode()
 	}
+	if o.share != "" {
+		q := link.Query()
+		q.Set("share", o.share)
+		link.RawQuery = q.Encode()
+	}
 	link.Fragment = token
 	return link.String()
 }
@@ -218,9 +241,11 @@ func (o options) demoURL(origin *url.URL, token string) string {
 func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
 	var status struct {
 		BackendState string
+		CertDomains  []string
 		Self         struct {
 			DNSName      string
 			TailscaleIPs []string
+			CapMap       map[string]json.RawMessage
 		}
 	}
 	if err := tailscaleJSON(ctx, &status, "status", "--self", "--peers=false", "--json"); err != nil {
@@ -236,6 +261,14 @@ func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
 	}
 	if status.BackendState != "Running" || dns == "" || ip == nil {
 		return nil, nil, errors.New("a connected Tailscale node with a DNS name and IPv4 address is required")
+	}
+	if status.CertDomains != nil && !slices.Contains(status.CertDomains, dns) {
+		return nil, nil, errors.New("Tailscale HTTPS is unavailable for this device. Check MagicDNS and HTTPS certificates")
+	}
+	if port == funnelPort && status.Self.CapMap != nil {
+		if _, ok := status.Self.CapMap["funnel"]; !ok {
+			return nil, nil, errors.New("this device lacks Tailscale Funnel permission. Check the tailnet policy or use a private share")
+		}
 	}
 	var conf serveConfig
 	if err := tailscaleJSON(ctx, &conf, "serve", "status", "--json"); err != nil {
@@ -270,7 +303,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, funnelLifetime)
 			defer cancel()
-			if st, err := os.Stat(workerPath); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+			if st, err := os.Stat(o.worker()); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
 				return errors.New("Funnel requires the native viewer build")
 			}
 			log.Print("PUBLIC Funnel selected. Anyone with the full URL can control the desktop. Automatic shutdown in 30 minutes.")
@@ -295,7 +328,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 			case <-ctx.Done():
 				return nil
 			case <-deadline:
-				return fmt.Errorf("tailscale %s did not become ready", mode)
+				return fmt.Errorf("tailscale %s did not become ready. Check tailnet HTTPS and operator permissions", mode)
 			case <-time.After(250 * time.Millisecond):
 			}
 			var conf serveConfig
@@ -314,7 +347,7 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	defer cancel()
 	r := &relay{
 		ctx: serverCtx, origin: origin, token: secret(), backend: t, console: o.console,
-		assets: assets, public: o.funnel, workerArgv: []string{workerPath},
+		assets: assets, public: o.funnel, workerArgv: []string{o.worker()},
 	}
 	if !o.funnel {
 		r.api = rtcAPI(o.local, self)
@@ -327,8 +360,16 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	defer httpd.Close()
 	failed := make(chan error, 1)
 	go func() { failed <- httpd.Serve(listener) }()
+	if !o.local {
+		o.share = shareName()
+		scope := "Private tailnet"
+		if o.funnel {
+			scope = "Public Funnel (30 minutes)"
+		}
+		fmt.Fprintf(out, "Share  %s\nAccess %s\n", o.share, scope)
+	}
 	link := o.demoURL(origin, r.token)
-	log.Print("Keep this link private. It grants desktop control, sound and clipboard access while run_web is running. Ctrl+C to stop.")
+	log.Print("Anyone with this link can control the desktop and use sound and clipboard. Ctrl+C to stop.")
 	fmt.Fprintln(out, "URL", link)
 	if info, _ := os.Stdout.Stat(); !o.local || (info != nil && info.Mode()&os.ModeCharDevice != 0) {
 		qr, err := qrcode.New(link, qrcode.Medium)
@@ -358,6 +399,13 @@ func main() {
 	o, err := parseOptions()
 	if err == nil && o.buildOnly {
 		return
+	}
+	if err == nil && o.packaged {
+		err = preflight(ctx, o)
+		if err == nil && o.check {
+			log.Print("Checks passed. Desktop approval and HTTPS mapping are verified only when you share.")
+			return
+		}
 	}
 	if err == nil {
 		err = withShadow(ctx, o, func(ctx context.Context, t target) error { return serve(ctx, o, t, os.Stdout) })

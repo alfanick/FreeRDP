@@ -2847,11 +2847,11 @@ static BOOL custom_datagram_transport(void)
 	rdpUdp* client = rdpudp_new(WLog_Get(TAG), hash, server_on_receive, &received);
 	rdpUdp* server = rdpudp_new(WLog_Get(TAG), nullptr, server_on_receive, &received);
 	CHECK(client && server);
-	CHECK(rdpudp_connect_custom(client, packet_send, &outgoing, 1200));
-	CHECK(outgoing.length == 1200);
+	CHECK(rdpudp_connect_custom(client, packet_send, &outgoing, 1132));
+	CHECK(outgoing.length == 1132);
 	CHECK(rdpudp_accept(server, packet_send, &incoming, outgoing.data, outgoing.length));
 	outgoing.length = 0;
-	CHECK(incoming.length == 1200);
+	CHECK(incoming.length == 1132);
 	CHECK(rdpudp_read_custom(client, packet_read, &incoming));
 	CHECK(rdpudp_check(client));
 	CHECK(rdpudp_get_state(client) == RDPUDP_STATE_ESTABLISHED);

@@ -61,9 +61,15 @@ async function check(browser, touch) {
     await page.evaluate(setup);
     const activate = selector => touch ? page.tap(selector) : page.click(selector);
     const drain = () => page.evaluate(() => window.drain());
-    const focus = () => page.evaluate(() => [document.activeElement.id, document.getElementById('typing').inputMode]);
+    const focus = () => page.evaluate(() => document.activeElement.id);
+    // Touch-capable tablets can already have a physical keyboard attached.
+    // A hidden editable target should never receive those initial keys.
+    assert.equal(await focus(), 'screen');
+    assert.equal(await page.isVisible('#typing'), false);
+    await page.keyboard.press('f');
+    assert.deepEqual(await drain(), stroke(0x21));
     await activate('#screen');
-    assert.deepEqual(await focus(), [touch ? 'typing' : 'screen', 'none']);
+    assert.equal(await focus(), 'screen');
     await page.keyboard.press('a');
     await page.keyboard.press('Control+c');
     await page.keyboard.press('ArrowLeft');
@@ -87,9 +93,12 @@ async function check(browser, touch) {
 
     await activate('#toggle');
     await activate('#keyboard');
-    assert.deepEqual(await focus(), ['typing', 'text']);
+    assert.equal(await focus(), 'typing');
+    assert.equal(await page.getAttribute('#typing', 'inputmode'), 'text');
+    await activate('#screen');
+    assert.equal(await focus(), 'typing');
     await activate('#typing');
-    assert.deepEqual(await focus(), ['typing', 'text']);
+    assert.equal(await focus(), 'typing');
     await page.keyboard.insertText('ż😀');
     await page.keyboard.press('Backspace');
     assert.deepEqual(await drain(), [...text('ż😀'), ...stroke(0x0e)]);
@@ -178,13 +187,18 @@ async function check(browser, touch) {
     });
     assert.deepEqual(await drain(), [...stroke(0x1e), ...text('ę'), ...stroke(0x2c)]);
     await activate('#hide-keys');
-    assert.deepEqual(await focus(), ['screen', 'none']);
+    assert.equal(await focus(), 'screen');
+    assert.equal(await page.isVisible('#typing'), false);
     assert.equal(await page.isVisible('#keys'), false);
     await page.keyboard.press('x');
     assert.deepEqual(await drain(), stroke(0x2d));
+    await activate('#screen');
+    assert.equal(await focus(), 'screen');
+    await page.keyboard.press('a');
+    assert.deepEqual(await drain(), stroke(0x1e));
     if (touch) {
       await page.click('#screen'); // A trackpad on a touch device.
-      assert.deepEqual(await focus(), ['screen', 'none']);
+      assert.equal(await focus(), 'screen');
       await page.keyboard.press('y');
       assert.deepEqual(await drain(), stroke(0x15));
     }

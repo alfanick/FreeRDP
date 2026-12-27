@@ -56,27 +56,8 @@ button:focus-visible { outline: 2px solid var(--accent); }
   touch-action: none;
   -webkit-touch-callout: none;
 }
-#typing {
-  position: fixed;
-  top: env(safe-area-inset-top);
-  left: 50%;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: transparent;
-  caret-color: transparent;
-  resize: none;
-  overflow: hidden;
-  font-size: 16px;
-  pointer-events: none;
-  -webkit-user-select: text;
-  user-select: text;
-}
 body:not([data-state=connected]) #key-panel,
-#key-panel:not(.open) > :not(#typing),
+#key-panel:not(.open),
 #key-panel.native #keys { display: none; }
 #key-panel.open {
   position: fixed;
@@ -95,15 +76,20 @@ body:not([data-state=connected]) #key-panel,
 }
 #key-panel.open label { font-size: 14px; padding-left: 6px; }
 #key-count { display: block; color: #b3c0cc; font-variant-numeric: tabular-nums; }
-#key-panel.open #typing {
-  position: static;
+#typing {
   width: 100%;
   height: 42px;
   background: #07090b;
   border: 1px solid #415261;
   border-radius: 8px;
   padding: 9px;
-  pointer-events: auto;
+  outline: 0;
+  color: transparent;
+  resize: none;
+  overflow: hidden;
+  font-size: 16px;
+  -webkit-user-select: text;
+  user-select: text;
   caret-color: var(--accent);
 }
 #key-panel.open #typing:focus { border-color: var(--accent); }

@@ -54,7 +54,7 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   const held = new Set();
   let pressed = 0, x = 0, y = 0;
   let composing = false, sent = null, resetSent;
-  let resetKeys, tapped = false;
+  let resetKeys;
   const connected = () => !document.hidden && document.body.dataset.state === 'connected';
   function key(scan, down) {
     client._web_key(scan & 255, Number(down), scan >> 8);
@@ -69,7 +69,6 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     composing = false;
     sent = null;
     resetKeys?.();
-    tapped = false;
   }
 
   function type(text) {
@@ -162,30 +161,11 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     keyboard.setSelectionRange(1, 1);
   }
 
-  function focusDesktop(pointerType) {
-    if (panel.classList.contains('open')) {
-      keyboard.focus({ preventScroll: true });
-      return;
-    }
-    // Let a trackpad click focus the canvas as on a desktop. Some tablet
-    // web views suppress physical keyboard events on inputmode=none fields.
-    if (pointerType === 'mouse') {
-      canvas.focus({ preventScroll: true });
-      return;
-    }
-    if (document.activeElement === keyboard && tapped) return;
-    // Keep a real editable target for external keyboards on touch devices.
-    // Opening the software keyboard still requires the dedicated button.
-    if (pointerType === 'touch' || navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches) {
-      // Programmatic focus at connection time may not have started an
-      // editing session. Reacquire it once in a real pointer gesture.
-      if (pointerType && !tapped) keyboard.blur();
-      keyboard.inputMode = 'none';
-      keyboard.focus({ preventScroll: true });
-      clear();
-      tapped = !!pointerType;
-    }
-    if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
+  function focusDesktop() {
+    // Keep the same target on first paint, any desktop tap and after Done.
+    // A hidden inputmode=none field can swallow hardware keys in a web view.
+    const target = panel.classList.contains('open') ? keyboard : canvas;
+    target.focus({ preventScroll: true });
   }
 
   function tapKey(code, modifiers) {
@@ -204,19 +184,12 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     closeTools();
     if (open && !resetKeys)
       resetKeys = createKeys(document.getElementById('keys'), tapKey, () => showKeyboard(false));
-    // Input mode changes take effect on focus. Keep this synchronous with
-    // the tap so WebKit can show its keyboard.
+    // Keep focus synchronous with the tap so WebKit can start text input.
     keyboard.blur();
     panel.classList.toggle('open', open);
     button.setAttribute('aria-expanded', String(open));
-    keyboard.inputMode = open ? 'text' : 'none';
-    if (!open) {
-      resetKeys?.();
-      clear();
-      canvas.focus({ preventScroll: true });
-      return;
-    }
-    keyboard.focus({ preventScroll: true });
+    if (!open) resetKeys?.();
+    focusDesktop();
     clear();
   }
   button.addEventListener('click', () => showKeyboard(!panel.classList.contains('open')));
@@ -289,7 +262,7 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   function onPointer(event) {
     if (!event.isPrimary) return;
     if (event.type === 'pointerdown') {
-      focusDesktop(event.pointerType);
+      focusDesktop();
       canvas.setPointerCapture(event.pointerId);
     }
     position(event);
@@ -299,7 +272,9 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   for (const name of ['pointerdown', 'pointerup', 'pointermove']) canvas.addEventListener(name, onPointer);
   // Preserve WebKit's native touch activation. Cancelling pointerdown can
   // prevent a web view from becoming the keyboard's first responder.
-  canvas.addEventListener('mousedown', event => event.preventDefault());
+  canvas.addEventListener('mousedown', event => {
+    if (panel.classList.contains('open')) event.preventDefault();
+  });
   for (const name of ['pointercancel', 'lostpointercapture']) {
     canvas.addEventListener(name, event => { if (event.isPrimary) setButtons(0); });
   }

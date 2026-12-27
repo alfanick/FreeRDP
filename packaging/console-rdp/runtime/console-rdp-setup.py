@@ -31,6 +31,7 @@ SCRIPT = LIB / "console-rdp-setup.py"
 UNIT = "console-rdp.service"
 TELEMETRY_UNIT = "console-rdp-telemetry.service"
 HOME = Path.home()
+USER_RUNTIME = Path("/run/user") / str(os.getuid())
 CONFIG = HOME / ".config/console-rdp"
 TLS = CONFIG / "freerdp/shadow"
 SAM = CONFIG / "SAM"
@@ -600,7 +601,7 @@ def adopt_desktop():
     if not (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
         return
     uid = str(os.getuid())
-    runtime = Path("/run/user") / uid
+    runtime = USER_RUNTIME
     private(runtime, True)
     # SSH may not have pam_systemd. Only use the local user's own manager.
     os.environ.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
@@ -1545,8 +1546,13 @@ def dynamic_cli(argv):
     os.umask(0o077)
     os.environ["PATH"] = SYSTEM_PATH
     try:
-        if args.operation == "yes" and (os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY")):
-            adopt_desktop()
+        if os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY"):
+            if args.operation == "yes":
+                adopt_desktop()
+            elif args.operation == "status":
+                # SSH may lack pam_systemd. Status only needs the user's
+                # management socket, validated by portal_runtime and dynamic_request.
+                os.environ["XDG_RUNTIME_DIR"] = str(USER_RUNTIME)
         result = dynamic_manager(args.operation, args.bind)
         if result is None:
             return 0

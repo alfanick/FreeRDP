@@ -349,10 +349,20 @@ static void portal_on_param_changed(void* data, uint32_t id, const struct spa_po
 	const UINT32 h = info.size.height;
 	if (source->dynamic && (w != p->options.width || h != p->options.height))
 	{
-		/* During a requested renegotiation an old format may still be queued. */
-		if (!v->resizing)
+		/* Older KWin creates a fixed 1080p source before PipeWire connects.
+		 * Accept that bootstrap format only on a new, inactive KDE child.
+		 * No frames leave this stream before an exact mode is verified. */
+		if (v->resizing)
+			return;
+		if (!p->physical || !source->kde || v->active || (v->haveFormat && !p->fixedVirtual) ||
+		    w != 1920 || h != 1080)
+		{
+			WLog_ERR(TAG, "Unexpected virtual stream geometry %ux%u (requested %ux%u)", w, h,
+			         p->options.width, p->options.height);
 			v->failed = TRUE;
-		return;
+			return;
+		}
+		p->fixedVirtual = TRUE;
 	}
 	if (!w || !h || w > 8192 || h > 8192 || w * h > 16777216 ||
 	    (!source->dynamic &&
@@ -655,13 +665,25 @@ BOOL portal_video_init(PortalShadow* p)
 	const struct spa_rectangle size = SPA_RECTANGLE(source->width, source->height);
 	/* XDPH changes its producer format immediately on an output modeset.
 	 * Keep the consumer range open, validating exact pixels in on_param_changed. */
-	const struct spa_pod* params[] = { portal_stream_format(&b, &size,
-	                                                       source->dynamic && !source->hyprland) };
-	if (!params[0] ||
-	    pw_stream_connect(v->stream, PW_DIRECTION_INPUT, source->serial ? PW_ID_ANY : source->node,
+	const struct spa_pod* params[2] = {
+		portal_stream_format(&b, &size, source->dynamic && !source->hyprland), nullptr
+	};
+	if (!params[0])
+		return FALSE;
+	uint32_t count = 1;
+	if (source->dynamic && source->kde && (size.width != 1920 || size.height != 1080))
+	{
+		/* Keep exact size first for compositors supporting native negotiation. */
+		const struct spa_rectangle initial = SPA_RECTANGLE(1920, 1080);
+		params[1] = portal_stream_format(&b, &initial, TRUE);
+		if (!params[1])
+			return FALSE;
+		count++;
+	}
+	if (pw_stream_connect(v->stream, PW_DIRECTION_INPUT, source->serial ? PW_ID_ANY : source->node,
 	                      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
 	                          PW_STREAM_FLAG_DONT_RECONNECT,
-	                      params, ARRAYSIZE(params)) < 0)
+	                      params, count) < 0)
 		return FALSE;
 	const UINT64 end = GetTickCount64() + (source->dynamic ? 3000 : 10000);
 	while (!v->haveFormat && GetTickCount64() < end)
@@ -800,7 +822,8 @@ BOOL portal_video_resize(PortalShadow* p, UINT32 w, UINT32 h)
 	uint8_t storage[1024] = { 0 };
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
 	const struct spa_rectangle size = SPA_RECTANGLE(w, h);
-	const struct spa_pod* params[] = { portal_stream_format(&b, &size, !p->options.hyprland) };
+	const struct spa_pod* params[] = { portal_stream_format(
+		&b, &size, !p->options.hyprland && !p->fixedVirtual) };
 	p->options.width = w;
 	p->options.height = h;
 	v->resizing = TRUE;

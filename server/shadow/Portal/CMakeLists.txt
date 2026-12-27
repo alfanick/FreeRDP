@@ -10,6 +10,8 @@ foreach(XML
         ${PROTOCOLS_DIR}/stable/viewporter/viewporter.xml
         ${PROTOCOLS_DIR}/unstable/xdg-output/xdg-output-unstable-v1.xml
         ${CMAKE_CURRENT_SOURCE_DIR}/protocols/hyprland-lock-notify-v1.xml
+        ${CMAKE_CURRENT_SOURCE_DIR}/protocols/kde-output-device-v2.xml
+        ${CMAKE_CURRENT_SOURCE_DIR}/protocols/kde-output-management-v2.xml
         ${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml
         ${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml
         ${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-data-control-unstable-v1.xml)
@@ -24,7 +26,8 @@ foreach(XML
 endforeach()
 set(TARGET_NAME freerdp-shadow-subsystem-portal)
 add_library(${TARGET_NAME} STATIC portal_shadow.c portal_session.c portal_input.c
-            portal_video.c portal_dynamic.c portal_mirror.c portal_clipboard.c portal_data_control.c ${BINDINGS})
+            portal_video.c portal_dynamic.c portal_kde.c portal_mirror.c portal_clipboard.c
+            portal_data_control.c ${BINDINGS})
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_compile_definitions(${TARGET_NAME} PRIVATE _GNU_SOURCE)
 target_link_libraries(${TARGET_NAME} PRIVATE PkgConfig::PORTAL ${CMAKE_DL_LIBS})

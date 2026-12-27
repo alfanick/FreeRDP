@@ -147,6 +147,7 @@ static const char* enable(Dynamic* d, const char* binding, BOOL approve)
 	if (approve && sub->DynamicApprove)
 	{
 		const BOOL busy = ArrayList_Count(server->clients) || shadow_dynamic_stats(server).grace;
+		sub->dynamicApprovalError = nullptr;
 		if (busy || !sub->DynamicApprove(sub))
 		{
 			if (next)
@@ -154,8 +155,11 @@ static const char* enable(Dynamic* d, const char* binding, BOOL approve)
 				next->Close(next);
 				freerdp_listener_free(next);
 			}
-			return busy ? "Disconnect before approving a virtual display"
-			            : "Desktop approval unavailable. Complete local approval and retry.";
+			if (busy)
+				return "Disconnect before approving a virtual display";
+			return sub->dynamicApprovalError
+			           ? sub->dynamicApprovalError
+			           : "Virtual display setup failed. Check the Console RDP user service log.";
 		}
 	}
 	if (!same)

@@ -57,15 +57,23 @@ Console RDP detects the running Muffin window manager and reads its X11 tile con
 
 ## Wayland approval
 
-Select one named physical monitor during setup. Run `rdpctl dynamic yes` in that session. Approve window management and the separate virtual display, including remote control where offered. Allow the desktop to remember the selection. If access is revoked, repeat the command to grant it again. On desktops that cannot restore a virtual display grant, use the regular listener.
+Select one named physical monitor during setup. Run `rdpctl dynamic yes` in that session. From an interactive SSH shell as the same user, you can also accept the offer to use a single verified active desktop. Approve window management and the separate virtual display **on the local desktop**, including remote control where offered. Allow the desktop to remember the selection. If access is revoked, repeat the command to grant it again. On desktops that cannot restore a virtual display grant, use the regular listener.
 
 | Desktop | What to expect |
 | --- | --- |
 | GNOME | The command installs a per-user GNOME Shell extension. If Shell needs to discover it, log out, sign back in and repeat the command. Choose the virtual monitor in the desktop prompt. |
-| KDE Plasma | A temporary KWin script arranges the windows. Use Plasma 6.8 or newer with a portal that offers a virtual monitor. |
+| KDE Plasma | A temporary KWin script arranges the windows. Choose the virtual monitor in the portal. See [fixed-size virtual displays](#fixed-size-virtual-displays-on-kde-plasma) if approval succeeds but resizing fails. |
 | Hyprland | Approve native input during setup. Use a numbered workspace, close special workspaces and unpin windows first. Select the temporary `CRDP-…` output in the additional screen picker. |
 
 The helper uses Zenity or KDE's KDialog for local consent. GNOME and Plasma also need Python GObject bindings for Gio, PipeWire, and a portal with mapped keyboard and absolute pointer input through EIS. If recommended dependencies were skipped, install `python3-gi gir1.2-glib-2.0 zenity` on Debian or Ubuntu, or `python3-gobject-base zenity` on Fedora. Dynamic touch requires a compatible client, compositor and recent libei. Dynamic Wayland sessions disable the untargeted virtual pen. Hyprland uses keyboard and pointer only for input.
+
+### Fixed-size virtual displays on KDE Plasma
+
+On Plasma systems such as KWin 6.6.7, the portal can grant a virtual display that initially offers only 1920 × 1080 through PipeWire. You can accept both dialogs and still see `Desktop approval unavailable` in older Console RDP versions. The extra listener opens only after the server checks that it can use the display and restore the desktop.
+
+Starting in 0.6.5, Console RDP first asks PipeWire for the requested dimensions. If the stream starts at a fixed 1920 × 1080, it can ask KWin for a custom mode on **the approved virtual display only**. This leaves the physical monitor's mode alone. KWin must support custom modes and identify the new output unambiguously. Console RDP checks the resulting dimensions and input mapping and removes its temporary modes when the session ends.
+
+If setup fails, check the service journal below for the failed step and use the regular RDP address. A successful setup can still leave a particular client size unavailable. In that case check `exact` and `reason` while connected to distinguish a native resize from a fitted picture.
 
 ## Check the result
 
@@ -74,6 +82,8 @@ rdpctl dynamic status --json
 rdpctl watch
 journalctl --user -u console-rdp.service -n 60
 ```
+
+You can run `rdpctl dynamic status` over SSH as the desktop user, even if the shell has no `XDG_RUNTIME_DIR`. This reads the user service's management socket without prompting for desktop access. In JSON output, `enabled` means the preference is saved and `listening` means the extra port is open.
 
 `exact` reports whether the desktop matches the requested size. On X11, `exact: false` with `reason: aligned` means the desktop resized successfully with a few pixels of padding. Compare `applied_width` and `applied_height` with `graphics_width` and `graphics_height` to see the difference. Check `requested_width`, `requested_height`, `resize_ms`, `pending` and `grace`. Optional [Prometheus metrics](../../telemetry/observability.md) include resize and restoration counters.
 
@@ -103,6 +113,10 @@ Run `rdpctl dynamic status --json` before and after rotating. Compare the follow
 | `pending`, `first_frame_ms` | A resize stays pending through the first repaint. The timer starts when the server begins applying the layout and ends when it sends that frame. It excludes the settling interval and client display time. |
 
 For a temporary diagnostic run, set `FREERDP_SHADOW_ROTATION_TRACE=1` in the user service environment. The journal records Display Control setup, layout dimensions, angles and scale factors. Remove the setting after testing.
+
+## Tested with 0.6.5
+
+On Ubuntu 26.04 with KWin and the KDE portal at 6.6.7, a Linux FreeRDP client connected at 1600 × 1000 and completed two 2752 × 1976 → 1976 × 2752 → 2752 × 1976 cycles. A separate connection started at the portal's default 1920 × 1080, rotated to 1080 × 1920 and returned to landscape. KWin reported the requested sizes and the server sent a frame at each size. The physical monitor stayed at 3840 × 2160 with 150% scaling. On disconnect the temporary display disappeared and the original monitor layout matched the pre-test snapshot.
 
 ## Tested with 0.5.2
 

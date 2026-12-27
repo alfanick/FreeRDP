@@ -39,7 +39,12 @@ ${CC:-cc} "${flags[@]}" "$tests/TestPortalSession.c" "$tests/../portal_session.c
     ./*.c "${libs[@]}" $(pkg-config --cflags --libs libsystemd wayland-client) \
     -Wl,--no-as-needed $(pkg-config --cflags --libs libei-1.0 xkbcommon) -Wl,--as-needed -ldl -pthread -o TestPortalSession
 
+${CC:-cc} "${flags[@]}" "$tests/TestKde.c" "$tests/../portal_kde.c" \
+    ./kde-output-*.c "${libs[@]}" $(pkg-config --cflags --libs wayland-server wayland-client) \
+    -pthread -o TestKde
+
 unset DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS PYTHONOPTIMIZE
 export XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_VARIANT= XKB_DEFAULT_OPTIONS=
 export XDG_RUNTIME_DIR="$tmp" WAYLAND_DISPLAY=wayland-mock0
+./TestKde
 dbus-run-session -- python3 "$tests/MockPortal.py"

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Console RDP setup without a desktop, network or system changes."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout, ExitStack
 import errno
 import importlib.util
@@ -114,6 +115,52 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(installer.SetupError):
                 installer.dynamic_manager("yes")
             self.assertFalse(installer.dynamic_manager("no")["enabled"])
+
+    def test_dynamic_ssh_status_without_desktop(self):
+        runtime = self.config / "runtime"
+        runtime.mkdir(mode=0o700)
+        endpoint = runtime / "console-rdp-dynamic.sock"
+        installer.save_config("dynamic.conf", {"BIND": "auto", "INTERFACE": "auto"})
+        with (
+            patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.2 2222 192.0.2.1 22"}, clear=True),
+            patch.object(installer, "USER_RUNTIME", runtime),
+            patch.object(installer, "adopt_desktop", side_effect=AssertionError("unexpected prompt")),
+            patch.object(installer, "execute", side_effect=AssertionError("unexpected activation")),
+            patch.object(os, "umask"),
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server,
+            ThreadPoolExecutor(max_workers=1) as pool,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            server.bind(str(endpoint))
+            endpoint.chmod(0o600)
+            server.settimeout(3)
+
+            def respond():
+                request, address = server.recvfrom(128)
+                server.sendto(b'{"binding":"192.0.2.1 3390 eth0","listening":true}', address)
+                return request
+
+            reply = pool.submit(respond)
+            self.assertEqual(installer.dynamic_cli(["status", "--json"]), 0)
+            self.assertEqual(reply.result(), b"status")
+            self.assertEqual(json.loads(output.getvalue())["endpoint"], "192.0.2.1:3390")
+            self.assertEqual(list(runtime.iterdir()), [endpoint])
+
+    def test_dynamic_ssh_status_offline_and_unsafe_runtime(self):
+        runtime = self.config / "runtime"
+        with (
+            patch.dict(os.environ, {"SSH_TTY": "/dev/pts/1", "DISPLAY": "localhost:10.0"}, clear=True),
+            patch.object(installer, "USER_RUNTIME", runtime),
+            patch.object(os, "umask"),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(installer.dynamic_cli(["status", "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "service_offline")
+            self.assertFalse(runtime.exists())
+            runtime.symlink_to(self.config)
+            self.assertEqual(installer.dynamic_cli(["status"]), 1)
+            self.assertIn("cannot be a symlink", error.getvalue())
 
     def wayland(self, desktop="KDE"):
         self.stack.enter_context(

@@ -39,6 +39,7 @@ struct portal_dynamic
 	volatile LONG command;
 	UINT32 width, height;
 	BOOL success;
+	BOOL rollbackFailed;
 };
 
 /* This is the installed, application-specific window manager adapter. None of
@@ -181,6 +182,22 @@ static BOOL restore(PortalShadow* p, PortalShadow* head)
 	p->haveSnapshot = !ok;
 	if (head)
 	{
+		if (head->kdeMode.changed)
+		{
+			/* Restore only the owned temporary output, while both grants are
+			 * still live. The physical head may observe its geometry change. */
+			(void)portal_session_expect_head(p->session);
+			(void)portal_session_expect_head(head->session);
+			const char* connector = portal_session_stream(head->session)->connector;
+			/* An apply can finish after its acknowledgement times out.
+			 * Reinspect the same output once before giving up the grant. */
+			if (!portal_kde_mode(&head->kdeMode, connector, 0, 0, TRUE) &&
+			    !portal_kde_mode(&head->kdeMode, connector, 0, 0, TRUE))
+			{
+				WLog_WARN(TAG, "Could not restore the temporary Plasma mode");
+				ok = FALSE;
+			}
+		}
 		portal_video_uninit(head);
 		portal_session_close(head->session);
 		free(head);
@@ -200,6 +217,24 @@ static BOOL valid(PortalShadow* p, PortalShadow* head)
 	       portal_session_dispatch(head->session, FALSE) && !portal_session_locked(head->session);
 }
 
+static BOOL failure(PortalShadow* p, const char* message)
+{
+	WLog_WARN(TAG, "%s", message);
+	if (InterlockedCompareExchange(&p->dynamic->command, IDLE, IDLE) == APPROVE)
+		p->common.dynamicApprovalError = message;
+	return FALSE;
+}
+
+static BOOL mode(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h)
+{
+	const PortalStream* child = portal_session_stream(head->session);
+	if (!child->dynamic || !child->kde || !valid(p, head) ||
+	    !portal_kde_mode(&head->kdeMode, child->connector, w, h, FALSE))
+		return failure(p, "Plasma could not set an exact mode on the approved virtual display. "
+		                  "Check KWin custom mode support.");
+	return TRUE;
+}
+
 static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOOL approve)
 {
 	const PortalStream* src = portal_session_stream(p->session);
@@ -209,7 +244,8 @@ static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOO
 		return FALSE;
 	char reserved[256] = { 0 };
 	if (!helper("snapshot", src->connector, nullptr, 0, 0, src->hyprland ? reserved : nullptr))
-		return FALSE;
+		return failure(p,
+		               "Could not save the window layout. Check local window management access.");
 	p->haveSnapshot = TRUE;
 	if (!portal_session_expect_head(p->session))
 		return FALSE;
@@ -232,10 +268,30 @@ static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOO
 	head->session = portal_session_open(&head->options);
 	head->options.stateDir = nullptr;
 	head->options.monitor = nullptr;
-	if (!head->session || !valid(p, head) || !portal_video_init(head) ||
-	    !portal_session_commit_head(p->session, head->session, w, h) || !portal_input_init(head) ||
-	    !portal_input_rebind(head))
-		return FALSE;
+	if (!head->session)
+		return failure(p, "The desktop portal could not open a persistent virtual display and "
+		                  "input session. Check the local sharing prompt and portal support.");
+	if (!valid(p, head))
+		return failure(p, "The desktop locked or changed during virtual display setup.");
+	if (!portal_video_init(head))
+		return failure(p, "PipeWire could not negotiate the virtual display stream. Check "
+		                  "compositor support for virtual screens.");
+	if (head->fixedVirtual)
+	{
+		/* Confirm the newly added output on both connections before asking
+		 * KWin to resize anything. Its initial pixels are never published. */
+		if (!portal_session_commit_head(p->session, head->session, head->width, head->height) ||
+		    !portal_session_expect_head(p->session) || !portal_session_expect_head(head->session))
+			return failure(p, "Could not identify the temporary Plasma display unambiguously.");
+		if (!mode(p, head, w, h))
+			return FALSE;
+		if (!portal_video_resize(head, w, h))
+			return failure(p, "PipeWire did not switch to the requested Plasma display size.");
+	}
+	if (!portal_session_commit_head(p->session, head->session, w, h))
+		return failure(p, "Virtual monitor geometry did not match the selected desktop.");
+	if (!portal_input_init(head) || !portal_input_rebind(head))
+		return failure(p, "Could not map remote input to the virtual display.");
 	return valid(p, head);
 }
 
@@ -253,8 +309,13 @@ static BOOL change(PortalShadow* p, UINT32 w, UINT32 h, BOOL approve)
 		const BOOL ok = acquire(p, head, w, h, approve);
 		if (!ok || approve)
 		{
-			const BOOL clean = restore(p, head);
-			return ok && clean;
+			if (!restore(p, head))
+			{
+				p->dynamic->rollbackFailed = !approve;
+				return failure(p, "Could not restore the desktop after testing the virtual "
+				                  "display. Check the Console RDP user service log.");
+			}
+			return ok;
 		}
 	}
 	else
@@ -263,6 +324,25 @@ static BOOL change(PortalShadow* p, UINT32 w, UINT32 h, BOOL approve)
 		    !portal_session_expect_head(head->session) ||
 		    !helper("resize", src->connector, nullptr, w, h, nullptr))
 			goto rollback;
+		stage = "Plasma virtual display mode";
+		if (head->fixedVirtual)
+		{
+			if (!mode(p, head, w, h))
+				goto rollback;
+		}
+		else if (src->kde && head->width == 1920 && head->height == 1080)
+		{
+			/* An initial 1080p request can match both a fixed and a
+			 * negotiable source. Only switch paths if KWin accepts the
+			 * mode on the verified child. Never continue after a partial apply. */
+			const PortalStream* child = portal_session_stream(head->session);
+			if (!child->dynamic || !child->kde || !valid(p, head))
+				goto rollback;
+			if (portal_kde_mode(&head->kdeMode, child->connector, w, h, FALSE))
+				head->fixedVirtual = TRUE;
+			else if (head->kdeMode.changed)
+				goto rollback;
+		}
 		stage = "PipeWire format";
 		if (!portal_video_resize(head, w, h))
 			goto rollback;
@@ -300,7 +380,7 @@ static BOOL change(PortalShadow* p, UINT32 w, UINT32 h, BOOL approve)
 	return TRUE;
 rollback:
 	WLog_WARN(TAG, "Dynamic mode rollback during %s", stage);
-	(void)restore(p, head);
+	p->dynamic->rollbackFailed = !restore(p, head);
 	return FALSE;
 }
 
@@ -355,7 +435,12 @@ void portal_dynamic_process(PortalShadow* p)
 	const BOOL released = portal_input_dispatch(p);
 	PortalShadow* current = p->virtualOutput ? p->virtualOutput : p;
 	if (op == RESTORE)
-		d->success = restore(p, p->virtualOutput);
+	{
+		/* A failed resize immediately triggers a second restore from
+		 * the server. Don't report success just because the head is gone. */
+		d->success = restore(p, p->virtualOutput) && !d->rollbackFailed;
+		d->rollbackFailed = FALSE;
+	}
 	else
 		d->success = !dismissing && released && !portal_session_locked(p->session) &&
 		             portal_video_dispatch(current, FALSE, FALSE) &&

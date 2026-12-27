@@ -222,7 +222,9 @@ class Shell:
             else:
                 invocation.return_dbus_error(f"{BUS}.Invalid", "Unexpected request")
 
-        obj = self.bus.register_object(OBJECT, info.interfaces[0], handle, None, None)
+        # New GLib bindings own the method closure for the registration lifetime.
+        register = getattr(self.bus, "register_object_with_closures2", None) or self.bus.register_object
+        obj = register(OBJECT, info.interfaces[0], handle, None, None)
         owned = loaded = False
         cookie = Path(os.environ["XDG_RUNTIME_DIR"]) / "console-rdp-windows/request"
         if not self.kde:

@@ -120,7 +120,13 @@ def main():
     version = (ROOT / "packaging/console-rdp/VERSION").read_text().strip()
     release = DOCS / "releases" / f"console-rdp-v{version}.md"
     require(release.is_file(), f"Missing release notes for {version}")
+    require(release.read_text().startswith(f"# Console RDP {version}\n"), "Release heading mismatch")
+    require(f"({release.relative_to(ROOT)})" in (ROOT / "README.md").read_text(), "README release link mismatch")
     require(f"readonly version={version}\n" in bootstrap, "Installer version mismatch")
+    require(f"version={version}" in (DOCS / "repositories.md").read_text().splitlines(),
+            "Verification example version mismatch")
+    require(f'github:alfanick/FreeRDP/console-rdp-v{version}"' in (ROOT / "nix/README.md").read_text(),
+            "NixOS example version mismatch")
     _, revision = (ROOT / "packaging/console-rdp/UPSTREAM").read_text().split()
     # Historical release notes keep the upstream revision they were built from.
     for page in (
@@ -150,6 +156,9 @@ def main():
         if page.name in ("README.md", "install.md"):
             require("raspberry-pi.md)" in content, f"{page}: missing Pi guide link")
         for url in re.findall(r"\]\(([^ )]+)\)", content):
+            if page == release:
+                # Resolve links to this tag against the checkout before publication.
+                url = url.replace(REPO + f"blob/console-rdp-v{version}/", REPO + "blob/x11-console/", 1)
             check_link(page, url)
         for script in re.findall(r"```(?:bash|sh)\n(.+?)```", content, re.S):
             subprocess.run(["bash", "-n"], input=script, text=True, check=True)

@@ -6,6 +6,7 @@
 #include <winpr/interlocked.h>
 #include <winpr/thread.h>
 #include "portal_session.h"
+#include "portal_kde.h"
 
 typedef struct portal_input PortalInput;
 typedef struct portal_clipboard PortalClipboard;
@@ -24,6 +25,8 @@ typedef struct portal_shadow
 	PortalSessionOptions options;
 	volatile LONG changing;
 	BOOL haveSnapshot;
+	PortalKdeMode kdeMode;
+	BOOL fixedVirtual;
 	PortalInput* input;
 	int wakeFd;
 	UINT32 width, height;

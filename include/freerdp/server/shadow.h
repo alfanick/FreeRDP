@@ -387,6 +387,8 @@ extern "C"
 		BOOL (*DynamicApprove)(rdpShadowSubsystem*);
 		/* Visible capture pixels before regular-listener aspect padding. */
 		RECTANGLE_16 captureContent;
+		/* Optional static, JSON-safe diagnostic for the serialized management call. */
+		const char* dynamicApprovalError;
 	};
 
 /* Definition of message between subsystem and clients */

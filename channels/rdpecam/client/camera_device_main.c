@@ -331,12 +331,15 @@ static void ecam_dev_stop_stream(CameraDevice* dev, size_t streamIndex)
 
 	CameraDeviceStream* stream = &dev->streams[streamIndex];
 
-	if (stream->streaming)
-	{
-		stream->streaming = FALSE;
-		stream->captureRunning = FALSE;
+	/* Serialize the last credit with a concurrent submit. The HAL may
+	 * wait for a producer to exit, so release the stream lock before StopStream. */
+	EnterCriticalSection(&stream->lock);
+	const BOOL wasStreaming = stream->streaming;
+	stream->streaming = FALSE;
+	stream->captureRunning = FALSE;
+	LeaveCriticalSection(&stream->lock);
+	if (wasStreaming)
 		dev->ihal->StopStream(dev->ihal, dev->deviceId, 0);
-	}
 
 	stream->haveSample = FALSE;
 	stream->samplesRequested = FALSE;

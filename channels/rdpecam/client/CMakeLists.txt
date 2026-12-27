@@ -17,6 +17,16 @@
 
 define_channel_client("rdpecam")
 
+option(WITH_RDPECAM_WEB "Use only the browser camera HAL for the isolated Web client" OFF)
+if(WITH_RDPECAM_WEB)
+  # No local camera probes, media files or pipelines in either Web endpoint.
+  set(${MODULE_PREFIX}_SRCS camera_device_enum_main.c camera_device_main.c encoding.c)
+  set(${MODULE_PREFIX}_LIBS freerdp winpr)
+  add_channel_client_library(${MODULE_PREFIX} ${MODULE_NAME} ${CHANNEL_NAME} TRUE "DVCPluginEntry")
+  add_channel_client_subsystem(${MODULE_PREFIX} ${CHANNEL_NAME} "web" "")
+  return()
+endif()
+
 # the movie backend plays a video file as a camera (/dvc:rdpecam,sys:movie,file:<path>)
 option(WITH_RDPECAM_MOVIE "Build the rdpecam movie backend (requires FFmpeg)" ON)
 if(WITH_RDPECAM_MOVIE)

@@ -3,6 +3,7 @@
 // should cause a modeset on the physical desktop.
 export function viewportController(viewport, canvas, keyboard, send) {
   const vv = window.visualViewport;
+  const panel = document.getElementById('key-panel');
   const mobile = navigator.maxTouchPoints > 0 || matchMedia('(any-pointer: coarse)').matches;
   let timer, observer, stopped = false, active = false, firstFrameAt = 0;
   let requested, lastWidth = 0, lastHeight = 0, changedAt = performance.now();
@@ -18,27 +19,32 @@ export function viewportController(viewport, canvas, keyboard, send) {
       lastWidth = w;
       lastHeight = h;
     }
-    // Fixed inset:0 can still describe the layout viewport under iPadOS
-    // browser controls. Pointer coordinates use the resulting canvas bounds.
-    viewport.style.width = w + 'px';
-    viewport.style.height = h + 'px';
-    viewport.style.left = (visible ? vv.offsetLeft : 0) + 'px';
-    viewport.style.top = (visible ? vv.offsetTop : 0) + 'px';
-    if (canvas.width && canvas.height && w > 0 && h > 0) {
-      const ratio = Math.min(w / canvas.width, h / canvas.height);
-      canvas.style.width = canvas.width * ratio + 'px';
-      canvas.style.height = canvas.height * ratio + 'px';
-    }
-    if (zoom || w < 1 || h < 1 || document.hidden) return null;
+    // Only the browser's viewport determines the remote size. Reserve
+    // space for our keyboard locally and keep its input above a native one.
     const scale = Math.min(devicePixelRatio || 1, 8192 / Math.max(w, h),
       Math.sqrt(3840 * 2160 / (w * h)));
     const size = [w, h].map(d => Math.max(200, 2 * Math.round(d * scale / 2)));
-    // A physical keyboard can also focus the textarea. Only suppress a
-    // same-width shrink consistent with an actual software keyboard.
-    if (requested && keyboard.inputMode === 'text' && document.activeElement === keyboard &&
-        Math.abs(size[0] - requested[0]) <= 2 &&
-        (h < window.innerHeight * 0.8 || size[1] < requested[1] * 0.8)) return null;
-    return size;
+    const native = !!requested && keyboard.inputMode === 'text' && document.activeElement === keyboard &&
+      Math.abs(size[0] - requested[0]) <= 2 &&
+      (h < window.innerHeight * 0.8 || size[1] < requested[1] * 0.8);
+    let available = h;
+    if (panel.classList.contains('open')) {
+      panel.classList.toggle('native', native);
+      panel.style.bottom = Math.max(0, window.innerHeight - h - (visible ? vv.offsetTop : 0)) + 'px';
+      available = Math.max(1, h - panel.getBoundingClientRect().height);
+    }
+    // Fixed inset:0 can still describe the layout viewport under iPadOS
+    // browser controls. Pointer coordinates use the resulting canvas bounds.
+    viewport.style.width = w + 'px';
+    viewport.style.height = available + 'px';
+    viewport.style.left = (visible ? vv.offsetLeft : 0) + 'px';
+    viewport.style.top = (visible ? vv.offsetTop : 0) + 'px';
+    if (canvas.width && canvas.height && w > 0 && h > 0) {
+      const ratio = Math.min(w / canvas.width, available / canvas.height);
+      canvas.style.width = canvas.width * ratio + 'px';
+      canvas.style.height = canvas.height * ratio + 'px';
+    }
+    return zoom || native || w < 1 || h < 1 || document.hidden ? null : size;
   }
 
   function resize() {
@@ -68,6 +74,7 @@ export function viewportController(viewport, canvas, keyboard, send) {
   if (window.ResizeObserver) {
     observer = new ResizeObserver(resize);
     observer.observe(document.documentElement);
+    observer.observe(panel);
   }
   return {
     async initialSize() {

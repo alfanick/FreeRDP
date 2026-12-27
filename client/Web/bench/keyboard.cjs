@@ -34,9 +34,10 @@ async function setup() {
     }
   });
   window.drain = () => messages.splice(0);
+  window.counts = { events: 0, sent: 0 };
   enableInput(viewer, byId('screen'), byId('typing'), byId('keyboard'), () => {
     byId('tools').hidden = true;
-  });
+  }, window.counts);
 }
 
 async function check(browser, touch) {
@@ -48,6 +49,8 @@ async function check(browser, touch) {
       switch (route.request().url()) {
         case origin: return route.fulfill({ contentType: 'text/html', body: html });
         case origin + 'style.css': return route.fulfill({ contentType: 'text/css', body: asset('style.css') });
+        case origin + 'keys.css': return route.fulfill({ contentType: 'text/css', body: asset('keys.css') });
+        case origin + 'keys.js': return route.fulfill({ contentType: 'text/javascript', body: asset('keys.js') });
         case origin + 'input.js': return route.fulfill({ contentType: 'text/javascript', body: asset('input.js') });
         case origin + 'viewer.js': return route.fulfill({ contentType: 'text/javascript', body: asset('viewer.js') });
         case origin + 'color.js': return route.fulfill({ contentType: 'text/javascript', body: asset('color.js') });
@@ -85,6 +88,8 @@ async function check(browser, touch) {
     await activate('#toggle');
     await activate('#keyboard');
     assert.deepEqual(await focus(), ['typing', 'text']);
+    await activate('#typing');
+    assert.deepEqual(await focus(), ['typing', 'text']);
     await page.keyboard.insertText('ż😀');
     await page.keyboard.press('Backspace');
     assert.deepEqual(await drain(), [...text('ż😀'), ...stroke(0x0e)]);
@@ -118,6 +123,43 @@ async function check(browser, touch) {
     assert.deepEqual(await drain(), [
       ...stroke(0x25), ...text('ss'), ...stroke(0x1c), ...stroke(0x0e), ...text('óü')
     ]);
+    const old = await page.evaluate(() => ({ ...window.counts }));
+    await page.evaluate(() => {
+      const field = document.getElementById('typing');
+      const processed = (code, key, edit, isComposing = false) => {
+        for (const name of ['keydown', 'keyup']) {
+          const event = new KeyboardEvent(name, { code, key, isComposing, bubbles: true, cancelable: true });
+          Object.defineProperty(event, 'keyCode', { value: 229 });
+          field.dispatchEvent(event);
+          if (edit && name === 'keydown') {
+            for (const kind of ['beforeinput', 'input'])
+              field.dispatchEvent(new InputEvent(kind, { inputType: 'insertText', data: edit, cancelable: true }));
+          }
+        }
+      };
+      processed('KeyA', 'Process'); // Physical code, no edit follows.
+      processed('KeyB', 'Process', 'b');
+      processed('KeyC', 'c', 'c');
+      processed('ArrowLeft', 'Unidentified');
+      processed('', 'Process', 'ó');
+      processed('KeyD', 'Process', null, true);
+      processed('Quote', 'Dead');
+    });
+    assert.deepEqual(await drain(), [
+      ...stroke(0x1e), ...stroke(0x30), ...stroke(0x2e), ...stroke(0x4b, 0x100), ...text('ó')
+    ]);
+    await activate('#keys [data-code=ControlLeft]');
+    await activate('#keys [data-code=KeyC]');
+    await activate('#keys [data-code=KeyA]');
+    assert.deepEqual(await drain(), [[2, 0, 0x1d], ...stroke(0x2e), [2, 0x8000, 0x1d], ...stroke(0x1e)]);
+    const totals = await page.evaluate(() => window.counts);
+    assert.equal(totals.sent - old.sent, 8);
+    assert.equal(totals.events - old.events, 10);
+    await activate('#hide-keys');
+    assert.deepEqual(await focus(), ['screen', 'none']);
+    assert.equal(await page.isVisible('#keys'), false);
+    await page.keyboard.press('x');
+    assert.deepEqual(await drain(), stroke(0x2d));
     await page.evaluate(() => {
       document.body.dataset.state = 'disconnected';
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', bubbles: true }));

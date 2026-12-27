@@ -8,14 +8,20 @@
   <title>Console RDP</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="keys.css">
   <script type="module" src="client.js"></script>
 </head>
 <body data-state="connecting">
   <main id="viewport">
     <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
-    <textarea id="typing" aria-label="Type on remote desktop" tabindex="-1" inputmode="none"
-      autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
   </main>
+  <aside id="key-panel" aria-label="Remote keyboard">
+    <label for="typing">Type on desktop</label>
+    <textarea id="typing" rows="1" aria-label="Type on remote desktop" tabindex="-1" inputmode="none"
+      autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
+    <button id="hide-keys" type="button">Done</button>
+    <div id="keys" role="group" aria-label="On-screen keyboard"></div>
+  </aside>
   <section id="message" role="status">
     <svg class="logo" viewBox="0 0 56 56" aria-hidden="true">
       <rect x="4" y="7" width="48" height="35" rx="7"/>
@@ -32,7 +38,7 @@
     </button>
     <div id="tools" hidden>
       <nav>
-        <button id="keyboard" title="Show keyboard" aria-label="Show keyboard">
+        <button id="keyboard" title="Show keyboard" aria-label="Show keyboard" aria-controls="key-panel" aria-expanded="false">
           <svg viewBox="0 0 24 24"><rect x="1.5" y="5" width="21" height="14" rx="2"/>
             <path d="M5 9h.2M8.5 9h.2M12 9h.2M15.5 9h.2M19 9h.2M5 12h.2M8.5 12h.2M12 12h.2M15.5 12h.2M19 12h.2M8 15h8"/></svg>
         </button>
@@ -58,6 +64,8 @@
         <dt>Decoder</dt><dd id="decoder"></dd>
         <dt>RDP display</dt><dd id="resolution"></dd>
         <dt>Desktop</dt><dd id="layout"></dd>
+        <dt title="Browser key presses and committed edits, including on-page keys">Input events</dt><dd id="input-events"></dd>
+        <dt title="Key presses sent by this page and accepted by the viewer relay">Sent · relay</dt><dd id="input-delivery"></dd>
         <dt>Frames</dt><dd id="fps"></dd>
         <dt>Receiving</dt><dd id="rate"></dd>
       </dl>

@@ -23,6 +23,16 @@ function advance(ms) {
 
 const keyboard = Object.assign(new EventTarget(), { inputMode: 'none' });
 const document = Object.assign(new EventTarget(), { hidden: false, activeElement: keyboard });
+const classes = new Set();
+const panel = {
+  style: {},
+  classList: {
+    contains: name => classes.has(name),
+    toggle: (name, active) => active ? classes.add(name) : classes.delete(name)
+  },
+  getBoundingClientRect: () => ({ height: classes.has('native') ? 54 : 336 })
+};
+document.getElementById = id => id === 'key-panel' ? panel : null;
 const visualViewport = Object.assign(new EventTarget(), {
   scale: 1, offsetLeft: 0, offsetTop: 0, width: 1376, height: 876
 });
@@ -61,14 +71,21 @@ change(1376, 876);
 advance(1500);
 assert.deepEqual(sent.shift(), [2752, 1752]);
 keyboard.inputMode = 'text';
+classes.add('open');
+change(1376, 876);
+advance(1600);
+assert.equal(desktop.style.height, '540px');
+assert.deepEqual(sent, []);
 change(1376, 504);
 advance(2200);
-assert.equal(desktop.style.height, '504px');
+assert.ok(Math.abs(parseFloat(desktop.style.height) - 450) < 0.001);
+assert.equal(panel.style.bottom, '392px');
 assert.deepEqual(sent, []);
 change(1376, 876);
 advance(1500);
 assert.deepEqual(sent, []);
 keyboard.inputMode = 'none';
+classes.delete('open');
 change(1376, 610);
 advance(450);
 assert.deepEqual(sent.shift(), [2752, 1220]);

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createKeys } from './keys.js';
+
 // KeyboardEvent.code maps physical keys onto RDP set-1 scan codes. Bit 8
 // represents the E0 prefix. Text from IMEs and soft keyboards uses Unicode.
 const keys = new Map();
@@ -46,11 +48,18 @@ function physicalKey(event) {
 const buttons = [0x1000, 0x2000, 0x4000];
 const DOWN = 0x8000, MOVE = 0x0800, HWHEEL = 0x0400, WHEEL = 0x0200;
 
-export function enableInput(client, canvas, keyboard, button, closeTools = () => {}) {
+export function enableInput(client, canvas, keyboard, button, closeTools = () => {},
+                            counts = { events: 0, sent: 0 }) {
+  const panel = document.getElementById('key-panel');
   const held = new Set();
   let pressed = 0, x = 0, y = 0;
   let composing = false, sent = null, resetSent;
-  const key = (scan, down) => client._web_key(scan & 255, Number(down), scan >> 8);
+  let resetKeys, tapped = false;
+  const connected = () => !document.hidden && document.body.dataset.state === 'connected';
+  function key(scan, down) {
+    client._web_key(scan & 255, Number(down), scan >> 8);
+    if (down) counts.sent++;
+  }
   const pointer = flags => client._web_pointer(x, y, flags);
 
   function release() {
@@ -59,6 +68,8 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     setButtons(0);
     composing = false;
     sent = null;
+    resetKeys?.();
+    tapped = false;
   }
 
   function type(text) {
@@ -66,44 +77,48 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
       const unit = text.charCodeAt(i);
       client._web_unicode(unit, 1);
       client._web_unicode(unit, 0);
+      counts.sent++;
     }
   }
 
   // WebKit can report one edit through keydown, beforeinput and input, or
   // commit the same IME text again just after compositionend.
-  function remember(edit, before = false) {
-    sent = { edit, before };
+  function remember(edit, before = false, scan = 0) {
+    sent = { edit, before, scan };
     clearTimeout(resetSent);
     resetSent = setTimeout(() => { sent = null; }, 0);
   }
 
   function onKey(event) {
-    if (document.hidden || document.body.dataset.state !== 'connected') return;
-    const target = event.target;
-    if (target !== canvas && target !== keyboard) {
-      // WebKit can dispatch hardware keys at the document after a tap.
-      // Never intercept another field, a toolbar action or a local dialog.
-      if (![document, window, document.body, document.documentElement].includes(target) ||
-          ![canvas, keyboard, document.body].includes(document.activeElement) ||
-          !button.closest('[hidden]')) return;
-    }
+    if (!connected()) return;
     const scan = physicalKey(event);
-    const down = event.type === 'keydown';
-    if (!down) {
+    if (event.type === 'keyup') {
+      // Focus may have moved to a local control between down and up.
       if (scan && held.delete(scan)) {
         event.preventDefault();
         key(scan, false);
       }
       return;
     }
-    if (composing || event.isComposing || event.key === 'Process' ||
-        (document.activeElement === keyboard && (event.key === 'Dead' || event.keyCode === 229))) return;
+    const target = event.target;
+    if (target !== canvas && target !== keyboard) {
+      // WebKit can dispatch hardware keys at the document after a tap.
+      // Never intercept another field, a toolbar action or a local dialog.
+      if (![document, window, document.body, document.documentElement].includes(target) ||
+          ![canvas, keyboard, document.body].includes(document.activeElement)) return;
+    }
+    counts.events++;
+    // A WebKit input method can mark a hardware event as processed even
+    // when it gives us a real physical code and never commits an edit.
+    if (composing || event.isComposing || event.key === 'Dead') return;
+    const processed = event.key === 'Process' || event.keyCode === 229;
+    if (processed && !keys.has(event.code) && !scan) return;
     sent = null;
     if (scan) {
       event.preventDefault();
       held.add(scan);
       key(scan, true);
-      remember([0x0e, 0x153, 0x1c].includes(scan) ? scan : event.key);
+      remember([0x0e, 0x153, 0x1c].includes(scan) ? scan : event.key, false, processed ? scan : 0);
     } else if (event.key && [...event.key].length === 1) {
       event.preventDefault();
       type(event.key);
@@ -126,30 +141,66 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   }
 
   function focusDesktop(pointerType) {
-    if (document.activeElement === keyboard) return;
+    if (panel.classList.contains('open')) {
+      keyboard.focus({ preventScroll: true });
+      return;
+    }
+    if (document.activeElement === keyboard && tapped) return;
     // Keep a real editable target for external keyboards on touch devices.
     // Opening the software keyboard still requires the dedicated button.
     if (pointerType === 'touch' || navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches) {
+      // Programmatic focus at connection time may not have started an
+      // editing session. Reacquire it once in a real pointer gesture.
+      if (pointerType && !tapped) keyboard.blur();
       keyboard.inputMode = 'none';
       keyboard.focus({ preventScroll: true });
       clear();
+      tapped = !!pointerType;
     }
     if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
   }
 
-  button.addEventListener('click', () => {
+  function tapKey(code, modifiers) {
+    if (!connected() || !panel.classList.contains('open')) return;
+    const scan = keys.get(code);
+    if (!scan || held.has(scan)) return;
+    counts.events++;
+    const extra = modifiers.map(code => keys.get(code)).filter(scan => !held.has(scan));
+    for (const mod of extra) key(mod, true);
+    key(scan, true);
+    key(scan, false);
+    for (const mod of extra.reverse()) key(mod, false);
+  }
+
+  function showKeyboard(open) {
     closeTools();
+    if (open && !resetKeys)
+      resetKeys = createKeys(document.getElementById('keys'), tapKey, () => showKeyboard(false));
     // Input mode changes take effect on focus. Keep this synchronous with
     // the tap so WebKit can show its keyboard.
     keyboard.blur();
-    keyboard.inputMode = 'text';
+    panel.classList.toggle('open', open);
+    button.setAttribute('aria-expanded', String(open));
+    keyboard.inputMode = open ? 'text' : 'none';
+    if (!open) {
+      resetKeys?.();
+      clear();
+      canvas.focus({ preventScroll: true });
+      return;
+    }
     keyboard.focus({ preventScroll: true });
     clear();
+  }
+  button.addEventListener('click', () => showKeyboard(!panel.classList.contains('open')));
+  document.getElementById('hide-keys').addEventListener('click', () => showKeyboard(false));
+  keyboard.addEventListener('click', () => {
+    if (!composing) clear();
   });
   keyboard.addEventListener('compositionstart', () => { composing = true; sent = null; });
   keyboard.addEventListener('compositionend', event => {
     composing = false;
     if (event.data && document.activeElement === keyboard && document.body.dataset.state === 'connected') {
+      counts.events++;
       type(event.data);
       remember(event.data);
     }
@@ -172,7 +223,10 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     const value = keyboard.value;
     const text = textual && (event.data || (value.startsWith(guard) ? value.slice(1) : value));
     const change = scan || text;
-    if (change && (change !== sent?.edit || (before && sent.before))) {
+    const duplicate = change === sent?.edit ||
+      (sent?.scan && text && physicalKey({ key: text }) === sent.scan);
+    if (change && (!duplicate || (before && sent.before))) {
+      counts.events++;
       if (scan) {
         key(scan, true);
         key(scan, false);

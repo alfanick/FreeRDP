@@ -54,6 +54,21 @@ locally while keeping the desktop layout. A hardware keyboard can keep
 typing after rotation. Tap the desktop to restore focus if the browser
 has intercepted a shortcut.
 
+If typing does nothing, open the top handle, choose the keyboard and tap
+the field beside **Type on desktop**. This gives the browser an explicit
+editing target. When the system keyboard stays hidden, an on-page keyboard
+provides physical keys with US labels. The remote desktop applies its own
+layout. Tap Ctrl, Shift, Alt or Super to arm a shortcut for the next key.
+**Done** returns focus to the desktop.
+
+The details panel shows **Input events** for browser key downs, committed
+edits and on-page strokes. **Sent · relay** counts key presses emitted by
+the page and accepted for delivery to the native worker. Modifiers and
+UTF-16 pairs can produce multiple presses. The relay count updates on the
+next poll and is unavailable in full WASM mode. It does not confirm that
+the focused application consumed the key. Diagnostics contain aggregate
+counts without key values or text.
+
 Compare **RDP display** with **Desktop** in the connection panel. The first
 is the graphics surface. The second comes from the actual capture area.
 An exact match means the desktop changed size. A scaled fallback may have
@@ -171,8 +186,8 @@ Measured cold assets with this build, in bytes
 
 | Client | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| Viewer including tile decoder | 340,929 | 123,404 | 105,437 |
-| Full FreeRDP including page | 3,129,016 | 1,290,774 | 1,065,708 |
+| Viewer including tile decoder | 350,524 | 127,005 | 108,450 |
+| Full FreeRDP including page | 3,138,611 | 1,294,375 | 1,068,721 |
 
 Sizes exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`

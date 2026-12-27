@@ -2,7 +2,7 @@
 
 **Start with the gateway viewer over WebSocket on Wi-Fi.** It had the
 lowest median key-to-pixel delay of the browser paths on the LAN profile.
-The current cold client is about 103 KiB Brotli. It keeps RDP credentials,
+The current cold client is about 106 KiB Brotli. It keeps RDP credentials,
 NLA and the local RDP TLS connection on the host. The same browser path
 works with a TCP-only reverse proxy.
 
@@ -143,7 +143,11 @@ remain in the manifest with a nonzero exit code. The client is experimental.
   1376×896 CSS pixel transition at 2× density. It checks startup timing,
   keyboard visibility, a persistent height change, portrait and shutdown.
 * [Keyboard tests](keyboard.cjs) exercise editable focus on touch devices,
-  physical keys, software input, composition and key releases.
+  processed physical key events with and without a matching edit, software
+  input, composition, duplicate suppression and key releases.
+  [On-page key tests](keys.cjs) exercise touch and mouse input, one-shot
+  modifier chords, retained focus and layout on narrow and wide screens.
+  Run both with the same Playwright environment as `atomic.cjs`.
 * [Color checks](colors.cjs) use synthetic 24- and 30-bit X11 charts.
   Before range correction, video lost near-black and near-white steps.
   After correction, Chromium H.264 and Linux WebKit HEVC preserved the

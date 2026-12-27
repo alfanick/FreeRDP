@@ -18,6 +18,7 @@ const byId = id => document.getElementById(id);
 const canvas = byId('screen'), viewport = byId('viewport');
 const context = canvas.getContext('2d', { alpha: false });
 const controls = byId('controls');
+const keyboardStats = { events: 0, sent: 0 };
 const stats = {
   mode, viewer, tiles: false, state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
   width: 0, height: 0, fps: 0, tcpRx: 0, tcpTx: 0, udpRx: 0, udpTx: 0, uptime: 0,
@@ -32,6 +33,8 @@ const display = viewportController(viewport, canvas, byId('typing'), (width, hei
 });
 
 function publish() {
+  stats.input_events = keyboardStats.events;
+  stats.input_sent = keyboardStats.sent;
   window.consoleRDPStats = Object.freeze({ ...stats });
   if (byId('stats').hidden) return;
   byId('endpoint').textContent = viewer ? 'Native gateway' : 'Browser · WASM';
@@ -51,6 +54,8 @@ function publish() {
     stats.capture_width + ' × ' + stats.capture_height + (stats.dynamic_exact ? ' · exact' :
       stats.dynamic_reason === 'resizing' ? ' · resizing' :
       stats.dynamic_reason === 'aligned' ? ' · aligned' : ' · scaled') : '—';
+  byId('input-events').textContent = String(stats.input_events);
+  byId('input-delivery').textContent = stats.input_sent + ' · ' + (stats.key_presses ?? '—');
   byId('fps').textContent = stats.fps + ' fps';
   byId('rate').textContent = stats.mbps.toFixed(2) + ' Mbps';
 }
@@ -173,7 +178,7 @@ function painted(codec) {
   if (++stats.paints === 1) {
     clearTimeout(startupTimer);
     state('connected', '');
-    releaseKeys = enableInput(client, canvas, byId('typing'), byId('keyboard'), () => toggle(false));
+    releaseKeys = enableInput(client, canvas, byId('typing'), byId('keyboard'), () => toggle(false), keyboardStats);
     display.connected();
   }
 }
@@ -222,7 +227,7 @@ function startStats() {
       for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
                            'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms',
                            'capture_width', 'capture_height', 'requested_width', 'requested_height',
-                           'dynamic_exact', 'dynamic_reason', 'resize_ms']) {
+                           'dynamic_exact', 'dynamic_reason', 'resize_ms', 'key_presses']) {
         if (field in report) stats[field] = report[field];
       }
       // An open channel or a UDP handshake alone does not carry desktop frames.

@@ -75,6 +75,39 @@ button:focus-visible { outline: 2px solid var(--accent); }
   -webkit-user-select: text;
   user-select: text;
 }
+body:not([data-state=connected]) #key-panel,
+#key-panel:not(.open) > :not(#typing),
+#key-panel.native #keys { display: none; }
+#key-panel.open {
+  position: fixed;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(940px, 100%);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+  padding: 5px max(6px, env(safe-area-inset-right)) max(5px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+  border-radius: 14px 14px 0 0;
+  background: #111922;
+  box-shadow: 0 -4px 16px #0005;
+}
+#key-panel.open label { font-size: 14px; padding-left: 6px; }
+#key-panel.open #typing {
+  position: static;
+  width: 100%;
+  height: 42px;
+  background: #07090b;
+  border: 1px solid #415261;
+  border-radius: 8px;
+  padding: 9px;
+  pointer-events: auto;
+  caret-color: var(--accent);
+}
+#key-panel.open #typing:focus { border-color: var(--accent); }
+#hide-keys { color: var(--accent); }
+#keys { grid-column: 1 / -1; }
 #message {
   padding: 20px;
   background: radial-gradient(ellipse at 50% 15%, #152830, transparent 65%);

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 cd "$(dirname "$0")"
+umask 077
+ulimit -c 0
 build=1
 for arg in "$@"; do
     case "$arg" in
@@ -15,6 +17,31 @@ mkdir -p build-web
     go build -trimpath -mod=readonly -ldflags='-s -w' -o ../../../build-web/web-relay .
 )
 if (( build )); then
-    bash client/Web/build.sh >&2
+    (
+        flock 9
+        # Hash source content, including new untracked files, so edits and git
+        # switches don't pick up a previous build from the same checkout.
+        fingerprint() {
+            find CMakeLists.txt cmake include libfreerdp winpr channels client -type f \
+                \( -name '*.c' -o -name '*.h' -o -name '*.in' -o -name '*.cmake' \
+                -o -name CMakeLists.txt -o -name '*.js' -o -name '*.html' -o -name '*.css' \
+                -o -path 'client/Web/*.sh' -o -path 'client/Web/size.py' \) \
+                -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+        }
+        key=$(fingerprint)
+        if [[ ! -x build-web/web-native || ! -r build-web/dist/index.html ||
+              ! -s build-web/dist/tiles.wasm.br || ! -s build-web/dist/freerdp.wasm.br || ! -f build-web/signature ||
+              $(cat build-web/signature 2>/dev/null || :) != "$key" ]]; then
+            for script in build-host build; do
+                echo "Building Console RDP Web ($script)…" >&2
+                bash "client/Web/$script.sh" > "build-web/$script.log" 2>&1 || {
+                    tail -35 "build-web/$script.log" >&2
+                    exit 1
+                }
+            done
+            tail -12 build-web/build.log >&2
+            printf '%s\n' "$key" > build-web/signature
+        fi
+    ) 9>build-web/build.lock
 fi
 exec build-web/web-relay "$@"

@@ -70,12 +70,24 @@ export class Viewer {
   constructor(callbacks) {
     this.ui = callbacks;
     this.ctx = callbacks.context;
+    if (callbacks.tiles) this.warm = this.warmTiles().catch(() => {});
     this.header = new Uint8Array(4);
     this.pending = Promise.resolve();
     this.offset = this.queued = this.count = this.timestamp = 0;
     this.draws = [];
     this.surfaces = [];
     this.retained = 0;
+  }
+
+  // The first text update often follows video. Fetch and compile in parallel
+  // with the handshake so that a keystroke never starts a cold download.
+  async warmTiles() {
+    await this.ui.loadScript('tiles.js');
+    if (this.closed) return;
+    this.tiles = await createTiles({
+      webTile: (x, y, width, height, ptr, stride) =>
+        this.ui.webPaint(x, y, width, height, stride, ptr, this.tiles.HEAPU8)
+    });
   }
 
   // A transport chunk may end in the middle of a length prefix or contain
@@ -173,15 +185,9 @@ export class Viewer {
   async progressive(packet, surface, w, h, frameId) {
     requireValid(this.ui.tiles && packet.length > 11 && w === this.ctx.canvas.width && h === this.ctx.canvas.height);
     try {
-      if (!this.tiles) {
-        await this.ui.loadScript('tiles.js');
-        if (this.closed) return;
-        this.tiles = await createTiles({
-          webTile: (x, y, width, height, ptr, stride) =>
-            this.ui.webPaint(x, y, width, height, stride, ptr, this.tiles.HEAPU8)
-        });
-      }
+      await this.warm;
       if (this.closed) return;
+      if (!this.tiles) return this.ui.tileFailed();
       this.defer(() => {
         const mod = this.tiles;
         const bytes = packet.subarray(11);

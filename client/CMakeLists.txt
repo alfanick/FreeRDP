@@ -29,6 +29,11 @@ if(WITH_CLIENT_COMMON)
   add_subdirectory(common)
 endif()
 
+cmake_dependent_option(WITH_WEB_NATIVE "Build a local browser graphics bridge" OFF "UNIX;NOT EMSCRIPTEN" OFF)
+if(WITH_WEB_NATIVE)
+  add_subdirectory(Web/native)
+endif()
+
 if(FREERDP_VENDOR AND WITH_CLIENT)
   if(WIN32 AND NOT UWP)
     option(WITH_CLIENT_WINDOWS "Build native windows client" ON)

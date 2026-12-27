@@ -50,20 +50,7 @@ if [[ ! -e $prefix/lib/libz.a ]]; then
         -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
     cmake --build "$base/zlib-make" --target install
 fi
-options=()
-for ch in channels/*/ChannelOptions.cmake; do
-    ch=${ch%/*}
-    ch=${ch#*/}
-    case "$ch" in
-        drdynvc|disp|rdpgfx) options+=("-DCHANNEL_${ch^^}=ON");;
-        *) options+=("-DCHANNEL_${ch^^}=OFF");;
-    esac
-done
-for opt in SERVER SHADOW PROXY SAMPLE PLATFORM_SERVER CLIENT_SDL X11 WAYLAND ALSA PULSE OSS CUPS \
-    PCSC KRB5 FUSE LIBSYSTEMD FFMPEG SWSCALE DSP_FFMPEG OPENH264 WEBVIEW MANPAGES TIMEZONE_ICU \
-    LIBRESSL OPUS URIPARSER RDPEUDP_SERVER VERBOSE_WINPR_ASSERT; do
-    options+=("-DWITH_$opt=OFF")
-done
+source client/Web/profile.sh
 emcmake cmake -G"Unix Makefiles" -S . -B "$base/cmake" -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_FIND_ROOT_PATH="$prefix" -DOPENSSL_ROOT_DIR="$prefix" \
     -DCMAKE_C_FLAGS_MINSIZEREL="-Oz -DNDEBUG" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
@@ -71,5 +58,5 @@ emcmake cmake -G"Unix Makefiles" -S . -B "$base/cmake" -DCMAKE_BUILD_TYPE=MinSiz
     -DWITH_JSON_DISABLED=ON -DWITH_UNICODE_BUILTIN=ON -DUSE_UNWIND=OFF \
     -DWITH_GFX_AZURE=ON -DWITH_CLIENT_WEB=ON -DWITH_RDPEUDP=ON -DWITH_H264_WEBCODECS=ON -DWITH_SIMD=ON \
     -DWITH_INTERNAL_MD4=ON -DWITH_INTERNAL_RC4=ON "${options[@]}"
-cmake --build "$base/cmake" -j "$JOBS" --target web-client
-cp "$base/cmake/client/Web/"freerdp.{js,wasm} "$base/dist/"
+cmake --build "$base/cmake" -j "$JOBS" --target web-client web-tiles
+cp "$base/cmake/client/Web/"{freerdp,tiles}.{js,wasm} "$base/dist/"

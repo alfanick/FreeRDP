@@ -26,9 +26,9 @@ import (
 )
 
 type options struct {
-	local, funnel                      bool
-	port, monitor                      int
-	display, shadow, relayOnly, assets string
+	local, funnel, buildOnly                 bool
+	port, monitor                            int
+	display, shadow, relayOnly, assets, mode string
 }
 
 func parseOptions() (options, error) {
@@ -36,6 +36,8 @@ func parseOptions() (options, error) {
 	flag.BoolVar(&o.local, "local", false, "isolated tests only, HTTP on 127.0.0.1, no Tailscale")
 	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
 	flag.IntVar(&o.port, "port", 0, "local test HTTP port (default random)")
+	flag.StringVar(&o.mode, "mode", "viewer-ws", "link mode: viewer-ws, viewer, wasm, udp, websocket")
+	flag.BoolVar(&o.buildOnly, "build-only", false, "compile the demo without starting a server")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
 	flag.StringVar(&o.display, "display", "", "isolated local X11 test display, e.g. :91")
 	flag.StringVar(&o.shadow, "shadow", "/usr/lib/console-rdp/x11/shadow", "path to Console RDP X11 shadow")
@@ -43,8 +45,19 @@ func parseOptions() (options, error) {
 	flag.StringVar(&o.assets, "assets", "build-web/dist", "directory of built browser assets")
 	flag.Bool("no-build", false, "reuse compiled browser assets")
 	flag.Parse()
+	if o.buildOnly {
+		return o, nil
+	}
 	if flag.NArg() != 0 || o.port < 0 || o.port > 65535 || o.monitor < 0 {
 		return o, errors.New("invalid arguments, see ./run_web --help")
+	}
+	switch o.mode {
+	case "viewer-ws", "viewer", "wasm", "udp", "websocket":
+	default:
+		return o, errors.New("unknown --mode, see ./run_web --help")
+	}
+	if o.funnel && o.mode != "viewer-ws" {
+		return o, errors.New("--funnel requires --mode viewer-ws")
 	}
 	if o.local && o.funnel {
 		return o, errors.New("--local and --funnel are mutually exclusive")
@@ -193,6 +206,8 @@ func (o options) demoURL(origin *url.URL, token string) string {
 	link.Path = "/"
 	if o.funnel {
 		link.RawQuery = "mode=viewer-ws"
+	} else if o.mode != "" {
+		link.RawQuery = url.Values{"mode": {o.mode}}.Encode()
 	}
 	link.Fragment = token
 	return link.String()
@@ -341,6 +356,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	o, err := parseOptions()
+	if err == nil && o.buildOnly {
+		return
+	}
 	if err == nil {
 		err = withShadow(ctx, o, func(ctx context.Context, t target) error { return serve(ctx, o, t, os.Stdout) })
 	}

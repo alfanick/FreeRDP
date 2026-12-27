@@ -69,46 +69,58 @@ function h264_wc_copy_rgb(frame, t, order)
 function h264_wc_copy(frame, t)
 {
 	const w = frame.visibleRect.width, h = frame.visibleRect.height;
-	const ch = (h + 1) >> 1;
-	if (frame.format === "I444")
-	{
-		const view = HEAPU8.subarray(t.y, t.v + t.cs * h);
-		return frame
-		    .copyTo(view, {
-			    layout: [
-				    { offset: 0, stride: t.ys }, { offset: t.u - t.y, stride: t.cs },
-				    { offset: t.v - t.y, stride: t.cs }
-			    ]
-		    })
-		    .then(() => 3);
-	}
 	/* byte offsets of red, green and blue */
 	if ((frame.format === "RGBX") || (frame.format === "RGBA"))
 		return h264_wc_copy_rgb(frame, t, [0, 1, 2]);
 	if ((frame.format === "BGRX") || (frame.format === "BGRA"))
 		return h264_wc_copy_rgb(frame, t, [2, 1, 0]);
-	if (frame.format === "I420")
-	{
-		const view = HEAPU8.subarray(t.y, t.v + t.cs * ch);
-		return frame
-		    .copyTo(view, {
-			    layout: [
-				    { offset: 0, stride: t.ys }, { offset: t.u - t.y, stride: t.cs },
-				    { offset: t.v - t.y, stride: t.cs }
-			    ]
-		    })
-		    .then(() => 1);
-	}
-	if (frame.format !== "NV12")
+	const nv12 = frame.format === "NV12", full = frame.format === "I444";
+	if (!nv12 && !full && frame.format !== "I420")
 		return Promise.resolve(-4);
-	/* Hardware decoders return NV12, which copyTo can't split (it converts to RGB only). The
-	 * luma goes to its plane and the interleaved chroma into the U plane, which has room for
-	 * it (full resolution, see h264_webcodecs.c); h264.c converts NV12 as it is. */
-	const view = HEAPU8.subarray(t.y, t.u + t.cs * ch);
-	return frame
-	    .copyTo(view,
-	            { layout: [{ offset: 0, stride: t.ys }, { offset: t.u - t.y, stride: t.cs }] })
-	    .then(() => 4);
+	/* NV12 stores both chroma samples interleaved in the full-sized U plane. */
+	const result = nv12 ? 4 : full ? 3 : 1;
+	const ch = full ? h : (h + 1) >> 1;
+	const end = (nv12 ? t.u : t.v) + t.cs * ch;
+	const layout = [{ offset: 0, stride: t.ys }, { offset: t.u - t.y, stride: t.cs }];
+	if (!nv12)
+		layout.push({ offset: t.v - t.y, stride: t.cs });
+
+	/* Some WebKit decoders can output a frame but reject copying it directly into
+	 * shared WASM memory. Retry that same frame with the decoder's default layout.
+	 * Only remember the fallback after it succeeds. One job per slot is active. */
+	function copyPacked()
+	{
+		const size = frame.allocationSize();
+		const tmp = t.slot.packed?.length >= size ? t.slot.packed : new Uint8Array(size);
+		return frame.copyTo(tmp).then((planes) => {
+			const dst = HEAPU8.subarray(t.y, end);
+			const cw = full ? w : ((w + 1) >> 1) * (nv12 ? 2 : 1);
+			for (let i = 0; i < layout.length; i++)
+			{
+				const rows = i ? ch : h, bytes = i ? cw : w;
+				let src = planes[i].offset, out = layout[i].offset;
+				for (let row = 0; row < rows; row++)
+				{
+					dst.set(tmp.subarray(src, src + bytes), out);
+					src += planes[i].stride;
+					out += layout[i].stride;
+				}
+			}
+			t.slot.packed = tmp;
+			return result;
+		});
+	}
+	if (t.slot.packed)
+		return copyPacked();
+	try
+	{
+		return frame.copyTo(HEAPU8.subarray(t.y, end), { layout }).then(() => result, copyPacked);
+	}
+	catch (e)
+	{
+		/* WebIDL argument validation may throw before returning a promise. */
+		return copyPacked();
+	}
 }
 
 /* Opens a decoder slot once the browser has confirmed it can decode the codec of the probe
@@ -168,7 +180,7 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 		HEAP32[rc >>> 2] = r;
 		_freerdp_h264_wc_finish(ctx);
 		if (r < 0)
-			Module['webDecoderError']?.(name);
+			Module['webDecoderError']?.(name, r === -3 || r === -4 ? 'decoder-copy' : 'decoder-error');
 	};
 	const reg = Module.freerdpH264;
 	const d = reg?.decoders.get(handle);
@@ -204,6 +216,7 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 			    if (w > p.maxWidth || h > p.maxHeight)
 			    {
 				    d.frame?.close();
+				    d.frameCodec = name;
 				    d.frame = frame; /* kept for h264_wc_js_copy once the planes are larger */
 				    return p.finish(2);
 			    }
@@ -275,7 +288,7 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 				        d.decoder.close();
 			        d.decoder = null;
 			        finish(0);
-			        Module['webDecoderError']?.(name);
+			        Module['webDecoderError']?.(name, 'decoder-timeout');
 		        }
 		    },
 		    1000)
@@ -302,15 +315,16 @@ function h264_wc_js_copy(ctx, handle, y, u, v, ys, cs, gbr, rc)
 {
 	ys >>>= 0;
 	cs >>>= 0;
+	const reg = Module.freerdpH264;
+	const d = reg?.decoders.get(handle);
+	const frame = d?.frame;
+	const name = d?.frameCodec;
 	const finish = (r) => {
 		HEAP32[rc >>> 2] = r;
 		_freerdp_h264_wc_finish(ctx);
 		if (r < 0)
-			Module['webDecoderError']?.();
+			Module['webDecoderError']?.(name, 'decoder-copy');
 	};
-	const reg = Module.freerdpH264;
-	const d = reg?.decoders.get(handle);
-	const frame = d?.frame;
 	if (!frame)
 		return finish(-1);
 	d.frame = null;

@@ -16,6 +16,8 @@ typedef struct
 {
 	int fd, tcpFd;
 	ShadowPredictive predictive;
+	ShadowRelaySample relay;
+	BOOL allowRelay;
 	ShadowScheduler scheduler;
 	ShadowActivity activity;
 	ShadowPlaybackBudget playback;

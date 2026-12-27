@@ -60,7 +60,10 @@ func (r *relay) answer(req context.Context, s *session, sdp string) *webrtc.Sess
 			s.stop("rtc-closed")
 		}
 	})
-	pc.OnDataChannel(s.channel)
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		s.sctp.Store(pc.SCTP())
+		s.channel(dc)
+	})
 	if pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}) != nil {
 		return nil
 	}
@@ -151,8 +154,10 @@ func (s *session) channel(dc *webrtc.DataChannel) {
 	dc.OnOpen(func() {
 		s.console.printf(logTrace, "WebRTC channel open, datagrams=%t", udp)
 		if !udp {
+			s.streamDC.Store(dc)
 			s.opened.Store(true)
 		} else {
+			s.datagramDC.Store(dc)
 			s.diag.mu.Lock()
 			s.diag.udpOpened = true
 			s.diag.mu.Unlock()

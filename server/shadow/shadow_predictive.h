@@ -3,6 +3,7 @@
 #define FREERDP_SHADOW_PREDICTIVE_H
 
 #include <freerdp/multitransport.h>
+#include "shadow_relay.h"
 
 enum
 {
@@ -35,7 +36,7 @@ typedef struct
 	double delayNoise, rateNoise, delayProcess, rateProcess;
 	double p00, p01, p11, logRate, rateVariance;
 	UINT32 shifts, spikes, pressure, lastFlight;
-	BOOL sampled;
+	BOOL sampled, relayed;
 } ShadowPredictiveLink;
 
 typedef struct
@@ -44,6 +45,7 @@ typedef struct
 	UINT32 limit, rtt, queued, ack, depth, inflight, estimate, encode, fps;
 	BOOL manualQuality, cpuBusy;
 	const FreeRDP_MultitransportStats* udp;
+	const ShadowRelaySample* relay;
 } ShadowPredictiveInput;
 
 /* Owned by the peer thread. Other workers get only the published policy. */

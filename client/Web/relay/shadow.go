@@ -144,6 +144,17 @@ func loopbackPort() (int, error) {
 // Match rdpctl's private UNIX datagram protocol. Neither the request nor
 // the control socket path can be supplied by a browser.
 func shadowStatus(dir, name string, result any) bool {
+	return shadowRequest(context.Background(), dir, name, "status", result)
+}
+
+func shadowBudget(ctx context.Context, dir string, kbps uint64, result any) bool {
+	if kbps < minBudget || kbps > webCeiling {
+		return false
+	}
+	return shadowRequest(ctx, dir, "freerdp-shadow-control.sock", "bandwidth "+strconv.FormatUint(kbps, 10), result)
+}
+
+func shadowRequest(ctx context.Context, dir, name, command string, result any) bool {
 	if dir == "" {
 		return false
 	}
@@ -161,7 +172,10 @@ func shadowStatus(dir, name string, result any) bool {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(350 * time.Millisecond))
-	if _, err = c.Write([]byte("status")); err != nil {
+	if ctx.Err() != nil {
+		return false
+	}
+	if _, err = c.Write([]byte(command)); err != nil {
 		return false
 	}
 	b := make([]byte, 8192)
@@ -189,7 +203,9 @@ func shadowEnv(dir, display, bind string) []string {
 	}
 	for _, v := range []string{
 		"INTERFACE=lo", "DYNAMIC_CONTROL=1", "DYNAMIC_BIND=" + bind,
-		"ADAPTIVE=1", "QUALITY=auto", "FPS=30", "MAX_FPS=60", "KBPS=250000",
+		"ADAPTIVE=1", "QUALITY=auto", "FPS=30", "MAX_FPS=60", "KBPS=" + strconv.Itoa(webCeiling),
+		// Bound frames already committed to an ordered browser stream on a handoff.
+		"GFX_FRAMES_IN_FLIGHT=4", "RELAY_FEEDBACK=1",
 		"HWACCEL=auto", "EXPERIMENTAL_CODEC=auto", "UDP=1", "CONTROL=1", "CURSOR=1",
 	} {
 		env = append(env, "FREERDP_SHADOW_"+v)

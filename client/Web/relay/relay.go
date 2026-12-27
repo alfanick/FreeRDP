@@ -76,6 +76,9 @@ type session struct {
 	tcpRx, tcpTx, udpRx, udpTx atomic.Uint64
 	lastLayout                 atomic.Value
 	diag                       diagnostics
+	delivery                   delivery
+	sctp                       atomic.Pointer[webrtc.SCTPTransport]
+	streamDC, datagramDC       atomic.Pointer[webrtc.DataChannel]
 }
 
 func (r *relay) reserve(kind string, native *worker, device string) *session {
@@ -225,6 +228,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	var msg struct {
 		viewerOffer
+		browserSample
 		Type    string `json:"type"`
 		SDP     string `json:"sdp"`
 		Session string `json:"session"`
@@ -301,7 +305,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		h.Set("Content-Type", "application/json")
-		var status map[string]json.RawMessage
+		start := time.Now()
 		stats := map[string]any{
 			"viewer": s.worker != nil, "transport": s.transport, "uptime": int(time.Since(s.started).Seconds()),
 			"tcpRx": s.tcpRx.Load(), "tcpTx": s.tcpTx.Load(), "udpRx": s.udpRx.Load(), "udpTx": s.udpTx.Load(),
@@ -309,7 +313,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if s.worker != nil {
 			stats["key_presses"] = s.worker.keyPresses.Load()
 		}
-		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
+		if status := s.measure(r.backend.runtime, msg.browserSample, stats); status != nil {
 			s.announce(status)
 			if s.console.level >= logInfo {
 				s.sample(status)
@@ -334,7 +338,9 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			// Count real RDP graphics bytes only. A browser-side datagram or
 			// a successful UDP handshake doesn't establish graphics routing.
-			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms",
+			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms", "target_kbps", "ack_ms",
+				"relay_live", "relay_rtt_ms", "filter_rtt_ms", "filter_kbps", "safe_kbps", "forecast_ms", "confidence_pct", "pressure",
+				"relay_sctp_ms", "relay_cwnd", "relay_rwnd", "relay_buffered", "relay_limited",
 				"capture_width", "capture_height", "requested_width", "requested_height", "dynamic_exact", "dynamic_reason", "resize_ms"} {
 				if v, ok := status[key]; ok {
 					if key == "transport" {
@@ -344,6 +350,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 		}
+		stats["probe_ms"] = time.Since(start).Milliseconds()
 		_ = json.NewEncoder(w).Encode(stats)
 	default:
 		http.NotFound(w, req)

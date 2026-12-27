@@ -132,7 +132,7 @@ typedef struct
 static Observation tcp_info_sample(int fd, const ShadowPredictiveInput* in)
 {
 	Observation s = { .bytes = in->tcpBytes };
-	if (!in->udp || !in->udp->gfx)
+	if (!in->udp || !in->udp->ready || !in->udp->gfx)
 	{
 		s.rtt = in->rtt;
 		s.queued = in->queued;
@@ -292,21 +292,33 @@ static void observe(ShadowPredictiveLink* l, const Observation* obs,
 {
 	/* UDP feedback is collected on the transport poll, which can be slower
 	 * than the scheduler. Replaying a stale busy poll inflates observed rates. */
-	const UINT64 now = !tcp && in->transportSample ? in->transportSample : in->now;
-	if (!tcp && l->sampled && now <= l->lastTick)
+	const ShadowRelaySample* relay = shadow_relay_fresh(in->relay, in->now) ? in->relay : NULL;
+	const UINT64 now = relay                         ? relay->updated
+	                   : !tcp && in->transportSample ? in->transportSample
+	                                                 : in->now;
+	if ((!tcp || relay) && l->sampled && now <= l->lastTick)
 		return;
 	const UINT64 elapsed = now - l->lastTick;
-	const UINT64 bytes = l->sampled && obs->bytes > l->lastBytes ? obs->bytes - l->lastBytes : 0;
+	const UINT64 bytes = relay                                     ? relay->bytes
+	                     : l->sampled && obs->bytes > l->lastBytes ? obs->bytes - l->lastBytes
+	                                                               : 0;
 	const BOOL loss = l->sampled && obs->loss > l->lastLoss;
 	const BOOL busy = obs->queued > 0 || loss;
 	l->queued = obs->queued;
-	if (!l->sampled || bytes || busy || !tcp)
+	if (relay || !l->sampled || bytes || busy || !tcp)
 	{
 		/* Count a TCP_INFO delivery sample only when acknowledgements advance.
 		 * A cached rate must not cause fresh observations on an idle session. */
-		if (!l->sampled || bytes)
+		if (relay || !l->sampled || bytes)
 			delay_sample(l, obs, now, ewma);
-		if (bytes && obs->deliveredKbps)
+		if (relay)
+		{
+			/* Use the browser clock for delivery intervals. Sparse desktop
+			 * updates are only a lower bound on available capacity. */
+			if (bytes >= 4096 && (!relay->limited || bytes >= 32768 || l->rateSamples))
+				rate_sample(l, shadow_relay_rate(relay), relay->limited, now, ewma);
+		}
+		else if (bytes && obs->deliveredKbps)
 			rate_sample(l, obs->deliveredKbps, obs->appLimited, now, ewma);
 		else if (elapsed && bytes >= 4096)
 		{
@@ -319,7 +331,7 @@ static void observe(ShadowPredictiveLink* l, const Observation* obs,
 		l->lastBytes = obs->bytes;
 		l->sampled = TRUE;
 	}
-	if (tcp && in->measured > l->lastMeasure && now - in->measured < 5000)
+	if (!relay && tcp && in->measured > l->lastMeasure && now - in->measured < 5000)
 	{
 		rate_sample(l, in->estimate, TRUE, now, ewma);
 		l->lastMeasure = in->measured;
@@ -341,6 +353,14 @@ static void observe(ShadowPredictiveLink* l, const Observation* obs,
 	const double headroom = l->pressure == 2 ? 0.6 : l->pressure ? 0.75 : 0.9;
 	l->safeKbps = (UINT32)bound(rate * headroom * (0.85 + l->confidence * 0.15),
 	                            limit < 500 ? limit : 500, limit);
+	/* A passive delivery sample cannot reveal spare capacity if pacing
+	 * always stays below it. Allow useful content to explore a little
+	 * headroom on a draining link. Never put this allowance into the
+	 * measured rate, and withdraw it on the first sign of pressure. */
+	if (relay && relay->limited && l->rateSamples && !l->pressure && !obs->queued &&
+	    !relay->decode && l->forecastMs < 35 && in->ack < relay->rtt + 80 &&
+	    shadow_relay_rate(relay) * 2ULL >= rate)
+		l->safeKbps = MAX(l->safeKbps, MIN(limit, rate + MAX(250u, rate / 4)));
 }
 
 static void policy(ShadowPredictive* p, const ShadowPredictiveInput* in)
@@ -444,8 +464,6 @@ void shadow_predictive_tick(ShadowPredictive* p, int tcpFd, const ShadowPredicti
 	     !(in->manualQuality && p->mode == SHADOW_PREDICT_AUTO && p->active)))
 		return;
 	const UINT64 start = thread_us();
-	const Observation tcp = tcp_info_sample(tcpFd, in);
-	observe(&p->tcp, &tcp, in, TRUE, p->ewma);
 	const FreeRDP_MultitransportStats* u = in->udp;
 	const BOOL udpGfx = u && u->ready && u->gfx;
 	if (p->udpGfx != udpGfx)
@@ -456,15 +474,43 @@ void shadow_predictive_tick(ShadowPredictive* p, int tcpFd, const ShadowPredicti
 		p->udpGfx = udpGfx;
 		p->badSince = p->goodSince = p->pressureUntil = 0;
 	}
-	if (u && u->ready)
+	/* A relay has one end-to-end delivery counter covering both channels.
+	 * Attribute it only to the current graphics transport. Never combine
+	 * host TCP_INFO observations and browser samples in the same model. */
+	const BOOL relayed = shadow_relay_fresh(in->relay, in->now);
+	ShadowPredictiveLink* active = udpGfx ? &p->udp : &p->tcp;
+	if (active->relayed != relayed)
 	{
-		const Observation udp = { .rtt = u->rttMs,
-			                      .queued = u->queuedBytes,
-			                      .bytes = u->sentBytes,
-			                      .flight = u->inFlight,
-			                      .window = u->cwnd,
-			                      .loss = u->retransmits };
-		observe(&p->udp, &udp, in, FALSE, p->ewma);
+		*active = (ShadowPredictiveLink){ .relayed = relayed, .resets = active->resets + 1 };
+		p->badSince = p->goodSince = p->pressureUntil = 0;
+	}
+	if (relayed)
+	{
+		const ShadowRelaySample* r = in->relay;
+		Observation path = { .rtt = r->rtt, .queued = r->queued };
+		if (udpGfx)
+		{
+			path.loss = u->retransmits;
+			path.flight = u->inFlight;
+			path.queued = MAX(path.queued, u->queuedBytes);
+		}
+		observe(active, &path, in, !udpGfx, p->ewma);
+	}
+	else
+	{
+		const Observation tcp = tcp_info_sample(tcpFd, in);
+		if (!p->tcp.relayed)
+			observe(&p->tcp, &tcp, in, TRUE, p->ewma);
+		if (u && u->ready && !p->udp.relayed)
+		{
+			const Observation udp = { .rtt = u->rttMs,
+				                      .queued = u->queuedBytes,
+				                      .bytes = u->sentBytes,
+				                      .flight = u->inFlight,
+				                      .window = u->cwnd,
+				                      .loss = u->retransmits };
+			observe(&p->udp, &udp, in, FALSE, p->ewma);
+		}
 	}
 	policy(p, in);
 	p->nextTick = in->now + p->intervalMs;

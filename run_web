@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 umask 077
 ulimit -c 0
 build=1
+private_shadow=1
 level=
 next_level=0
 for arg in "$@"; do
@@ -15,6 +16,7 @@ for arg in "$@"; do
     fi
     case "$arg" in
         --no-build|--help|-h) build=0 ;;
+        --shadow|--shadow=*|-shadow|-shadow=*|--relay-only|--relay-only=*|-relay-only|-relay-only=*) private_shadow=0 ;;
         --log-level|-log-level) next_level=1 ;;
         --log-level=*|-log-level=*) level=${arg#*=} ;;
     esac
@@ -41,6 +43,18 @@ if (( build )); then
                 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
         }
         key=$(fingerprint)
+        shadow_key=$({ echo "$key"; find server packaging/console-rdp/dependencies -type f -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum)
+        if (( private_shadow )) && [[ ! -x build-web/shadow/server/shadow/cli/freerdp-shadow-cli ||
+              ! -f build-web/shadow.signature ||
+              $(cat build-web/shadow.signature 2>/dev/null || :) != "$shadow_key" ]]; then
+            bash client/Web/build-shadow.sh >build-web/build-shadow.log 2>&1 || {
+                echo "Could not build the private demo server. See build-web/build-shadow.log." >&2
+                if [[ -n $level ]]; then tail -35 build-web/build-shadow.log >&2; fi
+                exit 1
+            }
+            printf '%s\n' "$shadow_key" > build-web/shadow.signature
+        fi
         if [[ ! -x build-web/web-native || ! -r build-web/dist/index.html ||
               ! -s build-web/dist/tiles.wasm.br || ! -s build-web/dist/freerdp.wasm.br || ! -f build-web/signature ||
               $(cat build-web/signature 2>/dev/null || :) != "$key" ]]; then

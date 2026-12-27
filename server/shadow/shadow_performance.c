@@ -154,6 +154,7 @@ static void defaults(rdpShadowEncoder* e)
 void shadow_performance_init(rdpShadowEncoder* e)
 {
 	e->perf.fd = -1;
+	e->perf.allowRelay = enabled("FREERDP_SHADOW_RELAY_FEEDBACK");
 	e->perf.requested = shadow_codec_preference();
 	if (!e->perf.requested)
 	{
@@ -293,6 +294,8 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 	ShadowPerformance* p = &e->perf;
 	if (!strcmp(cmd, "status"))
 		return TRUE;
+	if (p->allowRelay && !strncmp(cmd, "link1 ", 6))
+		return shadow_relay_parse(&p->relay, cmd + 6, GetTickCount64());
 	if (!strcmp(cmd, "reset"))
 		defaults(e);
 	else if (!strncmp(cmd, "predictive ", 11))
@@ -411,7 +414,7 @@ static void control(rdpShadowEncoder* e)
 	ShadowPerformance* p = &e->perf;
 	for (unsigned x = 0; p->fd >= 0 && x < 4; x++)
 	{
-		char cmd[64], out[8192];
+		char cmd[192], out[8192];
 		struct sockaddr_un sa = { 0 };
 		socklen_t len = sizeof(sa);
 		const ssize_t n = recvfrom(p->fd, cmd, sizeof(cmd), MSG_TRUNC, (struct sockaddr*)&sa, &len);
@@ -497,6 +500,12 @@ static void control(rdpShadowEncoder* e)
 			const size_t left = sizeof(out) - (size_t)count + 1;
 			const int n = snprintf(
 			    out + count - 1, left,
+			    ",\"relay_feedback\":%u,\"relay_live\":%u,\"relay_rtt_ms\":%u,"
+			    "\"relay_delivery_kbps\":%u,\"relay_decode_bytes\":%u,"
+			    "\"relay_gap_ms\":%u,\"relay_jitter_ms\":%u,\"relay_present_ms\":%u,"
+			    "\"relay_http_ms\":%u,\"relay_ice_ms\":%u,\"relay_sctp_ms\":%u,"
+			    "\"relay_cwnd\":%u,\"relay_rwnd\":%u,\"relay_buffered\":%u,"
+			    "\"relay_limited\":%u,\"filter_rtt_ms\":%u,\"filter_kbps\":%u"
 			    ",\"predictive\":\"%s\",\"effective\":\"%s\",\"activity\":\"%s\","
 			    "\"pressure\":%u,\"safe_kbps\":%u,\"baseline_rtt_ms\":%u,"
 			    "\"queue_delay_ms\":%u,\"forecast_ms\":%u,\"confidence_pct\":%u,"
@@ -517,6 +526,11 @@ static void control(rdpShadowEncoder* e)
 			    "\"speaker_protected_ms\":%" PRIu64 ",\"speaker_recoveries\":%" PRIu64 ","
 			    "\"speaker_protected\":%s,\"speaker_recovery\":%s,\"speaker_pressure\":%" PRIu64
 			    "}",
+			    p->allowRelay ? 1u : 0u, shadow_relay_fresh(&p->relay, now) ? 1u : 0u,
+			    p->relay.rtt, shadow_relay_rate(&p->relay), p->relay.decode,
+			    p->relay.gap, p->relay.jitter, p->relay.present, p->relay.http, p->relay.ice,
+			    p->relay.sctp, p->relay.cwnd, p->relay.rwnd, p->relay.buffered, p->relay.limited,
+			    link->relayed ? (UINT32)link->delay : 0u, link->relayed ? link->bandwidthKbps : 0u,
 			    shadow_predictive_name(model->mode), shadow_predictive_name(model->effective),
 			    shadow_activity_name(a, now), model->pressure, model->safeKbps, link->baseMs,
 			    link->queueMs, link->forecastMs, (UINT32)(100 * link->confidence), model->cpuUs,
@@ -597,6 +611,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 #ifdef __linux__
 	control(e);
 #endif
+	const ShadowRelaySample* relay = shadow_relay_fresh(&p->relay, now) ? &p->relay : NULL;
 	if (e->adaptive)
 	{
 		shadow_scheduler_tick(e, now);
@@ -604,7 +619,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			p->predictive.cpuHeldUntil = MAX(p->predictive.cpuHeldUntil, now + 500);
 		const ShadowPredictiveInput sample = { .now = now,
 			                                   .limit = p->ceiling / 1000,
-			                                   .rtt = p->rtt,
+			                                   .rtt = relay ? relay->rtt : p->rtt,
 			                                   .queued = p->queued,
 			                                   .ack = p->ackMs,
 			                                   .depth = e->queueDepth,
@@ -614,6 +629,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			                                   .measured = p->lastMeasurement,
 			                                   .tcpBytes = p->tcpBytes,
 			                                   .udp = &p->udp,
+			                                   .relay = relay,
 			                                   .manualQuality = p->quality != 0,
 			                                   .cpuBusy = p->scheduler.pressure >= SS_BUSY,
 			                                   .transportSample = p->lastSample,
@@ -674,7 +690,12 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 			p->rtt = p->udp.rttMs;
 	}
 #endif
-	if (e->adaptive)
+	if (relay)
+	{
+		p->rtt = relay->rtt;
+		p->queued = MAX(p->queued, relay->queued);
+	}
+	if (e->adaptive && (!relay || p->measuring))
 		probe(ctx, p, now);
 	p->totalBytes = p->tcpBytes + p->udp.sentBytes;
 	const UINT64 bytes = p->totalBytes - MIN(p->totalBytes, p->lastBytes);
@@ -725,7 +746,7 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		 * shrink merely because an idle desktop had little to transmit. */
 		const UINT32 floor = MIN(p->ceiling, 1000000u);
 		UINT32 next = rate - rate / 5;
-		if (!p->udp.gfx && p->estimated && now - p->lastMeasurement < 5000)
+		if (!relay && !p->udp.gfx && p->estimated && now - p->lastMeasurement < 5000)
 			next = MAX(next, MIN(rate - rate / 16, p->estimated * 1000));
 		set_rate(e, MAX(floor, next));
 		p->lastReduction = now;

@@ -42,7 +42,7 @@ func parseOptions() (options, error) {
 	flag.BoolVar(&o.buildOnly, "build-only", false, "compile the demo without starting a server")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
 	flag.StringVar(&o.display, "display", "", "isolated local X11 test display, e.g. :91")
-	flag.StringVar(&o.shadow, "shadow", "/usr/lib/console-rdp/x11/shadow", "path to Console RDP X11 shadow")
+	flag.StringVar(&o.shadow, "shadow", "build-web/shadow/server/shadow/cli/freerdp-shadow-cli", "path to Console RDP X11 shadow")
 	flag.StringVar(&o.relayOnly, "relay-only", "", "private test credentials JSON for an existing isolated loopback shadow")
 	flag.StringVar(&o.assets, "assets", "build-web/dist", "directory of built browser assets")
 	flag.Bool("no-build", false, "reuse compiled browser assets")

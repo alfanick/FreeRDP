@@ -177,8 +177,55 @@ static void check_limits(void)
 	assert(p.cpuUs == cpu && !p.active && !p.pressure);
 }
 
+static void check_relay(void)
+{
+	ShadowRelaySample r = { 0 };
+	const char* data = "500 125000 110 60000 2048 0 154 100 110 65536 400000 2048 70 24 12";
+	assert(shadow_relay_parse(&r, data, 1000));
+	assert(r.cwnd == 65536 && r.buffered == 2048 && r.jitter == 24 && r.present == 12);
+	assert(!shadow_relay_parse(&r, "-1", 1001));
+	assert(!shadow_relay_parse(&r, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0", 1001));
+	assert(!shadow_relay_parse(&r, "500 123 86 0 0 1 86 0 0 0 0 0 0 0 0 x", 1001));
+	assert(!shadow_relay_parse(&r, "500 123 86 0 0 1 86 0 0 0 0 0 0 0 4294967296", 1001));
+	assert(r.updated == 1000 && shadow_relay_rate(&r) == 2000);
+	ShadowPredictive p;
+	shadow_predictive_init(&p, "auto", 1000);
+	ShadowPredictiveInput s = { .now = 1000, .limit = 250000, .rtt = 1, .estimate = 250000,
+	                            .measured = 990, .fps = 30, .relay = &r };
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.tcp.relayed && p.tcp.baseMs == 110 && p.tcp.rateSamples == 1);
+	assert(p.tcp.bandwidthKbps == 2000 && p.tcp.queued == 60000);
+	s.now += 250;
+	s.tcpBytes += 100000000;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.tcp.samples == 1 && p.tcp.rateSamples == 1 && p.pressure == 2);
+	s.now = r.updated = 1500;
+	r.limited = 1;
+	r.bytes = 5000;
+	r.queued = 0;
+	r.decode = 20000;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.tcp.samples == 2 && p.tcp.rateSamples == 1 && p.tcp.queued == 0);
+	FreeRDP_MultitransportStats u = { .ready = TRUE, .gfx = TRUE, .queuedBytes = 1234 };
+	s.udp = &u;
+	s.now = r.updated = 2000;
+	r.bytes = 125000;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.udpGfx && p.udp.relayed && p.udp.bandwidthKbps == 2000 && p.udp.queued == 1234);
+	assert(p.tcp.samples == 2);
+	s.now += 3000;
+	u.ready = FALSE;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(!p.udpGfx && !p.tcp.relayed && p.tcp.baseMs == 1);
+	s.now = r.updated = 5500;
+	r.bytes = 6500;
+	shadow_predictive_tick(&p, -1, &s);
+	assert(p.tcp.relayed && p.tcp.baseMs == 110 && !p.tcp.rateSamples);
+}
+
 int main(void)
 {
+	check_relay();
 	check_cpu();
 	check_model(FALSE);
 	check_model(TRUE);

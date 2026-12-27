@@ -94,6 +94,10 @@ em { color: var(--accent); font-style: normal; }
 .actions { flex-wrap: wrap; gap: 14px; margin-top: 30px; }
 .identity { display: flex; align-items: center; gap: 7px; margin-top: 18px; font-size: .9rem; color: var(--soft); }
 .identity .icon { color: #237757; }
+.web-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 15px; font-size: .94rem; font-weight: 800; text-decoration: none; }
+.web-link:hover { text-decoration: underline; }
+.web-link small { margin-left: 3px; color: #a33918; background: #ffeadc; padding: 1px 8px; border-radius: 6px; font-weight: 700; }
+.web-link .icon { width: 16px; }
 .button {
   font-size: 1rem;
   font-weight: 800;

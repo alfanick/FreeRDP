@@ -7,7 +7,7 @@ export { cameraAvcSupported } from './camera.js';
 // A watch can be cancelled on hide, unlike getCurrentPosition. Each approval
 // owns exactly one watch and one RDP request, even with persistent OS permission.
 export function createLocation({ send, state }) {
-  let request, seen = false;
+  let request;
   function stop(reason) {
     const old = request;
     request = undefined;
@@ -20,18 +20,25 @@ export function createLocation({ send, state }) {
     if (op !== 48 || !id || request?.id === id) return;
     stop();
     if (document.hidden) return;
-    request = { id, timer: setTimeout(stop, 17000) };
-    state('location', seen ? 'quiet' : 'pending');
-    seen = true;
+    request = { id, timer: setTimeout(() => {
+      if (request?.id === id) stop(request.watch == null ? '' : 'Location request timed out.');
+    }, 17000) };
+    state('location', 'pending');
   }
   function approve() {
     const current = request;
     if (!current || current.watch != null || document.hidden) return;
     state('location', 'starting');
-    const fail = () => {
-      if (request === current) stop('Location unavailable. Check browser permissions.');
+    const fail = error => {
+      if (request !== current) return;
+      if (error?.code === 1 || error?.name === 'NotAllowedError')
+        stop('Location denied. Check permission for this site and the browser app.');
+      else if (error?.code === 3) stop('Location request timed out.');
+      else stop('No location fix available.');
     };
     try {
+      if (!navigator.geolocation?.watchPosition)
+        return stop('Location is unavailable in this browser.');
       const when = Date.now();
       current.watch = navigator.geolocation.watchPosition(({ coords, timestamp }) => {
         if (request !== current || document.hidden || timestamp < when) return;
@@ -46,7 +53,7 @@ export function createLocation({ send, state }) {
         stop();
         send(50, current.id, bytes);
       }, fail, { maximumAge: 0, enableHighAccuracy: true, timeout: 12000 });
-    } catch { fail(); }
+    } catch (error) { fail(error); }
   }
   return { receive, approve, stop, deny: stop, close: stop };
 }
@@ -111,8 +118,16 @@ export function connectDevices({ viewer, client, relay, stats, focusSession }) {
     cards[name]?.remove();
     const resume = el(name + '-resume');
     if (resume) resume.hidden = status !== 'paused';
-    if (reason || status === 'pending') el('device-note').textContent = reason;
-    if (!['active', 'starting', 'quiet', 'pending'].includes(status)) return;
+    if (name === 'camera') {
+      const toggle = el('toggle');
+      const hint = { pending: 'Camera requested', starting: 'Camera starting', active: 'Camera active' }[status];
+      toggle.dataset.camera = status;
+      toggle.title = hint ? 'Session controls · ' + hint : 'Session controls';
+      toggle.setAttribute('aria-label', toggle.title);
+    }
+    if (name === 'location') el('location-note').textContent = reason;
+    else if (reason || status === 'pending') el('device-note').textContent = reason;
+    if (!['active', 'starting', 'pending'].includes(status)) return;
     const card = cards[name] = document.createElement('div');
     card.className = 'request ' + status;
     const action = (label, key, handle) => {
@@ -128,20 +143,22 @@ export function connectDevices({ viewer, client, relay, stats, focusSession }) {
     };
     const label = names[name];
     const source = sources[name];
-    if (status === 'pending') {
+    if (name === 'location' && status === 'pending') {
+      action('Share location once', 'approve', source.approve);
+    } else if (status === 'pending') {
       const text = document.createElement('p');
-      text.textContent = name === 'location' ? 'Share one fresh location fix with the desktop?' :
-        'Share your ' + label.toLowerCase() + '? Other desktop apps can use this stream until the last app stops.';
+      text.textContent = 'Share your ' + label.toLowerCase() +
+        '? Other desktop apps can use this stream until the last app stops.';
       card.append(text);
       action('Allow once', 'approve', source.approve);
       action('Decline', 'deny', source.deny);
-    } else if (status === 'quiet') {
-      action('Share location once', 'approve', source.approve);
     } else {
       action('Stop ' + label.toLowerCase(), 'stop', source.stop);
       if (status === 'active' && name === 'camera') action('Flip', 'flip', camera.flip);
     }
-    el('requests').append(card);
+    // Location polls never surface over the desktop. Camera controls stay
+    // in the menu too, with only the indicator on the collapsed handle.
+    el(name === 'mic' ? 'requests' : name + '-controls').append(card);
   }
 
   if (viewer) lanes.forEach((lane, i) => {
@@ -175,8 +192,9 @@ export function connectDevices({ viewer, client, relay, stats, focusSession }) {
     target.addEventListener(event, handler, { capture: true, signal: events.signal });
   }
   function interact(event) {
-    if (!autoSound || document.hidden || document.body.dataset.state !== 'connected' ||
+    if (document.hidden || document.body.dataset.state !== 'connected' ||
         ![el('screen'), el('typing'), document.body, document].includes(event.target)) return;
+    if (!autoSound) return audio.resume();
     autoSound = false;
     audio.start();
   }
@@ -221,8 +239,10 @@ export function connectDevices({ viewer, client, relay, stats, focusSession }) {
     el('media-route').textContent = viewer ? 'Gateway · WebSocket' :
       routes.length ? 'UDP · ' + routes.join(', ') : 'RDP stream';
     const rate = key => (stats[key + '_kbps'] || 0) + ' kbps';
+    const db = stats.speaker_peak_dbfs;
+    const peak = db == null ? '—' : db <= -100 ? 'silent' : db + ' dBFS';
     el('sound-info').textContent = states.speaker === 'active' ?
-      rate('speaker') + ' · ' + (stats.speaker_queue_ms || 0) + ' ms' : states.speaker;
+      rate('speaker') + ' · ' + (stats.speaker_queue_ms || 0) + ' ms · ' + peak : states.speaker;
     el('mic-info').textContent = states.mic === 'active' ? rate('mic') : states.mic || 'idle';
     el('camera-info').textContent = states.camera === 'active' ?
       (stats.camera_height || 0) + 'p · ' + (stats.camera_fps || 0) + ' fps · ' + rate('camera') :

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs/console-rdp"
 REPO = "https://github.com/alfanick/FreeRDP/"
 COMMAND = "curl -fsSL https://alfanick.github.io/FreeRDP/setup.sh | bash"
+SHARE_COMMAND = "curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash"
 
 
 def require(ok, message):
@@ -45,6 +46,10 @@ class Page(HTMLParser):
         super().__init__()
         self.ids = set()
         self.urls = []
+        self.links = set()
+        self.images = []
+        self.summaries = 0
+        self.open_details = 0
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -54,13 +59,20 @@ class Page(HTMLParser):
             self.ids.add(name)
         if tag == "img":
             require("alt" in values, f"Missing image alternative on {values}")
+            self.images.append(values.get("src", ""))
+        if tag == "a" and "href" in values:
+            self.links.add(values["href"])
+        if tag == "summary":
+            self.summaries += 1
+        if tag == "details" and "open" in values:
+            self.open_details += 1
         for key in ("src", "href"):
             if key in values:
                 self.urls.append(values[key])
 
 
-def check_site(folder, source=False):
-    path = folder / "index.html"
+def check_page(path, source=False):
+    require(path.is_file(), f"Missing page {path}")
     html = path.read_text()
     parser = Page()
     parser.feed(html)
@@ -68,16 +80,45 @@ def check_site(folder, source=False):
     for url in parser.urls:
         if url.startswith("#"):
             require(url[1:] in parser.ids, f"Missing section {url}")
-        elif source and url in ("setup.sh", "signing-key.asc"):
+        elif source and url in ("setup.sh", "../share.sh", "signing-key.asc"):
             continue  # supplied by release assembly
         else:
             check_link(path, url)
+    return html, parser
+
+
+def check_web_page(folder, source):
+    path = folder / "Web/index.html"
+    html, page = check_page(path, source)
+    version = "@VERSION@" if source else (ROOT / "packaging/console-rdp/VERSION").read_text().strip()
+    if not source:
+        require(not re.search("@[A-Z_]+@", html), f"Unresolved template token in {path}")
+    require(f"{REPO}blob/console-rdp-v{version}/share.sh" in page.links, f"Missing launcher source in {path}")
+    command = re.search(r"<code>(.*?)</code>", html)
+    require(command and re.sub(r"<[^>]+>", "", command[1]) == SHARE_COMMAND, f"Wrong share command in {path}")
+    require(page.summaries == 1, f"Expected one FAQ question in {path}")
+    require(not page.open_details, f"Expected a collapsed FAQ in {path}")
+    require({"../", "https://alfanick.github.io/FreeRDP/"} & page.links,
+            f"Missing Console RDP link in {path}")
+    require("https://github.com/LewisOrton/tailremote" in page.links,
+            f"Missing TailRemote link in {path}")
+    local_images = [path.parent / url.path for url in map(urlsplit, page.images) if not url.scheme]
+    require(any(img.is_file() and img.suffix.lower() in {".webp", ".png", ".jpg", ".jpeg", ".avif"}
+                for img in local_images),
+            f"Missing local desktop screenshot in {path}")
+
+
+def check_site(folder, source=False):
+    path = folder / "index.html"
+    html, parser = check_page(path, source)
+    require("Web/" in parser.links, f"Missing Console RDP Web link in {path}")
+    check_web_page(folder, source)
     require(f"<code>{COMMAND}</code>" in html, f"Wrong install command in {path}")
     for svg in folder.rglob("*.svg"):
         ElementTree.parse(svg)
-    css = (folder / "site.css").read_text()
-    for asset in re.findall(r'url\("([^"]+)"\)', css):
-        check_link(path, asset)
+    for style in folder.rglob("*.css"):
+        for asset in re.findall(r"""url\(["']?([^"')]+)["']?\)""", style.read_text()):
+            check_link(style, asset)
     for name in ("OFL.txt", "CREDITS.txt", "GPT-Printer-MIT.txt"):
         require((folder / "assets" / name).is_file(), f"Missing credit {name}")
     credits = (folder / "assets/CREDITS.txt").read_text()
@@ -112,6 +153,8 @@ def check_site(folder, source=False):
             version and REPO + "releases/tag/console-rdp-v" + version[1] in html,
             "Released bootstrap and website versions differ",
         )
+        require(f"readonly version={version[1]}\n" in (folder / "share.sh").read_text(),
+                "Released setup and sharing launcher versions differ")
 
 
 def main():
@@ -149,12 +192,17 @@ def main():
     pi = (DOCS / "raspberry-pi.md").read_text()
     require(all(term in pi for term in ("dpkg --print-architecture", "arm64", "X11", "labwc", "QEMU")),
             "Missing Pi architecture, desktop or emulation information")
-    for page in [ROOT / "README.md", *DOCS.rglob("*.md")]:
+    web_readme = ROOT / "client/Web/README.md"
+    require("(client/Web/README.md)" in (ROOT / "README.md").read_text(), "Missing Web README link")
+    for page in [ROOT / "README.md", web_readme, *DOCS.rglob("*.md")]:
         content = page.read_text()
-        if page.name in ("README.md", "install.md", "raspberry-pi.md"):
-            require(COMMAND in content, f"{page}: install command missing")
-        if page.name in ("README.md", "install.md"):
-            require("raspberry-pi.md)" in content, f"{page}: missing Pi guide link")
+        if page == web_readme:
+            require(SHARE_COMMAND in content.splitlines(), f"{page}: share command missing")
+        else:
+            if page.name in ("README.md", "install.md", "raspberry-pi.md"):
+                require(COMMAND in content, f"{page}: install command missing")
+            if page.name in ("README.md", "install.md"):
+                require("raspberry-pi.md)" in content, f"{page}: missing Pi guide link")
         for url in re.findall(r"\]\(([^ )]+)\)", content):
             if page == release:
                 # Resolve links to this tag against the checkout before publication.

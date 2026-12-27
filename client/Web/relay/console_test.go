@@ -121,6 +121,64 @@ func TestLogPrivacy(t *testing.T) {
 	}
 }
 
+func TestShadowUDPWarnings(t *testing.T) {
+	const udp = "RDP-UDP connection failed: "
+	const tunnel = "UDP multitransport tunnel failed: "
+	for _, tc := range []struct{ line, code string }{
+		{udp + "a datagram went unacknowledged too many times", "UDP_RETRANSMIT_LIMIT"},
+		{udp + "nothing heard from the peer for 16 seconds", "UDP_PEER_TIMEOUT"},
+		{udp + "nothing heard from the peer for 65 seconds", "UDP_PEER_TIMEOUT"},
+		{udp + "the stream is stuck behind a chunk the peer no longer resends", "UDP_RECEIVE_STALL"},
+		{udp + "failed to process a datagram", "UDP_DATAGRAM_FAILED"},
+		{udp + "sending failed", "UDP_SEND_FAILED"},
+		{udp + "receiver rejected data", "UDP_RECEIVER_REJECTED"},
+		{tunnel + "the RDP-UDP connection failed", "UDP_TRANSPORT_FAILED"},
+		{tunnel + "the server is sending more data than the link can handle", "UDP_SEND_QUEUE_FULL"},
+		{tunnel + "the remote peer closed the tunnel", "UDP_PEER_CLOSED"},
+		{tunnel + "TLS error inside the tunnel", "UDP_TUNNEL_TLS_ERROR"},
+		{tunnel + "timed out", "UDP_SETUP_TIMEOUT"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := &exec.Cmd{}
+			console{logDebug, log.New(&out, "", 0)}.watch(cmd, "Shadow")
+			// Split across writes, then repeat the entire warning on stderr.
+			for _, b := range []byte("private address " + tc.line + " private user\n") {
+				_, err := cmd.Stdout.Write([]byte{b})
+				check(t, err)
+			}
+			_, err := io.WriteString(cmd.Stderr, tc.line+" private key\n")
+			check(t, err)
+			if out.String() != "Shadow reported "+tc.code+"\n" {
+				t.Fatalf("unexpected diagnostic %q", out.String())
+			}
+		})
+	}
+}
+
+func TestShadowUDPPrivacy(t *testing.T) {
+	const input = "RDP-UDP connection failed: private data\n" +
+		"UDP multitransport tunnel failed: unknown private failure\n" +
+		"RDP-UDP connection failed: sending failed private host\n" +
+		"UDP multitransport tunnel failed: the RDP-UDP connection failed\nBIO_read: private error\n"
+	for _, level := range []logLevel{normal, logError, logWarn, logInfo, logDebug, logTrace} {
+		var out bytes.Buffer
+		cmd := &exec.Cmd{}
+		console{level, log.New(&out, "", 0)}.watch(cmd, "Shadow")
+		if level < logDebug {
+			if cmd.Stdout != nil || cmd.Stderr != nil {
+				t.Fatal("unexpected child log capture")
+			}
+			continue
+		}
+		_, err := io.WriteString(cmd.Stdout, input)
+		check(t, err)
+		if out.String() != "Shadow reported UDP_SEND_FAILED\nShadow reported UDP_TRANSPORT_FAILED\nShadow reported BIO_read\n" {
+			t.Fatalf("unexpected diagnostic %q", out.String())
+		}
+	}
+}
+
 func TestBrowserDiagnosticLevel(t *testing.T) {
 	for _, tc := range []struct {
 		level   logLevel

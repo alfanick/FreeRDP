@@ -69,7 +69,7 @@ if [[ $ID != arch ]]; then
   mkdir "$work/support"
   cp "$4" "$work/support/libraries.json"
   cp "packaging/console-rdp/web/${provider}_fetch.py" "$work/support/fetch.py"
-  cp packaging/console-rdp/web/resolve.py "$work/support/"
+  cp packaging/console-rdp/web/{resolve,package_cache}.py "$work/support/"
   extras=(support)
 fi
 archive web console-rdp-web doc/console-rdp-web x11.sha256 portal.sha256 "${extras[@]}"

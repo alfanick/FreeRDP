@@ -53,6 +53,9 @@ async function check(browser) {
   try {
     await page.goto('http://127.0.0.1/?mode=udp&tiles=off#synthetic');
     await page.waitForSelector('#fallback:visible', { timeout: 5000 });
+    const link = page.locator('body[data-state=error] #message a.project');
+    assert(await link.isVisible());
+    assert.equal(await link.getAttribute('href'), 'https://alfanick.github.io/FreeRDP/');
     assert.equal(await page.textContent('#fallback'), 'Use lightweight viewer');
     assert.equal(await page.evaluate(() => location.hash), '');
     await page.waitForTimeout(200);

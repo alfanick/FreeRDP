@@ -1,11 +1,11 @@
 #clipboard-manual {
   width: min(26rem, 94vw);
   padding: 1rem;
-  background: #111922;
+  background: var(--paper);
   color: inherit;
-  border: 1px solid #415261;
+  border: 1px solid var(--line);
   border-radius: 14px;
-  box-shadow: 0 6px 26px #0006;
+  box-shadow: var(--shade);
 }
 #clipboard-manual::backdrop { background: #07090b99; }
 #clipboard-manual textarea {
@@ -14,9 +14,9 @@
   height: clamp(5rem, 24dvh, 14rem);
   margin: .8rem 0;
   padding: .5rem;
-  border: 1px solid #415261;
+  border: 1px solid var(--line);
   border-radius: 6px;
-  background: #080b0f;
+  background: #fffef9;
   font: inherit;
   color: inherit;
   resize: none;
@@ -24,5 +24,6 @@
   user-select: text;
 }
 #clipboard-manual div { display: flex; justify-content: flex-end; gap: .5rem; }
-#clipboard-manual button { padding: 0 1rem; }
-#clipboard-manual button:last-child { background: var(--accent); color: #082827; }
+#clipboard-manual textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+#clipboard-manual button { padding: 0 1rem; font-weight: 700; }
+#clipboard-manual button:last-child { background: var(--ink); color: white; }

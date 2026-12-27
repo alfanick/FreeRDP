@@ -11,6 +11,7 @@ class ConsoleAudio extends AudioWorkletProcessor {
     this.queue = new Float32Array(this.capture ? 960 : 2 * 7200);
     this.out = 0;
     this.playing = false;
+    this.peak = 0;
     this.report = 0;
     this.port.onmessage = ({ data }) => {
       if (!data) {
@@ -64,13 +65,15 @@ class ConsoleAudio extends AudioWorkletProcessor {
         }
         left[i] = this.queue[this.out++];
         right[i] = this.queue[this.out++];
+        this.peak = Math.max(this.peak, Math.abs(left[i]), Math.abs(right[i]));
         if (this.out === this.queue.length) this.out = 0;
         this.used -= 2;
       }
     }
     if (currentFrame >= this.report) {
       this.report = currentFrame + sampleRate / 4;
-      this.port.postMessage({ queue: Math.round(this.used / 96), drops: this.dropped });
+      this.port.postMessage({ queue: Math.round(this.used / 96), drops: this.dropped, peak: this.peak });
+      this.peak = 0;
     }
     return true;
   }

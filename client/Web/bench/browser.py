@@ -116,7 +116,9 @@ class Browser(base.Lab):
             "--window-size=1280,720",
             "--force-device-scale-factor=1",
             f"--user-data-dir={self.work / 'profile'}",
-            f"--app={origin}/?mode={MODE}&codec=h264#{access.read_text()}",
+            # Historical CSV runs call RDP-UDP "auto". The viewer's new
+            # default uses the native gateway, so request UDP explicitly.
+            f"--app={origin}/?mode={'udp' if args.udp else MODE}&codec=h264#{access.read_text()}",
             env=dict(os.environ, DISPLAY=viewer),
         )
         self.control = self.stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,18 +41,23 @@ func preflight(ctx context.Context, o options) error {
 	if os.Geteuid() == 0 {
 		return errors.New("run as your regular desktop user")
 	}
-	log.Printf("Console RDP Web %s", productVersion)
-	for _, tool := range []string{"tailscale", "python3"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			return fmt.Errorf("%s is required. Install it and retry", tool)
+	o.startup("Console RDP Web %s", productVersion)
+	if _, err := exec.LookPath("python3"); err != nil {
+		return errors.New("python3 is required. Install it and retry")
+	}
+	if o.direct != nil {
+		o.startup("✓ Direct HTTPS configured · %s", o.direct.bind)
+	} else {
+		if _, err := exec.LookPath("tailscale"); err != nil {
+			return errors.New("tailscale is required for private and public links. Install it or specify --no-tailscale")
 		}
+		_, fallback := o.mapping()
+		origin, _, err := tailnet(ctx, fallback)
+		if err != nil {
+			return err
+		}
+		o.startup("✓ Tailscale connected · port %s available", httpsPort(origin))
 	}
-	_, fallback := o.mapping()
-	origin, _, err := tailnet(ctx, fallback)
-	if err != nil {
-		return err
-	}
-	log.Printf("✓ Tailscale connected · port %s available", httpsPort(origin))
 	shadow, desktop := o.shadow, "X11"
 	if waylandSession() {
 		shadow, desktop = o.portal, "Wayland"
@@ -91,6 +95,6 @@ func preflight(ctx context.Context, o options) error {
 	if err := desktopCheck(o); err != nil {
 		return err
 	}
-	log.Printf("✓ %s desktop available", desktop)
+	o.startup("✓ %s desktop available", desktop)
 	return nil
 }

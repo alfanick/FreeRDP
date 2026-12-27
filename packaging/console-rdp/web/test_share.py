@@ -176,6 +176,8 @@ done
         "cert",
         "-subj",
         "/CN=demo.test",
+        "-addext",
+        "subjectAltName=DNS:demo.test,IP:127.0.0.1",
         "-days",
         "1",
     )
@@ -246,6 +248,18 @@ done
             assert not list(tmp.glob("console-rdp-share.*"))
             assert not (work / "mapping").exists()
 
+        fetched = work / "fetched"
+        address = "127.0.0.1:8443"
+        check(False, "Use --public", "--funnel")
+        check(False, "mutually exclusive", "--public", "--no-tailscale", address)
+        check(False, "mutually exclusive", f"--no-tailscale={address}", "--public")
+        check(False, "viewer-ws only", "--mode=udp", "--public")
+        check(False, "viewer-ws only", "--no-tailscale", address, "--mode", "wasm")
+        check(False, "--no-tailscale requires a value", "--no-tailscale")
+        check(False, "only one", "--no-tailscale", address, f"--no-tailscale={address}")
+        check(False, "require --no-tailscale", "--tls-cert", "cert", "--tls-key", "key")
+        check(False, "Provide both", "--no-tailscale", address, "--tls-cert=cert")
+        assert not fetched.exists(), "conflicting arguments triggered a download"
         check(False, "Bundle verification failed")
         shutil.copy(bundle, local)
         # A failed or corrupt second transfer must fail the whole batch.
@@ -260,7 +274,6 @@ done
         sums.write_text(signed + "tamper\n")
         check(False, "Invalid release signature")
         sums.write_text(signed)
-        fetched = work / "fetched"
         # XWayland also provides DISPLAY. A Wayland session must request
         # only the portal backend. Stop before needing a real grant.
         portal = work / (prefix + "portal.tar.xz")
@@ -282,13 +295,66 @@ done
             prefix + "x11.tar.xz",
         ]
         del env["WAYLAND_DISPLAY"]
+        cache = tmp / f"console-rdp-share-cache-{os.geteuid()}"
+        assert cache.stat().st_mode & 0o777 == 0o700
+        assert all(f.is_file() and not f.is_symlink() and not f.stat().st_mode & 0o077
+                   for f in cache.iterdir())
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert not fetched.read_text(), "warm launch still downloads components"
+        # Direct HTTPS must skip both Tailscale checks and resolve any relative
+        # TLS files in the caller's directory even for a downloaded launcher.
+        cli.write_text('#!/bin/sh\ntouch "$FIXTURE/used-tailscale"\nexit 1\n')
+        check(True, "Checks passed", "--no-tailscale", address)
+        check(True, "Checks passed", f"--no-tailscale={address}", "--tls-cert", "cert", "--tls-key=key")
+        assert not (work / "used-tailscale").exists()
+        assert not fetched.read_text()
+        shutil.copyfile(here / "mock_tailscale.py", cli)
+        # The full RDP client is the only extra download for UDP.
         fetched.write_text("")
         check(True, "Checks passed", "--mode", "udp")
         assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
-            bundle.name,
             prefix + "wasm.tar.xz",
-            prefix + "x11.tar.xz",
         ]
+        fetched.write_text("")
+        check(True, "Checks passed", "--mode=udp")
+        assert not fetched.read_text()
+        # Never trust a cached bundle, signature or symlink. Only replace
+        # the corrupt object or metadata set, never the symlink target.
+        cached = cache / bundle.name
+        cached.write_bytes(b"corrupt")
+        check(True, "Checks passed")
+        assert fetched.read_text().splitlines() == ["batch", bundle.name]
+        assert cached.read_bytes() == bundle.read_bytes()
+        cached.unlink()
+        sentinel = work / "sentinel"
+        sentinel.write_text("untouched")
+        cached.symlink_to(sentinel)
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert fetched.read_text().splitlines() == ["batch", bundle.name]
+        assert not cached.is_symlink() and sentinel.read_text() == "untouched"
+        metadata = ["batch", "signing-key.asc", "SHA256SUMS", "SHA256SUMS.asc"]
+        manifest = next(cache.glob("*-SHA256SUMS"))
+        for expired in (False, True):
+            if expired:
+                os.utime(manifest, (1, 1))
+            else:
+                manifest.write_bytes(b"invalid")
+            fetched.write_text("")
+            check(True, "Checks passed")
+            assert fetched.read_text().splitlines() == metadata
+        # A directory inherited from a different trust boundary is ignored.
+        cache.chmod(0o755)
+        fetched.write_text("")
+        check(True, "Ignoring unsafe")
+        assert bundle.name in fetched.read_text()
+        cache.chmod(0o700)
+        env["CONSOLE_RDP_SHARE_CACHE"] = "0"
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert bundle.name in fetched.read_text()
+        del env["CONSOLE_RDP_SHARE_CACHE"]
         v4 = work / (prefix + "x11-v4.tar.xz")
         if v4.exists():
             # Simulate a capable loader without executing its code on an
@@ -328,6 +394,8 @@ done
                         member.name = "glibc-hwcaps/x86-64-v4/" + Path(member.name).name
                         archive.extract(member, installed / "console-rdp/x11/lib", filter="data")
         fetched.write_text("")
+        (cache / bundle.name).unlink()
+        (cache / server.name).unlink()
         check(True, "Reusing the matching installed server")
         assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
             bundle.name
@@ -339,7 +407,7 @@ done
         for public in (False, True):
             if public:
                 (work / "busy").touch()
-            args = ["--funnel", "--fixed"] if public else ["--mode", "auto"]
+            args = ["--public", "--fixed"] if public else ["--mode", "auto"]
             output = work / "stdout"
             with output.open("w") as out:
                 proc = sp.Popen(

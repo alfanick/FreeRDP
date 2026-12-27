@@ -392,7 +392,7 @@ func withShadow(ctx context.Context, o options, run func(context.Context, target
 		if t.Port == base {
 			log.Print("Sharing at the existing desktop size")
 		} else {
-			log.Print("Dynamic resizing available")
+			o.startup("Dynamic resizing available")
 		}
 	}
 	childCtx, cancel := context.WithCancel(ctx)

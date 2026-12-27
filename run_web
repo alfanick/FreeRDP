@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
+# Keep user-supplied PEM paths relative to the caller's working directory.
+args=()
+pem=0
+for arg in "$@"; do
+    if (( pem )); then
+        if [[ -n $arg && $arg != /* ]]; then arg=$PWD/$arg; fi
+        pem=0
+    else
+        case "$arg" in
+            -tls-cert|--tls-cert|-tls-key|--tls-key) pem=1 ;;
+            -tls-cert=*|--tls-cert=*|-tls-key=*|--tls-key=*)
+                path=${arg#*=}
+                if [[ -n $path && $path != /* ]]; then arg=${arg%%=*}=$PWD/$path; fi ;;
+        esac
+    fi
+    args+=("$arg")
+done
+set -- "${args[@]}"
 cd "$(dirname "$0")"
 umask 077
 ulimit -c 0

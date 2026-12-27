@@ -35,7 +35,7 @@ package_console-rdp-wayland() {
 }
 
 package_console-rdp-web() {
-  pkgdesc='Browser access to an existing Console RDP desktop using Tailscale'
+  pkgdesc='Browser access to an existing Console RDP desktop via Tailscale or direct HTTPS'
   license=('Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND CC-BY-4.0')
   depends=("console-rdp=$pkgver-$pkgrel" "console-rdp-backend=$pkgver-$pkgrel" @WEB_DEPS@)
   optdepends=()

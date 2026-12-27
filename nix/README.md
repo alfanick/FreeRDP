@@ -39,10 +39,12 @@ version. The default package and the NixOS module remain server-only. Nix can
 build and cache the browser assets locally. The binary-only `share.sh` helper
 directs NixOS users here.
 
-Start with Tailscale running and signed in. The launcher asks for local
+The default private link requires Tailscale running and signed in. The launcher asks for local
 desktop permissions where needed and prints a private link. For a public,
-30-minute session use `nix run .#console-rdp-web -- --funnel`. Anyone with the
-full link can control the desktop. Keep the terminal open and press Ctrl+C
+30-minute session use `nix run .#console-rdp-web -- --public`. Anyone with the
+full link can control the desktop. For direct HTTPS without Tailscale use
+`nix run .#console-rdp-web -- --no-tailscale 127.0.0.1:8443`. Replace the
+loopback address only after checking your firewall. Keep the terminal open and press Ctrl+C
 to stop. See the [web client guide](../client/Web/README.md) for details.
 
 ## Manage the package and unit with NixOS
@@ -51,7 +53,7 @@ Add the project to your existing flake inputs and import its module into
 the machine's module list. Replace `alice` with the desktop user.
 
 ```nix
-inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.7.2";
+inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.8.0";
 ```
 
 ```nix

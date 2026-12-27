@@ -43,6 +43,40 @@ static struct
 
 static pthread_mutex_t displayLock = PTHREAD_MUTEX_INITIALIZER;
 
+// Remember only a fixed category. A worker cannot call the browser while
+// holding FreeRDP's log or tunnel locks. A failed early negotiation can
+// continue over TCP, so report only if the connection actually ends.
+static _Atomic(const char*) tunnelFailure;
+
+static BOOL classify_log(const wLogMessage* msg)
+{
+	const char* text = msg->TextString;
+	if (!text || !msg->FunctionName)
+		return TRUE;
+	const char* code = NULL;
+	if (!strcmp(msg->FunctionName, "rdpudp_fail"))
+	{
+		if (strstr(text, "unacknowledged too many times"))
+			code = "rdp-udp-retries";
+		else if (strstr(text, "nothing heard from the peer"))
+			code = "rdp-udp-silent";
+		else if (strstr(text, "stuck behind a chunk"))
+			code = "rdp-udp-stall";
+		else
+			code = "rdp-udp-failed";
+	}
+	else if (!strcmp(msg->FunctionName, "emt_fail"))
+		code = "rdp-tunnel-failed";
+	else if (!strcmp(msg->FunctionName, "multitransport_callback_failed"))
+		code = "rdp-tunnel-channel";
+	if (code)
+	{
+		const char* empty = NULL;
+		atomic_compare_exchange_strong(&tunnelFailure, &empty, code);
+	}
+	return TRUE;
+}
+
 static void status(const char* name, const char* message)
 {
 	MAIN_THREAD_EM_ASM({ Module.webStatus(UTF8ToString($0), UTF8ToString($1)); }, name, message);
@@ -374,13 +408,21 @@ static void* run(void* arg)
 	status("connected", "RDP connected");
 	failure = NULL;
 	UINT64 next = 0;
+	const char* reason = "rdp-eof";
 	while (!web.stop && !freerdp_shall_disconnect_context(ctx))
 	{
 		web_devices_tick();
 		HANDLE handles[MAXIMUM_WAIT_OBJECTS];
 		DWORD n = freerdp_get_event_handles(ctx, handles, ARRAYSIZE(handles));
-		if (!n || WaitForMultipleObjects(n, handles, FALSE, 8) == WAIT_FAILED || !input(ctx) ||
-		    !freerdp_check_event_handles(ctx))
+		if (!n || WaitForMultipleObjects(n, handles, FALSE, 8) == WAIT_FAILED)
+			reason = "rdp-wait";
+		else if (!input(ctx))
+			reason = web.failed ? "rdp-client-state" : "rdp-input";
+		else if (!freerdp_check_event_handles(ctx))
+			reason = getChannelError(ctx) ? "rdp-channel" : "rdp-events";
+		else
+			reason = NULL;
+		if (reason)
 		{
 			failure = "RDP transport closed";
 			break;
@@ -391,6 +433,15 @@ static void* run(void* arg)
 			report();
 			next = now + 500;
 		}
+	}
+	// Send before TLS shutdown. Otherwise the relay can see EOF and close
+	// WebRTC before the browser learns which client operation failed.
+	if (!web.stop)
+	{
+		const char* cause = atomic_load(&tunnelFailure);
+		if (cause && freerdp_get_last_error(ctx) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED)
+			reason = cause;
+		MAIN_THREAD_EM_ASM({ Module.webDiagnostic(UTF8ToString($0)); }, reason ? reason : "rdp-eof");
 	}
 out:
 	SecureZeroMemory(web.password, sizeof(web.password));
@@ -423,11 +474,17 @@ EMSCRIPTEN_KEEPALIVE int web_start(int w, int h, int flags, const char* user, co
 		return 0;
 	// Verbose session diagnostics are emitted by the relay. Keep raw PDU
 	// traces out of the browser console even when the relay runs at trace.
+	wLog* root = WLog_GetRoot();
 	DWORD severity = WLOG_OFF;
 	if (level && *level)
-		severity = !strcmp(level, "error") ? WLOG_ERROR :
-		           !strcmp(level, "warn")  ? WLOG_WARN : WLOG_INFO;
-	if (!WLog_SetLogLevel(WLog_GetRoot(), severity))
+	{
+		wLogCallbacks callbacks = { .message = classify_log };
+		if (!WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK) ||
+		    !WLog_ConfigureAppender(WLog_GetLogAppender(root), "callbacks", &callbacks))
+			return 0;
+		severity = WLOG_WARN;
+	}
+	if (!WLog_SetLogLevel(root, severity))
 		return 0;
 	web.width = w;
 	web.height = h;

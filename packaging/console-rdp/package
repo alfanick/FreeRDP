@@ -152,7 +152,7 @@ Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
 Homepage: https://alfanick.github.io/FreeRDP/
 Depends: console-rdp (= $version), ${webdeps#shlibs:Depends=}
 Description: Browser access to an existing Console RDP desktop
- Run console-rdp-web from your desktop terminal with Tailscale connected.
+ Run console-rdp-web for a private Tailscale link or choose direct HTTPS.
 CONTROL
   dpkg-deb --root-owner-group --build "$web" "$dist/"
 else

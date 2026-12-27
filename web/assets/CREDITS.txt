@@ -20,3 +20,8 @@ See GPT-Printer-MIT.txt.
 Console RDP illustrations (icon.svg, desktop.svg and demo.svg) and new
 content are licensed under Apache-2.0.
 https://github.com/alfanick/FreeRDP/blob/x11-console/LICENSE
+
+The desktop wallpaper in the Console RDP Web screenshot is a photograph
+of the Matterhorn by Ilia Bronskiy, used under the Unsplash License.
+https://unsplash.com/photos/a-snowy-mountain-with-a-small-building-with-matterhorn-in-the-background-XAdQD0JRZ9Y
+https://unsplash.com/license

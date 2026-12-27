@@ -73,5 +73,5 @@ gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > "$site
 if [[ -d $site/pacman ]]; then pacman_check "$site"; fi
 cp -R web/. "$site/"
 sed -i -e "s/@VERSION@/${latest##*/console-rdp-v}/g" \
-  -e "s/@FINGERPRINT@/$GPG_FINGERPRINT/g" "$site/index.html"
+  -e "s/@FINGERPRINT@/$GPG_FINGERPRINT/g" "$site/index.html" "$site/Web/index.html"
 [[ $(du -sb "$site" | cut -f1) -lt 950000000 ]]

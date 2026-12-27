@@ -10,6 +10,8 @@ import subprocess
 import tarfile
 import tempfile
 
+import package_cache
+
 
 LIBRARY = re.compile(r"lib[\w.+-]+\.so(?:\.[\w.+-]+)?")
 TOOLS = ("dnf5", "rpm", "rpmkeys", "rpm2archive")
@@ -112,6 +114,11 @@ def fetch_many(packages: dict[str, Path]) -> dict[str, Path]:
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"{args[0]} timed out fetching Fedora libraries") from error
 
+    with tempfile.TemporaryDirectory(dir=cache, prefix="rpms-") as directory:
+        return _verify_packages(run, packages, Path(directory), version, arch, cache, key)
+
+
+def _download(run, packages, directory, arch, cache):
     # As a normal user, DNF can reuse a readable system cache. All writes,
     # including solver indexes, logs and the RPM trust database, are private.
     dnf = (
@@ -120,27 +127,22 @@ def fetch_many(packages: dict[str, Path]) -> dict[str, Path]:
         f"--setopt=cachedir={cache}/metadata", f"--setopt=logdir={cache}/log",
         f"--setopt=persistdir={cache}/state",
     )
-    with tempfile.TemporaryDirectory(dir=cache, prefix="rpms-") as directory:
-        download = ("download", f"--arch={arch}", f"--destdir={directory}", *packages)
+    download = ("download", f"--arch={arch}", f"--destdir={directory}", *packages)
+    try:
         try:
-            try:
-                run(*dnf, "--setopt=cacheonly=metadata", *download)
-            except subprocess.CalledProcessError as error:
-                if b"cache" not in error.stderr.lower():
-                    raise
-                _approve_metadata(cache)
-                run(*dnf, *download)
+            run(*dnf, "--setopt=cacheonly=metadata", *download)
         except subprocess.CalledProcessError as error:
-            raise RuntimeError(
-                f"DNF could not download {', '.join(packages)}. Check Fedora repositories and network access"
-            ) from error
-        return _verify_packages(run, packages, Path(directory), arch, cache, key)
+            if b"cache" not in error.stderr.lower():
+                raise
+            _approve_metadata(cache)
+            run(*dnf, *download)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"DNF could not download {', '.join(packages)}. Check Fedora repositories and network access"
+        ) from error
 
 
-def _verify_packages(run, packages, directory, arch, cache, key):
-    files = list(directory.glob("*.rpm"))
-    if len(files) != len(packages) or any(f.is_symlink() or not f.is_file() for f in files):
-        raise RuntimeError("expected exactly one signed Fedora RPM per package")
+def _verify_packages(run, packages, directory, version, arch, cache, key):
     # rpmkeys normally accepts unsigned packages with valid digests. Require
     # both a signature from this Fedora release and a valid payload digest.
     db = ("--noplugins", "--dbpath", str(cache / "keys"), "--define", "_keyring rpmdb")
@@ -148,17 +150,36 @@ def _verify_packages(run, packages, directory, arch, cache, key):
     expected = {f"{name} {arch}".encode(): name for name in packages}
     verified = {}
     payloads = {}
+
+    def identify(rpm):
+        run("rpmkeys", *verify, "--checksig", rpm)
+        identity = run("rpm", *verify, "-qp", "--qf", "%{NAME} %{ARCH}", rpm)
+        return expected.get(identity.stdout)
+
+    keys = {name: f"fc{version}-{arch}-{name}.rpm" for name in packages}
     try:
         run("rpmkeys", *db, "--import", key)
-        for rpm in files:
-            run("rpmkeys", *verify, "--checksig", rpm)
-            identity = run("rpm", *verify, "-qp", "--qf", "%{NAME} %{ARCH}", rpm)
-            # Match the signed header, never the downloaded filename. Reject
-            # substitutions and duplicates before extracting any payload.
-            package = expected.pop(identity.stdout, None)
-            if not package:
-                raise RuntimeError(f"unexpected RPM name or architecture for {rpm.name}")
-            verified[package] = rpm
+        # RPM signatures authenticate the package but do not pin a current
+        # version. Limit reuse to one hour without refreshing hits.
+        for name, work in packages.items():
+            rpm = work / "package.rpm"
+            if package_cache.restore(keys[name], rpm, max_age=3600):
+                try:
+                    if identify(rpm) == name:
+                        verified[name] = rpm
+                except subprocess.CalledProcessError:
+                    pass  # A corrupt local copy is a miss. Fresh failures below are fatal.
+        missing = [name for name in packages if name not in verified]
+        if missing:
+            _download(run, missing, directory, arch, cache)
+            files = list(directory.glob("*.rpm"))
+            if len(files) != len(missing) or any(f.is_symlink() or not f.is_file() for f in files):
+                raise RuntimeError("expected exactly one signed Fedora RPM per package")
+            for rpm in files:
+                package = identify(rpm)
+                if not package or package in verified:
+                    raise RuntimeError(f"unexpected RPM name or architecture for {rpm.name}")
+                verified[package] = rpm
         for package, rpm in verified.items():
             work = packages[package]
             with rpm.open("rb") as source, tempfile.TemporaryFile(dir=work) as stream:
@@ -166,6 +187,8 @@ def _verify_packages(run, packages, directory, arch, cache, key):
                 stream.seek(0)
                 payloads[package] = work / "payload"
                 _extract(stream, payloads[package])
+        for name in missing:
+            package_cache.store(keys[name], verified[name])
     except (subprocess.CalledProcessError, tarfile.TarError, OSError) as error:
         raise RuntimeError(
             "cannot verify or read the signed RPMs. Check the Fedora signing keys and mirrors"

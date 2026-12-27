@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- Adapted from GPT Printer. See ../assets/GPT-Printer-MIT.txt. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Console RDP Web — Your Linux desktop in a browser</title>
+  <meta name="description" content="Share your running Linux desktop with a browser. One command on X11 or Wayland and a private four-word link.">
+  <meta name="theme-color" content="#faf9f3">
+  <link rel="canonical" href="https://alfanick.github.io/FreeRDP/Web/">
+  <meta property="og:title" content="Console RDP Web">
+  <meta property="og:description" content="Your Linux desktop in a browser. Four words away.">
+  <meta property="og:url" content="https://alfanick.github.io/FreeRDP/Web/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://alfanick.github.io/FreeRDP/Web/session.webp">
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <link rel="preload" href="../assets/manrope.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../site.css">
+  <link rel="stylesheet" href="web.css">
+  <script defer src="../site.js"></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M4 16V5q0-2 2-2h10"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="../icon.svg" alt="" width="38" height="38"><span>Console RDP <em>Web</em></span></a>
+    <a class="github" href="https://github.com/alfanick/FreeRDP/tree/x11-console/client/Web"><img src="../assets/github.svg" alt="" width="20" height="20">GitHub <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+  </header>
+  <main class="wrap" id="main">
+    <h1>Your Linux desktop in a browser. <em>Four words away.</em></h1>
+    <a class="preview" href="session.webp" data-zoom aria-label="Enlarge the desktop screenshot">
+      <img src="session.webp" width="1920" height="1080" fetchpriority="high" alt="A Linux desktop with the Matterhorn, the project website and a terminal with a sample QR code.">
+      <span><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></span>
+    </a>
+    <div class="instructions">
+      <div class="terminal"><code>curl -fsSL https://<wbr>alfanick.github.io/<wbr>FreeRDP/<a href="https://github.com/alfanick/FreeRDP/blob/console-rdp-v@VERSION@/share.sh" aria-label="Inspect share.sh on GitHub">share.sh</a> | bash</code></div>
+      <p class="hint">Run on Linux with Tailscale. Keep your link private.</p>
+      <details>
+        <summary><span class="eyebrow">FAQ</span> Will it fit on a floppy disk?</summary>
+        <p>No. We saw <a href="https://github.com/LewisOrton/tailremote">TailRemote</a> and thought, “What if we added FreeRDP?”</p>
+        <p>There went the floppy.</p>
+        <p>Our idea of the best Linux RDP experience includes X11, Wayland, sound, microphone, camera, clipboard… and yeah, location too.</p>
+      </details>
+      <p class="full">For the full RDP experience, including file sharing, try <a href="../">Console RDP <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a></p>
+    </div>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="../"><img src="../icon.svg" width="30" height="30" alt="">Console RDP</a>
+    <a href="https://github.com/alfanick/FreeRDP/blob/x11-console/LICENSE">Apache 2.0</a>
+    <span class="credit" tabindex="0" aria-describedby="dinner">© 2026 Amadeus Juskowiak</span>
+    <span id="dinner" role="tooltip">made with love while eating dinner in a Michelin-star restaurant</span>
+  </footer>
+  <dialog aria-label="Desktop screenshot">
+    <form method="dialog"><button aria-label="Close screenshot" autofocus>×</button></form>
+    <img src="session.webp" width="1920" height="1080" alt="The shared Linux desktop with a terminal running share.sh and a sample QR code.">
+  </dialog>
+</body>
+</html>

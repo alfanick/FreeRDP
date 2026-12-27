@@ -13,6 +13,8 @@ from email.utils import parsedate_to_datetime
 from functools import cache
 from pathlib import Path
 
+import package_cache
+
 _HELPER = "/usr/lib/apt/apt-helper"
 _READ_ONLY = ("-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=")
 
@@ -72,7 +74,7 @@ def _hashes(path, key, origin, suite):
     data = _run(_HELPER, "cat-file", path)
     if len(data) != int(size) or hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("package index changed")
-    # Keep only the digests for this process. Never persist private cache files.
+    # Keep only the digests for this process. Never persist private indexes.
     return frozenset(re.findall(rb"\nSHA256: ([0-9a-f]{64})\n", data))
 
 
@@ -155,6 +157,11 @@ def _candidates(packages):
     return candidates
 
 
+def _matches(archive, digest):
+    with archive.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == digest
+
+
 def _fetch(package, work, candidate, uri):
     try:
         arch, digest = candidate["Architecture"], candidate["SHA256"]
@@ -162,18 +169,27 @@ def _fetch(package, work, candidate, uri):
         if any(work.iterdir()):
             raise ValueError("expected a fresh scratch directory")
         size = int(candidate["Size"])
-        if not _reuse(Path("/var/cache/apt/archives"), package, arch, size, digest, archive):
+        key = f"{package}_{arch}.deb"
+        cached = package_cache.restore(key, archive, size=size)
+        if cached and not _matches(archive, digest):
+            archive.unlink()
+            cached = False
+        download = not cached and not _reuse(
+            Path("/var/cache/apt/archives"), package, arch, size, digest, archive
+        )
+        if download:
             _run(_HELPER, "download-file", uri, archive, "SHA256:" + digest)
         if archive.stat().st_size != size:
             raise ValueError("unexpected package size")
-        with archive.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise ValueError("package checksum mismatch")
+        if not cached and not _matches(archive, digest):
+            raise ValueError("package checksum mismatch")
         fields = ("Package", "Version", "Architecture")
         metadata = _fields(_run("/usr/bin/dpkg-deb", "-f", archive, *fields).decode())
         if any(metadata[field] != candidate[field] for field in fields):
             raise ValueError("unexpected package metadata")
         _run("/usr/bin/dpkg-deb", "-x", archive, payload)
+        if download:
+            package_cache.store(key, archive)
         return payload
     except (KeyError, ValueError, OSError, RuntimeError) as exc:
         raise RuntimeError(

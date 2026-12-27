@@ -27,7 +27,7 @@ License: Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib A
 Requires: console-rdp%{?_isa} = %{version}-%{release}
 
 %description web
-Run console-rdp-web from your desktop terminal with Tailscale connected.
+Run console-rdp-web for a private Tailscale link or choose direct HTTPS.
 
 %install
 mkdir -p %{buildroot}

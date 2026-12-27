@@ -22,11 +22,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	qrcode "github.com/skip2/go-qrcode"
 )
 
 type options struct {
+	direct                                   *directEndpoint
 	console                                  console
 	portal, helper, setup, connector         string
 	packaged, check, fixed                   bool
@@ -38,8 +37,18 @@ type options struct {
 func parseOptions() (options, error) {
 	var o options
 	var version bool
+	var address, cert, key string
+	flag.Func("no-tailscale", "listen directly on IP:PORT or DOMAIN:PORT with HTTPS and a native WebSocket viewer", func(value string) error {
+		if value == "" || address != "" {
+			return errors.New("specify one direct HTTPS address")
+		}
+		address = value
+		return nil
+	})
+	flag.StringVar(&cert, "tls-cert", "", "PEM certificate chain for --no-tailscale (default temporary self-signed)")
+	flag.StringVar(&key, "tls-key", "", "PEM private key for --tls-cert")
 	flag.Func("log-level", "enable diagnostics: error, warn, info, debug or trace", o.console.level.set)
-	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
+	flag.BoolVar(&o.funnel, "public", false, "public HTTPS for up to 30 minutes via Tailscale Funnel, native viewer over WSS only")
 	flag.StringVar(&o.mode, "mode", "auto", "link mode: auto, viewer-ws, viewer, wasm, udp, websocket")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
 	if productVersion != "" {
@@ -47,7 +56,7 @@ func parseOptions() (options, error) {
 			return o, err
 		}
 		flag.BoolVar(&version, "version", false, "print the installed product version")
-		flag.BoolVar(&o.check, "check", false, "check runtime and Tailscale without sharing")
+		flag.BoolVar(&o.check, "check", false, "check runtime and connection settings without sharing")
 		flag.BoolVar(&o.fixed, "fixed", false, "share at the existing desktop size")
 		flag.StringVar(&o.connector, "connector", "", "Wayland monitor connector")
 	} else {
@@ -76,11 +85,8 @@ func parseOptions() (options, error) {
 	default:
 		return o, errors.New("unknown --mode, see --help")
 	}
-	if o.funnel && o.mode != "auto" && o.mode != "viewer-ws" {
-		return o, errors.New("--funnel supports auto and viewer-ws only")
-	}
-	if o.local && o.funnel {
-		return o, errors.New("--local and --funnel are mutually exclusive")
+	if err := o.configureNetwork(context.Background(), address, cert, key); err != nil {
+		return o, err
 	}
 	if !o.local {
 		if o.display != "" || o.relayOnly != "" || o.port != 0 {
@@ -355,7 +361,12 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	if _, err = assets.Stat("index.html"); err != nil {
 		return fmt.Errorf("missing browser build: %w", err)
 	}
-	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(o.port)))
+	var listener net.Listener
+	if o.direct != nil {
+		listener, err = o.direct.listen()
+	} else {
+		listener, err = net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(o.port)))
+	}
 	if err != nil {
 		return err
 	}
@@ -363,7 +374,9 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	origin := &url.URL{Scheme: "http", Host: listener.Addr().String()}
 	self := net.IPv4(127, 0, 0, 1)
 	var stopped <-chan struct{}
-	if !o.local {
+	if o.direct != nil {
+		origin = o.direct.origins[0]
+	} else if !o.local {
 		mode, fallback := o.mapping()
 		if o.funnel {
 			var cancel context.CancelFunc
@@ -415,9 +428,9 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	defer cancel()
 	r := &relay{
 		ctx: serverCtx, origin: origin, token: shareWords(), backend: t, console: o.console,
-		assets: assets, public: o.funnel, workerArgv: []string{o.worker()},
+		assets: assets, direct: o.direct, public: o.funnel || o.direct != nil, workerArgv: []string{o.worker()},
 	}
-	if !o.funnel {
+	if !r.public {
 		r.api = rtcAPI(o.local, self)
 	}
 	defer r.shutdown()
@@ -428,22 +441,8 @@ func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	defer httpd.Close()
 	failed := make(chan error, 1)
 	go func() { failed <- httpd.Serve(listener) }()
-	if !o.local {
-		scope := "Private tailnet"
-		if o.funnel {
-			scope = "Public Funnel (30 minutes)"
-		}
-		fmt.Fprintf(out, "Access %s\n", scope)
-	}
-	link := o.demoURL(origin, r.token)
-	log.Print("Anyone with the four words and address can control the desktop and use sound and clipboard. Ctrl+C to stop.")
-	fmt.Fprintln(out, "URL", link)
-	if info, _ := os.Stdout.Stat(); !o.local || (info != nil && info.Mode()&os.ModeCharDevice != 0) {
-		qr, err := qrcode.New(link, qrcode.Medium)
-		if err != nil {
-			return err
-		}
-		fmt.Fprint(out, qr.ToSmallString(false))
+	if err := o.printShare(out, o.demoURL(origin, r.token)); err != nil {
+		return err
 	}
 	select {
 	case <-stopped:
@@ -470,7 +469,7 @@ func main() {
 	if err == nil && o.packaged {
 		err = preflight(ctx, o)
 		if err == nil && o.check {
-			log.Print("Checks passed. Desktop approval and HTTPS mapping are verified only when you share.")
+			log.Print("Checks passed. Desktop approval and listener availability are verified when you share.")
 			return
 		}
 	}

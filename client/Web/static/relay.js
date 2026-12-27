@@ -174,8 +174,12 @@ export class Relay {
 
   // Send only fixed categories, never an exception, browser URL or input.
   diagnostic(code) {
-    if (this.reported || !this.session || this.stopped) return;
-    this.reported = true;
+    // An earlier recoverable resize or page error must not hide the cause
+    // of a later transport failure. Keep both categories rate limited.
+    const warning = code === 'resize-rejected' || code === 'page-error';
+    if (!this.session || this.stopped || this.reported || (warning && this.warned)) return;
+    if (warning) this.warned = true;
+    else this.reported = true;
     fetch('/api/diagnostic', {
       method: 'POST', headers: { Authorization: 'Bearer ' + this.token,
         'X-RDP-Session': this.session, 'Content-Type': 'text/plain' },
@@ -186,7 +190,20 @@ export class Relay {
   fail(udp, cause) {
     if (!this.stopped) {
       this.diagnostic(cause);
-      this.closed(udp);
+      this.closed(udp, cause);
+    }
+  }
+
+  // A browser can run out of SCTP send buffer below our own watermark.
+  // Retry ordered chunks in place. For UDP, let RDP handle the missing packet.
+  trySend(channel, bytes) {
+    if (channel.bufferedAmount >= HIGH_WATER) return false;
+    try {
+      channel.send(bytes);
+      return true;
+    } catch (error) {
+      if (this.pc && channel.readyState === 'open' && error.name === 'OperationError') return false;
+      throw error;
     }
   }
 
@@ -196,7 +213,7 @@ export class Relay {
     if (this.stopped || !channel) return false;
     try {
       if (udp) {
-        if (channel.bufferedAmount < HIGH_WATER) channel.send(bytes);
+        this.trySend(channel, bytes);
         return true; // congestion drops whole datagrams, never stream fragments
       }
       if (this.queued + bytes.length > MAX_QUEUE) {
@@ -205,13 +222,15 @@ export class Relay {
       }
       for (let i = 0; i < bytes.length; i += CHUNK) {
         const chunk = bytes.subarray(i, i + CHUNK);
-        if (!this.queued && channel.bufferedAmount < HIGH_WATER) channel.send(chunk);
-        else {
+        if (this.queued || !this.trySend(channel, chunk)) {
           this.queue.push(chunk);
           this.queued += chunk.length;
         }
       }
-      if (this.queued && !this.timer) this.drain();
+      if (this.queued && !this.timer) {
+        this.lastDrain = performance.now();
+        this.timer = setTimeout(() => this.drain(), 8);
+      }
       return true;
     } catch {
       queueMicrotask(() => this.fail(udp, 'send-failed'));
@@ -221,11 +240,12 @@ export class Relay {
 
   drain() {
     try {
-      while (this.queued && this.stream.bufferedAmount < HIGH_WATER) {
-        const chunk = this.queue.shift();
-        this.stream.send(chunk);
-        this.queued -= chunk.length;
+      while (this.queued && this.trySend(this.stream, this.queue[0])) {
+        this.queued -= this.queue.shift().length;
+        this.lastDrain = performance.now();
       }
+      if (this.queued && performance.now() - this.lastDrain >= 10000)
+        return this.fail(false, 'queue-full');
       this.timer = this.queued ? setTimeout(() => this.drain(), 8) : 0;
     } catch {
       this.fail(false, 'send-failed');
@@ -303,6 +323,8 @@ export class Relay {
 
   async release() {
     clearTimeout(this.timer);
+    this.timer = this.queued = this.queue.length = 0;
+    this.reported = this.warned = false;
     for (const channel of [this.stream, this.datagrams]) {
       if (!channel) continue;
       channel.onerror = channel.onclose = channel.onmessage = null;

@@ -40,10 +40,17 @@ func TestBrowserDiagnostic(t *testing.T) {
 	for _, bad := range []string{"", "rdp-error\n", "rdp-error\x00", "é", "unknown", r.token, strings.Repeat("x", 1024)} {
 		postCode(bad, 400)
 	}
-	if s.diag.browserReported {
+	if s.diag.browserReported || s.diag.browserWarned {
 		t.Fatal("invalid report consumed the session slot")
 	}
+	postCode("resize-rejected", 204)
+	postCode("page-error", 204)
+	if !s.diag.browserWarned || s.diag.browserReported {
+		t.Fatal("warning masked a later failure")
+	}
 	for _, code := range []string{"bio-retry", "wasm-worker", "wasm-stream-full", "wasm-start", "ice-failed",
+		"rdp-udp-retries", "rdp-udp-silent", "rdp-udp-stall", "rdp-udp-failed", "rdp-tunnel-failed",
+		"rdp-tunnel-channel", "rdp-wait", "rdp-client-state", "rdp-input", "rdp-channel", "rdp-events",
 		"decoder-timeout", "decoder-copy", "resize-rejected", "page-error", "user-close", "stream-error", "udp-closed", "pagehide"} {
 		postCode(code, 204)
 	}

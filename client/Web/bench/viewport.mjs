@@ -46,7 +46,8 @@ const sandbox = {
 const create = vm.runInNewContext(source.replace('export function', 'function') + '\nviewportController;', sandbox);
 const desktop = { width: 2752, height: 1792, style: {} };
 const sent = [];
-const controller = create({ style: {} }, desktop, keyboard, (...size) => sent.push(size));
+const viewport = { style: {} };
+const controller = create(viewport, desktop, keyboard, (...size) => sent.push(size));
 
 function change(width, height) {
   Object.assign(visualViewport, { width, height });
@@ -71,21 +72,61 @@ change(1376, 876);
 advance(1500);
 assert.deepEqual(sent.shift(), [2752, 1752]);
 keyboard.inputMode = 'text';
+// A trackpad can focus the native field without opening the panel.
+keyboard.parentElement = { id: 'surface' };
+keyboard.dispatchEvent(new Event('focus'));
+const before = { ...desktop.style };
+visualViewport.offsetTop = 50;
+change(1376, 826);
+advance(5000);
+assert.deepEqual(desktop.style, before);
+assert.equal(viewport.style.top, '0px');
+document.activeElement = desktop;
+keyboard.dispatchEvent(new Event('blur'));
+advance(450);
+change(1376, 846);
+assert.deepEqual(desktop.style, before);
+visualViewport.offsetTop = 0;
+change(1376, 876);
+advance(2000);
+assert.deepEqual(desktop.style, before);
+assert.deepEqual(sent, []);
+document.activeElement = keyboard;
+keyboard.dispatchEvent(new Event('focus'));
+change(896, 1376);
+advance(450);
+assert.deepEqual(sent.shift(), [1792, 2752]);
+keyboard.parentElement = panel;
+change(1376, 876);
+advance(450);
+assert.deepEqual(sent.shift(), [2752, 1752]);
 classes.add('open');
 change(1376, 876);
 advance(1600);
 assert.equal(desktop.style.height, '540px');
+assert.deepEqual(sent, []);
+// A compact accessory row with the physical keyboard attached.
+change(1376, 825);
+advance(2000);
 assert.deepEqual(sent, []);
 change(1376, 504);
 advance(2200);
 assert.ok(Math.abs(parseFloat(desktop.style.height) - 450) < 0.001);
 assert.equal(panel.style.bottom, '392px');
 assert.deepEqual(sent, []);
+// Done blurs the input while the visible viewport is still short.
+// The panel disappears before WebKit restores the real height.
+document.activeElement = desktop;
+keyboard.dispatchEvent(new Event('blur'));
+classes.delete('open');
+change(1376, 504);
+advance(650);
+change(1376, 708);
+advance(500);
 change(1376, 876);
-advance(1500);
+advance(1800);
 assert.deepEqual(sent, []);
 keyboard.inputMode = 'none';
-classes.delete('open');
 change(1376, 610);
 advance(450);
 assert.deepEqual(sent.shift(), [2752, 1220]);
@@ -97,6 +138,20 @@ assert.deepEqual(sent.shift(), [1792, 2752]);
 change(1376, 896);
 advance(450);
 assert.deepEqual(sent.shift(), [2752, 1792]);
+// Rotation must bypass the keyboard grace period. A real height-only
+// resize while the keyboard closes should eventually settle as well.
+keyboard.inputMode = 'text';
+classes.add('open');
+keyboard.dispatchEvent(new Event('blur'));
+classes.delete('open');
+change(896, 1376);
+advance(450);
+assert.deepEqual(sent.shift(), [1792, 2752]);
+change(896, 960);
+advance(700);
+assert.deepEqual(sent, []);
+advance(800);
+assert.deepEqual(sent.shift(), [1792, 1920]);
 change(1024, 768);
 controller.close();
 advance(3500);

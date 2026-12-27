@@ -193,19 +193,29 @@ remain in the manifest with a nonzero exit code. The client is experimental.
 
 ## iPad regressions
 
+* `node client/Web/bench/transport.mjs` checks the WebAssembly worker
+  clock with a drifting time origin and a real 17-second gap in simulated
+  time. [WebKit can report a changing time origin](https://bugs.webkit.org/show_bug.cgi?id=258572).
+  A backward step can trigger the RDP-UDP silence timeout while packets
+  are still arriving. The client samples each worker's origin once.
 * `node --test client/Web/bench/webcodecs.cjs` checks video copies with
   shared and private destinations, including padded and odd-sized planes.
   [Recovery tests](recovery.cjs) simulate a decoder failure in Chromium
   and WebKit and check that switching to the viewer requires a tap.
 * `node client/Web/bench/viewport.mjs` replays the observed 1376×876 to
   1376×896 CSS pixel transition at 2× density. It checks startup timing,
-  keyboard visibility, a persistent height change, portrait and shutdown.
+  keyboard visibility, a 50-pixel accessory bar and its dismissal, a
+  persistent height change, portrait and shutdown.
 * [Keyboard tests](keyboard.cjs) exercise editable focus on touch devices,
   processed physical key events with and without a matching edit, software
   input, composition, duplicate suppression and key releases.
   [On-page key tests](keys.cjs) exercise touch and mouse input, one-shot
   modifier chords, retained focus and layout on narrow and wide screens.
   Run both with the same Playwright environment as `atomic.cjs`.
+  `node client/Web/bench/keyboard.cjs chromium firefox webkit` also checks
+  native trackpad focus, releasing the first shortcut before returning
+  focus to the canvas, dragging and switching back to touch. Desktop
+  browsers emulate the tablet profile. Confirm external keys on a real iPad.
 * [Color checks](colors.cjs) use synthetic 24- and 30-bit X11 charts.
   Before range correction, video lost near-black and near-white steps.
   After correction, Chromium H.264 and Linux WebKit HEVC preserved the
@@ -253,6 +263,7 @@ for test in audio clipboard camera; do
 done
 node client/Web/bench/devices.cjs chromium firefox webkit
 node client/Web/bench/audio-session.cjs viewer-ws viewer websocket wasm udp
+WEB_BROWSER=webkit node client/Web/bench/audio-session.cjs viewer-ws websocket
 WEB_FORCE_OPUS_WASM=1 node client/Web/bench/audio-session.cjs viewer-ws websocket
 WEB_CAMERA_HD=1 python3 -B client/Web/bench/camera-pipewire.py viewer-ws udp
 WEB_FORCE_MJPEG=1 python3 -B client/Web/bench/camera-pipewire.py websocket
@@ -269,13 +280,15 @@ The camera and clipboard scripts require unprivileged user and network
 namespaces. Use a disposable display and a private media runtime as in the
 scripts. Do not point `WEB_TEST_RUNTIME` at a logged-in desktop.
 
-* **devices.cjs** runs two synthetic location requests, including the quiet
-  repeat button, then hides the page during a third. A late fix must be
+* **devices.cjs** runs two synthetic location requests, checking the menu-only
+  approval button, then hides the page during a third. A late fix must be
   ignored. No real position is queried. The test exercises both the Unix
   socket bridge and the RDP location channel.
 * **audio-session.cjs** checks 440 Hz speaker playback and 660 Hz microphone
   return, delivery through a private PipeWire reader, muting, tab changes,
-  reapproval and release. It runs Chromium with a null speaker sink.
+  reapproval and release. Chromium and Linux WebKit use isolated audio
+  sinks. The test checks the analyser frequency and worklet peak, without
+  accessing physical speakers or microphones.
 * **camera-pipewire.py** waits through the desktop's initial frame timeout,
   checks motion from a fake lens and verifies that a second consumer cycle
   needs permission. The HD option also checks source promotion. Chromium

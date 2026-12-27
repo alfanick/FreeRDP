@@ -1,11 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 from hashlib import sha256
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import apt_fetch
+import package_cache
+
+
+class TestArchiveCache(unittest.TestCase):
+    def test_unsafe_or_unavailable_cache_is_optional(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, CONSOLE_RDP_PACKAGE_CACHE=tmp):
+            directory = Path(tmp)
+            original = directory / "real"
+            original.write_bytes(b"data")
+            unsafe = directory / "unsafe.deb"
+            unsafe.symlink_to(original)
+            self.assertFalse(package_cache.restore(unsafe.name, directory / "copy"))
+            os.mkfifo(directory / "fifo.rpm")
+            self.assertFalse(package_cache.restore("fifo.rpm", directory / "copy"))
+            with patch("os.getuid", return_value=os.getuid() + 1):
+                package_cache.store("a.deb", original)
+            directory.chmod(0o755)
+            package_cache.store("b.deb", original)
+            directory.chmod(0o700)
+            with patch("shutil.copyfileobj", side_effect=OSError("cache full")):
+                package_cache.store("c.deb", original)
+            self.assertEqual({p.name for p in directory.iterdir()}, {"fifo.rpm", "unsafe.deb", "real"})
 
 
 class TestAptKeyrings(unittest.TestCase):
@@ -48,6 +71,7 @@ class TestAptKeyrings(unittest.TestCase):
 
 class TestAptBatch(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, CONSOLE_RDP_PACKAGE_CACHE=""))
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.packages = {name: Path(root.name) / name for name in ("liba", "libb")}
@@ -98,6 +122,41 @@ class TestAptBatch(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "outside official archives"):
                 apt_fetch.fetch_many(self.packages)
             download.assert_not_called()
+
+    def test_cached_deb_requires_current_digest_and_identity(self):
+        digest = sha256(b"good").hexdigest()
+
+        def run(tool, action, *args):
+            if tool == "/usr/bin/apt-cache":
+                return self.record("liba").replace(b"a" * 64, digest.encode())
+            if action == "download-file":
+                args[1].write_bytes(b"good")
+                return b""
+            return self.record("liba")
+
+        self.run.side_effect = run
+        with (
+            TemporaryDirectory() as cache,
+            patch.dict(os.environ, CONSOLE_RDP_PACKAGE_CACHE=cache),
+            patch.object(apt_fetch, "_reuse", return_value=False),
+        ):
+            entry = Path(cache) / "liba_amd64.deb"
+            for state in ("cold", "warm", "corrupt", "symlink"):
+                with self.subTest(state=state), TemporaryDirectory() as work:
+                    self.run.reset_mock()
+                    if state == "corrupt":
+                        entry.write_bytes(b"fake")
+                    if state == "symlink":
+                        entry.unlink()
+                        entry.symlink_to(Path(cache) / "missing")
+                    apt_fetch.fetch_many({"liba": Path(work)})
+                    actions = [call.args[1] for call in self.run.call_args_list]
+                    self.assertEqual(actions.count("download-file"), int(state != "warm"))
+                    self.assertEqual(actions[-2:], ["-f", "-x"])
+                    self.assertEqual(list(Path(cache).iterdir()), [entry])
+                    self.assertFalse(entry.is_symlink())
+                    self.assertEqual(entry.read_bytes(), b"good")
+            self.assertEqual(self.verify.call_count, 4)
 
     def test_mismatched_payload_and_metadata_are_never_extracted(self):
         digest = sha256(b"good").hexdigest()

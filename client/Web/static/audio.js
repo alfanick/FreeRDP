@@ -136,20 +136,47 @@ function dispose(device) {
 export function createAudio({ send, state, stats }) {
   let context, ready, closed = false, serial = 0, lastRequest = 0;
   let speaker, mic, level = 1;
+  // WebKit can run the worklet normally while routing Web Audio as ambient
+  // sound. Select media playback during the gesture, and give the microphone
+  // a duplex route only for the duration of an approved capture.
+  let previousType;
+  function updateRoute() {
+    try {
+      const session = navigator.audioSession;
+      if (!session || (!speaker && !mic?.approved && previousType === undefined)) return;
+      previousType ??= session.type;
+      const type = mic?.approved ? 'play-and-record' : speaker ? 'playback' : previousType;
+      if (session.type !== type) session.type = type;
+      if (!speaker && !mic?.approved) previousType = undefined;
+    } catch { /* Audio Session is optional. Keep normal Web Audio output. */ }
+  }
+
+  function resume() {
+    if (!closed && (speaker?.subscribed || mic?.stream) &&
+        (context?.state === 'interrupted' || context?.state === 'suspended'))
+      context.resume().catch(() => {});
+  }
+
   let received = 0, sent = 0, queue = 0, overflow = 0, soundDrops = 0, voiceDrops = 0;
+  // A nonempty queue alone does not tell us if the renderer produced sound.
+  // Keep only the latest interval's peak, local to the viewer.
+  let peak = null;
   let last = performance.now();
   const timer = setInterval(() => {
     const now = performance.now();
     const elapsed = Math.max(1, now - last);
     stats({ speaker_kbps: Math.round(received * 8 / elapsed), mic_kbps: Math.round(sent * 8 / elapsed),
       speaker_queue_ms: queue, speaker_drops: overflow + soundDrops, mic_drops: voiceDrops,
+      speaker_peak_dbfs: peak === null ? null : Math.round(20 * Math.log10(Math.max(peak, 1e-5))),
       speaker_codec: speaker?.codec?.name, mic_codec: mic?.codec?.name });
+    peak = null;
     received = sent = 0;
     last = now;
   }, 1000);
 
   // Call resume synchronously in the button's gesture, including on iOS.
   function unlock() {
+    updateRoute();
     context ??= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
     if (context.sampleRate !== 48000 || !context.audioWorklet) throw new Error('Audio unavailable');
     const resumed = context.resume();
@@ -170,8 +197,10 @@ export function createAudio({ send, state, stats }) {
     speaker = null;
     if (old?.subscribed) send(MUTE, old.id, empty);
     dispose(old);
+    updateRoute();
     soundDrops += overflow;
     overflow = queue = 0;
+    peak = null;
     state('speaker', 'muted');
   }
 
@@ -199,7 +228,10 @@ export function createAudio({ send, state, stats }) {
       });
       s.node.onprocessorerror = fail;
       s.node.port.onmessage = ({ data }) => {
-        if (speaker === s) { overflow = data.drops; queue = data.queue; }
+        if (speaker !== s) return;
+        overflow = data.drops;
+        queue = data.queue;
+        peak = Math.max(peak ?? 0, data.peak * level);
       };
       s.gain = context.createGain();
       s.gain.gain.value = level;
@@ -220,6 +252,7 @@ export function createAudio({ send, state, stats }) {
     mic = null;
     if (!old) return;
     dispose(old);
+    updateRoute();
     if (notify) send(STOP, old.id, empty);
     state('mic', 'idle');
   }
@@ -319,5 +352,5 @@ export function createAudio({ send, state, stats }) {
     context?.close().catch(() => {});
   }
 
-  return { receive, start, mute, volume, approve, pause, deny: () => stop(), stop: () => stop(), close };
+  return { receive, start, resume, mute, volume, approve, pause, deny: () => stop(), stop: () => stop(), close };
 }

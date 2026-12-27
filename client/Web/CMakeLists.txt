@@ -4,9 +4,11 @@ target_sources(web-client PRIVATE
   devices.c audio.c camera.c clipboard.c
   ../../server/shadow/X11/x11_clipboard_formats.c)
 set_target_properties(web-client PROPERTIES OUTPUT_NAME freerdp SUFFIX ".js")
+set_property(TARGET web-client APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/clock.js")
 target_link_libraries(web-client PRIVATE freerdp-client freerdp winpr)
 target_link_options(web-client PRIVATE
   -Oz -flto -pthread -msimd128 --no-entry -Wl,--gc-sections
+  "--js-library=${CMAKE_CURRENT_SOURCE_DIR}/clock.js"
   -sMODULARIZE=1 -sEXPORT_NAME=createFreeRDP -sENVIRONMENT=web,worker
   -sINCOMING_MODULE_JS_API=wasmBinary,onRuntimeInitialized,noExitRuntime,instantiateWasm,onAbort,locateFile,print,printErr,mainScriptUrlOrBlob
   -sPTHREAD_POOL_SIZE=9 -sSTACK_SIZE=1048576 -sDEFAULT_PTHREAD_STACK_SIZE=2097152

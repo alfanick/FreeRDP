@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -12,8 +13,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,6 +256,79 @@ func TestWebRTC(t *testing.T) {
 	post(t, r, "stats", body, 410)
 }
 
+func TestLoopbackUDP(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	check(t, err)
+	defer server.Close()
+	receiveBuffer := func(c *net.UDPConn) int {
+		t.Helper()
+		raw, err := c.SyscallConn()
+		check(t, err)
+		var size int
+		check(t, raw.Control(func(fd uintptr) {
+			size, err = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		}))
+		check(t, err)
+		return size
+	}
+	// Compare with the same request on this kernel, including any sysctl cap.
+	check(t, server.SetReadBuffer(2<<20))
+	want := receiveBuffer(server)
+	raw, err := server.SyscallConn()
+	check(t, err)
+	check(t, raw.Control(func(fd uintptr) {
+		err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RXQ_OVFL, 1)
+	}))
+	supported := err == nil
+	for _, level := range []logLevel{normal, logWarn, logInfo, logDebug} {
+		t.Run(cmp.Or(levels[level], "normal"), func(t *testing.T) {
+			s := &session{ctx: t.Context(), console: console{level: level}, addr: server.LocalAddr().String(), started: time.Now()}
+			conn, err := s.dial("udp4")
+			check(t, err)
+			defer conn.Close()
+			if level < logInfo || !supported {
+				udp, ok := conn.(*net.UDPConn)
+				if !ok || receiveBuffer(udp) != want || !strings.Contains(s.summary(), "udp_loopback_drops=unavailable") {
+					t.Fatal("expected plain UDP with the native receive buffer")
+				}
+				return
+			}
+			udp, ok := conn.(*monitoredUDP)
+			if !ok || receiveBuffer(udp.UDPConn) != want || udp.drops.Load() != 0 {
+				t.Fatal("expected UDP drop monitoring with the native receive buffer")
+			}
+			// Force a real overflow before reading. A later datagram must
+			// carry the cumulative drop count, with its payload unchanged.
+			check(t, udp.SetReadBuffer(1024))
+			check(t, udp.SetReadDeadline(time.Now().Add(3*time.Second)))
+			remote := udp.LocalAddr().(*net.UDPAddr)
+			data := bytes.Repeat([]byte{7}, 1132)
+			for range 128 {
+				_, err = server.WriteToUDP(data, remote)
+				check(t, err)
+			}
+			buf := make([]byte, 2048)
+			for range 129 {
+				n, err := conn.Read(buf)
+				check(t, err)
+				if n == 1 && buf[0] == 42 {
+					drops := udp.drops.Load()
+					if drops == 0 || !strings.Contains(s.summary(), "udp_loopback_drops="+strconv.Itoa(int(drops))+" ") {
+						t.Fatal("missing loopback drop count")
+					}
+					return
+				}
+				if !bytes.Equal(buf[:n], data) {
+					t.Fatal("corrupt datagram")
+				}
+				_, err = server.WriteToUDP([]byte{42}, remote)
+				check(t, err)
+			}
+			t.Fatal("no post-overflow datagram")
+		})
+	}
+}
+
 func TestLockAndServeConflicts(t *testing.T) {
 	dir := t.TempDir()
 	check(t, os.Chmod(dir, 0700))
@@ -331,5 +408,43 @@ func TestServeMapping(t *testing.T) {
 	check(t, json.Unmarshal([]byte(`{"Foreground":{"id":{"TCP":{"7443":{"HTTPS":true}},"Web":{"host:7443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:10500/"}}}}}}}`), &c))
 	if !c.pointsTo("host:7443", "http://127.0.0.1:10500", false) || c.pointsTo("host:7443", "http://127.0.0.1:11000", false) {
 		t.Fatal("wrong foreground target")
+	}
+}
+
+func TestDesktopIdentity(t *testing.T) {
+	r := fixture(t)
+	account, err := user.Current()
+	check(t, err)
+	host, err := os.Hostname()
+	check(t, err)
+	for _, public := range []bool{false, true} {
+		r.public = public
+		for _, tc := range []struct {
+			method, token, origin string
+			want                  int
+		}{
+			{"GET", r.token, r.origin.String(), 401}, {"POST", "", r.origin.String(), 401},
+			{"POST", "wrong", r.origin.String(), 401}, {"POST", r.token, "https://wrong.invalid", 403},
+			{"POST", r.token, r.origin.String(), 200},
+		} {
+			req := httptest.NewRequest(tc.method, r.origin.String()+"/api/desktop", nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("Origin", tc.origin)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" || r.current != nil {
+				t.Fatalf("unexpected identity response %d or session side effect", w.Code)
+			}
+			var got map[string]string
+			err := json.Unmarshal(w.Body.Bytes(), &got)
+			if tc.want == 200 {
+				check(t, err)
+				if len(got) != 2 || got["host"] != host || got["user"] != account.Username {
+					t.Error("wrong identity or extra fields")
+				}
+			} else if got != nil {
+				t.Error("disclosed identity without an authorized request")
+			}
+		}
 	}
 }

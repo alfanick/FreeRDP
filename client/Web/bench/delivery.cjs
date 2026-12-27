@@ -166,11 +166,13 @@ function record(op, ...words) {
 
 async function testPage(browser) {
   const page = await browser.newPage();
+  const project = 'https://alfanick.github.io/FreeRDP/';
   const samples = [], errors = [];
   const stream = Buffer.concat([record(1, 640, 480), record(9),
     ...Array.from({ length: 600 }, (_, x) => record(6, x, 0, 1, 1, 65535, 65535)), record(8, 1, 0)]);
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(encoded => {
+    window.remoteInputs = 0;
     window.WebSocket = class extends EventTarget {
       static OPEN = 1;
       readyState = 1;
@@ -179,7 +181,7 @@ async function testPage(browser) {
         if (data === 'test') {
           const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
           this.onmessage({ data: bytes.buffer });
-        }
+        } else if ([1, 2, 3].includes(data[0])) window.remoteInputs++;
       }
       close() {}
     };
@@ -189,9 +191,33 @@ async function testPage(browser) {
     };
   }, stream.toString('base64'));
   try {
+    // The new tab's first request belongs to the context, not the viewer.
+    await page.context().route('**/*', route => {
+      const req = route.request();
+      if (req.url() !== project || req.headers().referer || req.headers().authorization ||
+          req.headers()['x-rdp-session']) return route.abort();
+      return route.fulfill({ contentType: 'text/html', body: '<title>Project</title>' });
+    });
+    async function checkLink(selector) {
+      const link = page.locator(selector + ' a.project');
+      assert.equal(await link.getAttribute('href'), project);
+      const [tab] = await Promise.all([
+        page.context().waitForEvent('page', { timeout: 5000 }), link.click()
+      ]);
+      await tab.waitForLoadState();
+      assert.equal(await tab.title(), 'Project');
+      assert(await tab.evaluate(() => !window.opener && !document.referrer));
+      await tab.close();
+      await page.bringToFront();
+    }
     await page.route('**/*', async route => {
       const req = route.request(), path = new URL(req.url()).pathname;
+      if (path === '/api/desktop') {
+        if (req.headers().authorization !== 'Bearer amber-fox-quiet-panda') return route.fulfill({ status: 401 });
+        return route.fulfill({ json: { user: 'test<name>', host: 'example.test' } });
+      }
       if (path === '/api/offer') {
+        await new Promise(resolve => setTimeout(resolve, 250));
         const authorized = req.headers().authorization === 'Bearer amber-fox-quiet-panda';
         return authorized ? route.fulfill({ json: { session: 'test' } }) : route.fulfill({ status: 401 });
       }
@@ -213,12 +239,21 @@ async function testPage(browser) {
       });
     });
     await page.goto('http://127.0.0.1/?codec=progressive&tiles=off');
+    await checkLink('#message');
     await page.fill('#words', 'four wrong words here');
     await page.press('#words', 'Enter');
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('incorrect'));
+    assert.equal(await page.textContent('#desktop-name'), '');
+    assert(await page.isHidden('#desktop-name'));
     await page.fill('#words', 'Amber FOX quiet panda');
     await page.click('#join button');
+    await page.waitForSelector('#desktop-name:visible');
+    assert(await page.isVisible('#message a.project'));
+    assert.equal(await page.textContent('#desktop-name'), 'test<name>@example.test');
+    assert.equal(await page.locator('#desktop-name *').count(), 0);
     await page.waitForFunction(() => window.consoleRDPStats?.sample_ms > 0, null, { timeout: 5000 });
+    assert.equal(await page.textContent('#desktop-name'), '');
+    assert(await page.isHidden('#desktop-name'));
     const first = await page.evaluate(() => {
       document.getElementById('stats-button').click();
       const text = ['send-target','relay-backlog','frame-ack','relay-budget','rate']
@@ -249,6 +284,9 @@ async function testPage(browser) {
     const rect = await page.locator('#stats').boundingBox();
     assert(rect && rect.height < 170 && rect.width < 270, JSON.stringify(rect));
     assert(await page.isHidden('#extra-stats'));
+    await checkLink('#stats');
+    assert.equal(await page.evaluate(() => window.remoteInputs), 0);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
     await page.click('#screen', { position: { x: 80, y: 150 } });
     await page.keyboard.press('a');
     await page.click('#more-stats');
@@ -274,6 +312,10 @@ async function testPage(browser) {
     assert.equal(samples.length, count, 'hidden tab continued polling');
     await page.evaluate(() => window.setHidden(false));
     await page.waitForFunction(last => window.consoleRDPStats.sample_ms > last, samples.at(-1).sample_ms);
+    await page.click('#toggle');
+    await page.click('#disconnect');
+    await page.waitForSelector('body[data-state=disconnected] #reconnect:visible', { timeout: 5000 });
+    await checkLink('#message');
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 }

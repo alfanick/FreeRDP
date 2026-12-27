@@ -55,6 +55,7 @@ async function trial(browser, env, mode) {
         watchPosition(ok, bad, opts) {
           if (opts.maximumAge !== 0) throw new Error('stale');
           const n = ++window.requests;
+          window.rejectFix = code => bad({ code });
           window.fix = () => ok({ timestamp: Date.now(), coords: {latitude: 12.345, longitude: -23.456} });
           return n;
         },
@@ -71,13 +72,39 @@ async function trial(browser, env, mode) {
     await page.waitForSelector('#sound.on');
     await sleep(700);
     assert.deepEqual(await page.evaluate(() => [requests, captures]), [0, 0]);
+    // Simulate browser errors without sending a real location request.
+    const messages = await page.evaluate(async () => {
+      const { createLocation } = await import('/devices.js');
+      let reason;
+      const geo = createLocation({
+        state: (_, status, message) => { if (status === 'unavailable') reason = message; },
+        send: () => { throw new Error('unexpected location'); }
+      });
+      const messages = [1, 2, 3].map(id => {
+        geo.receive(48, id);
+        geo.approve();
+        window.rejectFix(id);
+        return reason;
+      });
+      geo.close();
+      window.requests = window.cancelled = 0;
+      return messages;
+    });
+    assert.match(messages[0], /denied/);
+    assert.match(messages[1], /No location fix/);
+    assert.match(messages[2], /timed out/);
     let cancelled;
     for (const round of [1, 2, 3]) {
       const answer = request(env.WEB_TEST_RUNTIME).catch(() => false);
-      await page.waitForSelector((round === 1 ? '.pending' : '.quiet') + ' #location-approve');
+      await page.waitForSelector('#tools #location-approve', { state: 'attached' });
+      assert.equal(await page.isVisible('#location-approve'), false);
+      assert.equal(await page.locator('#requests button').count(), 0);
+      await page.click('#toggle');
       assert.equal(await page.evaluate(() => window.requests), round - 1);
       await page.click('#location-approve');
       await page.waitForFunction(n => window.requests === n, round);
+      assert(await page.isVisible('#tools #location-stop'));
+      await page.click('#toggle');
       if (round === 3) {
         cancelled = answer;
         await page.evaluate(() => {

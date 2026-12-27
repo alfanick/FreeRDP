@@ -19,7 +19,12 @@ const byId = id => document.getElementById(id);
 const canvas = byId('screen'), viewport = byId('viewport');
 const context = canvas.getContext('2d', { alpha: false });
 const controls = byId('controls');
-const keyboardStats = { events: 0, sent: 0 };
+const keyboardStats = { events: 0, sent: 0, keydown: 0, keyup: 0 };
+// Count raw delivery before filtering targets, physical codes or IME edits.
+// These two counters stay in the tab. Never retain keys or text.
+for (const type of ['keydown', 'keyup']) window.addEventListener(type, () => {
+  if (document.body.dataset.state === 'connected' && !document.hidden) keyboardStats[type]++;
+}, true);
 const rates = [];
 const stats = {
   mode, viewer, tiles: false, state: 'connecting', transport: '', codec: '', udp: false, frames: 0, paints: 0,
@@ -46,6 +51,8 @@ function backlog(bytes) {
 }
 
 function publish() {
+  stats.key_down = keyboardStats.keydown;
+  stats.key_up = keyboardStats.keyup;
   stats.input_events = keyboardStats.events;
   stats.input_sent = keyboardStats.sent;
   window.consoleRDPStats = Object.freeze({ ...stats });
@@ -74,6 +81,12 @@ function publish() {
     stats.capture_width + ' × ' + stats.capture_height + (stats.dynamic_exact ? ' · exact' :
       stats.dynamic_reason === 'resizing' ? ' · resizing' :
       stats.dynamic_reason === 'aligned' ? ' · aligned' : ' · scaled') : '—';
+  const editor = byId('typing');
+  const focus = document.activeElement === editor ?
+    (editor.parentElement.id === 'surface' ? 'Desktop editor' : 'Keyboard') :
+    document.activeElement === canvas ? 'Canvas' : 'Other';
+  byId('key-focus').textContent = focus;
+  byId('key-events').textContent = stats.key_down + ' · ' + stats.key_up;
   byId('input-events').textContent = String(stats.input_events);
   byId('input-delivery').textContent = stats.input_sent + ' · ' + (stats.key_presses ?? '—');
   byId('fps').textContent = stats.fps + ' fps';
@@ -87,6 +100,10 @@ function publish() {
 function state(code, text) {
   if (finished) return;
   document.body.dataset.state = stats.state = code;
+  if (code !== 'connecting') {
+    byId('desktop-name').textContent = '';
+    byId('desktop-name').hidden = true;
+  }
   byId('status').textContent = text;
   controls.hidden = code !== 'connected';
   publish();
@@ -174,6 +191,7 @@ function showStats(show) {
   publish();
 }
 function focusSession() {
+  if (document.activeElement === byId('typing')) return;
   const target = byId('key-panel').classList.contains('open') ? byId('typing') : canvas;
   target.focus({ preventScroll: true });
 }
@@ -208,7 +226,7 @@ byId('fullscreen').onclick = async () => {
     else await (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
   } catch { /* The browser can decline fullscreen without interrupting RDP. */ }
 };
-canvas.addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
+byId('surface').addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
 window.addEventListener('pagehide', () => {
   devices?.close();
   relay?.diagnostic('pagehide');
@@ -256,7 +274,7 @@ function painted(codec) {
 function webCursor(w, h, x, y, ptr) {
   if (finished) return;
   if (w <= 0 || h <= 0 || w > 128 || h > 128) {
-    canvas.style.cursor = w === 0 ? 'none' : 'default';
+    byId('surface').style.cursor = w === 0 ? 'none' : 'default';
     return;
   }
   const cursor = document.createElement('canvas');
@@ -265,7 +283,7 @@ function webCursor(w, h, x, y, ptr) {
   const pixels = viewer ? new Uint8ClampedArray(ptr.buffer, ptr.byteOffset, w * h * 4) :
     new Uint8ClampedArray(client.HEAPU8.slice(ptr, ptr + w * h * 4).buffer);
   cursor.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0);
-  canvas.style.cursor = 'url(' + cursor.toDataURL() + ') ' + x + ' ' + y + ', default';
+  byId('surface').style.cursor = 'url(' + cursor.toDataURL() + ') ' + x + ' ' + y + ', default';
 }
 
 function webStatus(code, text) {
@@ -459,6 +477,22 @@ async function viewerClient(callbacks) {
   });
 }
 
+// Run alongside codec probes and the viewport settling delay. Keep
+// identifying information out of the public HTML, URL and link stats.
+async function identifyDesktop(link) {
+  try {
+    const { user, host } = await link.request('desktop', {}, AbortSignal.timeout(3500));
+    if (link !== relay || finished || stats.state !== 'connecting' || !user || !host) return;
+    const label = byId('desktop-name');
+    label.textContent = user + '@' + host;
+    label.hidden = false;
+  } catch (error) {
+    // An invalid phrase must consume only one attempt. The label itself
+    // is optional if this is an older relay or the lookup timed out.
+    if (error.access) return error;
+  }
+}
+
 async function start() {
   if (!isSecureContext)
     return end('Use a trusted HTTPS link or localhost.', true, false);
@@ -473,10 +507,17 @@ async function start() {
     end('Timed out waiting for the desktop.', true);
   }, 45000);
   const webHardware = {};
-  relay = new Relay(token, receive, udp => {
+  relay = new Relay(token, receive, (udp, cause) => {
     if (udp) client._web_udp_eof();
-    else end('Lost the connection to the desktop.', true);
+    else end(({
+      'rtc-failed': 'WebRTC lost the network connection.',
+      'stream-closed': 'The WebRTC stream closed unexpectedly.',
+      'stream-error': 'The WebRTC data channel failed.',
+      'send-failed': 'The browser could no longer send desktop input.',
+      'queue-full': 'The browser could not drain its send queue.'
+    })[cause] || 'Lost the connection to the desktop.', true);
   });
+  const identity = identifyDesktop(relay);
   const callbacks = {
     webDevice: (...args) => devices?.receive(...args),
     webFullRange: fullRange, webHardware, webPaint, webResize, webCursor, webStatus, webStats,
@@ -501,7 +542,8 @@ async function start() {
     if (!receivePtr) return end('Could not allocate the receive buffer.', true);
   }
   state('connecting', 'Opening the desktop link…');
-  const requested = await display.initialSize();
+  const [requested, denied] = await Promise.all([display.initialSize(), identity]);
+  if (denied) throw denied;
   if (finished || !requested) return;
   const [width, height] = requested;
   const transport = mode === 'auto' ? 'viewer-auto' : mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :

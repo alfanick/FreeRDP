@@ -75,7 +75,8 @@ func (r *relay) deviceSocket(w http.ResponseWriter, req *http.Request, name stri
 	r.mu.Lock()
 	s := r.current
 	r.mu.Unlock()
-	if !ok || req.Header.Get("Origin") != r.origin.String() || s == nil || s.ctx.Err() != nil ||
+	origin := r.requestOrigin(req.Host)
+	if !ok || origin == nil || req.Header.Get("Origin") != origin.String() || s == nil || s.ctx.Err() != nil ||
 		s.worker == nil || s.worker.devices == nil {
 		w.WriteHeader(http.StatusForbidden)
 		return

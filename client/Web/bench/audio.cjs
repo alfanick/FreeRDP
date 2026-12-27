@@ -66,11 +66,21 @@ async function check(browser, forceWasm) {
           else playback = instance;
         }
       };
+      const session = { type: 'auto' };
+      if (forceWasm === true) Object.defineProperty(navigator, 'audioSession', { value: session });
+      if (forceWasm === 'late') Object.defineProperty(navigator, 'audioSession', {
+        get() { throw new Error('Unavailable audio routes'); }
+      });
+      const route = type => {
+        if (forceWasm === true) check(session.type === type, 'expected audio route ' + type + ', got ' + session.type);
+      };
+      let context, resumes = 0;
       window.AudioContext = class {
+        constructor() { context = this; }
         sampleRate = rate;
         state = 'running';
         audioWorklet = { addModule: async path => check(path === '/audio-worklet.js', 'module') };
-        resume() { return Promise.resolve(); }
+        resume() { resumes++; this.state = 'running'; return Promise.resolve(); }
         close() { return Promise.resolve(); }
         get currentTime() { return window.currentTime; }
         createMediaStreamSource() { return new Node(); }
@@ -91,6 +101,8 @@ async function check(browser, forceWasm) {
           });
         }
       } });
+      let report;
+      window.setInterval = fn => { report = fn; return 0; };
       const audio = createAudio({
         state(key, value) { states[key] = value; },
         stats(update) { Object.assign(metrics, update); },
@@ -104,21 +116,31 @@ async function check(browser, forceWasm) {
       });
       await audio.approve();
       audio.receive(4, 19);
+      route('auto');
       check(requests === 0 && states.mic === 'pending', 'opened microphone before consent');
       audio.deny();
       check(requests === 0 && controls[0].join() === '7,19', 'deny');
       audio.receive(4, 20);
       const late = audio.approve();
+      route('play-and-record');
       audio.receive(5, 20);
       grant(true);
       await late;
+      route('auto');
       check(tracks[0].stopped && !capture, 'late grant survived cancel');
       audio.receive(4, 21);
       const blocked = audio.approve();
       grant(false);
       await blocked;
+      route('auto');
       check(states.mic === 'blocked', 'permission rejection');
       await audio.start();
+      route('playback');
+      const beforeResume = resumes;
+      context.state = 'interrupted';
+      audio.resume();
+      audio.resume();
+      check(context.state === 'running' && resumes === beforeResume + 1, 'resume interrupted audio exactly once');
       const id = controls.find(([op]) => op === 1)?.[1];
       check(id && states.speaker === 'active', 'speaker init ' + JSON.stringify(states));
       audio.volume(0.8);
@@ -126,6 +148,7 @@ async function check(browser, forceWasm) {
       const approved = audio.approve();
       grant(true);
       await approved;
+      route('play-and-record');
       audio.receive(5, 21);
       check(states.mic === 'active' && !tracks[1].stopped, 'stale cancel');
       const tone = new Float32Array(128);
@@ -164,13 +187,25 @@ async function check(browser, forceWasm) {
       audio.receive(3, id, new Uint8Array(1276));
       const count = packets.length;
       audio.receive(5, 22);
+      route('playback');
       check(tracks[1].stopped && states.mic === 'idle', 'reader departure');
       check(!capture.process([[tone]], []), 'worklet survived cancel');
-      await wait(1050);
+      // Flush the last buffered samples before ending the tone interval.
+      for (let i = 0; i < 200; i++) { render(); window.currentFrame += 128; }
+      report();
       check(metrics.speaker_drops >= 1 && typeof metrics.mic_drops === 'number', 'drop counters');
+      check(Number.isFinite(metrics.speaker_peak_dbfs) && metrics.speaker_peak_dbfs > -30 &&
+        metrics.speaker_peak_dbfs < 0, 'missing speaker peak ' + metrics.speaker_peak_dbfs);
+      for (let i = 0; i < 100; i++) { render(); window.currentFrame += 128; }
+      report();
+      check(metrics.speaker_peak_dbfs === -100, 'speaker peak did not return to silence');
+      report();
+      check(metrics.speaker_peak_dbfs === null, 'stalled renderer reported a level');
       audio.mute(true);
+      route('auto');
       check(!playback.process([], [out]) && states.speaker === 'muted', 'mute');
       await audio.mute(false);
+      route('playback');
       audio.receive(3, id, packets[0]);
       await wait(20);
       check(!playback.used && count === packets.length, 'stale packet');
@@ -183,6 +218,7 @@ async function check(browser, forceWasm) {
       audio.receive(4, 23);
       const closing = audio.approve();
       audio.close();
+      route('auto');
       grant(true);
       await closing;
       check(tracks.every(t => t.stopped), 'device still open after disconnect');

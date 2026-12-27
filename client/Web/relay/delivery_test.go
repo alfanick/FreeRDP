@@ -54,6 +54,63 @@ func TestFeedbackHandoff(t *testing.T) {
 	}
 }
 
+func TestFeedbackHandoffStaleACK(t *testing.T) {
+	// Shadow retains its moving ACK average across an idle interval. The
+	// first new frames can still report the previous slow path's delay.
+	for _, tc := range []struct {
+		name                              string
+		rtt, ack, buffered, decode, shown uint64
+		want                              uint64
+	}{
+		{"stale", 15, 450, 0, 0, 16, 0},
+		{"rising ACK", 15, 500, 0, 0, 16, 1692},
+		{"cellular", 95, 450, 0, 0, 16, 1692},
+		{"send queue", 15, 450, 64000, 0, 16, 1692},
+		{"decode queue", 15, 450, 0, 64000, 16, 1692},
+		{"slow presentation", 15, 450, 0, 0, 110, 1692},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m delivery
+			m.update(pathSample(500, 0, 0, webCeiling))
+			m.confirm(m.prev.at, minBudget)
+			for ms := uint64(1000); ms <= 3000; ms += 500 {
+				p := pathSample(ms, 0, 0, minBudget)
+				p.HTTPRTT, p.pending, p.ack = 15, 0, 450
+				next := m.update(p)
+				if ms < 3000 && next != 0 || ms == 3000 && next != webCeiling {
+					t.Fatalf("unexpected recovery at %d: %d", ms, next)
+				}
+			}
+			m.confirm(m.prev.at, webCeiling)
+			p := pathSample(4000, 264375, 264375, webCeiling) // 2115 kbps
+			p.HTTPRTT, p.ack, p.buffered = tc.rtt, tc.ack, tc.buffered
+			p.DecodeQueue, p.Presented, p.Present = tc.decode, 1, tc.shown
+			if next := m.update(p); next != tc.want {
+				t.Fatalf("first burst gave %d, want %d", next, tc.want)
+			}
+			if tc.want != 0 {
+				return
+			}
+			if m.report != "link1 1000 264375 15 0 0 1 15 0 0 0 0 0 0 0 16" {
+				t.Fatalf("first burst should be application-limited: %q", m.report)
+			}
+			p = pathSample(5000, 528750, 528750, webCeiling)
+			p.HTTPRTT, p.ack = 15, 450
+			if next := m.update(p); next != 1692 {
+				t.Fatalf("sustained slow ACK gave %d", next)
+			}
+			m.confirm(p.at, 1692)
+			for ms := uint64(5500); ms <= 7500; ms += 500 {
+				p = pathSample(ms, 528750, 528750, 1692)
+				p.HTTPRTT, p.pending, p.ack = 15, 0, 25
+				if next := m.update(p); ms < 7500 && next != 0 || ms == 7500 && next != webCeiling {
+					t.Fatalf("unexpected recovery at %d: %d", ms, next)
+				}
+			}
+		})
+	}
+}
+
 func TestFeedbackLullsLossAndStaleReports(t *testing.T) {
 	var m delivery
 	m.update(pathSample(500, 20000, 20000, 50000))

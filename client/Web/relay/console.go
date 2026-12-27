@@ -188,17 +188,21 @@ type childErrors struct {
 	console   console
 	component string
 	seen      map[string]bool
+	udpPrefix string
 }
 
 func (c console) watch(cmd *exec.Cmd, component string) {
 	if c.level >= logDebug {
-		sink := &childErrors{c, component, make(map[string]bool)}
+		sink := &childErrors{console: c, component: component, seen: make(map[string]bool)}
 		cmd.Stdout, cmd.Stderr = sink, sink
 		cmd.WaitDelay = 3 * time.Second
 	}
 }
 
 func (w *childErrors) Write(p []byte) (int, error) {
+	if w.component == "Shadow" {
+		w.shadowUDP(p)
+	}
 	for _, symbol := range []string{
 		"ERRCONNECT_PRE_CONNECT_FAILED", "ERRCONNECT_POST_CONNECT_FAILED", "ERRCONNECT_CONNECT_FAILED",
 		"ERRCONNECT_MCS_CONNECT_INITIAL_ERROR", "ERRCONNECT_TLS_CONNECT_FAILED", "ERRCONNECT_AUTHENTICATION_FAILED",
@@ -211,4 +215,48 @@ func (w *childErrors) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// Match the specific warnings in rdpudp_fail and emt_fail. An established
+// tunnel can fail before the main transport reports a generic BIO_read.
+func (w *childErrors) shadowUDP(p []byte) {
+	const udp = "RDP-UDP connection failed: "
+	const tunnel = "UDP multitransport tunnel failed: "
+	if w.udpPrefix != "" {
+		p = append([]byte(w.udpPrefix), p...)
+		w.udpPrefix = ""
+	}
+	for _, rule := range [...]struct{ warning, code string }{
+		{udp + "a datagram went unacknowledged too many times", "UDP_RETRANSMIT_LIMIT"},
+		{udp + "nothing heard from the peer for 16 seconds", "UDP_PEER_TIMEOUT"},
+		{udp + "nothing heard from the peer for 65 seconds", "UDP_PEER_TIMEOUT"},
+		{udp + "the stream is stuck behind a chunk the peer no longer resends", "UDP_RECEIVE_STALL"},
+		{udp + "failed to process a datagram", "UDP_DATAGRAM_FAILED"},
+		{udp + "sending failed", "UDP_SEND_FAILED"},
+		{udp + "receiver rejected data", "UDP_RECEIVER_REJECTED"},
+		{tunnel + "the RDP-UDP connection failed", "UDP_TRANSPORT_FAILED"},
+		{tunnel + "the server is sending more data than the link can handle", "UDP_SEND_QUEUE_FULL"},
+		{tunnel + "the remote peer closed the tunnel", "UDP_PEER_CLOSED"},
+		{tunnel + "TLS error inside the tunnel", "UDP_TUNNEL_TLS_ERROR"},
+		{tunnel + "timed out", "UDP_SETUP_TIMEOUT"},
+	} {
+		if w.seen[rule.code] {
+			continue
+		}
+		if bytes.Contains(p, []byte(rule.warning)) {
+			w.seen[rule.code] = true
+			w.console.printf(logDebug, "Shadow reported %s", rule.code)
+			continue
+		}
+		// Pipe writes can split a warning. Retain only a prefix of a fixed
+		// allowlisted string, never a slice of the child's output.
+		if len(p) != 0 && p[len(p)-1] != '\n' {
+			for n := min(len(p), len(rule.warning)-1); n > len(w.udpPrefix); n-- {
+				if bytes.Equal(p[len(p)-n:], []byte(rule.warning[:n])) {
+					w.udpPrefix = rule.warning[:n]
+					break
+				}
+			}
+		}
+	}
 }

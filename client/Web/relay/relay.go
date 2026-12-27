@@ -10,16 +10,19 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -64,6 +67,7 @@ type guessBudget struct {
 }
 
 type relay struct {
+	direct     *directEndpoint
 	console    console
 	public     bool
 	pendingWS  atomic.Int32
@@ -186,12 +190,13 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Permissions-Policy", "microphone=(self), camera=(self), geolocation=(self), clipboard-read=(self), clipboard-write=(self)")
-	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(r.origin.String(), "http", "ws", 1))
-	hostOK := strings.EqualFold(req.Host, r.origin.Host)
-	if r.origin.Scheme == "https" && r.origin.Port() == "" {
-		hostOK = hostOK || strings.EqualFold(req.Host, r.origin.Host+":443")
+	origin := r.requestOrigin(req.Host)
+	if origin == nil {
+		http.Error(w, "wrong host", http.StatusForbidden)
+		return
 	}
-	if !hostOK || (req.Header.Get("Origin") != "" && req.Header.Get("Origin") != r.origin.String()) {
+	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(origin.String(), "http", "ws", 1))
+	if got := req.Header.Get("Origin"); got != "" && got != origin.String() {
 		http.Error(w, "wrong origin", http.StatusForbidden)
 		return
 	}
@@ -258,7 +263,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if path == "/api/ws" {
-		if req.Header.Get("Origin") != r.origin.String() {
+		if req.Header.Get("Origin") != origin.String() {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -290,6 +295,19 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, message, code)
 		return
 	}
+	if path == "/api/desktop" {
+		// This identifies the shared desktop, not Shadow's temporary
+		// loopback account. Return it only after the access check above.
+		login, err := user.Current()
+		host, hostErr := os.Hostname()
+		if err != nil || hostErr != nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		h.Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"user": login.Username, "host": host})
+		return
+	}
 	if path == "/api/diagnostic" {
 		r.diagnostic(w, req)
 		return
@@ -309,7 +327,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if path == "/api/offer" {
 		if r.public && (!msg.Viewer || msg.Type != "websocket" || msg.SDP != "") {
-			http.Error(w, "Funnel requires the native WebSocket viewer", http.StatusForbidden)
+			http.Error(w, "This link requires the native WebSocket viewer", http.StatusForbidden)
 			return
 		}
 		kind := "websocket"
@@ -495,9 +513,56 @@ func (s *session) dial(network string) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	c, err := dialer.DialContext(s.ctx, network, s.addr)
 	if err == nil {
+		if udp, ok := c.(*net.UDPConn); ok {
+			// Match native FreeRDP's receive buffer for redraw bursts while
+			// SCTP drains. Linux may clamp the request to rmem_max.
+			_ = udp.SetReadBuffer(2 << 20)
+			if s.console.level >= logInfo {
+				c = s.monitorLoopback(udp)
+			}
+		}
 		context.AfterFunc(s.ctx, func() { c.Close() })
 	}
 	return c, err
+}
+
+type monitoredUDP struct {
+	*net.UDPConn
+	drops *atomic.Uint32
+}
+
+func (s *session) monitorLoopback(c *net.UDPConn) net.Conn {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return c
+	}
+	enabled := false
+	if raw.Control(func(fd uintptr) {
+		enabled = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RXQ_OVFL, 1) == nil
+	}) != nil || !enabled {
+		return c
+	}
+	drops := new(atomic.Uint32)
+	s.diag.mu.Lock()
+	s.diag.loopbackDrops = drops
+	s.diag.mu.Unlock()
+	return &monitoredUDP{c, drops}
+}
+
+// Linux reports the cumulative socket drop count on a subsequent datagram.
+// This measures only Shadow → relay queue loss, not losses on the browser link.
+func (c *monitoredUDP) Read(b []byte) (int, error) {
+	var oob [syscall.SizeofCmsghdr + 8]byte // one uint32 plus alignment
+	n, size, flags, _, err := c.ReadMsgUDPAddrPort(b, oob[:])
+	if size > 0 && flags&syscall.MSG_CTRUNC == 0 {
+		messages, _ := syscall.ParseSocketControlMessage(oob[:size])
+		for _, msg := range messages {
+			if msg.Header.Level == syscall.SOL_SOCKET && msg.Header.Type == syscall.SO_RXQ_OVFL && len(msg.Data) == 4 {
+				c.drops.Store(binary.NativeEndian.Uint32(msg.Data))
+			}
+		}
+	}
+	return n, err
 }
 
 func (s *session) write(c net.Conn, b []byte, udp bool) bool {

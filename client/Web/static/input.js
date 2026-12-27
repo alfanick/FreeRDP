@@ -50,6 +50,7 @@ const DOWN = 0x8000, MOVE = 0x0800, HWHEEL = 0x0400, WHEEL = 0x0200;
 
 export function enableInput(client, canvas, keyboard, button, closeTools = () => {},
                             counts = { events: 0, sent: 0 }) {
+  const surface = canvas.parentElement;
   const panel = document.getElementById('key-panel');
   const held = new Set();
   let pressed = 0, x = 0, y = 0;
@@ -97,15 +98,25 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
         event.preventDefault();
         key(scan, false);
       }
+      // A real edit focus gets the first hardware event through on iPad.
+      // End it once the whole chord is up so the browser can dismiss its
+      // accessory bar. Never close the user's explicit keyboard panel.
+      if (event.isTrusted && counts.sent && !held.size && !pressed && !composing &&
+          !event.isComposing && keyboard.parentElement === surface && document.activeElement === keyboard)
+        canvas.focus({ preventScroll: true });
       return;
     }
     const target = event.target;
     if (target !== canvas && target !== keyboard) {
       // WebKit can dispatch hardware keys at the document after a tap.
       // Never intercept another field, a toolbar action or a local dialog.
-      if (![document, window, document.body, document.documentElement, canvas.parentElement].includes(target) ||
+      if (![document, window, document.body, document.documentElement, surface, surface.parentElement].includes(target) ||
           ![canvas, keyboard, document.body].includes(document.activeElement)) return;
     }
+    // A working hardware keyboard can send its first key between hover
+    // and click. Leave the canvas in charge in that case.
+    if (!pressed && keyboard.parentElement === surface && document.activeElement !== keyboard)
+      restoreEditor();
     // A legacy keypress can be the only printable event from a web view.
     // A handled keydown has already emitted its scan code or Unicode edit.
     if (event.type === 'keypress') {
@@ -149,7 +160,13 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('keypress', onKey, true);
   window.addEventListener('keyup', onKey, true);
-  canvas.addEventListener('blur', release);
+  canvas.addEventListener('blur', event => {
+    // WebKit can omit the destination of the native focus change. Let
+    // pointerup/cancel release the remote button during the first drag.
+    if (keyboard.parentElement === surface &&
+        (event.relatedTarget === keyboard || (!event.relatedTarget && pressed))) return;
+    release();
+  });
   keyboard.addEventListener('blur', release);
   window.addEventListener('blur', release);
   document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
@@ -162,10 +179,40 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   }
 
   function focusDesktop() {
-    // Keep the same target on first paint, any desktop tap and after Done.
-    // A hidden inputmode=none field can swallow hardware keys in a web view.
     const target = panel.classList.contains('open') ? keyboard : canvas;
     target.focus({ preventScroll: true });
+  }
+
+  // Firefox on iPad can ignore hardware keys until a *native click*
+  // reaches an editor. On mouse hover make the existing typing field the
+  // desktop surface until the first complete keystroke. Touch alone never arms it.
+  function restoreEditor() {
+    if (keyboard.parentElement === surface)
+      panel.insertBefore(keyboard, document.getElementById('hide-keys'));
+  }
+  const ipad = /iPad/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (ipad) {
+    function armEditor(event) {
+      if (counts.sent || keyboard.parentElement === surface ||
+          !event.isTrusted || event.pointerType !== 'mouse' || event.buttons ||
+          ![canvas, document.body].includes(document.activeElement) ||
+          !connected() || held.size || pressed || composing || panel.classList.contains('open')) return;
+      surface.append(keyboard);
+      clear();
+    }
+    // If the cursor was inside the canvas when input became available
+    // there may be no pointerover. Stop arming after the first real focus.
+    surface.addEventListener('pointerover', armEditor);
+    surface.addEventListener('pointermove', armEditor);
+    keyboard.addEventListener('focus', () => {
+      surface.removeEventListener('pointerover', armEditor);
+      surface.removeEventListener('pointermove', armEditor);
+    }, { once: true });
+    keyboard.addEventListener('blur', restoreEditor);
+    surface.addEventListener('pointerleave', () => {
+      if (!pressed && document.activeElement !== keyboard) restoreEditor();
+    });
   }
 
   function tapKey(code, modifiers) {
@@ -182,10 +229,11 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
 
   function showKeyboard(open) {
     closeTools();
+    keyboard.blur();
+    restoreEditor();
     if (open && !resetKeys)
       resetKeys = createKeys(document.getElementById('keys'), tapKey, () => showKeyboard(false));
     // Keep focus synchronous with the tap so WebKit can start text input.
-    keyboard.blur();
     panel.classList.toggle('open', open);
     button.setAttribute('aria-expanded', String(open));
     if (!open) resetKeys?.();
@@ -262,24 +310,32 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   function onPointer(event) {
     if (!event.isPrimary) return;
     if (event.type === 'pointerdown') {
-      focusDesktop();
-      canvas.setPointerCapture(event.pointerId);
+      // Let the browser focus the field directly. A subsequent click on
+      // the canvas must not end the editing session or steal its focus.
+      if (event.pointerType !== 'mouse' && keyboard.parentElement === surface) {
+        event.preventDefault();
+        keyboard.blur();
+        restoreEditor();
+      }
+      if (keyboard.parentElement !== surface) focusDesktop();
+      const target = event.target === keyboard && keyboard.parentElement === surface ? keyboard : canvas;
+      target.setPointerCapture(event.pointerId);
     }
     position(event);
     setButtons(event.buttons & 7);
   }
 
-  for (const name of ['pointerdown', 'pointerup', 'pointermove']) canvas.addEventListener(name, onPointer);
+  for (const name of ['pointerdown', 'pointerup', 'pointermove']) surface.addEventListener(name, onPointer);
   // Preserve WebKit's native touch activation. Cancelling pointerdown can
   // prevent a web view from becoming the keyboard's first responder.
-  canvas.addEventListener('mousedown', event => {
-    if (panel.classList.contains('open')) event.preventDefault();
+  surface.addEventListener('mousedown', event => {
+    if (panel.classList.contains('open') || document.activeElement === keyboard) event.preventDefault();
   });
   for (const name of ['pointercancel', 'lostpointercapture']) {
-    canvas.addEventListener(name, event => { if (event.isPrimary) setButtons(0); });
+    surface.addEventListener(name, event => { if (event.isPrimary) setButtons(0); });
   }
-  canvas.addEventListener('contextmenu', event => event.preventDefault());
-  canvas.addEventListener('wheel', event => {
+  surface.addEventListener('contextmenu', event => event.preventDefault());
+  surface.addEventListener('wheel', event => {
     event.preventDefault();
     position(event);
     const factor = event.deltaMode === 0 ? 1.2 : event.deltaMode === 1 ? 40 : 120;

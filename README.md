@@ -7,6 +7,8 @@
 
 <p align="center"><img src="web/desktop.svg" width="490" alt="A monitor and tablet showing the same Linux desktop"></p>
 
+**Prefer a browser?** [Console RDP Web](https://alfanick.github.io/FreeRDP/Web/) is an experimental client for temporary desktop sharing. [Try the one-liner or install the optional package](client/Web/README.md).
+
 ## Install
 
 Run this in a terminal as the logged-in Linux desktop user.
@@ -52,7 +54,7 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.7.2](docs/console-rdp/releases/console-rdp-v0.7.2.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.8.0](docs/console-rdp/releases/console-rdp-v0.8.0.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 

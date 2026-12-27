@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0c1016">
+  <meta name="theme-color" content="#faf9f3">
   <meta name="referrer" content="no-referrer">
   <title>Console RDP</title>
   <link rel="icon" href="data:,">
@@ -14,10 +14,24 @@
   <script type="module" src="client.js"></script>
 </head>
 <body data-state="connecting">
+  <svg class="symbols" aria-hidden="true">
+    <symbol id="project-icon" viewBox="0 0 40 40">
+      <rect x="2" y="5" width="32" height="23" rx="4" fill="#fffef9"/>
+      <path fill="#ff7443" d="M6 9h24v14H6z" stroke-width="1.8"/>
+      <path d="M17 28v5m-6 1h12"/>
+      <path fill="#fffef9" d="m19 17 19 8-7 3 4 7-5 2-4-7-4 5z"/>
+    </symbol>
+  </svg>
   <main id="viewport">
-    <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
+    <div id="surface">
+      <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
+    </div>
     <aside id="stats" aria-label="Connection details" hidden>
       <header>
+        <a class="project" href="https://alfanick.github.io/FreeRDP/" target="_blank" rel="noopener noreferrer"
+           aria-label="Console RDP (opens in a new tab)" title="Console RDP (opens in a new tab)">
+          <svg aria-hidden="true"><use href="#project-icon"/></svg>
+        </a>
         <strong><span id="resolution"></span> · <span id="fps"></span></strong>
         <button id="more-stats" aria-label="More statistics" title="More statistics" aria-controls="extra-stats" aria-expanded="false">
           <svg viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></svg>
@@ -37,7 +51,7 @@
       </dl>
       <dl id="extra-stats" hidden>
         <dt>Media path</dt><dd id="media-route"></dd>
-        <dt>Playback</dt><dd id="sound-info"></dd>
+        <dt title="Audio bitrate, buffered time and rendered peak before the system volume control">Playback</dt><dd id="sound-info"></dd>
         <dt>Microphone</dt><dd id="mic-info"></dd>
         <dt>Camera</dt><dd id="camera-info"></dd>
         <dt>RDP client</dt><dd id="endpoint"></dd>
@@ -48,6 +62,8 @@
         <dt>Present p90</dt><dd id="present"></dd>
         <dt>Decoder</dt><dd id="decoder"></dd>
         <dt>Desktop</dt><dd id="layout"></dd>
+        <dt>Key focus</dt><dd id="key-focus"></dd>
+        <dt title="Key events reaching this tab before processing">Down · up</dt><dd id="key-events"></dd>
         <dt title="Browser key presses and committed edits, including on-page keys">Input events</dt><dd id="input-events"></dd>
         <dt title="Key presses sent by this page and accepted by the viewer relay">Sent · relay</dt><dd id="input-delivery"></dd>
       </dl>
@@ -61,19 +77,73 @@
     <div id="keys" role="group" aria-label="On-screen keyboard"></div>
   </aside>
   <section id="message" role="status">
-    <svg class="logo" viewBox="0 0 56 56" aria-hidden="true">
-      <rect x="4" y="7" width="48" height="35" rx="7"/>
-      <path d="M16 19l6 5.5-6 5.5M28 30h10M28 43v6m-10 0h20"/>
-    </svg>
-    <h1>Console RDP</h1>
-    <p id="status">Starting the web client…</p>
-    <form id="join" autocomplete="off" hidden>
-      <input id="words" type="password" autocomplete="off" autocorrect="off" autocapitalize="none"
-        spellcheck="false" maxlength="64" aria-label="Four words" placeholder="Four words" required>
-      <button type="submit">Connect</button>
-    </form>
-    <button id="fallback" hidden></button>
-    <button id="reconnect" hidden>Reconnect</button>
+    <header class="brand">
+      <a class="project" href="https://alfanick.github.io/FreeRDP/" target="_blank" rel="noopener noreferrer"
+         aria-label="Console RDP (opens in a new tab)">
+        <svg aria-hidden="true"><use href="#project-icon"/></svg>
+        Console RDP
+      </a>
+      <small>Built on FreeRDP</small>
+    </header>
+    <div class="welcome">
+      <div>
+        <h1>
+          <span class="join-title">Your Linux<br><em>desktop.</em></span>
+          <span class="end-title">Session<br><em>ended.</em></span>
+          <span class="error-title">Connection<br><em>failed.</em></span>
+        </h1>
+        <div id="desktop-name" dir="ltr" hidden></div>
+        <p id="status">Starting the web client…</p>
+        <form id="join" autocomplete="off" hidden>
+          <input id="words" type="password" autocomplete="off" autocorrect="off" autocapitalize="none"
+            spellcheck="false" maxlength="64" aria-label="Four words" placeholder="Four words" required>
+          <button type="submit">Connect <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+        </form>
+        <div class="recovery">
+          <button id="fallback" hidden></button>
+          <button id="reconnect" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/></svg>
+            Reconnect
+          </button>
+        </div>
+      </div>
+      <!-- A compact version of the project artwork, bundled with the client. -->
+      <svg class="art" viewBox="0 0 424 324" aria-hidden="true">
+        <defs>
+          <g id="alps" stroke-width="1.9">
+            <path fill="#aae0d9" d="M0 0h312v175H0z"/>
+            <circle cx="247" cy="42" r="26" fill="#ff713e"/>
+            <path fill="#fffef9" d="M31 39q4-9 15-6 12-21 27-2 16-1 18 8zm106-15q4-6 10-5 10-13 20-1 9-1 12 6z"/>
+            <path fill="#f4e6c5" d="m0 91 33-29 62 20 42-28 65 42 62-19 48-20v78H0Z"/>
+            <path fill="#8fbdb3" d="m115 111 53-41 9 3 32-38 53 65 16-10 34 16v16H115Z"/>
+            <path fill="#fffef6" d="m177 73 32-38 36 44-26-16-4 7-9-13-13 19-3-9Z"/>
+            <path fill="#29524b" d="m209 35 53 65-32-13-5-14-10-12Z"/>
+            <path fill="#559f8d" d="m0 74 96 29 39-21 63 23 114-23v54H0Z"/>
+            <path fill="#ffe9be" d="M0 111h312v64H0z"/>
+            <path d="M125 120h51m9 0h19m-10 9h32m-77 7h28m-7 9h46"/>
+            <path fill="#23463e" d="m0 86 144 36L0 148Zm312-9-41 28-55 21h96Z"/>
+            <path fill="#39866f" d="m0 128 105 19 62 28H0Zm312-5-114 52h114Z"/>
+            <path fill="#233631" d="M0 162h312v13H0z"/>
+            <rect x="29" y="52" width="116" height="74" rx="5" fill="#233631"/>
+            <path fill="#fffdf4" d="M29 66v-9q0-5 5-5h106q5 0 5 5v9Z"/>
+            <path d="M37 59h1m6 0h1m6 0h1" stroke="#e84a20" stroke-width="3.4"/>
+            <path d="m42 77 4 4-4 4m0 19 4 4-4 4" stroke="#ff824f" stroke-width="3"/>
+            <path d="M54 81h22m8 0h22M42 95h10m9 0h24m9 0h26m-65 10v6" stroke="#b5e4d9" stroke-width="3"/>
+            <path fill="#fffdf5" d="m126 95 31 16-11 4 6 13-8 4-7-15-9 8Z"/>
+          </g>
+        </defs>
+        <ellipse cx="217" cy="290" rx="182" ry="11" fill="#ddddd1" stroke="none"/>
+        <path fill="#dad9cf" d="M157 228h52l9 50H148Z"/>
+        <rect x="115" y="274" width="135" height="12" rx="5" fill="#fffef9"/>
+        <rect x="21" y="33" width="332" height="209" rx="13" fill="#fffef9"/>
+        <use href="#alps" x="31" y="43"/>
+        <circle cx="185" cy="230" r="3" fill="#ff713e"/>
+        <rect x="209" y="170" width="197" height="124" rx="12" fill="#fffef9"/>
+        <use href="#alps" transform="translate(218 181) scale(.575)"/>
+        <path fill="#ff713e" d="M384 49q1 18 14 20-13 2-14 20-2-18-15-20 13-2 15-20ZM86 244q1 15 12 17-11 2-12 17-1-15-12-17 11-2 12-17Z"/>
+        <path d="m353 16 9-11m5 21 13-7"/>
+      </svg>
+    </div>
   </section>
   <aside id="devices" aria-label="Browser sharing" hidden>
     <button id="sound" title="Enable sound" aria-label="Enable sound">
@@ -115,7 +185,10 @@
         <small id="copy-result" role="status">Copy the clipboard, then paste in the app.</small>
         <button id="mic-resume" hidden>Review microphone request</button>
         <button id="camera-resume" hidden>Review camera request</button>
+        <section id="camera-controls" aria-label="Camera"></section>
         <small id="device-note"></small>
+        <section id="location-controls" aria-label="Location"></section>
+        <small id="location-note"></small>
       </section>
     </div>
   </aside>

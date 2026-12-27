@@ -2,6 +2,34 @@
 // Run with node client/Web/bench/transport.mjs. No network or desktop access.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+// Simulate Emscripten initializing the clock library once in each worker.
+// A drifting timeOrigin must not turn a sub-ms interval into an unsigned
+// peer timeout. Genuine elapsed time must still advance across long pauses.
+{
+  const clock = readFileSync(new URL('../clock.js', import.meta.url), 'utf8');
+  function worker(origin, elapsed) {
+    const performance = { timeOrigin: origin, now: () => elapsed };
+    const context = vm.createContext({ performance, addToLibrary(lib) {
+      context.webTimeOrigin = vm.runInContext(lib.$webTimeOrigin, context);
+      context.read = lib.emscripten_get_now;
+    } });
+    vm.runInContext(clock, context);
+    return (drift, ms) => {
+      performance.timeOrigin = origin + drift;
+      elapsed += ms;
+      return Math.floor(context.read());
+    };
+  }
+  const main = worker(100000, 200);
+  const thread = worker(100100, 100);
+  const last = main(0, 0);
+  assert.equal(thread(0, 0), last);
+  assert.equal(thread(-2, 0.25), last);
+  assert.equal(thread(3, 0.75), last + 1);
+  assert.equal(thread(-1, 17000), last + 17001);
+}
 
 const source = readFileSync(new URL('../static/relay.js', import.meta.url));
 const { Relay } = await import('data:text/javascript;base64,' + source.toString('base64'));
@@ -105,4 +133,44 @@ for (const [status, reason] of [[401, /incorrect or expired/], [429, /5 seconds/
   await relay.close();
   assert.deepEqual(steps, ['rdp', 'rdp-udp', 'offer', 'rtc-close', '/api/close:offer-id']);
 }
-console.log('Viewer selection, private fallback, refusal, session headers and UDP passed');
+{
+  const { relay, steps } = fixture();
+  await relay.connect('auto');
+  const full = () => { throw new DOMException('busy', 'OperationError'); };
+  Object.assign(relay.datagrams, { bufferedAmount: 0, send: full });
+  Object.assign(relay.stream, { bufferedAmount: 0, send: full });
+  assert.equal(relay.send(true, Uint8Array.of(99)), true);
+  assert.equal(relay.queued, 0);
+  const delivered = [];
+  relay.datagrams.send = bytes => delivered.push(...bytes);
+  assert.equal(relay.send(true, Uint8Array.of(42)), true);
+  assert.equal(relay.send(false, Uint8Array.of(1, 2)), true);
+  assert.equal(relay.send(false, Uint8Array.of(3)), true);
+  assert.equal(relay.queued, 3);
+  relay.stream.send = relay.datagrams.send;
+  clearTimeout(relay.timer);
+  relay.drain();
+  assert.deepEqual(delivered, [42, 1, 2, 3]);
+  assert.equal(relay.queued, 0);
+  relay.diagnostic('resize-rejected');
+  relay.diagnostic('page-error');
+  relay.datagrams.readyState = 'closed';
+  relay.datagrams.send = full;
+  assert.equal(relay.send(true, Uint8Array.of(4)), false);
+  await Promise.resolve();
+  assert.deepEqual(steps.slice(3), ['resize-rejected:offer-id', 'send-failed:offer-id', 'stopped']);
+  await relay.close();
+}
+{
+  const { relay, steps } = fixture();
+  await relay.connect('auto');
+  relay.stream.bufferedAmount = 4 << 20;
+  relay.send(false, Uint8Array.of(1));
+  clearTimeout(relay.timer);
+  relay.lastDrain -= 10001;
+  relay.drain();
+  assert.deepEqual(steps.slice(3), ['queue-full:offer-id', 'stopped']);
+  await relay.close();
+  assert.equal(relay.queued, 0);
+}
+console.log('Viewer selection, fallback, refusal, session headers, UDP and send backpressure passed');

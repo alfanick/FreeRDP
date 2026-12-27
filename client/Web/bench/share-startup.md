@@ -6,6 +6,28 @@ with the published 0.7.1 launcher. The 0.7.2 packaging changes save another
 **1.07–1.11 MB** on the Ubuntu 26.04 binaries we repacked. Missing FFmpeg
 libraries and uncached distribution indexes can dominate the total.
 
+## Repeat launches
+
+On Linux Mint 27 x86-64 we piped the candidate launcher to Bash with
+`--check`, a temporary X11 display and a simulated Tailscale CLI. The
+launcher downloaded the signed Ubuntu 26.04 v4 components from the real
+0.7.2 release. These four consecutive checks used one fresh temporary
+directory. Each row is one observation. Times include verification and
+extraction and exclude retrieving the script, starting a share and
+painting the first frame.
+
+| Check | HTTP downloads | Response bytes | Time |
+|---|---:|---:|---:|
+| Default, empty cache | 5 | 6,402,069 | 8.86 s |
+| Default, repeat | 0 | 0 | 0.49 s |
+| Switch to UDP | 1 | 1,319,044 | 4.32 s |
+| UDP, repeat | 0 | 0 | 0.56 s |
+
+The first check fetched the release key, manifest, signature, web archive
+and X11 backend. Switching to UDP added only the full browser client.
+The test used the desktop's existing system libraries. It did not measure
+DEB or RPM downloads.
+
 ## Desktop results
 
 The first command in each disposable rootless Podman guest was run by a

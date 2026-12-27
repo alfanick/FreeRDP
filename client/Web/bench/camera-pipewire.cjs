@@ -59,12 +59,20 @@ async function check() {
         previous = frame;
       }
     });
-    await until(() => visible('approve'), 'consumer demand');
+    await until(async () => await page.getAttribute('#toggle', 'data-camera') === 'pending', 'consumer demand');
+    assert.equal(await visible('approve'), false);
+    await page.click('#toggle');
+    await until(() => visible('approve'), 'camera in session menu');
     if (!attempt) await wait(3500); // longer than the first-frame watchdog
     assert(await stopped());
     assert.equal(frames, 0);
     await page.click('#camera-approve', {timeout: 3000});
     await until(() => frames >= 4, 'motion reaching PipeWire');
+    assert.equal(await page.getAttribute('#toggle', 'data-camera'), 'active');
+    await page.click('#toggle');
+    assert.equal(await visible('flip'), false);
+    assert.equal(await visible('stop'), false);
+    await page.click('#toggle');
     if (!attempt) {
       await page.click('#camera-flip', {timeout: 3000});
       await until(() => page.evaluate(() => window.tracks.length === 2), 'lens switch');
@@ -100,6 +108,7 @@ async function check() {
       await page.click('#camera-stop', {timeout: 3000});
       assert(await stopped());
     }
+    await page.click('#toggle');
     reader.kill();
     await until(stopped, 'release after reader exit');
     await wait(400);

@@ -2,9 +2,10 @@
 // After the regular web build, with playwright-core, Xvfb, xauth, pulseaudio,
 // PipeWire, WirePlumber and GStreamer pipewiresrc installed:
 //   node client/Web/bench/audio-session.cjs viewer-ws websocket
+//   WEB_BROWSER=webkit node client/Web/bench/audio-session.cjs viewer-ws
 // WEB_FORCE_OPUS_WASM=1 disables native codecs in the test page.
 // All subprocesses see private runtimes. The only inputs are synthetic tones.
-const { chromium } = require('playwright-core');
+const playwright = require('playwright-core');
 const { spawn, execFileSync } = require('node:child_process');
 const { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } = require('node:fs');
 const { join, resolve } = require('node:path');
@@ -13,6 +14,8 @@ const { once } = require('node:events');
 const { setTimeout: wait } = require('node:timers/promises');
 const assert = require('node:assert/strict');
 const root = resolve(__dirname, '../../..');
+const engine = process.env.WEB_BROWSER || 'chromium';
+assert(['chromium', 'webkit'].includes(engine), 'Expected WEB_BROWSER=chromium or webkit');
 
 async function ready(probe, description, timeout = 12000) {
   const deadline = Date.now() + timeout;
@@ -60,7 +63,9 @@ function installTones(forceFallback) {
     analyser.getFloatFrequencyData(bins);
     const peak = Math.max(...bins);
     const hz = bins.indexOf(peak) * context.sampleRate / analyser.fftSize;
-    return peak > -45 && Math.abs(hz - 440) < 25;
+    const dbfs = window.consoleRDPStats?.speaker_peak_dbfs;
+    return peak > -45 && Math.abs(hz - 440) < 25 && Number.isFinite(dbfs) && dbfs > -45 &&
+      { analyser_hz: Math.round(hz), speaker_peak_dbfs: dbfs };
   };
   window.captures = 0;
   window.released = () => track?.readyState === 'ended';
@@ -120,19 +125,25 @@ async function run(mode) {
     spawnPrivate('pipewire', []);
     await ready(() => existsSync(join(audio, 'pipewire-0')), 'private PipeWire');
     spawnPrivate('wireplumber', ['--profile=policy']); // No device discovery
+    // WebKit needs a running output clock. Keep its sink separate from
+    // desktop.monitor, the synthetic source captured by Shadow.
     spawnPrivate('pulseaudio', ['-n', '--daemonize=no', '--disable-shm', '--use-pid-file=no',
       '--exit-idle-time=-1', '--load=module-native-protocol-unix socket=' + pulse,
       '--load=module-null-sink sink_name=desktop rate=48000 channels=2',
-      '--load=module-sine sink=desktop frequency=440']);
+      '--load=module-sine sink=desktop frequency=440',
+      '--load=module-null-sink sink_name=browser rate=48000 channels=2']);
     await ready(() => existsSync(pulse), 'null sink');
     const relay = spawnPrivate('./run_web', ['--no-build', '--local', '--display', ':' + display,
       '--port', '0', '--mode', mode, '--log-level', 'debug']);
     let url;
     relay.stdout.on('data', data => { url ||= String(data).match(/URL (http:\/\/127\.0\.0\.1:\d+\/\S+)/)?.[1]; });
     await ready(() => url, 'loopback relay', 30000);
-    browser = await chromium.launch({ executablePath: process.env.WEB_CHROMIUM,
-      env: { ...env, PULSE_SERVER: 'unix:' + work + '/disabled', PIPEWIRE_RUNTIME_DIR: runtime },
-      args: ['--mute-audio', '--use-fake-device-for-media-stream', '--disable-audio-output'] });
+    const browserEnv = { ...env, PIPEWIRE_RUNTIME_DIR: runtime, PULSE_SINK: 'browser', PULSE_SOURCE: 'browser.monitor' };
+    if (engine === 'chromium') browserEnv.PULSE_SERVER = 'unix:' + work + '/disabled';
+    if (process.env.LD_LIBRARY_PATH) browserEnv.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
+    browser = await playwright[engine].launch({ executablePath: process.env['WEB_' + engine.toUpperCase()],
+      env: browserEnv, args: engine === 'chromium' ?
+        ['--mute-audio', '--use-fake-device-for-media-stream', '--disable-audio-output'] : [] });
     page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     page.setDefaultTimeout(15000);
     page.on('pageerror', err => { logs += err.message; });
@@ -140,7 +151,7 @@ async function run(mode) {
     await page.goto(url);
     await page.waitForFunction(() => document.body.dataset.state === 'connected');
     await page.locator('#screen').click();
-    await page.waitForFunction(() => window.heard());
+    const tone = await page.waitForFunction(() => window.heard());
     assert.equal(await page.evaluate(() => window.captures), 0);
     assert.equal(await page.locator('#mic-approve').count(), 0);
     const reader = spawnPrivate('gst-launch-1.0', ['-q', 'pipewiresrc',
@@ -195,7 +206,8 @@ async function run(mode) {
     await page.locator('#sound').click();
     await page.waitForFunction(() => consoleRDPStats.speaker_state === 'muted');
     await page.waitForFunction(() => consoleRDPStats.speaker_kbps === 0);
-    console.log(mode, observed, '440 Hz playback, 660 Hz capture, mute and release passed');
+    console.log(engine, mode, { ...observed, ...await tone.jsonValue() },
+      '440 Hz playback, 660 Hz capture, mute and release passed');
   } catch (error) {
     if (page && !page.isClosed()) console.error(await page.evaluate(() => {
       const { state, speaker_state, mic_state, mic_kbps, speaker_kbps, paints } = window.consoleRDPStats || {};

@@ -126,7 +126,13 @@ func (m *delivery) update(p linkSample) uint64 {
 	delay := min(rtt, 220)
 	queued := m.backlog >= 16384 && m.backlog*8 > max(minBudget, m.goodput)*80
 	late := p.pending >= 2 && p.ack >= max(185, delay+100)
-	severe := queued || (p.pending >= 2 && p.ack >= max(400, delay+220))
+	// After restoring the ceiling on a fast path, Shadow's ACK average can
+	// still reflect the old path. If it hasn't risen since an idle poll,
+	// wait one sample for confirmation before cutting the rate or estimate.
+	staleACK := late && last.pending == 0 && p.ack <= last.ack && m.applied == 0 &&
+		!m.changed.IsZero() && !m.fast.IsZero() && p.at.Sub(m.fast) >= 2*time.Second &&
+		rtt > 0 && rtt <= 40 && m.backlog == 0 && p.Present < 80
+	severe := queued || (!staleACK && p.pending >= 2 && p.ack >= max(400, delay+220))
 	// SCTP slow start can show a full sender queue while its very first
 	// message is still being assembled. Give it a short bounded grace.
 	starting := p.cwnd > 0 && bytes < 32768 && p.at.Sub(m.started) < 1500*time.Millisecond
@@ -134,7 +140,7 @@ func (m *delivery) update(p linkSample) uint64 {
 		// A catch-up burst or idle UI is an application-limited sample.
 		// Only sustained pressure can lower the Kalman link estimate.
 		limited := 1
-		if !starting && (netQueue >= 16384 || late && p.DecodeQueue == 0 && p.Present < 80) {
+		if !starting && !staleACK && (netQueue >= 16384 || late && p.DecodeQueue == 0 && p.Present < 80) {
 			limited = 0
 		}
 		if p.Arrivals < 2 {

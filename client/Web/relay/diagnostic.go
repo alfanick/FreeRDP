@@ -12,19 +12,22 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// One summary per relay session and at most one browser failure code.
+// One summary, one recoverable warning and one final browser code per session.
 // Never log raw errors, peer details, WebSocket close text, SDP or credentials.
 type diagnostics struct {
 	mu                         sync.Mutex
 	source, udpSource, ice     string
 	streamFault, udpFault      string
 	udpOpened, browserReported bool
+	browserWarned              bool
 	announced, announcedUDP    bool
 	pressure                   uint64
+	loopbackDrops              *atomic.Uint32
 	shadow                     string
 	sampled, ended             time.Time
 }
@@ -105,10 +108,14 @@ func (s *session) summary() string {
 	if !d.sampled.IsZero() {
 		shadow = fmt.Sprintf("shadow_age_ms=%d %s", d.ended.Sub(d.sampled).Milliseconds(), d.shadow)
 	}
-	return fmt.Sprintf("Web session ended mode=%s transport=%s opened=%t duration_ms=%d source=%s ice=%s stream_fault=%s stream_rx=%d stream_tx=%d backpressure=%d datagrams=%t udp_fault=%s udp_end=%s udp_rx=%d udp_tx=%d %s",
+	drops := "unavailable"
+	if d.loopbackDrops != nil {
+		drops = fmt.Sprint(d.loopbackDrops.Load())
+	}
+	return fmt.Sprintf("Web session ended mode=%s transport=%s opened=%t duration_ms=%d source=%s ice=%s stream_fault=%s stream_rx=%d stream_tx=%d backpressure=%d datagrams=%t udp_fault=%s udp_end=%s udp_rx=%d udp_tx=%d udp_loopback_drops=%s %s",
 		s.mode(), s.transport, s.opened.Load(), d.ended.Sub(s.started).Milliseconds(), cmp.Or(d.source, "relay-shutdown"),
 		cmp.Or(d.ice, "none"), cmp.Or(d.streamFault, "none"), s.tcpRx.Load(), s.tcpTx.Load(), d.pressure,
-		d.udpOpened, cmp.Or(d.udpFault, "none"), cmp.Or(d.udpSource, "none"), s.udpRx.Load(), s.udpTx.Load(), shadow)
+		d.udpOpened, cmp.Or(d.udpFault, "none"), cmp.Or(d.udpSource, "none"), s.udpRx.Load(), s.udpTx.Load(), drops, shadow)
 }
 
 func (s *session) report() {
@@ -155,6 +162,8 @@ func (r *relay) diagnostic(w http.ResponseWriter, req *http.Request) {
 	}
 	switch string(body) {
 	case "wasm-error", "wasm-abort", "wasm-worker", "wasm-stream-full", "wasm-start",
+		"rdp-udp-retries", "rdp-udp-silent", "rdp-udp-stall", "rdp-udp-failed", "rdp-tunnel-failed",
+		"rdp-tunnel-channel", "rdp-wait", "rdp-client-state", "rdp-input", "rdp-channel", "rdp-events",
 		"rdp-error", "rdp-eof", "bio-retry", "decoder-error", "decoder-timeout", "decoder-copy", "resize-rejected", "tile-error",
 		"viewer-error", "startup-timeout", "ws-error", "ws-closed", "rtc-failed", "ice-failed",
 		"stream-error", "stream-closed", "udp-error", "udp-closed", "queue-full", "send-failed",
@@ -171,7 +180,12 @@ func (r *relay) diagnostic(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	logCode := !d.browserReported
-	d.browserReported = true
+	if string(body) == "resize-rejected" || string(body) == "page-error" {
+		logCode = logCode && !d.browserWarned
+		d.browserWarned = true
+	} else {
+		d.browserReported = true
+	}
 	d.mu.Unlock()
 	if logCode {
 		level := logError

@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.6.6 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.7.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -15,6 +15,7 @@ installation helpers inside disposable containers.
 python3 -B packaging/console-rdp/test_setup.py
 packaging/console-rdp/test_upgrade
 python3 -B docs/console-rdp/test_site.py
+WEB_CONTAINER_ENGINE=docker packaging/console-rdp/web/prepare
 packaging/console-rdp/ci-native resolute
 ```
 

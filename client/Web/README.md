@@ -8,13 +8,9 @@ ports alone.
 
 ## Temporary sharing
 
-**Release status** — These commands describe the next release that includes
-the web package. The published 0.6.6 release predates the web assets. For
-development use the source launcher below or a locally built package.
-
-Start in a terminal on the desktop you want to share. Sign in to Tailscale
-first and check that your user can run Serve on this device. Once the web
-release is published, run one of the following commands.
+The package and temporary launcher are available from 0.7.0. Start in a
+terminal on the desktop you want to share. Sign in to Tailscale first and
+check that your user can run Serve on this device.
 
 ```sh
 # Private link

@@ -17,7 +17,7 @@ if [[ ${1:-} == --fetch ]]; then exit 0; fi
 
 if [[ ! -f "$out/$digest" ]]; then
     mkdir -p "$out/src"
-    tar xf "$out/$archive" --strip-components=1 -C "$out/src"
+    tar xf "$out/$archive" --no-same-owner --strip-components=1 -C "$out/src"
     emcmake cmake -S "$out/src" -B "$out/build" -DCMAKE_BUILD_TYPE=MinSizeRel \
         -DCMAKE_C_FLAGS_MINSIZEREL="-Oz -DNDEBUG -flto" -DOPUS_DISABLE_INTRINSICS=ON \
         -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_STACK_PROTECTOR=OFF

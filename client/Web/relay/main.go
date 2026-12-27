@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -25,7 +26,7 @@ import (
 )
 
 type options struct {
-	local                              bool
+	local, funnel                      bool
 	port, monitor                      int
 	display, shadow, relayOnly, assets string
 }
@@ -33,6 +34,7 @@ type options struct {
 func parseOptions() (options, error) {
 	var o options
 	flag.BoolVar(&o.local, "local", false, "isolated tests only, HTTP on 127.0.0.1, no Tailscale")
+	flag.BoolVar(&o.funnel, "funnel", false, "public HTTPS for up to 30 minutes via Tailscale Funnel on 10000, native viewer over WSS only")
 	flag.IntVar(&o.port, "port", 0, "local test HTTP port (default random)")
 	flag.IntVar(&o.monitor, "monitor", 0, "X11 monitor index")
 	flag.StringVar(&o.display, "display", "", "isolated local X11 test display, e.g. :91")
@@ -43,6 +45,9 @@ func parseOptions() (options, error) {
 	flag.Parse()
 	if flag.NArg() != 0 || o.port < 0 || o.port > 65535 || o.monitor < 0 {
 		return o, errors.New("invalid arguments, see ./run_web --help")
+	}
+	if o.local && o.funnel {
+		return o, errors.New("--local and --funnel are mutually exclusive")
 	}
 	if !o.local {
 		if o.display != "" || o.relayOnly != "" || o.port != 0 {
@@ -95,54 +100,107 @@ func tailscaleJSON(ctx context.Context, out any, args ...string) error {
 	return json.Unmarshal(b, out)
 }
 
-const servePort = "7443"
+const (
+	servePort      = "7443"
+	funnelPort     = "10000"
+	funnelLifetime = 30 * time.Minute
+)
 
 type serveConfig struct {
-	TCP map[string]json.RawMessage
+	TCP map[string]struct{ HTTPS bool }
 	Web map[string]struct {
 		Handlers map[string]struct{ Proxy string }
 	}
 	AllowFunnel map[string]bool
 	Foreground  map[string]serveConfig
+	Services    map[string]serveConfig
 }
 
-func (c serveConfig) busy() bool {
-	if _, ok := c.TCP[servePort]; ok {
+func (c serveConfig) occupied(port string) bool {
+	if _, ok := c.TCP[port]; ok {
 		return true
 	}
 	for k := range c.Web {
-		if strings.HasSuffix(k, ":"+servePort) {
+		if strings.HasSuffix(k, ":"+port) {
 			return true
 		}
 	}
-	for k, enabled := range c.AllowFunnel {
-		if enabled && strings.HasSuffix(k, ":"+servePort) {
+	for k := range c.AllowFunnel {
+		if strings.HasSuffix(k, ":"+port) {
 			return true
 		}
 	}
-	for _, sub := range c.Foreground {
-		if sub.busy() {
+	for _, svc := range c.Services {
+		if svc.busy(port) {
 			return true
 		}
 	}
 	return false
 }
 
-func (c serveConfig) pointsTo(host, backend string) bool {
-	if strings.TrimSuffix(c.Web[host].Handlers["/"].Proxy, "/") == backend {
+func (c serveConfig) busy(port string) bool {
+	if c.occupied(port) {
 		return true
 	}
 	for _, sub := range c.Foreground {
-		if sub.pointsTo(host, backend) {
+		if sub.busy(port) {
 			return true
 		}
 	}
 	return false
 }
 
-// Keep Serve in the foreground. When the CLI exits tailscaled removes only
-// that foreground binding. Never reset, edit or persist the node's config.
-func tailnet(ctx context.Context) (*url.URL, net.IP, error) {
+// A port alone doesn't identify our mapping. Require the expected HTTPS
+// handler and visibility on a single foreground session, with no conflict.
+func (c serveConfig) pointsTo(host, backend string, public bool) bool {
+	_, port, err := net.SplitHostPort(host)
+	if err != nil || c.occupied(port) {
+		return false
+	}
+	found := false
+	for _, fg := range c.Foreground {
+		if !fg.busy(port) {
+			continue
+		}
+		if found || !fg.TCP[port].HTTPS || fg.AllowFunnel[host] != public ||
+			strings.TrimSuffix(fg.Web[host].Handlers["/"].Proxy, "/") != backend {
+			return false
+		}
+		for other := range fg.Web {
+			if other != host && strings.HasSuffix(other, ":"+port) {
+				return false
+			}
+		}
+		for other := range fg.AllowFunnel {
+			if other != host && strings.HasSuffix(other, ":"+port) {
+				return false
+			}
+		}
+		found = true
+	}
+	return found
+}
+
+func (o options) mapping() (string, string) {
+	if o.funnel {
+		return "funnel", funnelPort
+	}
+	return "serve", servePort
+}
+
+func (o options) demoURL(origin *url.URL, token string) string {
+	link := *origin
+	link.Path = "/"
+	if o.funnel {
+		link.RawQuery = "mode=viewer-ws"
+	}
+	link.Fragment = token
+	return link.String()
+}
+
+// Keep Serve and Funnel in the foreground. When the CLI exits tailscaled
+// removes just that binding. Never reset, edit or persist the node's config.
+func tailnet(ctx context.Context, port string) (*url.URL, net.IP, error) {
 	var status struct {
 		BackendState string
 		Self         struct {
@@ -168,13 +226,13 @@ func tailnet(ctx context.Context) (*url.URL, net.IP, error) {
 	if err := tailscaleJSON(ctx, &conf, "serve", "status", "--json"); err != nil {
 		return nil, nil, err
 	}
-	if conf.busy() {
-		return nil, nil, errors.New("Tailscale port 7443 is already configured, leaving it untouched")
+	if conf.busy(port) {
+		return nil, nil, fmt.Errorf("Tailscale port %s is already configured, leaving it untouched", port)
 	}
-	return &url.URL{Scheme: "https", Host: net.JoinHostPort(dns, servePort)}, ip, nil
+	return &url.URL{Scheme: "https", Host: net.JoinHostPort(dns, port)}, ip, nil
 }
 
-func serve(ctx context.Context, o options, t target) error {
+func serve(ctx context.Context, o options, t target, out io.Writer) error {
 	assets, err := os.OpenRoot(o.assets)
 	if err != nil {
 		return err
@@ -192,12 +250,22 @@ func serve(ctx context.Context, o options, t target) error {
 	self := net.IPv4(127, 0, 0, 1)
 	var stopped <-chan struct{}
 	if !o.local {
-		origin, self, err = tailnet(ctx)
+		mode, port := o.mapping()
+		if o.funnel {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, funnelLifetime)
+			defer cancel()
+			if st, err := os.Stat(workerPath); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+				return errors.New("Funnel requires the native viewer build")
+			}
+			log.Print("PUBLIC Funnel selected. Anyone with the full URL can control the desktop. Automatic shutdown in 30 minutes.")
+		}
+		origin, self, err = tailnet(ctx, port)
 		if err != nil {
 			return err
 		}
 		backend := "http://" + listener.Addr().String()
-		cli, err := startChild(exec.Command("tailscale", "serve", "--https="+servePort, backend))
+		cli, err := startChild(exec.Command("tailscale", mode, "--https="+port, backend))
 		if err != nil {
 			return err
 		}
@@ -208,19 +276,22 @@ func serve(ctx context.Context, o options, t target) error {
 		for {
 			select {
 			case <-stopped:
-				return errors.New("Tailscale Serve failed, check HTTPS and operator permissions")
+				return fmt.Errorf("tailscale %s failed, check HTTPS and operator permissions", mode)
 			case <-ctx.Done():
 				return nil
 			case <-deadline:
-				return errors.New("Tailscale Serve did not become ready")
+				return fmt.Errorf("tailscale %s did not become ready", mode)
 			case <-time.After(250 * time.Millisecond):
 			}
 			var conf serveConfig
 			if err = tailscaleJSON(ctx, &conf, "serve", "status", "--json"); err != nil {
 				return err
 			}
-			if conf.pointsTo(origin.Host, backend) {
+			if conf.pointsTo(origin.Host, backend, o.funnel) {
 				break
+			}
+			if conf.busy(port) {
+				return fmt.Errorf("unexpected Tailscale binding on %s, stopping", port)
 			}
 		}
 	}
@@ -228,7 +299,10 @@ func serve(ctx context.Context, o options, t target) error {
 	defer cancel()
 	r := &relay{
 		ctx: serverCtx, origin: origin, token: secret(), backend: t,
-		assets: assets, api: rtcAPI(o.local, self), workerArgv: []string{workerPath},
+		assets: assets, public: o.funnel, workerArgv: []string{workerPath},
+	}
+	if !o.funnel {
+		r.api = rtcAPI(o.local, self)
 	}
 	defer r.shutdown()
 	httpd := &http.Server{
@@ -238,19 +312,19 @@ func serve(ctx context.Context, o options, t target) error {
 	defer httpd.Close()
 	failed := make(chan error, 1)
 	go func() { failed <- httpd.Serve(listener) }()
-	link := origin.String() + "/#" + r.token
+	link := o.demoURL(origin, r.token)
 	log.Print("Keep this link private. It grants screen and input access while run_web is running. Ctrl+C to stop.")
-	fmt.Println("URL", link)
+	fmt.Fprintln(out, "URL", link)
 	if info, _ := os.Stdout.Stat(); !o.local || (info != nil && info.Mode()&os.ModeCharDevice != 0) {
 		qr, err := qrcode.New(link, qrcode.Medium)
 		if err != nil {
 			return err
 		}
-		fmt.Print(qr.ToSmallString(false))
+		fmt.Fprint(out, qr.ToSmallString(false))
 	}
 	select {
 	case <-stopped:
-		return errors.New("Tailscale Serve stopped")
+		return errors.New("Tailscale foreground mapping stopped")
 	case <-ctx.Done():
 		return nil
 	case err := <-failed:
@@ -268,7 +342,7 @@ func main() {
 	defer cancel()
 	o, err := parseOptions()
 	if err == nil {
-		err = withShadow(ctx, o, func(ctx context.Context, t target) error { return serve(ctx, o, t) })
+		err = withShadow(ctx, o, func(ctx context.Context, t target) error { return serve(ctx, o, t, os.Stdout) })
 	}
 	if err != nil {
 		log.Fatal(err)

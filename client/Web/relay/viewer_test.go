@@ -35,7 +35,7 @@ func TestWorkerProcess(t *testing.T) {
 		return b
 	}
 	init := read()
-	if len(init) < 8 || !bytes.Equal(init[:6], []byte{0, 3, 0, 5, 208, 2}) || binary.LittleEndian.Uint16(init[6:]) < 1024 {
+	if len(init) < 8 || !bytes.Equal(init[:6], []byte{0, 7, 0, 5, 208, 2}) || binary.LittleEndian.Uint16(init[6:]) < 1024 {
 		t.Fatal("invalid init header")
 	}
 	fields := bytes.Split(init[8:], []byte{0})
@@ -54,13 +54,17 @@ func TestWorkerProcess(t *testing.T) {
 	}
 }
 
-func viewerBridge(t *testing.T, rtc bool) {
+func viewerBridge(t *testing.T, rtc, public bool) {
 	r := fixture(t)
+	r.public = public
+	if public {
+		r.api = nil
+	}
 	exe, err := os.Executable()
 	check(t, err)
 	r.workerArgv = []string{exe, "-test.run=^TestWorkerProcess$", "--", "worker-test"}
 	defer r.shutdown()
-	params := map[string]any{"type": "websocket", "viewer": true, "width": 1279, "height": 720, "hevc": true, "avc": true}
+	params := map[string]any{"type": "websocket", "viewer": true, "width": 1279, "height": 720, "hevc": true, "avc": true, "tiles": true}
 	post(t, r, "offer", params, 400)
 	params["width"] = 1280
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -151,11 +155,18 @@ func viewerBridge(t *testing.T, rtc bool) {
 	} else {
 		post(t, r, "close", body, 204)
 	}
-	post(t, r, "offer", map[string]string{"type": "websocket"}, 200)
+	if public {
+		post(t, r, "offer", map[string]string{"type": "websocket"}, 403)
+		post(t, r, "offer", params, 200)
+	} else {
+		post(t, r, "offer", map[string]string{"type": "websocket"}, 200)
+	}
 }
 
-func TestViewerWebRTC(t *testing.T)    { viewerBridge(t, true) }
-func TestViewerWebSocket(t *testing.T) { viewerBridge(t, false) }
+func TestViewerWebRTC(t *testing.T)    { viewerBridge(t, true, false) }
+func TestViewerWebSocket(t *testing.T) { viewerBridge(t, false, false) }
+
+func TestFunnelWebSocket(t *testing.T) { viewerBridge(t, false, true) }
 
 func TestViewerInput(t *testing.T) {
 	for _, b := range [][]byte{{}, make([]byte, 8), {7, 0, 0, 0, 0, 0, 0, 0}, {4, 0, 0, 0, 1, 0, 1, 0}} {

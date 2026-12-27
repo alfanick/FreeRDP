@@ -48,6 +48,8 @@ func equal(a, b string) bool {
 }
 
 type relay struct {
+	public     bool
+	pendingWS  atomic.Int32
 	ctx        context.Context
 	origin     *url.URL
 	token      string
@@ -73,7 +75,7 @@ type session struct {
 func (r *relay) reserve(kind string, native *worker) *session {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.current != nil && r.current.ctx.Err() == nil {
+	if r.ctx.Err() != nil || r.current != nil && r.current.ctx.Err() == nil {
 		return nil
 	}
 	if r.current != nil {
@@ -103,6 +105,13 @@ func (r *relay) find(id string) *session {
 func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
+	if r.public {
+		h.Set("X-Robots-Tag", "noindex, nofollow")
+	}
+	if r.ctx.Err() != nil {
+		http.Error(w, "link expired", http.StatusGone)
+		return
+	}
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Cross-Origin-Embedder-Policy", "require-corp")
@@ -126,6 +135,14 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if strings.HasPrefix(name, ".") || strings.Contains(name, "/") {
 			http.NotFound(w, req)
 			return
+		}
+		if r.public {
+			switch name {
+			case "index.html", "client.js", "viewer.js", "input.js", "relay.js", "style.css", "tiles.js", "tiles.wasm":
+			default:
+				http.NotFound(w, req)
+				return
+			}
 		}
 		f, err := r.assets.Open(name)
 		if err != nil {
@@ -168,6 +185,22 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		if r.public {
+			// Upgrade only after a protected viewer offer and bound the number
+			// of simultaneous first-message challenges.
+			r.mu.Lock()
+			s := r.current
+			r.mu.Unlock()
+			if s == nil || s.ctx.Err() != nil || s.worker == nil || s.transport != "websocket" || s.tcp.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			defer r.pendingWS.Add(-1)
+			if r.pendingWS.Add(1) > 4 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		}
 		r.websocket(w, req)
 		return
 	}
@@ -186,6 +219,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if path == "/api/offer" {
+		if r.public && (!msg.Viewer || msg.Type != "websocket" || msg.SDP != "") {
+			http.Error(w, "Funnel requires the native WebSocket viewer", http.StatusForbidden)
+			return
+		}
 		kind := "websocket"
 		if msg.Type == "offer" && msg.SDP != "" {
 			kind = "webrtc"

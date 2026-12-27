@@ -31,12 +31,21 @@ func check(t *testing.T, err error) {
 // systemd service, RDP credentials or Internet access is needed.
 func fixture(t *testing.T) *relay {
 	t.Helper()
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	// The ephemeral TCP port can already be occupied by a UDP socket.
+	var l net.Listener
+	var u net.PacketConn
+	var err error
+	for range 16 {
+		l, err = net.Listen("tcp4", "127.0.0.1:0")
+		check(t, err)
+		u, err = net.ListenPacket("udp4", l.Addr().String())
+		if err == nil {
+			break
+		}
+		l.Close()
+	}
 	check(t, err)
-	t.Cleanup(func() { l.Close() })
-	u, err := net.ListenPacket("udp4", l.Addr().String())
-	check(t, err)
-	t.Cleanup(func() { u.Close() })
+	t.Cleanup(func() { l.Close(); u.Close() })
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -253,7 +262,7 @@ func TestLockAndServeConflicts(t *testing.T) {
 	for _, sample := range []string{`{"TCP":{"7443":{}}}`, `{"Foreground":{"abc":{"Web":{"host:7443":{}}}}}`, `{"AllowFunnel":{"host:7443":true}}`} {
 		var c serveConfig
 		check(t, json.Unmarshal([]byte(sample), &c))
-		if !c.busy() {
+		if !c.busy(servePort) {
 			t.Fatal("missed Serve conflict")
 		}
 	}
@@ -305,7 +314,7 @@ func TestPrecompressedWASM(t *testing.T) {
 func TestServeMapping(t *testing.T) {
 	var c serveConfig
 	check(t, json.Unmarshal([]byte(`{"Foreground":{"id":{"TCP":{"7443":{"HTTPS":true}},"Web":{"host:7443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:10500/"}}}}}}}`), &c))
-	if !c.pointsTo("host:7443", "http://127.0.0.1:10500") || c.pointsTo("host:7443", "http://127.0.0.1:11000") {
+	if !c.pointsTo("host:7443", "http://127.0.0.1:10500", false) || c.pointsTo("host:7443", "http://127.0.0.1:11000", false) {
 		t.Fatal("wrong foreground target")
 	}
 }

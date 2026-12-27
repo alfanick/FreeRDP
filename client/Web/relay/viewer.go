@@ -24,6 +24,7 @@ type viewerOffer struct {
 	Height uint16 `json:"height"`
 	AVC    bool   `json:"avc"`
 	HEVC   bool   `json:"hevc"`
+	Tiles  bool   `json:"tiles"`
 }
 
 func validSize(w, h uint16) bool {
@@ -53,6 +54,9 @@ func newWorker(argv []string, t target, v viewerOffer) (*worker, error) {
 	}
 	if v.HEVC {
 		hello[1] |= 2
+	}
+	if v.Tiles {
+		hello[1] |= 4
 	}
 	binary.LittleEndian.PutUint16(hello[2:], v.Width)
 	binary.LittleEndian.PutUint16(hello[4:], v.Height)

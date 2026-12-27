@@ -25,12 +25,23 @@ const stats = {
   format: '', preference: '', mbps: 0, encoder: '', hardware: null,
   udp_gfx: 0, udp_ready: false, rdp_transport: '', negotiated_codec: '', rtt_ms: null, relay_rtt_ms: null
 };
-let client, relay, scratch, image, releaseKeys, interval, startupTimer, stopTimer;
+let client, relay, scratch, image, releaseKeys, stopStats, startupTimer, stopTimer;
 let receivePtr = 0, finished = false, cleanup;
 
 const display = viewportController(viewport, canvas, byId('typing'), (width, height) => {
   if (!finished && !stopTimer) client._web_display(width, height);
 });
+
+function bitrate(kbps) {
+  if (!Number.isFinite(kbps)) return '—';
+  return kbps < 1000 ? kbps + ' kbps' : (kbps / 1000).toFixed(2) + ' Mbps';
+}
+
+function backlog(bytes) {
+  if (!Number.isFinite(bytes)) return '—';
+  if (bytes < 1024) return bytes + ' B';
+  return bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(1) + ' MiB';
+}
 
 function publish() {
   stats.input_events = keyboardStats.events;
@@ -59,6 +70,10 @@ function publish() {
   byId('input-delivery').textContent = stats.input_sent + ' · ' + (stats.key_presses ?? '—');
   byId('fps').textContent = stats.fps + ' fps';
   byId('rate').textContent = stats.mbps.toFixed(2) + ' Mbps';
+  byId('send-target').textContent = bitrate(stats.target_kbps);
+  byId('relay-backlog').textContent = backlog(stats.relay_queue_bytes);
+  byId('frame-ack').textContent = Number.isFinite(stats.ack_ms) ? stats.ack_ms + ' ms' : '—';
+  byId('relay-budget').textContent = stats.relay_limit_kbps === 0 ? 'Auto' : bitrate(stats.relay_limit_kbps);
 }
 
 function state(code, text) {
@@ -78,7 +93,7 @@ async function end(message, failed = false, retry = true) {
   clearTimeout(stopTimer);
   clearTimeout(startupTimer);
   display.close();
-  clearInterval(interval);
+  stopStats?.();
   client?._web_stop();
   cleanup = relay?.close();
   client?._web_eof();
@@ -243,35 +258,73 @@ function webStats(json) {
 }
 
 function startStats() {
-  let last = performance.now(), frames = 0, rx = 0, polling = false;
-  interval = setInterval(async () => {
-    if (polling || document.hidden) return;
+  let timer, polling = false, previous = 0, last = 0, rx = 0;
+  let frameAt = performance.now(), frames = 0;
+
+  function schedule(ms) {
+    clearTimeout(timer);
+    if (!finished && !stopTimer && !polling && !document.hidden) timer = setTimeout(poll, ms);
+  }
+  async function poll() {
+    if (finished || stopTimer || document.hidden) return;
     polling = true;
+    const sent = performance.now();
+    let period = 1000;
     try {
-      const sent = performance.now();
-      const report = await relay.stats();
-      if (finished) return;
-      // This includes server processing. The gateway's RDP ping is local
-      // and cannot describe the HTTP or WebRTC path from this browser.
-      stats.relay_rtt_ms = Math.round(performance.now() - sent);
+      const { sample, report, http, total } = await relay.stats(viewer ? client.decodeQueue : undefined);
+      if (finished || stopTimer) return;
+      stats.relay_rtt_ms = http;
+      stats.http_total_ms = total;
+      stats.ice_rtt_ms = sample.ice_rtt_ms ?? null;
+      stats.sample_ms = sample.sample_ms;
+      stats.received = sample.received;
+      stats.datagrams = sample.datagrams;
+      stats.decode_queue = sample.decode_queue ?? null;
       for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
                            'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms',
                            'capture_width', 'capture_height', 'requested_width', 'requested_height',
-                           'dynamic_exact', 'dynamic_reason', 'resize_ms', 'key_presses']) {
+                           'dynamic_exact', 'dynamic_reason', 'resize_ms', 'key_presses', 'probe_ms',
+                           'target_kbps', 'relay_queue_bytes', 'ack_ms', 'relay_limit_kbps']) {
         if (field in report) stats[field] = report[field];
       }
       // An open channel or a UDP handshake alone does not carry desktop frames.
       stats.udp = stats.udp_gfx > 0;
-      const now = performance.now(), elapsed = Math.max(1, now - last);
-      stats.fps = Math.round((stats.frames - frames) * 1000 / elapsed);
-      stats.mbps = (stats.tcpRx + stats.udpRx - rx) * 8 / (elapsed * 1000);
-      last = now;
-      frames = stats.frames;
-      rx = stats.tcpRx + stats.udpRx;
+      // Use bytes delivered at the browser, including datagrams. Keep about
+      // a second of observations for display even when feedback is faster.
+      const delivered = sample.received + sample.datagrams;
+      const elapsed = Math.max(1, sample.sample_ms - last);
+      if (!last || elapsed >= 900) {
+        stats.mbps = (delivered - rx) * 8 / (elapsed * 1000);
+        last = sample.sample_ms;
+        rx = delivered;
+      }
+      const now = performance.now();
+      if (now - frameAt >= 900) {
+        stats.fps = Math.round((stats.frames - frames) * 1000 / (now - frameAt));
+        frameAt = now;
+        frames = stats.frames;
+      }
+      // Feed back more often during motion over slower links or pressure.
+      // Healthy LANs and idle desktops keep the normal one-second cadence.
+      const busy = delivered - previous >= 8192;
+      const backedUp = report.relay_queue_bytes >= 262144 || sample.decode_queue >= 131072;
+      if (backedUp || (busy && (sample.ice_rtt_ms ?? http) >= 35)) period = 350;
+      previous = delivered;
       publish();
     } catch { /* Telemetry is optional. */ }
-    finally { polling = false; }
-  }, 1000);
+    finally {
+      polling = false;
+      schedule(Math.max(100, period - (performance.now() - sent)));
+    }
+  }
+
+  const visibility = () => schedule(100);
+  document.addEventListener('visibilitychange', visibility);
+  stopStats = () => {
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', visibility);
+  };
+  schedule(350);
 }
 
 function receive(udp, bytes) {

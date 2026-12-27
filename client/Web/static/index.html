@@ -17,7 +17,7 @@
   </main>
   <aside id="key-panel" aria-label="Remote keyboard">
     <label for="typing">Type on desktop<small id="key-count"></small></label>
-    <textarea id="typing" rows="1" aria-label="Type on remote desktop" tabindex="-1" inputmode="none"
+    <textarea id="typing" rows="1" aria-label="Type on remote desktop" tabindex="-1" inputmode="text"
       autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
     <button id="hide-keys" type="button">Done</button>
     <div id="keys" role="group" aria-label="On-screen keyboard"></div>
@@ -57,7 +57,7 @@
       <dl id="stats" hidden>
         <dt>RDP client</dt><dd id="endpoint"></dd>
         <dt>Browser link</dt><dd id="transport"></dd>
-        <dt title="Time for the browser’s HTTP statistics request, including relay processing">Relay round trip</dt><dd id="relay-rtt"></dd>
+        <dt title="Estimated HTTP round trip to the web relay after subtracting its desktop probe time">Relay round trip</dt><dd id="relay-rtt"></dd>
         <dt>RDP transport</dt><dd id="rdp"></dd>
         <dt id="rtt-label">RDP round trip</dt><dd id="rtt"></dd>
         <dt>Graphics</dt><dd id="codec"></dd>
@@ -68,7 +68,11 @@
         <dt title="Browser key presses and committed edits, including on-page keys">Input events</dt><dd id="input-events"></dd>
         <dt title="Key presses sent by this page and accepted by the viewer relay">Sent · relay</dt><dd id="input-delivery"></dd>
         <dt>Frames</dt><dd id="fps"></dd>
-        <dt>Receiving</dt><dd id="rate"></dd>
+        <dt title="Payload bytes arriving at this browser across both channels">Receiving</dt><dd id="rate"></dd>
+        <dt title="Current adaptive graphics bitrate target">Send target</dt><dd id="send-target"></dd>
+        <dt title="Estimated. Includes data sent before the previous report that has yet to arrive, plus bytes waiting to decode.">Relay backlog</dt><dd id="relay-backlog"></dd>
+        <dt title="Time until the RDP client acknowledges a frame">Frame ACK</dt><dd id="frame-ack"></dd>
+        <dt title="Temporary relay bitrate limit. Auto leaves the server ceiling in control.">Relay budget</dt><dd id="relay-budget"></dd>
       </dl>
     </div>
   </aside>

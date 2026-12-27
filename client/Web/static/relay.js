@@ -25,21 +25,38 @@ function waitFor(target, event, ready, timeout) {
   });
 }
 
+// Only the active pair describes this connection. There may be several
+// successful or nominated pairs, including paths no longer in use.
+function selectedRTT(report) {
+  let selected;
+  for (const item of report.values()) {
+    if (item.type === 'transport' && item.selectedCandidatePairId) {
+      selected = report.get(item.selectedCandidatePairId);
+      break;
+    }
+    if (item.type === 'candidate-pair' && item.selected === true) selected = item;
+  }
+  if (selected?.type !== 'candidate-pair' || selected.state !== 'succeeded') return;
+  const seconds = selected.currentRoundTripTime;
+  if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 60) return Math.round(seconds * 1000);
+}
+
 export class Relay {
   constructor(token, receive, closed) {
     this.token = token;
     this.receive = receive;
     this.closed = closed;
+    this.delivery = { received: 0, datagrams: 0 };
     this.queue = [];
     this.queued = 0;
   }
 
-  async request(path, body) {
+  async request(path, body, signal) {
     const closing = path === 'close';
     const response = await fetch('/api/' + path, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body), signal,
       redirect: 'error',
       cache: 'no-store',
       keepalive: closing
@@ -71,6 +88,7 @@ export class Relay {
     this.stream = new WebSocket(url);
     this.listen(this.stream, false);
     await waitFor(this.stream, 'open', () => this.stream.readyState === WebSocket.OPEN, 10000);
+    this.delivery.started ??= performance.now();
     this.stream.send(this.session);
     this.stream.onerror = () => this.fail(false, 'ws-error');
     this.stream.onclose = () => this.fail(false, 'ws-closed');
@@ -94,6 +112,7 @@ export class Relay {
     await pc.setRemoteDescription(offer.answer);
     await Promise.all([stream, this.datagrams].filter(Boolean).map(channel =>
       waitFor(channel, 'open', () => channel.readyState === 'open', 10000)));
+    this.delivery.started ??= performance.now();
     stream.onerror = () => this.fail(false, 'stream-error');
     stream.onclose = () => this.fail(false, 'stream-closed');
     if (this.datagrams) {
@@ -107,7 +126,13 @@ export class Relay {
   listen(channel, udp) {
     channel.binaryType = 'arraybuffer';
     channel.onmessage = ({ data }) => {
-      if (!this.stopped && data instanceof ArrayBuffer) this.receive(udp, new Uint8Array(data));
+      if (this.stopped || !(data instanceof ArrayBuffer)) return;
+      // The ordered WebRTC channel may already have a message while the
+      // optional datagram channel is opening. Count each payload once.
+      this.delivery.started ??= performance.now();
+      if (udp) this.delivery.datagrams += data.byteLength;
+      else this.delivery.received += data.byteLength;
+      this.receive(udp, new Uint8Array(data));
     };
   }
 
@@ -171,8 +196,45 @@ export class Relay {
     }
   }
 
-  stats() {
-    return this.request('stats', { session: this.session });
+  // getStats may be unavailable, costly or slow. Never let it delay a
+  // delivery report. Keep at most one lookup per second and no ICE details.
+  async refreshIce(now) {
+    const m = this.delivery, pc = this.pc;
+    if (!pc?.getStats || m.readingIce || now < m.nextIce) return;
+    m.nextIce = now + 1000;
+    m.readingIce = true;
+    try {
+      m.ice = selectedRTT(await pc.getStats());
+      m.iceAt = now;
+    } catch { m.ice = undefined; }
+    finally { m.readingIce = false; }
+  }
+
+  async stats(decodeQueue) {
+    const sent = performance.now(), m = this.delivery;
+    m.started ??= sent;
+    this.refreshIce(sent);
+    const sample = {
+      received: m.received, datagrams: m.datagrams,
+      sample_ms: Math.max(1, Math.round(sent - m.started))
+    };
+    if (sent - m.httpAt < 4000 && m.http <= 60000) sample.http_rtt_ms = m.http;
+    if (sent - m.iceAt < 2500 && m.ice !== undefined) sample.ice_rtt_ms = m.ice;
+    if (Number.isSafeInteger(decodeQueue) && decodeQueue >= 0)
+      sample.decode_queue = Math.min(decodeQueue, m.received, 64 << 20);
+
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 4000);
+    try {
+      const report = await this.request('stats', { session: this.session, ...sample }, abort.signal);
+      const now = performance.now(), elapsed = Math.max(0, now - sent);
+      // Remove the relay's processing time for this response. The next
+      // report carries the resulting HTTP round-trip estimate.
+      const probe = Number.isFinite(report.probe_ms) ? Math.max(0, report.probe_ms) : 0;
+      m.http = Math.round(Math.max(0, elapsed - probe));
+      m.httpAt = now;
+      return { sample, report, http: m.http, total: Math.round(elapsed) };
+    } finally { clearTimeout(timer); }
   }
 
   async release() {
@@ -187,6 +249,8 @@ export class Relay {
       this.pc.close();
     }
     this.stream = this.datagrams = this.pc = null;
+    // Failed WebRTC attempts must not contaminate WebSocket fallback.
+    this.delivery = { received: 0, datagrams: 0 };
     if (this.session) {
       const session = this.session;
       this.session = null;

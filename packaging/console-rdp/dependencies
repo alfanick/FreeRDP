@@ -16,7 +16,7 @@ if command -v apt-get >/dev/null; then
     libjpeg-dev libpng-dev zlib1g-dev libxml2-dev uuid-dev libxkbcommon-dev
 else
   dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ cmake ninja-build make \
-    pkgconf-pkg-config patchelf binutils python3 rpm-build systemd-rpm-macros openssl-devel libicu-devel \
+    pkgconf-pkg-config patchelf binutils python3 rpm-build cpio systemd-rpm-macros openssl-devel libicu-devel \
     json-c-devel uriparser-devel libX11-devel libXext-devel libXinerama-devel \
     libXtst-devel libXfixes-devel libXdamage-devel libxkbfile-devel libXv-devel \
     systemd-devel libei-devel wayland-devel wayland-protocols-devel \

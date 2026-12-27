@@ -87,8 +87,12 @@ for backend in x11 portal; do
 done
 web=$work/console-rdp-web
 "$base/web/stage" "$out" "$web"
-"$base/web/bundle" "$root" "$web" "$dist"
-python3 "$base/sbom.py" "$app" "$dist" "$web"
+inventory() {
+  "$base/web/bundle" "$1" "$2" "$dist"
+  python3 "$base/sbom.py" "$1/usr/lib/console-rdp" "$dist" "$2"
+}
+# Pacman and dpkg keep the pre-stripped executables byte-for-byte.
+if [[ $ID != fedora ]]; then inventory "$root" "$web"; fi
 if [[ $ID == arch ]]; then
   "$base/arch/package" "$root" "$dist"
   exit
@@ -172,5 +176,11 @@ else
   if grep -E 'lib(console-rdp-|freerdp|winpr)' "$work/"{provides,requires}; then exit 1; fi
   rpm -qp --requires "$webpkg" > "$work/web-requires"
   grep -Fxq "console-rdp$(rpm --eval '%{?_isa}') = $version-1.fc$VERSION_ID" "$work/web-requires"
+  # RPM performs final ELF post-processing. Use those exact files for the
+  # release inventory and temporary share bundle, including the web worker.
+  mkdir "$work"/{core-rpm,web-rpm}
+  (cd "$work/core-rpm" && rpm2cpio "$pkg" | cpio --quiet -idm --no-absolute-filenames)
+  (cd "$work/web-rpm" && rpm2cpio "$webpkg" | cpio --quiet -idm --no-absolute-filenames)
+  inventory "$work/core-rpm" "$work/web-rpm"
   cp "$pkg" "$webpkg" "$dist/"
 fi

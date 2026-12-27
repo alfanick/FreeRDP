@@ -23,7 +23,7 @@ Upgrades restart running Console RDP services. Remote clients must reconnect.
 
 %package web
 Summary: Browser access to an existing Console RDP desktop
-License: Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib
+License: Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND CC-BY-4.0
 Requires: console-rdp%{?_isa} = %{version}-%{release}
 
 %description web

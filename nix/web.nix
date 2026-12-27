@@ -83,6 +83,7 @@ let
       done
       tar -xOf ${go.src} go/LICENSE > "$out/licenses/Go-LICENSE.txt"
       cp vendor/modules.txt "$out/licenses/go-modules.txt"
+      cp eff-words-NOTICE.txt "$out/licenses/"
     '';
   };
 in runCommand "console-rdp-web-${version}" {
@@ -93,7 +94,7 @@ in runCommand "console-rdp-web-${version}" {
     description = "Temporarily share an existing Console RDP desktop with a browser";
     inherit (console-rdp.meta) homepage platforms;
     mainProgram = "console-rdp-web";
-    license = with lib.licenses; [ asl20 mit isc bsd3 lib.licenses.zlib ];
+    license = with lib.licenses; [ asl20 mit isc bsd3 lib.licenses.zlib cc-by-40 ];
   };
 } ''
   app="$out/lib/console-rdp-web"

@@ -24,6 +24,7 @@ cp "$root/opus/opus-LICENSE.txt" "$out/licenses/opus.txt"
 } > "$out/licenses/wasm-modules.txt"
 [[ $(wc -l < "$out/licenses/wasm-modules.txt") == 3 ]]
 cd client/Web/relay
+cp eff-words-NOTICE.txt "$out/licenses/"
 go mod verify
 license=$(go env GOROOT)/LICENSE
 if [[ ! -r $license ]]; then license=/usr/share/doc/golang-1.26-go/copyright; fi

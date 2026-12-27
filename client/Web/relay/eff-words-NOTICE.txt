@@ -1,0 +1,17 @@
+EFF's Long Wordlist
+Copyright 2016 Electronic Frontier Foundation
+SPDX-License-Identifier: CC-BY-4.0
+
+This package includes an adaptation of the Electronic Frontier Foundation's
+English wordlist, licensed under Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+
+Source and permissions
+https://www.eff.org/dice
+https://www.eff.org/copyright
+https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+Original SHA-256   addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e
+
+Console RDP uses the second column of the source file and excludes the four
+hyphenated entries so that a hyphen always separates two words. The remaining
+7,772 words appear in source order in eff-words.txt, one per line.

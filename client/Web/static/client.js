@@ -271,11 +271,14 @@ function startStats() {
     const sent = performance.now();
     let period = 1000;
     try {
-      const { sample, report, http, total } = await relay.stats(viewer ? client.decodeQueue : undefined);
+      const { sample, report, http, total } = await relay.stats(
+        viewer ? client.decodeQueue : undefined, viewer ? client.takePresentation() : undefined);
       if (finished || stopTimer) return;
       stats.relay_rtt_ms = http;
       stats.http_total_ms = total;
-      stats.ice_rtt_ms = sample.ice_rtt_ms ?? null;
+      for (const field of ['ice_rtt_ms', 'ice_age_ms', 'arrival_samples', 'arrival_gap_ms',
+                           'arrival_jitter_ms', 'present_samples', 'present_ms'])
+        stats[field] = sample[field] ?? null;
       stats.sample_ms = sample.sample_ms;
       stats.received = sample.received;
       stats.datagrams = sample.datagrams;
@@ -318,7 +321,11 @@ function startStats() {
     }
   }
 
-  const visibility = () => schedule(100);
+  const visibility = () => {
+    relay.resetTimings();
+    if (viewer) client.resetPresentation();
+    schedule(100);
+  };
   document.addEventListener('visibilitychange', visibility);
   stopStats = () => {
     clearTimeout(timer);

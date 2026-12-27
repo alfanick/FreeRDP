@@ -27,7 +27,7 @@ function waitFor(target, event, ready, timeout) {
 
 // Only the active pair describes this connection. There may be several
 // successful or nominated pairs, including paths no longer in use.
-function selectedRTT(report) {
+function selectedPair(report) {
   let selected;
   for (const item of report.values()) {
     if (item.type === 'transport' && item.selectedCandidatePairId) {
@@ -37,8 +37,11 @@ function selectedRTT(report) {
     if (item.type === 'candidate-pair' && item.selected === true) selected = item;
   }
   if (selected?.type !== 'candidate-pair' || selected.state !== 'succeeded') return;
+  // RTP bitrate and loss statistics do not describe SCTP data channels.
+  // Keep no candidate IDs, addresses or other identifying information.
   const seconds = selected.currentRoundTripTime;
-  if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 60) return Math.round(seconds * 1000);
+  if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 60 && selected.responsesReceived !== 0)
+    return { rtt: Math.max(1, Math.round(seconds * 1000)), responses: selected.responsesReceived };
 }
 
 export class Relay {
@@ -129,9 +132,21 @@ export class Relay {
       if (this.stopped || !(data instanceof ArrayBuffer)) return;
       // The ordered WebRTC channel may already have a message while the
       // optional datagram channel is opening. Count each payload once.
-      this.delivery.started ??= performance.now();
-      if (udp) this.delivery.datagrams += data.byteLength;
-      else this.delivery.received += data.byteLength;
+      const m = this.delivery, now = performance.now();
+      m.started ??= now;
+      if (udp) m.datagrams += data.byteLength;
+      else m.received += data.byteLength;
+      // Message gaps include sender cadence, fragmentation and browser
+      // scheduling. They are application diagnostics, not link jitter.
+      const a = m.arrivals ??= { count: 0, longest: 0, variation: 0 };
+      if (a.count) {
+        const gap = now - a.last;
+        a.longest = Math.max(a.longest, gap);
+        if (a.count > 1) a.variation += Math.abs(gap - a.gap);
+        a.gap = gap;
+      }
+      a.last = now;
+      a.count++;
       this.receive(udp, new Uint8Array(data));
     };
   }
@@ -204,13 +219,25 @@ export class Relay {
     m.nextIce = now + 1000;
     m.readingIce = true;
     try {
-      m.ice = selectedRTT(await pc.getStats());
-      m.iceAt = now;
+      const pair = selectedPair(await pc.getStats());
+      // Re-reading an unchanged STUN response counter supplies no new
+      // timing information. Otherwise age from the browser snapshot.
+      if (!pair || !Number.isSafeInteger(pair.responses) || m.responses !== pair.responses || m.ice !== pair.rtt)
+        m.iceAt = now;
+      m.ice = pair?.rtt;
+      m.responses = pair?.responses;
     } catch { m.ice = undefined; }
     finally { m.readingIce = false; }
   }
 
-  async stats(decodeQueue) {
+  resetTimings() {
+    // Preserve cumulative payload totals across tab suspension. Forget
+    // stale timings, including lookups completing on the old object.
+    const { received, datagrams, started } = this.delivery;
+    this.delivery = { received, datagrams, started };
+  }
+
+  async stats(decodeQueue, presentation) {
     const sent = performance.now(), m = this.delivery;
     m.started ??= sent;
     this.refreshIce(sent);
@@ -219,7 +246,21 @@ export class Relay {
       sample_ms: Math.max(1, Math.round(sent - m.started))
     };
     if (sent - m.httpAt < 4000 && m.http <= 60000) sample.http_rtt_ms = m.http;
-    if (sent - m.iceAt < 2500 && m.ice !== undefined) sample.ice_rtt_ms = m.ice;
+    if (sent - m.iceAt < 2500 && m.ice !== undefined) {
+      sample.ice_rtt_ms = m.ice;
+      sample.ice_age_ms = Math.round(sent - m.iceAt);
+    }
+    const a = m.arrivals;
+    m.arrivals = undefined;
+    sample.arrival_samples = a?.count ?? 0;
+    if (a?.count >= 2 && a.longest <= 60000) {
+      sample.arrival_gap_ms = Math.round(a.longest);
+      if (a.count >= 8) sample.arrival_jitter_ms = Math.round(a.variation / (a.count - 2));
+    }
+    if (presentation) {
+      sample.present_ms = presentation.p90;
+      sample.present_samples = presentation.count;
+    }
     if (Number.isSafeInteger(decodeQueue) && decodeQueue >= 0)
       sample.decode_queue = Math.min(decodeQueue, m.received, 64 << 20);
 
@@ -231,7 +272,9 @@ export class Relay {
       // Remove the relay's processing time for this response. The next
       // report carries the resulting HTTP round-trip estimate.
       const probe = Number.isFinite(report.probe_ms) ? Math.max(0, report.probe_ms) : 0;
-      m.http = Math.round(Math.max(0, elapsed - probe));
+      // Zero is reserved for missing RTT samples at the relay. Browser
+      // timer quantization can hide a short, successful round trip.
+      m.http = Math.max(1, Math.round(elapsed - probe));
       m.httpAt = now;
       return { sample, report, http: m.http, total: Math.round(elapsed) };
     } finally { clearTimeout(timer); }

@@ -11,6 +11,7 @@ const asset = file => readFileSync(join(__dirname, '../static', file));
 
 async function testCounters() {
   let now = 100, rtt = 83, probe = 40, selected = true, earlyFailure = false;
+  let responses = 1, currentRoundTripTime = 0.111;
   const samples = [];
   class Channel {
     readyState = 'open';
@@ -32,7 +33,9 @@ async function testCounters() {
     async getStats() {
       return new Map([
         ['old', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.019 }],
-        ['new', { type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: 0.111 }],
+        ['new', { type: 'candidate-pair', state: 'succeeded', currentRoundTripTime, responsesReceived: responses,
+          availableOutgoingBitrate: 10000000, availableIncomingBitrate: 3000000 }],
+        ['audio', { type: 'inbound-rtp', packetsLost: 80, jitter: 0.5 }],
         ['transport', { type: 'transport', selectedCandidatePairId: selected ? 'new' : undefined }]
       ]);
     }
@@ -63,7 +66,8 @@ async function testCounters() {
   relay.datagrams.deliver(200);
   now += 350;
   const first = await relay.stats();
-  assert.deepEqual(samples[0], { session: 'test', received: 4100, datagrams: 200, sample_ms: 350 });
+  assert.deepEqual(samples[0], { session: 'test', received: 4100, datagrams: 200, sample_ms: 350,
+    arrival_samples: 3, arrival_gap_ms: 0 });
   assert.equal(first.http, 43);
   relay.stream.deliver(9000);
   relay.datagrams.deliver(750);
@@ -72,15 +76,72 @@ async function testCounters() {
   probe = 26; // Clock quantization must never send a negative estimate.
   await relay.stats();
   assert.deepEqual(samples[1], {
-    session: 'test', received: 13100, datagrams: 950, sample_ms: 700, http_rtt_ms: 43, ice_rtt_ms: 111
+    session: 'test', received: 13100, datagrams: 950, sample_ms: 700, http_rtt_ms: 43, ice_rtt_ms: 111,
+    ice_age_ms: 350, arrival_samples: 2, arrival_gap_ms: 0
   });
   selected = false;
   now += 1000;
   await relay.stats();
   now += 350;
   await relay.stats();
-  assert.equal(samples[3].http_rtt_ms, 0);
+  assert.equal(samples[3].http_rtt_ms, 1);
   assert(!('ice_rtt_ms' in samples[3]), 'nominated candidate is not a selected pair');
+  assert.equal(samples[3].arrival_samples, 0);
+  assert(!('arrival_gap_ms' in samples[3]) && !('arrival_jitter_ms' in samples[3]));
+
+  selected = true;
+  currentRoundTripTime = 0; // A completed STUN check on a coarsely timed browser.
+  now += 1000;
+  await relay.stats();
+  for (const gap of [1, 10, 15, 10, 15, 10, 15, 10]) {
+    now += gap;
+    relay.stream.deliver(120);
+  }
+  await relay.stats();
+  const burst = samples.at(-1);
+  assert.equal(burst.arrival_samples, 8);
+  assert.equal(burst.arrival_gap_ms, 15);
+  assert.equal(burst.arrival_jitter_ms, 5);
+  assert.equal(burst.ice_rtt_ms, 1);
+  // Repeatedly reading the same ICE result must not refresh its age.
+  for (let i = 0; i < 3; i++) {
+    now += 1010;
+    await relay.stats();
+  }
+  assert(!('ice_rtt_ms' in samples.at(-1)));
+  responses = 2;
+  now += 1010;
+  await relay.stats();
+  now += 200;
+  await relay.stats();
+  assert.equal(samples.at(-1).ice_rtt_ms, 1);
+  currentRoundTripTime = undefined;
+  now += 1200;
+  await relay.stats();
+  now += 200;
+  await relay.stats();
+  assert(!('ice_rtt_ms' in samples.at(-1)));
+  relay.stream.deliver(320);
+  relay.resetTimings();
+  await relay.stats();
+  const resumed = samples.at(-1);
+  assert.equal(resumed.received, 13100 + 960 + 320);
+  assert.equal(resumed.arrival_samples, 0);
+  assert(!('http_rtt_ms' in resumed));
+  currentRoundTripTime = 0;
+  responses = 0;
+  now += 1200;
+  await relay.stats();
+  relay.stream.deliver(1);
+  now += 65000;
+  relay.stream.deliver(1);
+  await relay.stats();
+  const suspended = samples.at(-1);
+  assert.equal(suspended.arrival_samples, 2);
+  assert(!('arrival_gap_ms' in suspended) && !('http_rtt_ms' in suspended));
+  now += 200;
+  await relay.stats();
+  assert(!('ice_rtt_ms' in samples.at(-1)), 'no STUN responses cannot be a zero-ms RTT');
   await relay.close();
 
   earlyFailure = true;
@@ -90,7 +151,7 @@ async function testCounters() {
   now += 150;
   await retry.stats(64);
   assert.deepEqual(samples.at(-1), {
-    session: 'test', received: 512, datagrams: 0, sample_ms: 150, decode_queue: 64
+    session: 'test', received: 512, datagrams: 0, sample_ms: 150, decode_queue: 64, arrival_samples: 1
   });
   await retry.close();
 }
@@ -157,11 +218,15 @@ async function testPage(browser) {
     assert.equal(samples[0].received, stream.length);
     assert.equal(samples[0].datagrams, 0);
     assert.equal(samples[0].decode_queue, 0);
+    assert.equal(samples[0].arrival_samples, 1);
+    assert.equal(samples[0].present_samples, 1);
+    assert(Number.isInteger(samples[0].present_ms) && samples[0].present_ms > 0);
     assert.equal(first.stats.relay_rtt_ms, first.stats.http_total_ms - 15);
     assert.deepEqual(first.text, ['12.60 Mbps', '2.0 KiB', '92 ms', 'Auto',
       (stream.length * 8 / (samples[0].sample_ms * 1000)).toFixed(2) + ' Mbps']);
     await page.waitForFunction(() => document.getElementById('relay-budget').textContent === '4.50 Mbps');
     assert.equal(samples[1].http_rtt_ms, first.stats.relay_rtt_ms);
+    assert(!('present_ms' in samples[1]) && !('present_samples' in samples[1]));
     assert(samples[1].sample_ms - samples[0].sample_ms < 800, 'expected faster busy-link sampling');
     await page.waitForFunction(last => window.consoleRDPStats.sample_ms > last, samples[1].sample_ms);
     assert(samples[2].sample_ms - samples[1].sample_ms >= 900, 'expected idle cadence');
@@ -177,7 +242,7 @@ async function testPage(browser) {
 
 async function main() {
   await testCounters();
-  console.log('Passed transport counters, selected ICE pair, HTTP probe correction and fallback reset');
+  console.log('Passed transport counters, arrival timing, selected ICE, HTTP probe correction and fallback reset');
   for (const name of process.argv.length > 2 ? process.argv.slice(2) : ['chromium']) {
     const browser = await playwright[name].launch({ executablePath: process.env['WEB_' + name.toUpperCase()] });
     try {

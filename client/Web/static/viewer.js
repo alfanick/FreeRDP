@@ -77,6 +77,8 @@ export class Viewer {
     this.pending = Promise.resolve();
     this.offset = this.queued = this.count = this.timestamp = 0;
     this.pendingGraphics = 0;
+    this.frameDelays = [];
+    this.lastResume = 0;
     this.draws = [];
     this.surfaces = [];
     this.retained = 0;
@@ -85,6 +87,23 @@ export class Viewer {
   // Only complete drawing commands waiting for the decoder. The allocation
   // guard also reserves missing bytes of a split record and decoded surfaces.
   get decodeQueue() { return this.closed ? 0 : this.pendingGraphics; }
+
+  // Time from a complete end-frame command reaching this page until its
+  // post-animation-frame ACK. Includes decode backlog and drawing, but
+  // cannot establish when the physical display scanned out the pixels.
+  takePresentation() {
+    const count = this.frameDelays.length;
+    if (!count) return;
+    this.frameDelays.sort((a, b) => a - b);
+    const p90 = this.frameDelays[Math.ceil(count * 0.9) - 1];
+    this.frameDelays.length = 0;
+    return { count, p90 };
+  }
+
+  resetPresentation() {
+    this.frameDelays.length = 0;
+    this.lastResume = performance.now();
+  }
 
   // The first text update often follows video. Fetch and compile in parallel
   // with the handshake so that a keystroke never starts a cold download.
@@ -123,13 +142,14 @@ export class Viewer {
         this.payload = null;
         this.length = this.offset = 0;
         const op = packet[0];
+        const arrived = op === 8 ? performance.now() : undefined;
         const graphics = ((op >= 2 && op <= 6) || op === 11) ? packet.length : 0;
         this.pendingGraphics += graphics;
         this.pending = this.pending.then(() => {
           this.pendingGraphics -= graphics;
           this.queued -= packet.length;
           this.count--;
-          if (!this.closed) return this.command(packet);
+          if (!this.closed) return this.command(packet, arrived);
         }).catch(() => this.fail());
       }
     } catch { this.fail(); }
@@ -154,7 +174,7 @@ export class Viewer {
     this.draws.length = this.surfaces.length = this.retained = 0;
   }
 
-  present(id) {
+  present(id, arrived) {
     try {
       for (const draw of this.draws) {
         if (this.closed) return;
@@ -165,6 +185,10 @@ export class Viewer {
     this.ui.frame();
     // ACK after the presentation opportunity, never on receiving bytes.
     requestAnimationFrame(() => setTimeout(() => {
+      if (arrived >= this.lastResume && !this.closed && !document.hidden && this.frameDelays.length < 256) {
+        const ms = Math.round(performance.now() - arrived);
+        if (ms <= 60000) this.frameDelays.push(Math.max(1, ms));
+      }
       // Sample at ACK time, after any subsequent decodes have drained.
       const blocks = Math.min(0xffff, Math.floor(this.decodeQueue / 64));
       this.send(5, blocks, id, id >>> 16);
@@ -256,7 +280,7 @@ export class Viewer {
     }
   }
 
-  async command(packet) {
+  async command(packet, arrived) {
     const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
     const u16 = index => view.getUint16(1 + 2 * index, true);
     const ctx = this.ctx;
@@ -276,7 +300,7 @@ export class Viewer {
         this.ui.webCursor(w === 65535 ? -1 : w, h, u16(2), u16(3), packet.subarray(9));
         return;
       }
-      case 8: return this.present(view.getUint32(1, true));
+      case 8: return this.present(view.getUint32(1, true), arrived);
       case 9: return this.ui.webStatus('connected', '');
       case 10: return this.ui.webStatus('error', new TextDecoder().decode(packet.subarray(1, 512)));
       case 11: return this.progressive(packet, u16(0), u16(1), u16(2), view.getUint32(7, true));

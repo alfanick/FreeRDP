@@ -20,9 +20,10 @@ typedef struct
 	KdeSession* session;
 	struct kde_output_device_v2* proxy;
 	struct kde_output_device_mode_v2* current;
-	UINT32 global, capabilities;
-	BOOL match, enabled, done, replica, normal, unscaled;
-	char uuid[64];
+	UINT32 global, capabilities, priority;
+	wl_fixed_t scale;
+	BOOL enabled, done, replica, normal, gotPriority;
+	char uuid[64], name[256];
 } KdeDevice;
 
 typedef struct
@@ -39,7 +40,7 @@ struct kde_session
 	struct wl_display* display;
 	struct wl_registry* registry;
 	struct kde_output_management_v2* manager;
-	KdeDevice devices[32];
+	KdeDevice devices[PORTAL_KDE_MAX_OUTPUTS];
 	KdeMode modes[2048];
 	size_t deviceCount, modeCount;
 	INT64 deadline;
@@ -160,10 +161,15 @@ static int kde_device_event(const void* data, void* target, uint32_t opcode,
 		device->capabilities = args[0].u;
 	else if (strcmp(event->name, "enabled") == 0)
 		device->enabled = args[0].i == 1;
+	else if (strcmp(event->name, "priority") == 0)
+	{
+		device->priority = args[0].u;
+		device->gotPriority = TRUE;
+	}
 	else if (strcmp(event->name, "geometry") == 0)
 		device->normal = args[7].i == WL_OUTPUT_TRANSFORM_NORMAL;
 	else if (strcmp(event->name, "scale") == 0)
-		device->unscaled = args[0].f == wl_fixed_from_int(1);
+		device->scale = args[0].f;
 	else if (strcmp(event->name, "uuid") == 0)
 	{
 		const size_t length = strlen(args[0].s);
@@ -173,7 +179,13 @@ static int kde_device_event(const void* data, void* target, uint32_t opcode,
 			session->invalid = TRUE;
 	}
 	else if (strcmp(event->name, "name") == 0)
-		device->match = strcmp(args[0].s, KDE_CONNECTOR) == 0;
+	{
+		const size_t length = strlen(args[0].s);
+		if (length < sizeof(device->name))
+			memcpy(device->name, args[0].s, length + 1);
+		else
+			session->invalid = TRUE;
+	}
 	else if (strcmp(event->name, "replication_source") == 0)
 		device->replica = args[0].s[0] != '\0';
 	else if (strcmp(event->name, "done") == 0)
@@ -239,9 +251,9 @@ static BOOL kde_inspect(KdeSession* session, const PortalKdeMode* state, UINT32 
 		KdeDevice* device = &session->devices[i];
 		if (!device->done || (device->enabled && device->replica))
 			return FALSE;
-		if (device->match)
+		if (strcmp(device->name, KDE_CONNECTOR) == 0)
 		{
-			if (out.device || !device->enabled || !device->normal || !device->unscaled ||
+			if (out.device || !device->enabled || !device->normal || device->scale <= 0 ||
 			    !device->uuid[0] ||
 			    !(device->capabilities & KDE_OUTPUT_DEVICE_V2_CAPABILITY_CUSTOM_MODES))
 				return FALSE;
@@ -417,37 +429,8 @@ static BOOL kde_change(KdeSession* session, PortalKdeMode* state, UINT32 width, 
 	return TRUE;
 }
 
-BOOL portal_kde_mode(PortalKdeMode* state, const char* connector, UINT32 width, UINT32 height,
-                     BOOL restore)
+static void kde_close(KdeSession* session)
 {
-	static const struct wl_registry_listener listener = { .global = kde_global,
-		                                                  .global_remove = kde_remove };
-	if (!state || !connector || strcmp(connector, KDE_CONNECTOR) != 0)
-		return FALSE;
-	if (restore && !state->changed)
-		return TRUE;
-	if (getenv("WAYLAND_SOCKET") ||
-	    (!restore && (width < 200 || height < 200 || width > 8192 || height > 8192 ||
-	                  (width & 1U) || (UINT64)width * height > 16777216)))
-		return FALSE;
-
-	BOOL success = FALSE;
-	KdeSession* session = calloc(1, sizeof(*session));
-	if (!session)
-		return FALSE;
-	session->deadline = kde_now() + 2500;
-	session->display = wl_display_connect(NULL);
-	if (!session->display)
-		goto done;
-	session->registry = wl_display_get_registry(session->display);
-	if (!session->registry ||
-	    wl_registry_add_listener(session->registry, &listener, session) != 0 ||
-	    !kde_sync(session) || !session->manager)
-		goto done;
-	session->ready = TRUE;
-	if (kde_sync(session))
-		success = kde_change(session, state, width, height, restore);
-done:
 	for (size_t i = 0; i < session->modeCount; i++)
 	{
 		if (session->modes[i].proxy)
@@ -465,5 +448,277 @@ done:
 	if (session->display)
 		wl_display_disconnect(session->display);
 	free(session);
+}
+
+static KdeSession* kde_open(void)
+{
+	static const struct wl_registry_listener listener = { .global = kde_global,
+		                                                  .global_remove = kde_remove };
+	if (getenv("WAYLAND_SOCKET"))
+		return NULL;
+	KdeSession* session = calloc(1, sizeof(*session));
+	if (!session)
+		return NULL;
+	session->deadline = kde_now() + 2500;
+	session->display = wl_display_connect(NULL);
+	if (!session->display)
+		goto fail;
+	session->registry = wl_display_get_registry(session->display);
+	if (!session->registry ||
+	    wl_registry_add_listener(session->registry, &listener, session) != 0 ||
+	    !kde_sync(session) || !session->manager)
+		goto fail;
+	session->ready = TRUE;
+	if (kde_sync(session))
+		return session;
+fail:
+	kde_close(session);
+	return NULL;
+}
+
+BOOL portal_kde_mode(PortalKdeMode* state, const char* connector, UINT32 width, UINT32 height,
+                     BOOL restore)
+{
+	if (!state || !connector || strcmp(connector, KDE_CONNECTOR) != 0)
+		return FALSE;
+	if (restore && !state->changed)
+		return TRUE;
+	if (!restore && (width < 200 || height < 200 || width > 8192 || height > 8192 || (width & 1U) ||
+	                 (UINT64)width * height > 16777216))
+		return FALSE;
+	KdeSession* session = kde_open();
+	if (!session)
+		return FALSE;
+	const BOOL success = kde_change(session, state, width, height, restore);
+	kde_close(session);
+	return success;
+}
+
+BOOL portal_kde_scale(const char* connector, INT32* scale)
+{
+	if (!scale || (connector && strcmp(connector, KDE_CONNECTOR)))
+		return FALSE;
+	KdeSession* session = kde_open();
+	if (!session)
+		return FALSE;
+	INT32 value = 0;
+	for (size_t i = 0; i < session->deviceCount; i++)
+	{
+		const KdeDevice* device = &session->devices[i];
+		if (strcmp(device->name, KDE_CONNECTOR))
+			continue;
+		if (value || !device->done || !device->enabled || !device->normal || device->replica ||
+		    !device->uuid[0] || device->scale <= 0)
+		{
+			value = 0;
+			break;
+		}
+		value = device->scale;
+	}
+	kde_close(session);
+	if (!value)
+		return FALSE;
+	*scale = value;
+	return TRUE;
+}
+
+UINT32 portal_kde_logical(UINT32 pixels, INT32 scale)
+{
+	if (!pixels || scale <= 0)
+		return 0;
+	/* KWin first rounds the wl_fixed_t scale to Wayland's fractional
+	 * units of 1/120. Dividing by the 24.8 value directly can drift by
+	 * several logical pixels even at a common scale such as 4/3. */
+	const UINT64 units = ((UINT64)scale * 120 + 128) / 256;
+	if (!units)
+		return 0;
+	const UINT64 size = ((UINT64)pixels * 120 + units / 2) / units;
+	return size <= UINT32_MAX ? (UINT32)size : 0;
+}
+
+typedef struct
+{
+	KdeDevice* devices[PORTAL_KDE_MAX_OUTPUTS];
+	UINT32 count, physical, child;
+} KdeOrder;
+
+/* Plasma assigns desktop and panel containments by output index. KWin
+ * sorts enabled outputs by increasing priority. Do not guess tie breaks. */
+static BOOL kde_read_order(KdeSession* session, const char* physical, KdeOrder* out)
+{
+	*out = (KdeOrder){ .physical = UINT32_MAX, .child = UINT32_MAX };
+	for (size_t i = 0; i < session->deviceCount; i++)
+	{
+		KdeDevice* device = &session->devices[i];
+		if (!device->done)
+			return FALSE;
+		if (!device->enabled)
+		{
+			if (!strcmp(device->name, physical) || !strcmp(device->name, KDE_CONNECTOR))
+				return FALSE;
+			continue;
+		}
+		if (!device->gotPriority || device->replica || !device->uuid[0] || !device->name[0] ||
+		    device->scale <= 0)
+			return FALSE;
+		for (UINT32 j = 0; j < out->count; j++)
+		{
+			const KdeDevice* other = out->devices[j];
+			if (other->priority == device->priority || !strcmp(other->uuid, device->uuid) ||
+			    !strcmp(other->name, device->name))
+				return FALSE;
+		}
+		UINT32 slot = out->count++;
+		while (slot && out->devices[slot - 1]->priority > device->priority)
+		{
+			out->devices[slot] = out->devices[slot - 1];
+			slot--;
+		}
+		out->devices[slot] = device;
+	}
+	for (UINT32 i = 0; i < out->count; i++)
+	{
+		if (!strcmp(out->devices[i]->name, physical))
+			out->physical = i;
+		else if (!strcmp(out->devices[i]->name, KDE_CONNECTOR))
+		{
+			if (!out->devices[i]->normal)
+				return FALSE;
+			out->child = i;
+		}
+	}
+	return out->physical != UINT32_MAX;
+}
+
+static void kde_save_device(PortalKdeOrder* state, UINT32 slot, const KdeDevice* device)
+{
+	state->outputs[slot].global = device->global;
+	state->outputs[slot].priority = device->priority;
+	state->outputs[slot].scale = device->scale;
+	memcpy(state->outputs[slot].uuid, device->uuid, sizeof(device->uuid));
+}
+
+BOOL portal_kde_snapshot(PortalKdeOrder* state, const char* physical)
+{
+	if (!state || state->count || !physical || !*physical || !strcmp(physical, KDE_CONNECTOR))
+		return FALSE;
+	KdeSession* session = kde_open();
+	if (!session)
+		return FALSE;
+	KdeOrder order = { 0 };
+	const BOOL success = kde_read_order(session, physical, &order) && order.child == UINT32_MAX &&
+	                     order.count < PORTAL_KDE_MAX_OUTPUTS;
+	if (success)
+	{
+		state->physical = order.physical;
+		state->scale = order.devices[order.physical]->scale;
+		state->count = order.count;
+		for (UINT32 i = 0; i < order.count; i++)
+			kde_save_device(state, i, order.devices[i]);
+	}
+	kde_close(session);
+	return success;
+}
+
+/* Before the first swap allow KWin to assign new numbers, preserving all
+ * original ranks. Once active, require the exact assigned priorities too.
+ * Compare the unrelated outputs and both endpoint identities on every call. */
+static BOOL kde_order_matches(const PortalKdeOrder* state, const KdeOrder* order, BOOL adjusted)
+{
+	const BOOL swapped = state->borrowedOrder || adjusted;
+	const UINT32 last = order->count - 1;
+	if (state->count != (state->active ? order->count : last) || state->physical >= last ||
+	    order->physical != (swapped ? last : state->physical) ||
+	    order->child != (swapped ? state->physical : last))
+		return FALSE;
+	for (UINT32 i = 0; i < state->count; i++)
+	{
+		const UINT32 index =
+		    i == state->physical ? order->physical : (i == last ? order->child : i);
+		const KdeDevice* device = order->devices[index];
+		const INT32 scale = adjusted && i == last ? state->scale : state->outputs[i].scale;
+		if (device->global != state->outputs[i].global ||
+		    strcmp(device->uuid, state->outputs[i].uuid) || device->scale != scale ||
+		    (state->active && order->devices[i]->priority != state->outputs[i].priority))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL kde_swap(KdeSession* session, PortalKdeOrder* state, const char* physical, BOOL restore)
+{
+	KdeOrder order = { 0 };
+	if (!kde_read_order(session, physical, &order))
+		return FALSE;
+	const BOOL adjusted = kde_order_matches(state, &order, TRUE);
+	if (state->active)
+	{
+		/* A rejected or timed-out apply may already be back at the
+		 * original order. Never overwrite a subsequent user rearrangement. */
+		if (!restore)
+			return adjusted;
+		if (!adjusted)
+			return kde_order_matches(state, &order, FALSE);
+	}
+	else
+	{
+		if (!adjusted && !kde_order_matches(state, &order, FALSE))
+			return FALSE;
+		kde_save_device(state, state->count, order.devices[order.child]);
+		state->count = order.count;
+		for (UINT32 i = 0; i < order.count; i++)
+			state->outputs[i].priority = order.devices[i]->priority;
+		state->active = TRUE;
+		/* A remembered order and a remembered scale are independent.
+		 * Only send (and later restore) settings that need changing. */
+		state->borrowedOrder = adjusted;
+		if (adjusted && order.devices[order.child]->scale == state->scale)
+			return TRUE;
+	}
+
+	struct kde_output_configuration_v2* config =
+	    kde_output_management_v2_create_configuration(session->manager);
+	if (!config)
+		return FALSE;
+	BOOL success = FALSE;
+	if (wl_proxy_add_dispatcher((struct wl_proxy*)config, kde_config_event, session, session) == 0)
+	{
+		const KdeDevice* source = order.devices[order.physical];
+		const KdeDevice* target = order.devices[order.child];
+		if (!state->borrowedOrder)
+		{
+			kde_output_configuration_v2_set_priority(config, source->proxy, target->priority);
+			kde_output_configuration_v2_set_priority(config, target->proxy, source->priority);
+		}
+		const INT32 scale = restore ? state->outputs[state->count - 1].scale : state->scale;
+		if (scale != target->scale)
+			kde_output_configuration_v2_scale(config, target->proxy, scale);
+		state->changed = TRUE;
+		kde_output_configuration_v2_apply(config);
+		success = kde_sync(session) && session->applied &&
+		          kde_read_order(session, physical, &order) &&
+		          kde_order_matches(state, &order, !restore);
+	}
+	kde_output_configuration_v2_destroy(config);
+	return success;
+}
+
+BOOL portal_kde_order(PortalKdeOrder* state, const char* physical, const char* connector,
+                      BOOL restore)
+{
+	if (!state || !physical || !*physical || !connector || strcmp(connector, KDE_CONNECTOR) ||
+	    !strcmp(physical, connector))
+		return FALSE;
+	if (restore && !state->changed)
+		return TRUE;
+	if (!state->count || (restore && !state->active))
+		return FALSE;
+	KdeSession* session = kde_open();
+	if (!session)
+		return FALSE;
+	const BOOL success = kde_swap(session, state, physical, restore);
+	kde_close(session);
+	if (restore && success)
+		memset(state, 0, sizeof(*state));
 	return success;
 }

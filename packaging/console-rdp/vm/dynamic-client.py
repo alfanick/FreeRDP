@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import ssl
 import subprocess as sp
@@ -17,6 +18,34 @@ from client import vm, remote, wait, guest, here, port, request, stop
 
 def status():
     return json.loads(remote("rdpctl dynamic status --json"))
+
+
+def plasma_layout(connector):
+    # The fullscreen receiver can pass every pixel check on an empty second
+    # desktop. Compare the actual Plasma desktop and panel IDs as well.
+    query = (
+        f"var n=screenForConnector({json.dumps(connector)});"
+        "var d=n>=0?desktopForScreen(n):null;"
+        "var g=n>=0?screenGeometry(n):null;"
+        "print(JSON.stringify([n,d?d.id:null,panels().filter(p=>p.screen===n).map(p=>p.id).sort(),"
+        "g?[g.width,g.height]:null]))"
+    )
+    result = json.loads(remote(
+        "busctl --user --json=short call org.kde.plasmashell /PlasmaShell "
+        "org.kde.PlasmaShell evaluateScript s " + shlex.quote(query)))
+    layout = json.loads(result["data"][0])
+    return layout if layout[0] >= 0 and layout[1] is not None else None
+
+
+def plasma_matches(original, pixels, width, height):
+    layout = plasma_layout("Virtual-virtual-xdp-kde-io.github.alfanick.ConsoleRDP")
+    if not layout or layout[:3] != original[:3]:
+        return False
+    # The physical and virtual logical dimensions are independently rounded.
+    for before, after, source, target in zip(original[3], layout[3], pixels, (width, height)):
+        if abs(after * source - before * target) > source + target:
+            return False
+    return True
 
 
 def received_pattern(window, width, height):
@@ -45,6 +74,14 @@ def main():
     assert os.environ.get("CONSOLE_TEST_XVFB") and os.environ["DISPLAY"].startswith(":")
     assert remote("uname -n") in ("arch-console-vm", "omarchy-console-vm")
     assert status()["listening"]
+    plasma = None
+    if remote("systemctl --user show-environment | grep -x 'XDG_CURRENT_DESKTOP=KDE' || true"):
+        info = dict(line.split("=", 1) for line in remote(
+            "cat /run/user/$(id -u)/console-rdp-portal.status").splitlines() if "=" in line)
+        source = info["monitor"]
+        pixels = int(info["width"]), int(info["height"])
+        assert source
+        plasma = wait(lambda: plasma_layout(source), "original Plasma desktop", 8)
     cert = remote("cat ~/.config/console-rdp/freerdp/shadow/shadow.crt")
     fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
     sp.run([guest, "copy", here / "receiver.py"], check=True)
@@ -86,6 +123,8 @@ def main():
                 window.configure(width=w, height=h)
                 d.sync()
             wait(lambda: exact(w, h), "exact dimensions", 16)
+            if plasma:
+                wait(lambda: plasma_matches(plasma, pixels, w, h), "Plasma desktop, panels and scale", 8)
             wait(lambda: received_pattern(window, w, h), f"corners and circle at {w}x{h}", 10)
             time.sleep(.35)
             window.set_input_focus(X.RevertToParent, X.CurrentTime)
@@ -119,6 +158,8 @@ def main():
         stop(p)
         wait(lambda: not status()["exact"], "desktop restoration", 18)
         assert not status()["restore_failed"]
+        if plasma:
+            wait(lambda: plasma_layout(source) == plasma, "restored Plasma desktop and panels", 8)
         print("Restoration complete", flush=True)
 
 

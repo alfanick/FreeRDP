@@ -26,8 +26,21 @@
                 rect: rect(w.frameGeometry), full: w.fullScreen, min: w.minimized,
                 max: Number(w.maximizeMode), desk: w.desktops.map(d => d.id), sticky: w.onAllDesktops});
         }
-        return {ok: true, focus: id(workspace.activeWindow), windows: windows,
-            remote: dst ? area(dst) : null, area: dst && !q.restore ? area(dst) : area(src)};
+        // Plasma can recreate the Wayland surfaces when moving its existing
+        // desktop and panels. Their KWin window IDs do not survive that move.
+        const target = dst && !q.restore ? dst : src;
+        const shell = {desktop: false, panels: 0};
+        for (const w of workspace.stackingOrder) {
+            if (w.deleted || w.output !== target ||
+                (w.resourceClass !== "plasmashell" && w.resourceClass !== "org.kde.plasmashell"))
+                continue;
+            if (w.desktopWindow)
+                shell.desktop = true;
+            if (w.dock)
+                shell.panels++;
+        }
+        return {ok: true, focus: id(workspace.activeWindow), windows: windows, shell: shell,
+            remote: dst ? area(dst) : null, area: area(target)};
     }
 
     function place(q) {

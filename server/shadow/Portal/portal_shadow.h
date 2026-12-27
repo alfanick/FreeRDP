@@ -26,6 +26,7 @@ typedef struct portal_shadow
 	volatile LONG changing;
 	BOOL haveSnapshot;
 	PortalKdeMode kdeMode;
+	PortalKdeOrder kdeOrder;
 	BOOL fixedVirtual;
 	PortalInput* input;
 	int wakeFd;

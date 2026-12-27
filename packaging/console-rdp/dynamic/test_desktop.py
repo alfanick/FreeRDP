@@ -47,6 +47,55 @@ class Layout(unittest.TestCase):
                 desktop.check_output(name)
 
 
+class PlasmaLayout(unittest.TestCase):
+    def setUp(self):
+        self.adapter = desktop.Shell.__new__(desktop.Shell)
+        self.adapter.kde = True
+        self.adapter.exchange = Mock()
+        self.adapter.read = Mock()
+        self.state = dict(source="DP-1", virtual="virtual", original=dict(
+            area=[0, 0, 1200, 860], focus="terminal", shell={"desktop": True, "panels": 1},
+            windows=[dict(id="terminal", rect=[0, 0, 600, 860])]))
+        self.moving = dict(area=[1200, 0, 800, 600],
+                           shell={"desktop": True, "panels": 0},
+                           windows=[dict(id="terminal", output="DP-1")])
+        self.ready = dict(self.moving, area=[1200, 0, 800, 560],
+                          shell={"desktop": True, "panels": 1},
+                          windows=[dict(id="terminal", output="virtual")])
+
+    @patch.object(desktop.time, "sleep")
+    def test_wait_for_panel_before_scaling(self, sleep):
+        self.adapter.read.side_effect = [self.moving, self.ready, self.ready]
+        self.adapter.place(self.state, False)
+        command = self.adapter.exchange.call_args.args[0]
+        self.assertEqual(command["windows"][0]["rect"], [1200, 0, 400, 560])
+        self.assertEqual(self.adapter.read.call_count, 3)
+
+    @patch.object(desktop.time, "monotonic", side_effect=[0, 2])
+    def test_partial_shell_move_aborts_before_placing_apps(self, clock):
+        self.adapter.read.return_value = self.moving
+        with self.assertRaisesRegex(desktop.Failure, "Plasma"):
+            self.adapter.place(self.state, False)
+        self.adapter.exchange.assert_not_called()
+
+    @patch.object(desktop.time, "sleep")
+    @patch.object(desktop.time, "monotonic", side_effect=[0, 2])
+    def test_restore_apps_even_if_panel_stays_behind(self, clock, sleep):
+        self.adapter.read.return_value = self.moving
+        self.adapter.place(self.state, True)
+        command = self.adapter.exchange.call_args.args[0]
+        self.assertEqual(command["target"], "DP-1")
+        self.assertEqual(command["windows"][0]["rect"], [0, 0, 600, 860])
+
+    @patch.object(desktop.time, "sleep")
+    def test_gnome_uses_existing_work_area_without_shell_metadata(self, sleep):
+        self.adapter.kde = False
+        self.adapter.read.return_value = {k: v for k, v in self.ready.items() if k != "shell"}
+        self.adapter.place(self.state, False)
+        self.assertEqual(self.adapter.read.call_count, 2)
+        self.assertEqual(self.adapter.exchange.call_args.args[0]["target"], "virtual")
+
+
 class Isolated(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -114,11 +163,13 @@ class Isolated(unittest.TestCase):
         new = dict(changed, id="new", rect=[1280, 0, 320, 200])
         side = dict(new, id="side", output="DP-2")
         self.shell.read.return_value = dict(remote=[1280, 0, 1280, 800], focus="new",
+                                            shell={"desktop": True, "panels": 2},
                                             windows=[changed, new, side])
         self.action("resize", 800, 1280)
         saved = json.loads(self.journal.read_text())
         self.assertEqual(saved["original"], before)
         self.assertEqual(saved["live"]["windows"], [changed, new])
+        self.assertEqual(saved["live"]["shell"], {"desktop": True, "panels": 2})
         portrait = [1280, 0, 800, 1280]
         current = dict(remote=portrait, area=portrait, windows=[new, changed, side])
         placed = desktop.placements(saved, current, False)

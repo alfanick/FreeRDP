@@ -273,6 +273,21 @@ class Shell:
 
     def place(self, state, restore):
         current = self.read(state["source"], state["virtual"], restore)
+        if self.kde:
+            # Acknowledging the KWin transaction can precede Plasma moving
+            # its desktop and reserving panel space. Wait for the shell
+            # before scaling any application windows into the new work area.
+            before = state["original"] if restore else state.get("live", state["original"])
+            shell = before.get("shell", {})
+            deadline = time.monotonic() + 1.2
+            while ((shell.get("desktop") and not current["shell"]["desktop"])
+                   or current["shell"]["panels"] < shell.get("panels", 0)):
+                if time.monotonic() >= deadline:
+                    # Recover apps even if the shell restarted or was reconfigured.
+                    check(restore, "Plasma did not move the desktop and panels")
+                    break
+                time.sleep(.035)
+                current = self.read(state["source"], state["virtual"], restore)
         command = placements(state, current, restore)
         self.exchange(dict(command, op="place"))
         # Wayland clients acknowledge a configure asynchronously. Require the
@@ -534,6 +549,8 @@ def run(args, runtime, directory):
         check(live["remote"], "The virtual output disappeared")
         state["live"] = {"area": live["remote"], "focus": live["focus"],
                          "windows": [w for w in live["windows"] if w["output"] == state["virtual"]]}
+        if system == "KDE":
+            state["live"]["shell"] = live["shell"]
         save(journal, state)
         if system == "HYPRLAND":
             adapter.resize(state, width, height, journal)

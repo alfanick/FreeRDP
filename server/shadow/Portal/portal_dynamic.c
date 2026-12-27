@@ -158,11 +158,24 @@ static BOOL restore(PortalShadow* p, PortalShadow* head)
 	if (!head && !p->haveSnapshot && !journal_present())
 		return TRUE;
 	const PortalStream* src = portal_session_stream(p->session);
+	BOOL orderRestored = TRUE;
 	if (head)
 	{
 		portal_mirror_close(head->mirror);
 		head->mirror = nullptr;
 		portal_input_uninit(head);
+		/* The original panel must reserve its work area again before KWin
+		 * places normal and maximized windows back on the physical monitor. */
+		if (src->kde && head->kdeOrder.changed)
+		{
+			const char* child = portal_session_stream(head->session)->connector;
+			(void)portal_session_expect_head(p->session);
+			(void)portal_session_expect_head(head->session);
+			orderRestored = portal_kde_order(&head->kdeOrder, src->connector, child, TRUE) ||
+			                portal_kde_order(&head->kdeOrder, src->connector, child, TRUE);
+			if (!orderRestored)
+				WLog_WARN(TAG, "Could not restore the Plasma output order");
+		}
 		/* Hyprland's head is owned by the helper, not by the portal. Stop
 		 * screencopy and close the child grant before the helper can remove
 		 * the output. A pending capture of a removed output disconnects
@@ -180,6 +193,7 @@ static BOOL restore(PortalShadow* p, PortalShadow* head)
 	BOOL ok = (!p->haveSnapshot && !journal_present()) ||
 	          helper("restore", src->connector, nullptr, 0, 0, nullptr);
 	p->haveSnapshot = !ok;
+	ok = ok && orderRestored;
 	if (head)
 	{
 		if (head->kdeMode.changed)
@@ -235,6 +249,23 @@ static BOOL mode(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h)
 	return TRUE;
 }
 
+/* KWin advertises the pixel mode to PipeWire and the scaled logical
+ * rectangle to xdg-output and EIS. Verify both before accepting input.
+ * Other portals keep their existing one-to-one geometry checks. */
+static BOOL commit_head(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, INT32 scale)
+{
+	if (portal_session_stream(head->session)->kde)
+	{
+		if (head->width != w || head->height != h)
+			return FALSE;
+		w = portal_kde_logical(w, scale);
+		h = portal_kde_logical(h, scale);
+		if (!w || !h)
+			return FALSE;
+	}
+	return portal_session_commit_head(p->session, head->session, w, h);
+}
+
 static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOOL approve)
 {
 	const PortalStream* src = portal_session_stream(p->session);
@@ -243,6 +274,9 @@ static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOO
 	if (n < 1 || (size_t)n >= sizeof(path) || (mkdir(path, 0700) < 0 && errno != EEXIST))
 		return FALSE;
 	char reserved[256] = { 0 };
+	/* Approval only tests the portal. It must never move the Plasma shell. */
+	if (src->kde && !approve && !portal_kde_snapshot(&head->kdeOrder, src->connector))
+		return failure(p, "Could not identify the selected monitor in Plasma's output order.");
 	if (!helper("snapshot", src->connector, nullptr, 0, 0, src->hyprland ? reserved : nullptr))
 		return failure(p,
 		               "Could not save the window layout. Check local window management access.");
@@ -276,11 +310,15 @@ static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOO
 	if (!portal_video_init(head))
 		return failure(p, "PipeWire could not negotiate the virtual display stream. Check "
 		                  "compositor support for virtual screens.");
+	INT32 scale = 256;
+	/* A previous session may have left KWin a saved virtual scale. */
+	if (src->kde && !portal_kde_scale(nullptr, &scale))
+		return failure(p, "KWin did not report a unique virtual display scale.");
 	if (head->fixedVirtual)
 	{
 		/* Confirm the newly added output on both connections before asking
 		 * KWin to resize anything. Its initial pixels are never published. */
-		if (!portal_session_commit_head(p->session, head->session, head->width, head->height) ||
+		if (!commit_head(p, head, head->width, head->height, scale) ||
 		    !portal_session_expect_head(p->session) || !portal_session_expect_head(head->session))
 			return failure(p, "Could not identify the temporary Plasma display unambiguously.");
 		if (!mode(p, head, w, h))
@@ -288,8 +326,17 @@ static BOOL acquire(PortalShadow* p, PortalShadow* head, UINT32 w, UINT32 h, BOO
 		if (!portal_video_resize(head, w, h))
 			return failure(p, "PipeWire did not switch to the requested Plasma display size.");
 	}
-	if (!portal_session_commit_head(p->session, head->session, w, h))
+	if (!commit_head(p, head, w, h, scale))
 		return failure(p, "Virtual monitor geometry did not match the selected desktop.");
+	if (src->kde && !approve)
+	{
+		const char* name = portal_session_stream(head->session)->connector;
+		if (!valid(p, head) || !portal_session_expect_head(p->session) ||
+		    !portal_session_expect_head(head->session) ||
+		    !portal_kde_order(&head->kdeOrder, src->connector, name, FALSE) ||
+		    !commit_head(p, head, w, h, head->kdeOrder.scale))
+			return failure(p, "Could not move the Plasma desktop at the selected monitor's scale.");
+	}
 	if (!portal_input_init(head) || !portal_input_rebind(head))
 		return failure(p, "Could not map remote input to the virtual display.");
 	return valid(p, head);
@@ -347,15 +394,22 @@ static BOOL change(PortalShadow* p, UINT32 w, UINT32 h, BOOL approve)
 		if (!portal_video_resize(head, w, h))
 			goto rollback;
 		stage = "layout";
-		if (!portal_session_commit_head(p->session, head->session, w, h))
+		if (!commit_head(p, head, w, h, head->kdeOrder.scale))
 			goto rollback;
 		stage = "input";
 		if (!portal_input_rebind(head))
 			goto rollback;
 	}
 
-	stage = "window placement";
 	const char* name = portal_session_stream(head->session)->connector;
+	if (src->kde && !first)
+	{
+		/* Verify the original order and scale after each live mode change. */
+		stage = "Plasma desktop and panels";
+		if (!valid(p, head) || !portal_kde_order(&head->kdeOrder, src->connector, name, FALSE))
+			goto rollback;
+	}
+	stage = "window placement";
 	if (!valid(p, head) || !helper("apply", src->connector, name, w, h, nullptr) || !valid(p, head))
 		goto rollback;
 	stage = "mirror";

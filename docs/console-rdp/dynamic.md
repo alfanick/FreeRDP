@@ -62,10 +62,20 @@ Select one named physical monitor during setup. Run `rdpctl dynamic yes` in that
 | Desktop | What to expect |
 | --- | --- |
 | GNOME | The command installs a per-user GNOME Shell extension. If Shell needs to discover it, log out, sign back in and repeat the command. Choose the virtual monitor in the desktop prompt. |
-| KDE Plasma | A temporary KWin script arranges the windows. Choose the virtual monitor in the portal. See [fixed-size virtual displays](#fixed-size-virtual-displays-on-kde-plasma) if approval succeeds but resizing fails. |
+| KDE Plasma | Choose the virtual monitor in the portal. The selected [Plasma desktop and panels](#plasma-desktop-and-panels) follow your session. See [fixed-size virtual displays](#fixed-size-virtual-displays-on-kde-plasma) if approval succeeds but resizing fails. |
 | Hyprland | Approve native input during setup. Use a numbered workspace, close special workspaces and unpin windows first. Select the temporary `CRDP-…` output in the additional screen picker. |
 
 The helper uses Zenity or KDE's KDialog for local consent. GNOME and Plasma also need Python GObject bindings for Gio, PipeWire, and a portal with mapped keyboard and absolute pointer input through EIS. If recommended dependencies were skipped, install `python3-gi gir1.2-glib-2.0 zenity` on Debian or Ubuntu, or `python3-gobject-base zenity` on Fedora. Dynamic touch requires a compatible client, compositor and recent libei. Dynamic Wayland sessions disable the untargeted virtual pen. Hyprland uses keyboard and pointer only for input.
+
+### Plasma desktop and panels
+
+Plasma assigns desktops and panels by screen order. Moving application windows alone can leave you on a second desktop without your usual launcher, task manager or widgets.
+
+Console RDP temporarily exchanges the selected monitor's place in KWin's screen order with the approved virtual display. Plasma moves the desktop and panels. Console RDP then fits applications into the space around the panels. The physical monitor keeps its resolution and shows a live copy. Disconnecting restores the screen order before applications move back.
+
+The virtual display inherits the selected monitor's scale. For example, at 150% scaling, a 2752 × 2064 iPad connection uses about 1835 × 1376 logical pixels for desktop layout. The RDP image still has all 2752 × 2064 pixels. Pointer and touch input follow the scaled layout.
+
+On a multi-monitor desktop, you get the panels belonging to the selected monitor. Console RDP leaves the other monitors in place. If it cannot verify the display identities and their order, it avoids rearranging them. The regular RDP port always uses the existing monitor directly.
 
 ### Fixed-size virtual displays on KDE Plasma
 
@@ -113,6 +123,12 @@ Run `rdpctl dynamic status --json` before and after rotating. Compare the follow
 | `pending`, `first_frame_ms` | A resize stays pending through the first repaint. The timer starts when the server begins applying the layout and ends when it sends that frame. It excludes the settling interval and client display time. |
 
 For a temporary diagnostic run, set `FREERDP_SHADOW_ROTATION_TRACE=1` in the user service environment. The journal records Display Control setup, layout dimensions, angles and scale factors. Remove the setting after testing.
+
+## Tested with 0.6.6
+
+Windows App on an iPad connected to a running KWin 6.6.7 desktop at 2752 × 2064. The original Plasma desktop and bottom panel followed the connection at the physical monitor's 150% scale. The same Plasma desktop and panel IDs were present on the remote screen.
+
+A Linux FreeRDP client exercised live transitions between 2752 × 2064 and 2064 × 2752 and between 1920 × 1080 and 2752 × 2064. Checks covered pointer positions near all four corners, full-resolution frames, panel space, scaling and the original output layout after disconnect. The physical display stayed at 3840 × 2160 throughout.
 
 ## Tested with 0.6.5
 

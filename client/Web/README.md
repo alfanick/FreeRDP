@@ -2,8 +2,9 @@
 
 Open a link to control the desktop already running on the host. The demo
 shares one X11 monitor, follows the browser viewport, and restores the local
-layout after disconnect. It uses the installed Console RDP server without
-replacing the service, editing its config or changing its listening ports.
+layout after disconnect. It builds a private X11 Shadow binary with
+browser feedback. The installed service, its configuration and its ports
+stay unchanged.
 
 ## Run on Neptun
 
@@ -76,7 +77,9 @@ provides physical keys with US labels. The remote desktop applies its own
 layout. Tap Ctrl, Shift, Alt or Super to arm a shortcut for the next key.
 **Done** returns focus to the desktop.
 
-The details panel shows **Input events** for browser key downs, committed
+The statistics button pins a compact readout above the upper-right corner
+of the desktop. Keep typing with it open. The chevron expands additional
+measurements and **×** dismisses it. **Input events** counts browser key downs, committed
 edits and on-page strokes. **Sent · relay** counts key presses emitted by
 the page and accepted for delivery to the native worker. Modifiers and
 UTF-16 pairs can produce multiple presses. The relay count updates on the
@@ -84,7 +87,7 @@ next poll and is unavailable in full WASM mode. It does not confirm that
 the focused application consumed the key. Diagnostics contain aggregate
 counts without key values or text.
 
-Compare **RDP display** with **Desktop** in the connection panel. The first
+Compare the resolution in the header with **Desktop** in the expanded panel. The first
 is the graphics surface. The second comes from the actual capture area.
 An exact match means the desktop changed size. A scaled fallback may have
 the right number of RDP pixels even while the physical desktop stayed at
@@ -93,12 +96,55 @@ server's reason on changes, without logging keys or screen contents.
 
 The connection panel distinguishes the browser transport from the RDP
 transport. UDP readiness alone does not count as UDP graphics. Look for
-graphics bytes on the UDP tunnel. The browser round trip times the stats
-request and includes HTTP processing and queueing. The RDP RTT in viewer
-mode covers only the local worker to Shadow hop. Frame counts indicate
-client processing, not physical display scanout. The encoder is reported
+graphics bytes on the UDP tunnel. **HTTP RTT** times a browser request
+after subtracting the relay's local probe time. **RTT / ACK** pairs the
+filtered path round trip with the server's smoothed frame acknowledgment
+time. Check **RTT source** during startup or after feedback expires. A
+local RDP reading covers only the worker to Shadow hop. Frame counts
+describe client processing before display scanout. The encoder is reported
 by Shadow. A hardware preference in WebCodecs cannot prove which decoder
 the browser ultimately used.
+
+### Estimating the browser link
+
+**In / target** compares the payload arriving in the browser with the
+server's current encoder target. The small history graph tracks the
+latest 23 receive-rate observations relative to their peak. **Estimate**
+shows the filtered delivery rate and the model's confidence score.
+**≥** marks a lower-bound observation when the desktop appears to be
+sending less than the link can carry. **≈** marks an estimate under
+load. **Last** means no new payload arrived in the last report. A dash
+means the model needs more data. The percentage reflects sample age and
+variance. It is neither link utilization nor a measured error bound.
+Traffic is entirely session-driven. There is no speed test.
+
+The browser normally reports once per second and speeds up to about
+350 ms during busy, delayed transfers. The relay checks cumulative delivery
+against bytes that actually left the gateway. It counts outstanding ordered
+data from the previous report, allows for an SCTP flight window and keeps
+decode backlog separate. Missing unordered packets never accrue permanent
+queue debt. In the native viewer, RDP graphics ACKs also carry the
+browser's outstanding decode bytes. A four-frame window bounds how much
+work can be committed ahead of the viewer.
+
+The temporary Shadow opts into `FREERDP_SHADOW_RELAY_FEEDBACK=1`.
+The relay sends a versioned `link1` datagram over the private Unix
+control socket. No extra network port is opened. The active graphics
+filter takes one observation per fresh report and discards the old
+loopback model on transition. Under WebRTC, the relay prefers active
+SCTP timing, followed by fresh ICE and then HTTP timing. It also supplies
+congestion and receiver windows and buffered bytes. Arrival gaps, message
+timing variation and the viewer's p90 frame-end to presentation callback
+delay aid diagnosis. These values cannot measure physical scanout or
+packet loss. Real RDP-UDP still contributes retransmits and pending bytes.
+Samples expire after three seconds. Hidden tabs pause feedback.
+
+**Budget** is a temporary limit on the private server. The relay reduces
+it when delivery falls behind, leaves headroom for input and lets useful
+desktop traffic explore capacity again. After sustained low latency and
+a drained queue, it restores the original ceiling. The model can only
+react to a bandwidth drop after observing it. Previously queued video may
+still arrive late. See [the shaped-link tests](bench/README.md#relay-feedback).
 
 ### Optional public link
 
@@ -127,7 +173,7 @@ relay, so WebRTC UDP does not prove a direct physical network route.
 ## Architecture
 
 * The Go relay creates a new 256-bit URL secret, a temporary NLA identity
-  and a pinned certificate. It starts the installed X11 Shadow binary in
+  and a pinned certificate. It starts the experiment's X11 Shadow binary in
   a private per-run directory. Both its ordinary and dynamic sockets bind
   to loopback. The browser cannot supply the RDP destination. The launcher
   holds the installed dynamic layout lock until shutdown. Avoid concurrent
@@ -176,13 +222,14 @@ permission review for those channels.
 
 ## Build and verify
 
-The experiment targets a Linux X11 session with Console RDP installed at
-`/usr/lib/console-rdp/x11/shadow`, a private XDG runtime directory, and
+The experiment targets a Linux X11 session with a private XDG runtime directory and
 permission to run Tailscale Serve. Source builds need Go 1.26, CMake, a C
 toolchain, pkg-config, OpenSSL and zlib development files, Bash, curl,
 flock, Python 3 with Brotli, and rootless Podman. The first build downloads
 Go modules, a digest-pinned Emscripten image and checksum-verified source
-archives. Compilation of the browser payload runs without networking.
+archives. The private server uses the Ubuntu 26.04 build dependencies
+and needs the corresponding runtime libraries on the host. The launcher
+verifies its loader and codec support. Compilation of the browser payload runs without networking.
 No root privileges or installation into the system FreeRDP paths are needed.
 
 ```sh
@@ -193,7 +240,9 @@ No root privileges or installation into the system FreeRDP paths are needed.
 
 Build outputs live in `build-web/`. The launcher normally checks a source
 fingerprint and rebuilds changed assets. Use `--no-build` only to reuse an
-existing browser and worker build. The relay itself is rebuilt with Go's
+existing browser, worker and Shadow build. To compare an older server,
+use `--shadow /usr/lib/console-rdp/x11/shadow`. It can take temporary budget
+adjustments but lacks the direct filter input. The relay itself is rebuilt with Go's
 cache. Delete the ignored build tree when changing SDKs. The `--local`
 test option accepts only a selected test display or test target and binds
 HTTP to loopback. It is for the isolated [test harness](bench/README.md).
@@ -202,8 +251,8 @@ Measured cold assets with this build, in bytes
 
 | Client | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| Viewer including tile decoder | 355,169 | 128,378 | 109,676 |
-| Full FreeRDP including page | 3,144,501 | 1,296,264 | 1,069,243 |
+| Viewer including tile decoder | 367,025 | 132,260 | 112,995 |
+| Full FreeRDP including page | 3,154,759 | 1,299,613 | 1,072,112 |
 
 Sizes exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`

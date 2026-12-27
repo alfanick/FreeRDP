@@ -2,11 +2,12 @@
 
 **Start with the gateway viewer over WebSocket on Wi-Fi.** It had the
 lowest median key-to-pixel delay of the browser paths on the LAN profile.
-The current cold client is about 107 KiB Brotli. It keeps RDP credentials,
+The current cold client is about 110 KiB Brotli. It keeps RDP credentials,
 NLA and the local RDP TLS connection on the host. The same browser path
 works with a TCP-only reverse proxy.
 
-**Try full WASM over WebSocket for high jitter.** Its 5G typing p95 was
+**For a second comparison, try full WASM over WebSocket.** In the
+original tests before feedback, its 5G typing p95 was
 342 ms and it kept scrolling at nearly 30 FPS. On the unstable profile
 it recovered from congestion more consistently than the gateway.
 This costs about 1.02 MiB Brotli and retains the additional RDP security
@@ -15,7 +16,62 @@ had only 4 FPS on LAN for this video workload. The comparison changes
 packetization, delivery, buffering, CPU work and placement of the RDP
 endpoint together. It cannot isolate the cost of encryption.
 
-## Results
+## Relay feedback
+
+The default WebSocket gateway now sends delivery samples to the private
+server. Here are medians across three 1280×720 Chromium trials per build.
+Each had a 250 Mbps configured ceiling, software H.264 with Progressive
+updates, a shaped 8/3 Mbps link, 150 ms RTT, 4 ms jitter and 0.1% loss.
+The first runs were separate and the next two ran in pairs on the same
+host. [Per-scene data](feedback.csv) includes transferred kilobytes.
+
+| Simulated 5G | Before (918f97ab) | With feedback |
+| --- | ---: | ---: |
+| Key to visible glyph, median | 182 ms | 166 ms |
+| Key to visible glyph, p95 | 474 ms | 394 ms |
+| Scroll frame age, p95 | 155 ms | 157 ms |
+| Scroll frames per second | 27.7 | 14.0 |
+| Video frame age, p95 | 2,269 ms | 180 ms |
+| Video frames per second | 3.3 | 15.0 |
+
+Video stayed much closer to live. Scrolling lost temporal detail with
+the smaller frame window. Typing p95 ranged from 283 to 503 ms with
+feedback and one paired trial was slower than the baseline. The comparison
+includes the new frame limit, decode queue reports, relay budget and
+predictor together. It cannot isolate a benefit from any single filter.
+
+Three additional single-run checks explored limits. LAN video held at
+27.7 FPS. With a 90 ms path dropping from 20 to 1.2 Mbps for four seconds,
+typing p95 changed from 2.64 s to 1.18 s. With a seven-second drop to
+1 Mbps during full-screen video, six frames arrived during the measured
+interval, with 6.90 s p95 frame age and 6.92% marker mismatch. Delivery
+feedback cannot retract large frames already queued when a link collapses.
+These desktop tests use a synthetic display and make no guarantees about
+cellular service, the route through a VPN or hardware HEVC on an iPad.
+
+Both WebRTC modes also delivered SCTP RTT and window measurements.
+The full client moved 1.18 MB of graphics through RDP-UDP in one
+5G smoke test, but that run had 1.77 s typing p95 and 30.52% transient
+video marker mismatch. The default remains the WebSocket gateway.
+
+For a single 5G check after building the relay test executable, use
+the [isolated network requirements](native.md) and run from the repo root
+
+```sh
+./run_web --build-only
+(cd client/Web/relay && go test -c -o ../../../build-web/bench-relay)
+WEB_MODE=viewer-ws WEB_ACK_TRACE="$PWD/build-web/feedback-ack.csv" \
+  python3 -B client/Web/bench/browser.py build-web/shadow \
+  --size 1280x720 --depth 24 --codec avc420 --kbps 250000 \
+  --mode auto --keys 32 --seconds 7 --scenes mixed scroll video --link 5g
+```
+
+Use `--link drop` for the four-second collapse or `--link severe` with
+`--scenes video busy scroll --seconds 10 --keys 44` for the longer one.
+`WEB_FRAMES_IN_FLIGHT` controls the frame limit. For the original behavior
+use the pre-feedback assets, worker, relay and Shadow with eight frames.
+
+## Original results
 
 These timings and image measurements predate the iPad keyboard, viewport
 and video range fixes. The still-image column reflects that earlier build.
@@ -86,10 +142,8 @@ table includes all six for each of those two combinations.
 
 Full WASM over WebSocket reached 16.2 FPS in the first group of three
 mobile video trials. That result did not repeat. Video frame age in the
-paired runs was about two seconds at the median on both paths. A useful
-next experiment is to bound work queued ahead of a presentation ACK on
-the gateway and use measured browser delivery times when adapting video.
-Shadow can see a fast loopback connection even when the iPad link is slow.
+paired runs was about two seconds at the median on both paths. These
+observations prompted the [feedback tests](#relay-feedback) above.
 
 **Failures matter.** There were 51 complete browser trials out of 56
 attempts. Three timed out during startup, twice in the nested UDP mode on

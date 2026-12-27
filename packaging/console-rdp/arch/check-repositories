@@ -23,7 +23,9 @@ CONF
   pm=(pacman --config "/tmp/$lane.conf" --noconfirm)
   "${pm[@]}" -Sy
   "${pm[@]}" -Fy
-  "${pm[@]}" -Sddw console-rdp console-rdp-x11 console-rdp-wayland
+  names=(console-rdp console-rdp-x11 console-rdp-wayland)
+  if compgen -G "$lane/repo/console-rdp-web-*.pkg.tar.zst" >/dev/null; then names+=(console-rdp-web); fi
+  "${pm[@]}" -Sddw "${names[@]}"
   for file in "$lane"/repo/*.pkg.tar.zst; do
     sha256sum "$file" | awk -v f="$lane/cache/${file##*/}" '{print $1 "  " f}' | sha256sum -c -
   done

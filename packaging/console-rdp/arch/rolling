@@ -55,13 +55,16 @@ probe() {
   revision=$(git rev-parse "$product^{commit}")
   [[ $(git rev-parse "$release^{commit}") == "$revision" ]]
   [[ $(git show "$revision:$p/VERSION") == "$version" ]]
+  local names=(console-rdp console-rdp-x11 console-rdp-wayland)
+  if git cat-file -e "$revision:share.sh" 2>/dev/null; then names+=(console-rdp-web); fi
   gh release download "$release" --dir "$work/packages" --pattern SHA256SUMS \
     --pattern SHA256SUMS.asc --pattern '*.pkg.tar.zst*'
   (
     cd "$work/packages"
     verify SHA256SUMS.asc SHA256SUMS
+    if [[ ${#names[@]} == 3 ]] && grep -q '  console-rdp-web-' SHA256SUMS; then exit 1; fi
     for lane in arch omarchy; do
-      for name in console-rdp console-rdp-x11 console-rdp-wayland; do
+      for name in "${names[@]}"; do
         file=$name-$lane-$version-$current-x86_64.pkg.tar.zst
         pacman_verify "$file"
         pacman_verify "$file.sig"
@@ -97,7 +100,16 @@ sign_packages() {
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $PACMAN_REVISION =~ ^[1-9][0-9]*$ ]]
   (( PACMAN_REVISION > 1 ))
   # Neither downloaded code nor executable artifacts run in the signing job.
-  [[ $(find dist -mindepth 1 | wc -l) == 8 ]]
+  # Four packages, an SBOM and four required share components per lane.
+  # Optional runtime library components depend on the distro's licenses.
+  local count=0
+  for file in dist/*; do
+    if [[ $file =~ ^dist/console-rdp-share-[0-9.]+-(arch|omarchy)-[0-9]+-x86_64-lib(opus|uriparser|json-c)\.so\.[0-9.]+\.tar\.xz$ ]]; then
+      continue
+    fi
+    (( ++count ))
+  done
+  [[ $count == 18 ]]
   [[ -z $(find dist -mindepth 1 ! -type f -print -quit) ]]
   prepare_key "$1"
   if [[ $1 == --release ]]; then

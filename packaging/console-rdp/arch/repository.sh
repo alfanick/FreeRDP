@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Source alongside signing.sh. Only the trusted host sees private key material.
 pacman_sign() {
-  local version=$1 revision=$2 package lane file
+  local version=$1 revision=$2 package lane file part
   for lane in arch omarchy; do
     test -s "console-rdp-$lane-$version-$revision-x86_64.cdx.json"
-    for package in console-rdp console-rdp-x11 console-rdp-wayland; do
+    for part in web wasm x11 portal; do
+      test -s "console-rdp-share-$version-$lane-$revision-x86_64-$part.tar.xz"
+    done
+    for package in console-rdp console-rdp-x11 console-rdp-wayland console-rdp-web; do
       file=$package-$lane-$version-$revision-x86_64.pkg.tar.zst
       test -s "$file"
       sign --detach-sign -o "$file.sig" "$file"
@@ -21,7 +24,7 @@ pacman_verify() {
 
 pacman_repositories() (
   set -euo pipefail
-  local input=$1 site=$2 version=$3 revision=1 lane package file dir db
+  local input=$1 site=$2 version=$3 revision=1 lane package file dir db part
   if [[ -f "$input/pacman/revision" ]]; then
     revision=$(cat "$input/pacman/revision")
     [[ $revision =~ ^[1-9][0-9]*$ && $revision -ge 2 ]]
@@ -30,10 +33,22 @@ pacman_repositories() (
     cd "$input/console-rdp-v$version"
   fi
   verify SHA256SUMS.asc SHA256SUMS
+  local names=(console-rdp console-rdp-x11 console-rdp-wayland)
+  if [[ -f $site/share.sh ]] || grep -q '  console-rdp-web-arch-' SHA256SUMS; then
+    names+=(console-rdp-web)
+    for lane in arch omarchy; do
+      for part in web wasm x11 portal; do
+        awk -v file="console-rdp-share-$version-$lane-$revision-x86_64-$part.tar.xz" \
+          '$2==file{n++}END{exit n!=1}' SHA256SUMS
+      done
+    done
+    mkdir -p "$site/share/$version"
+    cp SHA256SUMS SHA256SUMS.asc "$site/share/$version/"
+  fi
   for lane in arch omarchy; do
     dir=$site/pacman/$lane/x86_64
     mkdir -p "$dir"
-    for package in console-rdp console-rdp-x11 console-rdp-wayland; do
+    for package in "${names[@]}"; do
       file=$package-$lane-$version-$revision-x86_64.pkg.tar.zst
       pacman_verify "$file"
       pacman_verify "$file.sig"

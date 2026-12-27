@@ -8,18 +8,37 @@ version=$(cat "$p/VERSION")
 tag=console-rdp-v$version
 prepare_key "${1:---release}"
 dir=${2:-dist}
-cp setup.sh "$p/runtime/console-rdp-setup.py" "$dir/"
+cp setup.sh share.sh "$p/runtime/console-rdp-setup.py" "$dir/"
 "$p/archive" "$dir/console-rdp-$version.tar.gz"
 if [[ ${1:-} == --test ]]; then
-  sed -i "s/^    readonly fingerprint=.*/    readonly fingerprint=$GPG_FINGERPRINT/" "$dir/setup.sh"
+  sed -i "s/^    readonly fingerprint=.*/    readonly fingerprint=$GPG_FINGERPRINT/" "$dir/setup.sh" "$dir/share.sh"
 else
   [[ ${1:-} == --release ]]
   grep -q "^FINGERPRINT = \"$GPG_FINGERPRINT\"" "$dir/console-rdp-setup.py"
   sign_release_tag "$tag" "Console RDP $version"
 fi
 cd "$dir"
-grep -Fxq "    readonly version=$version" setup.sh
-grep -Fxq "    readonly fingerprint=$GPG_FINGERPRINT" setup.sh
+for script in setup.sh share.sh; do
+  grep -Fxq "    readonly version=$version" "$script"
+  grep -Fxq "    readonly fingerprint=$GPG_FINGERPRINT" "$script"
+done
+# A release is atomic across all native targets and the temporary downloads.
+for machine in x86_64 aarch64; do
+  debarch=amd64
+  if [[ $machine == aarch64 ]]; then debarch=arm64; fi
+  for suite in noble resolute trixie fc44 fc45; do
+    for name in console-rdp console-rdp-web; do
+      if [[ $suite == fc* ]]; then
+        test -s "$name-$version-1.$suite.$machine.rpm"
+      else
+        test -s "${name}_$version-1.${suite}_$debarch.deb"
+      fi
+    done
+    for part in web wasm x11 portal; do
+      test -s "console-rdp-share-$version-$suite-1-$machine-$part.tar.xz"
+    done
+  done
+done
 gpg --armor --export-options export-minimal --export "$GPG_FINGERPRINT" > signing-key.asc
 rpmsign --define "__gpg /usr/bin/gpg" --define "_gpg_name $GPG_FINGERPRINT" \
   --define "_gpg_digest_algo sha256" \
@@ -32,7 +51,7 @@ for file in *.deb *.rpm; do
   verify "$file.asc" "$file"
 done
 pacman_sign "$version" 1
-LC_ALL=C sha256sum -- setup.sh signing-key.asc console-rdp* > SHA256SUMS
+LC_ALL=C sha256sum -- setup.sh share.sh signing-key.asc console-rdp* > SHA256SUMS
 sign --armor --detach-sign SHA256SUMS
 verify SHA256SUMS.asc SHA256SUMS
 if [[ ${1:-} == --test ]]; then

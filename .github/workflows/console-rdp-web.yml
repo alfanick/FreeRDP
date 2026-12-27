@@ -1,0 +1,43 @@
+name: Console RDP Web client
+on:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        default: ''
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      # The rolling workflow can still select an older signed product.
+      - name: Test the relay and build browser assets once for all native targets
+        if: hashFiles('packaging/console-rdp/web/prepare') != ''
+        env:
+          GOTOOLCHAIN: go1.26.8
+          WEB_CONTAINER_ENGINE: docker
+          WEB_PYTHON: /usr/bin/python3
+          JOBS: '4'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-brotli
+          (cd client/Web/relay && go test -mod=readonly -race ./...)
+          node client/Web/bench/viewport.mjs
+          for script in client/Web/static/*.js; do node --input-type=module --check < "$script"; done
+          packaging/console-rdp/web/prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: hashFiles('packaging/console-rdp/web/prepare') != ''
+        with:
+          name: web-client
+          path: |
+            build-web/package/dist
+            build-web/package/licenses
+            build-web/package/web-relay-*
+          if-no-files-found: error

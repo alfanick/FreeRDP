@@ -30,8 +30,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: packaging/console-rdp/arch/rolling probe
 
-  build:
+  web:
     needs: probe
+    if: needs.probe.outputs.needed == 'true'
+    uses: ./.github/workflows/console-rdp-web.yml
+    with:
+      revision: ${{ needs.probe.outputs.revision }}
+
+  build:
+    needs: [probe, web]
     if: needs.probe.outputs.needed == 'true'
     strategy:
       fail-fast: false
@@ -44,6 +51,13 @@ jobs:
         with:
           ref: ${{ needs.probe.outputs.revision }}
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: hashFiles('packaging/console-rdp/web/prepare') != ''
+        with:
+          name: web-client
+          path: build-web/package
+      - if: hashFiles('packaging/console-rdp/web/prepare') != ''
+        run: cp "build-web/package/web-relay-$(dpkg --print-architecture)" build-web/package/web-relay
       - env:
           PACMAN_REVISION: ${{ needs.probe.outputs.pkgrel }}
         run: packaging/console-rdp/ci-native ${{ matrix.system }} packages

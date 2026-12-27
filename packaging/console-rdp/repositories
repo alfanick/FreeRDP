@@ -21,15 +21,27 @@ for release in "$input"/console-rdp-v*; do
       mkdir -p "$dir"
       cp "$file" "$dir/"
     }
+    names=(console-rdp)
+    if grep -q '  share.sh$' SHA256SUMS; then
+      names+=(console-rdp-web)
+      if [[ $release == "$latest" ]]; then verified_copy share.sh "$site"; fi
+    elif dpkg --compare-versions "$version" gt 0.6.6; then
+      echo "Missing signed web release for $version" >&2
+      exit 1
+    fi
     if [[ $release == "$latest" ]]; then verified_copy setup.sh "$site"; fi
     for suite in noble resolute trixie; do
       for arch in arm64 amd64; do
-        verified_copy "console-rdp_${version}-1.${suite}_${arch}.deb" "$site/apt/$suite/pool"
+        for name in "${names[@]}"; do
+          verified_copy "${name}_${version}-1.${suite}_${arch}.deb" "$site/apt/$suite/pool"
+        done
       done
     done
     for fedora in 44 45; do
       for arch in x86_64 aarch64; do
-        verified_copy "console-rdp-$version-1.fc$fedora.$arch.rpm" "$site/rpm/$fedora/$arch"
+        for name in "${names[@]}"; do
+          verified_copy "$name-$version-1.fc$fedora.$arch.rpm" "$site/rpm/$fedora/$arch"
+        done
       done
     done
   )

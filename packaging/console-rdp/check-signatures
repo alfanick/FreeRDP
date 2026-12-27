@@ -17,8 +17,14 @@ for image in ubuntu:24.04 ubuntu:26.04 debian:13 registry.fedoraproject.org/fedo
   docker run --rm --network none -v "$work/site:/site:ro" -v "$PWD:/src:ro" "$image" \
     bash /src/packaging/console-rdp/check-repositories
 done
-echo tampered >> "$release/setup.sh"
-if packaging/console-rdp/repositories "$work/releases" "$work/tampered"; then
-  echo "Modified installer accepted" >&2
-  exit 1
-fi
+cmp "$release/share.sh" "$work/site/share.sh"
+cmp "$release/SHA256SUMS" "$work/site/share/${tag#console-rdp-v}/SHA256SUMS"
+for script in setup.sh share.sh; do
+  mv "$release/$script" "$work/$script"
+  echo tampered > "$release/$script"
+  if packaging/console-rdp/repositories "$work/releases" "$work/tampered-$script"; then
+    echo "Modified $script accepted" >&2
+    exit 1
+  fi
+  mv "$work/$script" "$release/$script"
+done

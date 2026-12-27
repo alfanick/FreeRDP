@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * FreeRDP Interface
@@ -125,6 +126,29 @@ extern "C"
 		UINT64 reserved[64 - 12];                  /* Reserve some space for ABI compatibility */
 	};
 	typedef struct rdp_transport_io rdpTransportIo;
+
+	/**
+	 * Optional datagram transport to the same peer as a custom stream layer. The client
+	 * still negotiates RDP-UDP, runs its reliability timers and verifies the inner TLS key.
+	 * Send accepts one datagram. Receive never blocks and returns one datagram's length,
+	 * zero for an empty queue or a negative value on permanent failure. Wait sleeps until
+	 * input, failure or timeout (milliseconds). Only the EMT worker calls Receive and Wait.
+	 * A zero maxMtu uses the standard RDP-UDP MTU.
+	 */
+	typedef struct
+	{
+		void* userContext;
+		BOOL (*Send)(void* userContext, const BYTE* data, size_t length);
+		int (*Receive)(void* userContext, BYTE* data, size_t capacity);
+		void (*Wait)(void* userContext, DWORD timeout);
+		UINT16 maxMtu;
+	} rdpTransportDatagramIo;
+
+	/** Install before connecting. The callbacks are copied, the caller owns userContext
+	 * until disconnect. Pass nullptr to restore the default UDP socket. */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL freerdp_set_datagram_io(rdpTransport* transport,
+	                                         const rdpTransportDatagramIo* io);
 
 	WINPR_ATTR_NODISCARD
 	FREERDP_API BOOL freerdp_io_callback_set_event(rdpContext* context, BOOL set);

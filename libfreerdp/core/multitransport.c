@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * MULTITRANSPORT PDUs
@@ -390,6 +391,8 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	 * connection can go to the server directly while FreeRDP_GatewayEnabled stays set. */
 	const TRANSPORT_LAYER layer = transport_get_layer(rdp->transport);
 	const BOOL viaGateway = (layer == TRANSPORT_LAYER_TSG) || (layer == TRANSPORT_LAYER_TSG_TLS);
+	const rdpTransportDatagramIo* datagrams =
+	    viaGateway ? nullptr : transport_get_datagram_io(rdp->transport);
 	rdpGatewayUdpInfo gatewayUdp = WINPR_C_ARRAY_INIT;
 	struct sockaddr_storage address = WINPR_C_ARRAY_INIT;
 	size_t addressLength = 0;
@@ -410,7 +413,7 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 			return multitransport_decline(multi, reqId);
 		}
 	}
-	else if (!transport_get_peer_address(rdp->transport, &address, &addressLength) &&
+	else if (!datagrams && !transport_get_peer_address(rdp->transport, &address, &addressLength) &&
 	         !multitransport_resolve_server(settings, &address, &addressLength))
 	{
 		WLog_INFO(TAG, "declining UDP, the server address is unknown");
@@ -429,9 +432,13 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 	multi->reliableResponseSent = FALSE;
 	LeaveCriticalSection(&multi->lock);
 
-	const BOOL started = viaGateway
-	                         ? rdpemt_start_gateway(emt, &gatewayUdp)
-	                         : rdpemt_start(emt, (const struct sockaddr*)&address, addressLength);
+	BOOL started = FALSE;
+	if (viaGateway)
+		started = rdpemt_start_gateway(emt, &gatewayUdp);
+	else if (datagrams)
+		started = rdpemt_start_custom(emt, datagrams);
+	else
+		started = rdpemt_start(emt, (const struct sockaddr*)&address, addressLength);
 	if (!started)
 	{
 		EnterCriticalSection(&multi->lock);

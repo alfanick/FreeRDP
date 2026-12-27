@@ -95,6 +95,7 @@ struct rdp_transport
 	BOOL haveMoreBytesToRead;
 	wLog* log;
 	rdpTransportIo io;
+	rdpTransportDatagramIo datagrams;
 	HANDLE ioEvent;
 	BOOL useIoEvent;
 	BOOL earlyUserAuth;
@@ -2039,6 +2040,22 @@ void transport_free(rdpTransport* transport)
 	DeleteCriticalSection(&(transport->WriteLock));
 	WLog_Discard(transport->log);
 	free(transport);
+}
+
+BOOL freerdp_set_datagram_io(rdpTransport* transport, const rdpTransportDatagramIo* io)
+{
+	if (!transport || (io && (!io->Send || !io->Receive || !io->Wait)))
+		return FALSE;
+	if (io)
+		transport->datagrams = *io;
+	else
+		memset(&transport->datagrams, 0, sizeof(transport->datagrams));
+	return TRUE;
+}
+
+const rdpTransportDatagramIo* transport_get_datagram_io(const rdpTransport* transport)
+{
+	return (transport && transport->datagrams.Send) ? &transport->datagrams : nullptr;
 }
 
 BOOL transport_set_io_callbacks(rdpTransport* transport, const rdpTransportIo* io_callbacks)

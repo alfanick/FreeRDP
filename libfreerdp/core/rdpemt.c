@@ -128,6 +128,7 @@ struct rdp_emt
 	char* tlsCiphers;
 
 	rdpRdgUdp* rdgudp;
+	rdpTransportDatagramIo datagrams;
 	rdpUdp* udp;
 	SSL_CTX* ctx;
 	SSL* ssl;
@@ -1223,6 +1224,12 @@ static BOOL emt_poll(rdpEmt* emt)
 		}
 	}
 
+	if (emt->datagrams.Receive &&
+	    !rdpudp_read_custom(emt->udp, emt->datagrams.Receive, emt->datagrams.userContext))
+	{
+		emt_fail(emt, "reading the custom datagram transport failed");
+		return FALSE;
+	}
 	if (!rdpudp_check(emt->udp))
 	{
 		emt_fail(emt, "the RDP-UDP connection failed");
@@ -1344,6 +1351,9 @@ static DWORD WINAPI emt_thread(LPVOID arg)
 		}
 		else
 #endif
+		if (emt->datagrams.Wait)
+			emt->datagrams.Wait(emt->datagrams.userContext, timeout);
+		else
 			emt_wait_readable(sockfd, timeout);
 
 		if (emt_stopping(emt))
@@ -1594,6 +1604,20 @@ BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen)
 
 	emt->started = GetTickCount64();
 	if (!rdpudp_connect(emt->udp, addr, addrlen))
+		return FALSE;
+
+	emt->thread = CreateThread(nullptr, 0, emt_thread, emt, 0, nullptr);
+	return emt->thread != nullptr;
+}
+
+BOOL rdpemt_start_custom(rdpEmt* emt, const rdpTransportDatagramIo* io)
+{
+	WINPR_ASSERT(emt);
+	WINPR_ASSERT(io);
+
+	emt->datagrams = *io;
+	emt->started = GetTickCount64();
+	if (!rdpudp_connect_custom(emt->udp, io->Send, io->userContext, io->maxMtu))
 		return FALSE;
 
 	emt->thread = CreateThread(nullptr, 0, emt_thread, emt, 0, nullptr);

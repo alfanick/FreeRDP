@@ -119,6 +119,11 @@ FREERDP_LOCAL BOOL rdpudp_receive(rdpUdp* udp, BYTE* data, size_t length);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpudp_receive_datagram(rdpUdp* udp, BYTE* data, size_t length);
 
+/** Pull one bounded batch into the socket's existing scratch space before rdpudp_check(). */
+typedef int (*rdpUdpReadFn)(void* custom, BYTE* data, size_t capacity);
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpudp_read_custom(rdpUdp* udp, rdpUdpReadFn readFn, void* custom);
+
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL SOCKET rdpudp_get_socket(const rdpUdp* udp);
 

@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Multitransport tunnel ([MS-RDPEMT]) over reliable RDP-UDP
@@ -26,6 +27,7 @@
 
 #include <freerdp/config.h>
 #include <freerdp/api.h>
+#include <freerdp/transport_io.h>
 #include "gateway/gateway.h"
 #if defined(WITH_RDPEUDP)
 #include "udplistener.h"
@@ -91,6 +93,9 @@ FREERDP_LOCAL rdpEmt* rdpemt_new(wLog* log, UINT32 requestId, const BYTE* cookie
 
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL rdpemt_start(rdpEmt* emt, const struct sockaddr* addr, size_t addrlen);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdpemt_start_custom(rdpEmt* emt, const rdpTransportDatagramIo* io);
 
 /** Client: starts the tunnel over an [MS-TSGU] RDGUDP side channel to the RD Gateway. */
 WINPR_ATTR_NODISCARD
@@ -207,6 +212,13 @@ WINPR_ATTR_NODISCARD
 static inline BOOL rdpemt_start(WINPR_ATTR_UNUSED rdpEmt* emt,
                                 WINPR_ATTR_UNUSED const struct sockaddr* addr,
                                 WINPR_ATTR_UNUSED size_t addrlen)
+{
+	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static inline BOOL rdpemt_start_custom(WINPR_ATTR_UNUSED rdpEmt* emt,
+                                       WINPR_ATTR_UNUSED const rdpTransportDatagramIo* io)
 {
 	return FALSE;
 }

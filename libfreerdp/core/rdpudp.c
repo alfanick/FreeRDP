@@ -3459,6 +3459,23 @@ BOOL rdpudp_receive_datagram(rdpUdp* udp, BYTE* data, size_t length)
 	return TRUE;
 }
 
+BOOL rdpudp_read_custom(rdpUdp* udp, rdpUdpReadFn readFn, void* custom)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(readFn);
+
+	for (size_t n = 0; n < RDPUDP_INPUT_BUDGET; n++)
+	{
+		const int length = readFn(custom, udp->recvBuffer, sizeof(udp->recvBuffer));
+		if (length == 0)
+			break;
+		if ((length < 0) || ((size_t)length > sizeof(udp->recvBuffer)) ||
+		    !rdpudp_receive_datagram(udp, udp->recvBuffer, (size_t)length))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 BOOL rdpudp_receive(rdpUdp* udp, BYTE* data, size_t length)
 {
 	if (!rdpudp_receive_datagram(udp, data, length))

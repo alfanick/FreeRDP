@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * Network Transport Layer
@@ -159,6 +160,9 @@ FREERDP_LOCAL int transport_write(rdpTransport* transport, wStream* s);
 WINPR_ATTR_NODISCARD
 FREERDP_LOCAL BOOL transport_get_public_key(rdpTransport* transport, const BYTE** data,
                                             DWORD* length);
+
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL const rdpTransportDatagramIo* transport_get_datagram_io(const rdpTransport* transport);
 
 /** The address of the server when the main connection runs directly over TCP. */
 WINPR_ATTR_NODISCARD

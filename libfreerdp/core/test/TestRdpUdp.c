@@ -1,3 +1,4 @@
+/* Modified by the Console RDP project, 2026. */
 /**
  * FreeRDP: A Remote Desktop Protocol Implementation
  * RDP-UDP transport unit test
@@ -2806,6 +2807,71 @@ fail:
 	return rc;
 }
 
+/* One-slot in-memory datagram channel. Exercise the same handshake and
+ * reliability state as a socket, without creating a socket at either end. */
+typedef struct
+{
+	BYTE data[2048];
+	size_t length;
+	BOOL closed;
+} PacketChannel;
+
+static BOOL packet_send(void* custom, const BYTE* data, size_t length)
+{
+	PacketChannel* channel = custom;
+	if (channel->closed || channel->length || (length > sizeof(channel->data)))
+		return FALSE;
+	memcpy(channel->data, data, length);
+	channel->length = length;
+	return TRUE;
+}
+
+static int packet_read(void* custom, BYTE* data, size_t capacity)
+{
+	PacketChannel* channel = custom;
+	const size_t length = channel->length;
+	if (channel->closed || (length > capacity))
+		return -1;
+	memcpy(data, channel->data, length);
+	channel->length = 0;
+	return (int)length;
+}
+
+static BOOL custom_datagram_transport(void)
+{
+	BOOL rc = FALSE;
+	BYTE hash[32] = WINPR_C_ARRAY_INIT;
+	PacketChannel incoming = WINPR_C_ARRAY_INIT;
+	PacketChannel outgoing = WINPR_C_ARRAY_INIT;
+	ServerSent received = WINPR_C_ARRAY_INIT;
+	rdpUdp* client = rdpudp_new(WLog_Get(TAG), hash, server_on_receive, &received);
+	rdpUdp* server = rdpudp_new(WLog_Get(TAG), nullptr, server_on_receive, &received);
+	CHECK(client && server);
+	CHECK(rdpudp_connect_custom(client, packet_send, &outgoing, 1200));
+	CHECK(outgoing.length == 1200);
+	CHECK(rdpudp_accept(server, packet_send, &incoming, outgoing.data, outgoing.length));
+	outgoing.length = 0;
+	CHECK(incoming.length == 1200);
+	CHECK(rdpudp_read_custom(client, packet_read, &incoming));
+	CHECK(rdpudp_check(client));
+	CHECK(rdpudp_get_state(client) == RDPUDP_STATE_ESTABLISHED);
+	CHECK(rdpudp_get_version(client) == RDPUDP_PROTOCOL_VERSION_3);
+	CHECK(rdpudp_get_socket(client) == INVALID_SOCKET);
+	CHECK(rdpudp_send(server, hash, sizeof(hash)));
+	CHECK(rdpudp_check(server));
+	CHECK(rdpudp_read_custom(client, packet_read, &incoming));
+	CHECK(rdpudp_check(client));
+	CHECK(received.delivered == 1);
+	CHECK(rdpudp_read_custom(client, packet_read, &incoming)); /* empty */
+	incoming.closed = TRUE;
+	CHECK(!rdpudp_read_custom(client, packet_read, &incoming));
+	rc = TRUE;
+fail:
+	rdpudp_free(server);
+	rdpudp_free(client);
+	return rc;
+}
+
 typedef struct
 {
 	const char* name;
@@ -2813,6 +2879,7 @@ typedef struct
 } TestCase;
 
 static const TestCase cases[] = {
+	{ "custom_datagram_transport", custom_datagram_transport },
 	{ "syn_offers_version_3_with_the_cookie_hash", syn_offers_version_3_with_the_cookie_hash },
 	{ "syn_offers_version_2_without_a_cookie_hash", syn_offers_version_2_without_a_cookie_hash },
 	{ "dummy_packets_are_acknowledged_but_not_delivered",

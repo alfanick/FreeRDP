@@ -105,6 +105,8 @@ async function test(name) {
       switch (route.request().url()) {
         case origin:
           return route.fulfill({ contentType: 'text/html', body: '<canvas width="640" height="480"></canvas>' });
+        case origin + 'color.js':
+          return route.fulfill({ contentType: 'text/javascript', path: join(__dirname, '../static/color.js') });
         case origin + 'viewer.js':
           return route.fulfill({ contentType: 'text/javascript', body: source });
         default:

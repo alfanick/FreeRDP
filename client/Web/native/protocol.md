@@ -81,3 +81,26 @@ The check uses a private network namespace, an authenticated Xvfb display,
 temporary certificates and disposable credentials. It validates the pin,
 keyboard and pointer events, both Progressive paths, and H.264. Pass
 `--hevc` to also require an HEVC-capable server.
+
+## Desktop color regression check
+
+The worker forwards the encoder's original Annex B payloads. Before WebCodecs
+decodes them, both web paths mark Console RDP's 8-bit 4:2:0 sequence headers
+as full-range BT.709 with the sRGB transfer function. This preserves near-black
+and near-white desktop shades even when a video encoder omits the range or
+declares TV levels. The coded slices stay unchanged.
+
+Build the tiles bundle, follow the Playwright instructions in
+[`atomic.cjs`](../bench/atomic.cjs) and run the following from the repository root.
+
+```bash
+python3 -B client/Web/native/test_worker.py build-web/native/baseline --hevc --charts build-web/colors
+node client/Web/bench/colors.cjs build-web/colors chromium webkit
+```
+
+Add `--vaapi` to the first command to request hardware encoding with
+software fallback. These fixtures contain only the generated 24-bit and
+30-bit X11 charts and synthetic input updates. The browser check compares
+canvas samples with the X11 source, checks for clipped grayscale steps and
+reports unsupported decoder combinations separately. No desktop session or
+listening HTTP server is needed.

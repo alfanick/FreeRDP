@@ -399,7 +399,8 @@ static BOOL configure(freerdp* instance, const Config* config)
 	       SET(SupportDisplayControl, TRUE) && SET(DynamicResolutionUpdate, TRUE) &&
 	       SET(GfxProgressive, TRUE) && SET(GfxH264, (web.flags & 1) != 0) &&
 	       SET(GfxAVC444, FALSE) && SET(GfxAVC444v2, FALSE) &&
-	       SET(GfxCodecHEVC, (web.flags & 2) != 0) && SET(GfxCodecHEVC444, FALSE) &&
+	       /* advertise() uses browser capabilities. No local HEVC decoder is needed. */
+	       SET(GfxCodecHEVC, FALSE) && SET(GfxCodecHEVC444, FALSE) &&
 	       SET(GfxPlanar, TRUE) && NUM(GfxCapsFilter, 0) && SET(NetworkAutoDetect, TRUE) &&
 	       SET(AutoReconnectionEnabled, FALSE) && SET(SupportMultitransport, FALSE) &&
 	       SET(SupportMultitransportUdp, FALSE);

@@ -282,7 +282,9 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 	};
 	try
 	{
-		const data = HEAPU8.slice(src, src + size); /* EncodedVideoChunk copies; avoid SAB views */
+		let data = HEAPU8.slice(src, src + size); /* EncodedVideoChunk copies; avoid SAB views */
+		if (key && !gbr && Module['webFullRange'])
+			data = Module['webFullRange'](data, name.startsWith("hvc"));
 		d.decoder.decode(
 		    new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: d.ts++, data }));
 	}

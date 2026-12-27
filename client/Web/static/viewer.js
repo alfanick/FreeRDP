@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Gateway v1. Native FreeRDP owns the RDP session. The browser composites
 // its ordered drawing commands, decoding the server's original Annex B video.
+import { fullRange } from './color.js';
+
 const MAX_PIXELS = 16777216;
 const MAX_PACKET = 65 * 1024 * 1024;
 const MAX_PENDING = 96 * 1024 * 1024;
@@ -231,7 +233,8 @@ export class Viewer {
         this.reject = reject;
         timer = setTimeout(reject, 2000);
         this.decoder.decode(new EncodedVideoChunk({
-          type: key ? 'key' : 'delta', timestamp: this.timestamp++, data: bytes
+          type: key ? 'key' : 'delta', timestamp: this.timestamp++,
+          data: key ? fullRange(bytes, hevc) : bytes
         }));
       });
     } finally {

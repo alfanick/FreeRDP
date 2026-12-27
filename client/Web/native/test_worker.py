@@ -5,6 +5,7 @@
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -43,7 +44,27 @@ def send(sock, data):
     sock.sendall(struct.pack("<I", len(data)) + data)
 
 
-def session(build, binary, flags, wrong_pin=False):
+def chart(app, gc, depth):
+    # Full-range grayscale, saturated primaries/secondaries and desktop colors.
+    colors = [(v, v, v) for v in [0, 8, 16, 32, 64, 96, 128, 160, 192, 224, 235, 240, 248, 255]]
+    colors += [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 255), (0, 255, 255),
+               (255, 255, 0), (192, 48, 64), (43, 138, 211), (28, 35, 48), (224, 160, 116)]
+    samples = []
+    for i, rgb in enumerate(colors):
+        x, y = i % 8 * 160, i // 8 * 240
+        value = 0
+        for channel in rgb:
+            value = (value << (depth // 3)) | (channel if depth == 24 else (channel << 2 | channel >> 6))
+        gc.change(foreground=value)
+        app.fill_rectangle(gc, x, y, 160, 240)
+        raw = app.get_image(x + 80, y + 120, 1, 1, X.ZPixmap, 0xffffffff).data
+        if int.from_bytes(raw, sys.byteorder) & ((1 << depth) - 1) != value:
+            raise RuntimeError("X11 chart readback mismatch")
+        samples.append([x + 80, y + 120, *rgb])
+    return samples
+
+
+def session(build, binary, flags, wrong_pin=False, charts=None, depth=24):
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         def start(*cmd, **opts):
             process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, **opts)
@@ -57,17 +78,22 @@ def session(build, binary, flags, wrong_pin=False):
             DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent", PULSE_SERVER="unix:/nonexistent",
             PIPEWIRE_RUNTIME_DIR=directory,
         )
-        display, owner = xvfb(start, "1280x720x24")
+        display, owner = xvfb(start, f"1280x720x{depth}")
         source = isolated_display(display, owner)
         stack.callback(source.close)
         app = source.screen().root.create_window(
-            0, 0, 1280, 720, 0, 24, X.InputOutput, X.CopyFromParent, background_pixel=0,
+            0, 0, 1280, 720, 0, depth, X.InputOutput, X.CopyFromParent, background_pixel=0,
             event_mask=X.KeyPressMask | X.KeyReleaseMask | X.PointerMotionMask,
         )
         app.map()
         app.set_input_focus(X.RevertToParent, X.CurrentTime)
         source.sync()
         gc = app.create_gc(foreground=0xFF7F22)
+
+        if charts:
+            samples = chart(app, gc, depth)
+            (charts / "samples.json").write_text(json.dumps(samples))
+            fixture = stack.enter_context((charts / f"x{depth}-{flags}.bin").open("wb"))
 
         password = secrets.token_hex(16)
         (work / "SAM").write_bytes(run(
@@ -89,7 +115,8 @@ def session(build, binary, flags, wrong_pin=False):
             "/bind-address:127.0.0.1", "/sec:nla", f"/sam-file:{work}/SAM", "+auth",
             "+may-view", "+may-interact", "/max-connections:1",
             env=dict(os.environ, DISPLAY=display, FREERDP_SHADOW_ADAPTIVE="1",
-                     FREERDP_SHADOW_KBPS="250000", FREERDP_SHADOW_INTERFACE="lo", FREERDP_SHADOW_CURSOR="1",
+                     FREERDP_SHADOW_KBPS="250000",
+                     FREERDP_SHADOW_INTERFACE="lo", FREERDP_SHADOW_CURSOR="1",
                      FREERDP_SHADOW_EXPERIMENTAL_CODEC="hevc" if flags == 3 else "off",
                      FREERDP_SHADOW_UDP="0"),
         )
@@ -120,6 +147,8 @@ def session(build, binary, flags, wrong_pin=False):
             seen.add(op)
             if op == 10:
                 raise RuntimeError(msg[1:])
+            if charts and op not in (7, 9):
+                fixture.write(struct.pack("<I", len(msg)) + msg)
             if op == 4:
                 w, h = struct.unpack_from("<HH", msg, 5)
                 rgba = zlib.decompress(msg[9:])
@@ -140,7 +169,7 @@ def session(build, binary, flags, wrong_pin=False):
                     for event in [(1, 0x800, 100, 160), (2, 0, 0x1E, 0), (2, 0x8000, 0x1E, 0)]:
                         send(local, struct.pack("<4H", *event))
                 app.draw_text(gc, 20, 80, f"RDP test {frames}")
-                app.fill_rectangle(gc, 30 * frames, 100, 90, 320)
+                app.fill_rectangle(gc, 30 * frames, 100, 90, 8 if charts else 320)
                 source.sync()
                 while source.pending_events():
                     events.add(source.next_event().type)
@@ -150,7 +179,7 @@ def session(build, binary, flags, wrong_pin=False):
             raise RuntimeError(f"flags {flags}: incomplete session, saw {seen}")
         if not {X.MotionNotify, X.KeyPress, X.KeyRelease} <= events:
             raise RuntimeError(f"missing input event, saw {events}")
-        print(f"ok: flags {flags}, opcodes {sorted(seen)}, input and disconnect")
+        print(f"ok: X11 depth {depth}, flags {flags}, opcodes {sorted(seen)}, input and disconnect")
 
 
 def main():
@@ -158,6 +187,8 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("--hevc", action="store_true")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-web/web-native")
+    parser.add_argument("--vaapi", action="store_true", help="allow server hardware encoding")
+    parser.add_argument("--charts", type=Path, help="save synthetic viewer frames for colors.cjs")
     parser.add_argument("--parent-net", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ns = os.readlink("/proc/self/ns/net")
@@ -171,11 +202,16 @@ def main():
     for name in list(os.environ):
         if name.startswith("FREERDP_SHADOW_") or name in ("DISPLAY", "WAYLAND_DISPLAY"):
             del os.environ[name]
+    if args.vaapi:
+        os.environ["FREERDP_SHADOW_HWACCEL"] = "auto"
     build = args.build.resolve()
     os.environ["LD_LIBRARY_PATH"] = ":".join(sorted({str(p.parent) for p in build.rglob("*.so.3")}))
     session(build, args.worker, 1, wrong_pin=True)
-    for flags in [0, 4, 1] + ([3] if args.hevc else []):
-        session(build, args.worker, flags)
+    if args.charts:
+        args.charts.mkdir(exist_ok=True, parents=True)
+    for depth in ([24, 30] if args.charts else [24]):
+        for flags in [0, 4, 1] + ([3] if args.hevc else []):
+            session(build, args.worker, flags, charts=args.charts, depth=depth)
 
 
 if __name__ == "__main__":

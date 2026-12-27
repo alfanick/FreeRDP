@@ -178,5 +178,8 @@ Sizes exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`
 for per-file sizes. The full client's graphics and input code is shared
 with the viewer where possible. Desktop Chromium, Firefox and Linux WebKit
-were exercised against synthetic displays. iPadOS Firefox, Safari and
-actual touch hardware still need real-device testing.
+were exercised against synthetic displays. An iPad LAN session using
+the default viewer negotiated hardware HEVC and changed the physical
+desktop from 2752×1792 to 2064×2480 and back. This confirms the display
+path on one device. Browser-specific input and color accuracy are covered
+by the [focused tests](bench/README.md#ipad-regressions).

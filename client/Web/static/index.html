@@ -13,7 +13,7 @@
 <body data-state="connecting">
   <main id="viewport">
     <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
-    <textarea id="typing" aria-label="Type on remote desktop" tabindex="-1"
+    <textarea id="typing" aria-label="Type on remote desktop" tabindex="-1" inputmode="none"
       autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
   </main>
   <section id="message" role="status">
@@ -56,7 +56,8 @@
         <dt>Graphics</dt><dd id="codec"></dd>
         <dt>Encoder</dt><dd id="encoder"></dd>
         <dt>Decoder</dt><dd id="decoder"></dd>
-        <dt>Display</dt><dd id="resolution"></dd>
+        <dt>RDP display</dt><dd id="resolution"></dd>
+        <dt>Desktop</dt><dd id="layout"></dd>
         <dt>Frames</dt><dd id="fps"></dd>
         <dt>Receiving</dt><dd id="rate"></dd>
       </dl>

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Relay } from './relay.js';
+import { viewportController } from './viewport.js';
+import { fullRange } from './color.js';
 import { enableInput } from './input.js';
 
 const token = location.hash.slice(1);
@@ -22,8 +24,12 @@ const stats = {
   format: '', preference: '', mbps: 0, encoder: '', hardware: null,
   udp_gfx: 0, udp_ready: false, rdp_transport: '', negotiated_codec: '', rtt_ms: null, relay_rtt_ms: null
 };
-let client, relay, scratch, image, releaseKeys, resizeTimer, interval, startupTimer, stopTimer;
-let receivePtr = 0, finished = false, cleanup, requested = [];
+let client, relay, scratch, image, releaseKeys, interval, startupTimer, stopTimer;
+let receivePtr = 0, finished = false, cleanup;
+
+const display = viewportController(viewport, canvas, byId('typing'), (width, height) => {
+  if (!finished && !stopTimer) client._web_display(width, height);
+});
 
 function publish() {
   window.consoleRDPStats = Object.freeze({ ...stats });
@@ -41,6 +47,10 @@ function publish() {
   byId('decoder').textContent = stats.format ? 'WebCodecs · ' + stats.format :
     stats.tiles ? 'Progressive · WASM' : viewer ? 'Canvas' : 'WASM';
   byId('resolution').textContent = stats.width + ' × ' + stats.height;
+  byId('layout').textContent = stats.capture_width && stats.capture_height ?
+    stats.capture_width + ' × ' + stats.capture_height + (stats.dynamic_exact ? ' · exact' :
+      stats.dynamic_reason === 'resizing' ? ' · resizing' :
+      stats.dynamic_reason === 'aligned' ? ' · aligned' : ' · scaled') : '—';
   byId('fps').textContent = stats.fps + ' fps';
   byId('rate').textContent = stats.mbps.toFixed(2) + ' Mbps';
 }
@@ -61,7 +71,7 @@ async function end(message, failed = false, retry = true) {
   finished = true;
   clearTimeout(stopTimer);
   clearTimeout(startupTimer);
-  clearTimeout(resizeTimer);
+  display.close();
   clearInterval(interval);
   client?._web_stop();
   cleanup = relay?.close();
@@ -99,7 +109,7 @@ async function tileFailed() {
 function toggle(show) {
   byId('tools').hidden = !show;
   byId('toggle').setAttribute('aria-expanded', String(show));
-  if (!show && !finished) canvas.focus({ preventScroll: true });
+  if (!show && !finished && document.activeElement !== byId('typing')) canvas.focus({ preventScroll: true });
 }
 
 byId('toggle').onclick = () => toggle(byId('tools').hidden);
@@ -119,7 +129,6 @@ byId('disconnect').onclick = () => {
   client._web_stop();
 };
 byId('reconnect').onclick = reload;
-byId('keyboard').onclick = () => toggle(false);
 const root = document.documentElement;
 byId('fullscreen').hidden = !(document.fullscreenEnabled || document.webkitFullscreenEnabled);
 byId('fullscreen').onclick = async () => {
@@ -133,40 +142,11 @@ byId('fullscreen').onclick = async () => {
 canvas.addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
 window.addEventListener('pagehide', () => end('Disconnected from the desktop.'));
 
-// Shadow accepts even widths, a maximum of 8192 per side and 16 MiPixels.
-// Stay within a 4K pixel budget to bound memory on mobile browsers.
-function displaySize() {
-  const w = Math.max(1, viewport.clientWidth), h = Math.max(1, viewport.clientHeight);
-  const scale = Math.min(devicePixelRatio || 1, 8192 / Math.max(w, h), Math.sqrt(3840 * 2160 / (w * h)));
-  return [w, h].map(d => Math.max(200, 2 * Math.round(d * scale / 2)));
-}
-
-function fit() {
-  if (!canvas.width || !canvas.height) return;
-  const scale = Math.min(viewport.clientWidth / canvas.width, viewport.clientHeight / canvas.height);
-  canvas.style.width = canvas.width * scale + 'px';
-  canvas.style.height = canvas.height * scale + 'px';
-}
-
-function resize() {
-  fit();
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    if (finished || !stats.paints || document.activeElement === byId('typing')) return;
-    const [width, height] = displaySize();
-    if (width === requested[0] && height === requested[1]) return;
-    requested = [width, height];
-    client._web_display(width, height);
-  }, 400);
-}
-window.addEventListener('resize', resize);
-byId('typing').addEventListener('blur', resize);
-
 function webResize(w, h) {
   if (finished || w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) return;
   canvas.width = stats.width = w;
   canvas.height = stats.height = h;
-  fit();
+  display.fit();
   publish();
 }
 
@@ -193,8 +173,8 @@ function painted(codec) {
   if (++stats.paints === 1) {
     clearTimeout(startupTimer);
     state('connected', '');
-    releaseKeys = enableInput(client, canvas, byId('typing'), byId('keyboard'));
-    resize();
+    releaseKeys = enableInput(client, canvas, byId('typing'), byId('keyboard'), () => toggle(false));
+    display.connected();
   }
 }
 
@@ -240,7 +220,9 @@ function startStats() {
       // and cannot describe the HTTP or WebRTC path from this browser.
       stats.relay_rtt_ms = Math.round(performance.now() - sent);
       for (const field of ['tcpRx', 'tcpTx', 'udpRx', 'udpTx', 'uptime', 'udp_gfx', 'udp_ready',
-                           'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms']) {
+                           'rdp_transport', 'negotiated_codec', 'encoder', 'hardware', 'rtt_ms',
+                           'capture_width', 'capture_height', 'requested_width', 'requested_height',
+                           'dynamic_exact', 'dynamic_reason', 'resize_ms']) {
         if (field in report) stats[field] = report[field];
       }
       // An open channel or a UDP handshake alone does not carry desktop frames.
@@ -272,7 +254,7 @@ function receive(udp, bytes) {
 async function probe(name, hardware) {
   if (codec === 'progressive' || typeof VideoDecoder !== 'function' ||
       typeof EncodedVideoChunk !== 'function') return false;
-  const [codedWidth, codedHeight] = displaySize();
+  const [codedWidth, codedHeight] = display.fit() || [1920, 1080];
   for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
     try {
       const support = await VideoDecoder.isConfigSupported({
@@ -347,7 +329,7 @@ async function start() {
     else end('Lost the connection to the desktop.', true);
   });
   const callbacks = {
-    webHardware, webPaint, webResize, webCursor, webStatus, webStats,
+    webFullRange: fullRange, webHardware, webPaint, webResize, webCursor, webStatus, webStats,
     webSend: (udp, bytes) => relay.send(udp, bytes),
     webDecoder: (name, format, preference) => {
       stats.format = format || 'VideoFrame';
@@ -367,7 +349,8 @@ async function start() {
     if (!receivePtr) return end('Could not allocate the receive buffer.', true);
   }
   state('connecting', 'Opening the desktop link…');
-  requested = displaySize();
+  const requested = await display.initialSize();
+  if (finished || !requested) return;
   const [width, height] = requested;
   const transport = mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
     mode === 'auto' || mode === 'udp' ? 'auto' : 'stream';

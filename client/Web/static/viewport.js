@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+// Keep fitting the canvas during browser UI animations. Only settled changes
+// should cause a modeset on the physical desktop.
+export function viewportController(viewport, canvas, keyboard, send) {
+  const vv = window.visualViewport;
+  const mobile = navigator.maxTouchPoints > 0 || matchMedia('(any-pointer: coarse)').matches;
+  let timer, observer, stopped = false, active = false, firstFrameAt = 0;
+  let requested, lastWidth = 0, lastHeight = 0, changedAt = performance.now();
+  const initial = changedAt;
+
+  function measure() {
+    const zoom = vv && Math.abs(vv.scale - 1) > 0.01;
+    const visible = vv && !zoom && vv.width > 0 && vv.height > 0;
+    const w = visible ? vv.width : window.innerWidth;
+    const h = visible ? vv.height : window.innerHeight;
+    if (lastWidth !== w || lastHeight !== h) {
+      changedAt = performance.now();
+      lastWidth = w;
+      lastHeight = h;
+    }
+    // Fixed inset:0 can still describe the layout viewport under iPadOS
+    // browser controls. Pointer coordinates use the resulting canvas bounds.
+    viewport.style.width = w + 'px';
+    viewport.style.height = h + 'px';
+    viewport.style.left = (visible ? vv.offsetLeft : 0) + 'px';
+    viewport.style.top = (visible ? vv.offsetTop : 0) + 'px';
+    if (canvas.width && canvas.height && w > 0 && h > 0) {
+      const ratio = Math.min(w / canvas.width, h / canvas.height);
+      canvas.style.width = canvas.width * ratio + 'px';
+      canvas.style.height = canvas.height * ratio + 'px';
+    }
+    if (zoom || w < 1 || h < 1 || document.hidden) return null;
+    const scale = Math.min(devicePixelRatio || 1, 8192 / Math.max(w, h),
+      Math.sqrt(3840 * 2160 / (w * h)));
+    const size = [w, h].map(d => Math.max(200, 2 * Math.round(d * scale / 2)));
+    // A physical keyboard can also focus the textarea. Only suppress a
+    // same-width shrink consistent with an actual software keyboard.
+    if (requested && keyboard.inputMode === 'text' && document.activeElement === keyboard &&
+        Math.abs(size[0] - requested[0]) <= 2 &&
+        (h < window.innerHeight * 0.8 || size[1] < requested[1] * 0.8)) return null;
+    return size;
+  }
+
+  function resize() {
+    if (stopped) return;
+    const size = measure();
+    clearTimeout(timer);
+    if (!size || !active || size.every((v, i) => requested[i] === v)) return;
+    const toolbar = mobile && Math.abs(size[0] - requested[0]) <= 2 &&
+      Math.abs(size[1] - requested[1]) <= 100 * devicePixelRatio &&
+      !document.fullscreenElement && !document.webkitFullscreenElement;
+    // On iPad the first paint can itself hide part of the browser chrome.
+    // Avoid racing the desktop's initial monitor configuration and focus.
+    const deadline = toolbar ? Math.max(changedAt + 1400, firstFrameAt + 3500) : changedAt + 400;
+    const wait = deadline - performance.now();
+    if (wait > 0) {
+      timer = setTimeout(resize, Math.ceil(wait));
+      return;
+    }
+    requested = size;
+    send(...size);
+  }
+
+  const events = [[window, 'resize'], [window, 'orientationchange'], [vv, 'resize'],
+    [vv, 'scroll'], [keyboard, 'blur'], [document, 'visibilitychange'],
+    [document, 'fullscreenchange'], [document, 'webkitfullscreenchange']];
+  for (const [target, event] of events) target?.addEventListener(event, resize);
+  if (window.ResizeObserver) {
+    observer = new ResizeObserver(resize);
+    observer.observe(document.documentElement);
+  }
+  return {
+    async initialSize() {
+      // The first reported iPad height is often short-lived. Coalesce
+      // toolbar changes while codec probes and the module download run.
+      while (!stopped) {
+        const size = measure();
+        const now = performance.now();
+        if (size && (!mobile || now - initial >= 2400 ||
+            (now - initial >= 1100 && now - changedAt >= 350))) {
+          requested = size;
+          return size;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    },
+    connected() {
+      firstFrameAt = performance.now();
+      active = true;
+      resize();
+    },
+    fit: measure,
+    close() {
+      stopped = true;
+      clearTimeout(timer);
+      observer?.disconnect();
+      for (const [target, event] of events) target?.removeEventListener(event, resize);
+    }
+  };
+}

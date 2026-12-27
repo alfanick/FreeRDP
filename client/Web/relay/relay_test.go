@@ -85,6 +85,9 @@ type response struct {
 	TCPRx, TCPTx, UDPRx, UDPTx uint64
 	UDPGfx                     *uint64 `json:"udp_gfx"`
 	RDPTransport               string  `json:"rdp_transport"`
+	CaptureWidth               uint32  `json:"capture_width"`
+	RequestedWidth             uint32  `json:"requested_width"`
+	DynamicReason              string  `json:"dynamic_reason"`
 }
 
 func post(t *testing.T, r *relay, path string, body any, want int) response {
@@ -284,10 +287,13 @@ func TestShadowUDPStats(t *testing.T) {
 		buf := make([]byte, 64)
 		n, from, err := c.ReadFromUnix(buf)
 		if err == nil && string(buf[:n]) == "status" {
-			c.WriteToUnix([]byte(`{"transport":"UDP","udp_ready":true,"udp_sent":9876543210,"udp_gfx":4981237654,"udp_camera":108,"hardware":true,"codec":"HEVC420"}`), from)
+			c.WriteToUnix([]byte(`{"transport":"UDP","udp_ready":true,"udp_sent":9876543210,"udp_gfx":4981237654,"udp_camera":108,"hardware":true,"codec":"HEVC420","requested_width":2752,"requested_height":1792,"capture_width":3840,"capture_height":2160,"dynamic_exact":false,"dynamic_reason":"provider_rejected"}`), from)
 		}
 	}()
 	stats := post(t, r, "stats", request, 200)
+	if stats.CaptureWidth != 3840 || stats.RequestedWidth != 2752 || stats.DynamicReason != "provider_rejected" {
+		t.Fatal("lost actual capture geometry on fallback")
+	}
 	if stats.RDPTransport != "UDP" || stats.UDPGfx == nil || *stats.UDPGfx != 4981237654 || stats.UDPRx != 0 {
 		t.Fatal("RDP graphics bytes must come from the shadow control socket")
 	}

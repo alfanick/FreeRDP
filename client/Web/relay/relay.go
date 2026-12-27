@@ -10,6 +10,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -70,6 +71,7 @@ type session struct {
 	worker                     *worker
 	opened, tcp, udp           atomic.Bool
 	tcpRx, tcpTx, udpRx, udpTx atomic.Uint64
+	lastLayout                 atomic.Value
 }
 
 func (r *relay) reserve(kind string, native *worker) *session {
@@ -138,7 +140,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		if r.public {
 			switch name {
-			case "index.html", "client.js", "viewer.js", "input.js", "relay.js", "style.css", "tiles.js", "tiles.wasm":
+			case "index.html", "client.js", "viewer.js", "input.js", "relay.js", "viewport.js", "color.js", "style.css", "tiles.js", "tiles.wasm":
 			default:
 				http.NotFound(w, req)
 				return
@@ -289,9 +291,28 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			"tcpRx": s.tcpRx.Load(), "tcpTx": s.tcpTx.Load(), "udpRx": s.udpRx.Load(), "udpTx": s.udpTx.Load(),
 		}
 		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
+			// A perfectly sized GFX canvas can still be showing a scaled
+			// fallback. Report the source and target once per layout change.
+			// Shadow publishes the request before changing the capture area.
+			// Don't attribute the previous exact result to the new dimensions.
+			if string(status["dynamic_exact"]) == "true" &&
+				(string(status["requested_width"]) != string(status["capture_width"]) ||
+					string(status["requested_height"]) != string(status["capture_height"])) {
+				status["dynamic_exact"] = json.RawMessage("false")
+				status["dynamic_reason"] = json.RawMessage(`"resizing"`)
+			}
+			if len(status["requested_width"]) != 0 && len(status["capture_width"]) != 0 {
+				layout := string(status["requested_width"]) + "x" + string(status["requested_height"]) +
+					", capture " + string(status["capture_width"]) + "x" + string(status["capture_height"]) +
+					", exact=" + string(status["dynamic_exact"]) + ", reason=" + string(status["dynamic_reason"])
+				if s.lastLayout.Swap(layout) != layout {
+					log.Printf("Display request %s, graphics=%s, encoder=%s", layout, status["negotiated_codec"], status["encoder"])
+				}
+			}
 			// Count real RDP graphics bytes only. A browser-side datagram or
 			// a successful UDP handshake doesn't establish graphics routing.
-			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms"} {
+			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms",
+				"capture_width", "capture_height", "requested_width", "requested_height", "dynamic_exact", "dynamic_reason", "resize_ms"} {
 				if v, ok := status[key]; ok {
 					if key == "transport" {
 						key = "rdp_transport"

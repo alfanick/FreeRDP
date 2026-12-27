@@ -47,6 +47,20 @@ configuration. If WebRTC setup fails, the relay can open a WebSocket.
 RDP-UDP is negotiated independently and may stay on TCP. Loss of an
 established channel can require reconnecting.
 
+Live resizing is automatic. On a tablet, the page waits for the visible
+viewport to settle before its initial request. Small toolbar changes get
+a longer delay than rotation. Opening the software keyboard fits the image
+locally while keeping the desktop layout. A hardware keyboard can keep
+typing after rotation. Tap the desktop to restore focus if the browser
+has intercepted a shortcut.
+
+Compare **RDP display** with **Desktop** in the connection panel. The first
+is the graphics surface. The second comes from the actual capture area.
+An exact match means the desktop changed size. A scaled fallback may have
+the right number of RDP pixels even while the physical desktop stayed at
+its original resolution. The launcher logs these dimensions and the
+server's reason on changes, without logging keys or screen contents.
+
 The connection panel distinguishes the browser transport from the RDP
 transport. UDP readiness alone does not count as UDP graphics. Look for
 graphics bytes on the UDP tunnel. The browser round trip times the stats
@@ -97,6 +111,10 @@ relay, so WebRTC UDP does not prove a direct physical network route.
   a download. The viewer applies a frame's scroll copies, tile repairs and
   video together before acknowledging presentation. Planar updates and
   compatibility fallback use compressed RGBA rectangles.
+* Console RDP produces full-range BT.709 video from sRGB pixels. If a
+  sequence header omits the range or declares limited range, both clients
+  repair the metadata before WebCodecs decodes the image. This preserves
+  shadow and highlight detail without re-encoding the video.
 * The full WASM client runs FreeRDP, WinPR and the required OpenSSL code
   inside the tab. It receives **only the disposable credentials** after
   the relay accepts the link. RDP security still runs inside the browser
@@ -153,8 +171,8 @@ Measured cold assets with this build, in bytes
 
 | Client | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| Viewer including tile decoder | 326,964 | 118,185 | 101,024 |
-| Full FreeRDP including page | 3,115,041 | 1,285,546 | 1,061,249 |
+| Viewer including tile decoder | 340,929 | 123,404 | 105,437 |
+| Full FreeRDP including page | 3,129,016 | 1,290,774 | 1,065,708 |
 
 Sizes exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`

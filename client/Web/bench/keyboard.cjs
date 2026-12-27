@@ -50,6 +50,7 @@ async function check(browser, touch) {
         case origin + 'style.css': return route.fulfill({ contentType: 'text/css', body: asset('style.css') });
         case origin + 'input.js': return route.fulfill({ contentType: 'text/javascript', body: asset('input.js') });
         case origin + 'viewer.js': return route.fulfill({ contentType: 'text/javascript', body: asset('viewer.js') });
+        case origin + 'color.js': return route.fulfill({ contentType: 'text/javascript', body: asset('color.js') });
         default: return route.abort();
       }
     });

@@ -2,20 +2,24 @@
 
 **Start with the gateway viewer over WebSocket on Wi-Fi.** It had the
 lowest median key-to-pixel delay of the browser paths on the LAN profile.
-The entire cold client is about 99 KiB Brotli. It keeps RDP credentials,
+The current cold client is about 103 KiB Brotli. It keeps RDP credentials,
 NLA and the local RDP TLS connection on the host. The same browser path
 works with a TCP-only reverse proxy.
 
 **Try full WASM over WebSocket for high jitter.** Its 5G typing p95 was
 342 ms and it kept scrolling at nearly 30 FPS. On the unstable profile
 it recovered from congestion more consistently than the gateway.
-This costs about 1.01 MiB Brotli and retains the additional RDP security
+This costs about 1.02 MiB Brotli and retains the additional RDP security
 layer. The real RDP-UDP experiment worked but the extra datagram path
 had only 4 FPS on LAN for this video workload. The comparison changes
 packetization, delivery, buffering, CPU work and placement of the RDP
 endpoint together. It cannot isolate the cost of encryption.
 
 ## Results
+
+These timings and image measurements predate the iPad keyboard, viewport
+and video range fixes. The still-image column reflects that earlier build.
+See the focused checks below for current color accuracy.
 
 These are medians of completed trials, including the median of the
 per-run p95 values. Read [the raw scene data](results.csv) alongside the
@@ -132,6 +136,25 @@ remain in the manifest with a nonzero exit code. The client is experimental.
   anchored at the lower right. Chromium and Firefox exercised H.264,
   Linux WebKit exercised HEVC, and the server reported VAAPI. Browser
   codec availability and actual hardware decoding depend on the device.
+
+## iPad regressions
+
+* `node client/Web/bench/viewport.mjs` replays the observed 1376×876 to
+  1376×896 CSS pixel transition at 2× density. It checks startup timing,
+  keyboard visibility, a persistent height change, portrait and shutdown.
+* [Keyboard tests](keyboard.cjs) exercise editable focus on touch devices,
+  physical keys, software input, composition and key releases.
+* [Color checks](colors.cjs) use synthetic 24- and 30-bit X11 charts.
+  Before range correction, video lost near-black and near-white steps.
+  After correction, Chromium H.264 and Linux WebKit HEVC preserved the
+  grayscale steps with a maximum channel error of 4/255 on the chart
+  using software and AMD VAAPI. Progressive measured within 2/255.
+* On an isolated 30-bit Xorg display with two outputs, Linux WebKit reached
+  2752×1792, 2752×1752, 2752×1792, 1792×2752 and 2752×1792 again. The
+  test checked both the graphics size and actual capture size. A synthetic
+  X11 window received all six expected keystrokes across rotation. The
+  primary returned to 3840×2160 on disconnect. This dummy driver required
+  an advertised portrait timing. Real monitor capabilities can differ.
 
 ## Reproduce
 

@@ -2,7 +2,7 @@
 
 **Start with the gateway viewer over WebSocket on Wi-Fi.** It had the
 lowest median key-to-pixel delay of the browser paths on the LAN profile.
-The current cold client is about 106 KiB Brotli. It keeps RDP credentials,
+The current cold client is about 107 KiB Brotli. It keeps RDP credentials,
 NLA and the local RDP TLS connection on the host. The same browser path
 works with a TCP-only reverse proxy.
 
@@ -139,6 +139,10 @@ remain in the manifest with a nonzero exit code. The client is experimental.
 
 ## iPad regressions
 
+* `node --test client/Web/bench/webcodecs.cjs` checks video copies with
+  shared and private destinations, including padded and odd-sized planes.
+  [Recovery tests](recovery.cjs) simulate a decoder failure in Chromium
+  and WebKit and check that switching to the viewer requires a tap.
 * `node client/Web/bench/viewport.mjs` replays the observed 1376×876 to
   1376×896 CSS pixel transition at 2× density. It checks startup timing,
   keyboard visibility, a persistent height change, portrait and shutdown.

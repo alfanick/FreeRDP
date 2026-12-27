@@ -29,6 +29,17 @@ that launcher run. Private mode uses Tailscale Serve on HTTPS 7443,
 requires tailnet connectivity and stops if the port is already configured.
 The site never asks you to enter the installed server password.
 
+The launcher prints the private link and QR code, then a short connection
+summary with the browser, OS, browser transport, RDP transport and graphics
+encoding. Browser and OS names are best estimates. Some iPad browsers
+identify themselves as Safari on macOS. The summary reports RDP over UDP
+only after the server has sent graphics on that tunnel.
+
+For diagnostics run `./run_web --mode udp --log-level debug`. The available
+levels are `error`, `warn`, `info`, `debug` and `trace`. The relay uses short
+failure categories and transport counters. Keep launch output private at
+every level because the URL and QR code grant access to the session.
+
 ### Choosing a path
 
 | Command | RDP endpoint | Desktop traffic between browser and host |
@@ -46,6 +57,10 @@ writes the selected mode into the URL, so changing modes needs no iPad
 configuration. If WebRTC setup fails, the relay can open a WebSocket.
 RDP-UDP is negotiated independently and may stay on TCP. Loss of an
 established channel can require reconnecting.
+If the full client stops, **Use lightweight viewer** opens a new connection
+with the native gateway and WebSocket. The page waits for a tap before
+starting another RDP session. If the browser itself discarded the tab,
+reopen the original private link.
 
 Live resizing is automatic. On a tablet, the page waits for the visible
 viewport to settle before its initial request. Small toolbar changes get
@@ -73,7 +88,7 @@ Compare **RDP display** with **Desktop** in the connection panel. The first
 is the graphics surface. The second comes from the actual capture area.
 An exact match means the desktop changed size. A scaled fallback may have
 the right number of RDP pixels even while the physical desktop stayed at
-its original resolution. The launcher logs these dimensions and the
+its original resolution. With `--log-level debug` the launcher logs these dimensions and the
 server's reason on changes, without logging keys or screen contents.
 
 The connection panel distinguishes the browser transport from the RDP
@@ -136,8 +151,9 @@ relay, so WebRTC UDP does not prove a direct physical network route.
   transport in these modes. The stream and datagram callbacks are separate.
   RDP-UDP keeps its own sequencing, reliability and tunnel security. The
   1132-byte RDP-UDP limit fits one SCTP data chunk in this setup.
-* WebCodecs probes HEVC and H.264 support. An actual decode failure can
-  reconnect using the next codec. Progressive and lossless updates work
+* WebCodecs probes HEVC and H.264 support. If the browser rejects a video
+  copy to shared WASM memory, the decoder retries with a reusable private
+  buffer. A viewer decode failure offers another codec. Progressive and lossless updates work
   without WebCodecs. For diagnosis insert `&codec=h264`, `&codec=progressive`
   or `&tiles=off` before the # in a printed mode URL.
 * Viewport size uses device pixel ratio within the server's supported
@@ -186,8 +202,8 @@ Measured cold assets with this build, in bytes
 
 | Client | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
-| Viewer including tile decoder | 350,524 | 127,005 | 108,450 |
-| Full FreeRDP including page | 3,138,611 | 1,294,375 | 1,068,721 |
+| Viewer including tile decoder | 355,169 | 128,378 | 109,676 |
+| Full FreeRDP including page | 3,144,501 | 1,296,264 | 1,069,243 |
 
 Sizes exclude the host worker, relay, HTTP headers and session traffic.
 The build checks each Brotli payload against 2 MiB. See `build-web/build.log`

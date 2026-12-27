@@ -94,6 +94,7 @@ body:not([data-state=connected]) #key-panel,
   box-shadow: 0 -4px 16px #0005;
 }
 #key-panel.open label { font-size: 14px; padding-left: 6px; }
+#key-count { display: block; color: #b3c0cc; font-variant-numeric: tabular-nums; }
 #key-panel.open #typing {
   position: static;
   width: 100%;
@@ -133,14 +134,15 @@ h1 { margin: 18px 0 4px; font-size: 30px; letter-spacing: -.04em; font-weight: 6
 @media (prefers-reduced-motion: reduce) {
   [data-state=connecting] #status::before { animation: none; }
 }
-#reconnect {
+#reconnect, #fallback {
   background: var(--accent);
   color: #082827;
   font-weight: 600;
   padding: .5em 1.5em;
   margin-top: 24px;
 }
-#reconnect:hover { background: #98f4e3; }
+#reconnect:hover, #fallback:hover { background: #98f4e3; }
+#fallback:not([hidden]) + #reconnect { margin-top: 8px; background: #26323e; color: inherit; }
 #controls {
   position: fixed;
   left: 50%;

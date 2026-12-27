@@ -72,7 +72,8 @@ export class Relay {
     this.listen(this.stream, false);
     await waitFor(this.stream, 'open', () => this.stream.readyState === WebSocket.OPEN, 10000);
     this.stream.send(this.session);
-    this.stream.onerror = this.stream.onclose = () => this.fail();
+    this.stream.onerror = () => this.fail(false, 'ws-error');
+    this.stream.onclose = () => this.fail(false, 'ws-closed');
     return offer;
   }
 
@@ -93,9 +94,13 @@ export class Relay {
     await pc.setRemoteDescription(offer.answer);
     await Promise.all([stream, this.datagrams].filter(Boolean).map(channel =>
       waitFor(channel, 'open', () => channel.readyState === 'open', 10000)));
-    stream.onerror = stream.onclose = () => this.fail();
-    if (this.datagrams) this.datagrams.onerror = this.datagrams.onclose = () => this.fail(true);
-    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.fail(); };
+    stream.onerror = () => this.fail(false, 'stream-error');
+    stream.onclose = () => this.fail(false, 'stream-closed');
+    if (this.datagrams) {
+      this.datagrams.onerror = () => this.fail(true, 'udp-error');
+      this.datagrams.onclose = () => this.fail(true, 'udp-closed');
+    }
+    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') this.fail(false, 'rtc-failed'); };
     return offer;
   }
 
@@ -106,8 +111,22 @@ export class Relay {
     };
   }
 
-  fail(udp = false) {
-    if (!this.stopped) this.closed(udp);
+  // Send only fixed categories, never an exception, browser URL or input.
+  diagnostic(code) {
+    if (this.reported || !this.session || this.stopped) return;
+    this.reported = true;
+    fetch('/api/diagnostic', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + this.token,
+        'X-RDP-Session': this.session, 'Content-Type': 'text/plain' },
+      body: code, keepalive: true, redirect: 'error', cache: 'no-store'
+    }).catch(() => {});
+  }
+
+  fail(udp, cause) {
+    if (!this.stopped) {
+      this.diagnostic(cause);
+      this.closed(udp);
+    }
   }
 
   // transport.c has already copied from shared WASM memory before calling webSend.
@@ -119,7 +138,10 @@ export class Relay {
         if (channel.bufferedAmount < HIGH_WATER) channel.send(bytes);
         return true; // congestion drops whole datagrams, never stream fragments
       }
-      if (this.queued + bytes.length > MAX_QUEUE) throw new Error('Stream backpressure');
+      if (this.queued + bytes.length > MAX_QUEUE) {
+        queueMicrotask(() => this.fail(false, 'queue-full'));
+        return false;
+      }
       for (let i = 0; i < bytes.length; i += CHUNK) {
         const chunk = bytes.subarray(i, i + CHUNK);
         if (!this.queued && channel.bufferedAmount < HIGH_WATER) channel.send(chunk);
@@ -131,7 +153,7 @@ export class Relay {
       if (this.queued && !this.timer) this.drain();
       return true;
     } catch {
-      queueMicrotask(() => this.fail(udp));
+      queueMicrotask(() => this.fail(udp, 'send-failed'));
       return false;
     }
   }
@@ -145,7 +167,7 @@ export class Relay {
       }
       this.timer = this.queued ? setTimeout(() => this.drain(), 8) : 0;
     } catch {
-      this.fail();
+      this.fail(false, 'send-failed');
     }
   }
 

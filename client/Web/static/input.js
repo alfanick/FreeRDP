@@ -104,15 +104,36 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     if (target !== canvas && target !== keyboard) {
       // WebKit can dispatch hardware keys at the document after a tap.
       // Never intercept another field, a toolbar action or a local dialog.
-      if (![document, window, document.body, document.documentElement].includes(target) ||
+      if (![document, window, document.body, document.documentElement, canvas.parentElement].includes(target) ||
           ![canvas, keyboard, document.body].includes(document.activeElement)) return;
+    }
+    // A legacy keypress can be the only printable event from a web view.
+    // A handled keydown has already emitted its scan code or Unicode edit.
+    if (event.type === 'keypress') {
+      if (composing || event.isComposing || event.key === 'Dead') return;
+      if (sent || (scan && held.has(scan))) {
+        event.preventDefault();
+        return;
+      }
+      const char = event.key && [...event.key].length === 1 ? event.key :
+        event.charCode >= 32 && event.charCode <= 0x10ffff ? String.fromCodePoint(event.charCode) : '';
+      const code = event.charCode === 13 ? 0x1c : physicalKey({ code: event.code, key: char });
+      if (!code && !char) return;
+      event.preventDefault();
+      counts.events++;
+      if (code) {
+        key(code, true);
+        key(code, false);
+      } else type(char);
+      remember(code === 0x1c ? code : char);
+      return;
     }
     counts.events++;
     // A WebKit input method can mark a hardware event as processed even
     // when it gives us a real physical code and never commits an edit.
     if (composing || event.isComposing || event.key === 'Dead') return;
     const processed = event.key === 'Process' || event.keyCode === 229;
-    if (processed && !keys.has(event.code) && !scan) return;
+    if (processed && !scan && (!event.key || [...event.key].length !== 1)) return;
     sent = null;
     if (scan) {
       event.preventDefault();
@@ -127,6 +148,7 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   }
 
   window.addEventListener('keydown', onKey, true);
+  window.addEventListener('keypress', onKey, true);
   window.addEventListener('keyup', onKey, true);
   canvas.addEventListener('blur', release);
   keyboard.addEventListener('blur', release);
@@ -143,6 +165,12 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   function focusDesktop(pointerType) {
     if (panel.classList.contains('open')) {
       keyboard.focus({ preventScroll: true });
+      return;
+    }
+    // Let a trackpad click focus the canvas as on a desktop. Some tablet
+    // web views suppress physical keyboard events on inputmode=none fields.
+    if (pointerType === 'mouse') {
+      canvas.focus({ preventScroll: true });
       return;
     }
     if (document.activeElement === keyboard && tapped) return;
@@ -210,7 +238,7 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   function edit(event) {
     if (composing || event.isComposing || document.activeElement !== keyboard ||
         document.body.dataset.state !== 'connected') return;
-    const before = event.type === 'beforeinput';
+    const before = event.type !== 'input';
     if (before && !event.cancelable) return;
     const scan = {
       deleteContentBackward: 0x0e, deleteContentForward: 0x153,
@@ -225,20 +253,21 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
     const change = scan || text;
     const duplicate = change === sent?.edit ||
       (sent?.scan && text && physicalKey({ key: text }) === sent.scan);
-    if (change && (!duplicate || (before && sent.before))) {
+    if (change && (!duplicate || (before && sent.before === event.type))) {
       counts.events++;
       if (scan) {
         key(scan, true);
         key(scan, false);
       } else type(text);
     }
-    if (before) remember(change, true);
+    if (before) remember(change, event.type);
     else {
       sent = null;
       clear();
     }
   }
   keyboard.addEventListener('beforeinput', edit);
+  keyboard.addEventListener('textInput', edit);
   keyboard.addEventListener('input', edit);
 
   function setButtons(next) {
@@ -258,7 +287,6 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   }
 
   function onPointer(event) {
-    event.preventDefault();
     if (!event.isPrimary) return;
     if (event.type === 'pointerdown') {
       focusDesktop(event.pointerType);
@@ -269,6 +297,9 @@ export function enableInput(client, canvas, keyboard, button, closeTools = () =>
   }
 
   for (const name of ['pointerdown', 'pointerup', 'pointermove']) canvas.addEventListener(name, onPointer);
+  // Preserve WebKit's native touch activation. Cancelling pointerdown can
+  // prevent a web view from becoming the keyboard's first responder.
+  canvas.addEventListener('mousedown', event => event.preventDefault());
   for (const name of ['pointercancel', 'lostpointercapture']) {
     canvas.addEventListener(name, event => { if (event.isPrimary) setButtons(0); });
   }

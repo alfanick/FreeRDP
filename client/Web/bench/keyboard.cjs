@@ -155,11 +155,39 @@ async function check(browser, touch) {
     const totals = await page.evaluate(() => window.counts);
     assert.equal(totals.sent - old.sent, 8);
     assert.equal(totals.events - old.events, 10);
+    await activate('#typing');
+    await page.evaluate(() => {
+      const field = document.getElementById('typing');
+      function press(charCode) {
+        const e = new KeyboardEvent('keypress', { bubbles: true, cancelable: true });
+        Object.defineProperty(e, 'charCode', { value: charCode });
+        field.dispatchEvent(e);
+      }
+      function edit(name, data) {
+        field.dispatchEvent(new InputEvent(name, { data, inputType: 'insertText', cancelable: true }));
+      }
+      press(97);
+      edit('textInput', 'a');
+      edit('input', 'a');
+      edit('textInput', 'ę');
+      edit('beforeinput', 'ę');
+      edit('input', 'ę');
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', bubbles: true }));
+      press(122);
+      field.dispatchEvent(new KeyboardEvent('keyup', { key: 'z', code: 'KeyZ', bubbles: true }));
+    });
+    assert.deepEqual(await drain(), [...stroke(0x1e), ...text('ę'), ...stroke(0x2c)]);
     await activate('#hide-keys');
     assert.deepEqual(await focus(), ['screen', 'none']);
     assert.equal(await page.isVisible('#keys'), false);
     await page.keyboard.press('x');
     assert.deepEqual(await drain(), stroke(0x2d));
+    if (touch) {
+      await page.click('#screen'); // A trackpad on a touch device.
+      assert.deepEqual(await focus(), ['screen', 'none']);
+      await page.keyboard.press('y');
+      assert.deepEqual(await drain(), stroke(0x15));
+    }
     await page.evaluate(() => {
       document.body.dataset.state = 'disconnected';
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'q', bubbles: true }));

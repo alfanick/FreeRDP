@@ -229,14 +229,16 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 			            },
 			            (e) => {
 				            frame.close();
-				            console.error("[h264-webcodecs] copyTo", e);
+				            if (!Module['webDecoderError'])
+				                console.error("[h264-webcodecs] copyTo", e);
 				            p.finish(-3);
 			            });
 			},
 			error: (e) => {
 			    if (decoder !== d.decoder)
 				    return;
-			    console.error("[h264-webcodecs] decoder error", e);
+			    if (!Module['webDecoderError'])
+			        console.error("[h264-webcodecs] decoder error", e);
 			    const p = d.pending;
 			    d.pending = null;
 			    if (p)
@@ -258,7 +260,8 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 		}
 		catch (e)
 		{
-			console.error("[h264-webcodecs] configure", e);
+			if (!Module['webDecoderError'])
+				console.error("[h264-webcodecs] configure", e);
 			if (decoder.state !== "closed")
 				decoder.close();
 			d.decoder = null;
@@ -303,7 +306,8 @@ function h264_wc_js_decode(ctx, handle, src, size, key, codec, y, u, v, ys, cs, 
 	}
 	catch (e)
 	{
-		console.error("[h264-webcodecs] decode", e);
+		if (!Module['webDecoderError'])
+			console.error("[h264-webcodecs] decode", e);
 		clearTimeout(d.pending.timer);
 		d.pending = null;
 		finish(-2);
@@ -337,7 +341,8 @@ function h264_wc_js_copy(ctx, handle, y, u, v, ys, cs, gbr, rc)
 	        },
 	        (e) => {
 		        frame.close();
-		        console.error("[h264-webcodecs] copyTo", e);
+		        if (!Module['webDecoderError'])
+		            console.error("[h264-webcodecs] copyTo", e);
 		        finish(-3);
 	        });
 }

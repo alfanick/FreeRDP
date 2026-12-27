@@ -3,6 +3,7 @@
 // the browser main thread. No FreeRDP calls that could block are made there.
 #include <freerdp/config.h>
 #include <winpr/sysinfo.h>
+#include <winpr/wlog.h>
 #include <freerdp/addin.h>
 #include <freerdp/client.h>
 #include <freerdp/channels/channels.h>
@@ -112,6 +113,7 @@ static BOOL input(rdpContext* ctx)
 	}
 	if (web.requested)
 	{
+		BOOL rejected = FALSE;
 		pthread_mutex_lock(&displayLock);
 		if (web.display && web.canResize)
 		{
@@ -123,10 +125,13 @@ static BOOL input(rdpContext* ctx)
 				                                 .DeviceScaleFactor = 100 };
 			m.PhysicalWidth = m.Width * 254 / 960;
 			m.PhysicalHeight = m.Height * 254 / 960;
-			if (web.display->SendMonitorLayout(web.display, 1, &m) != CHANNEL_RC_OK)
-				web.failed = true;
+			rejected = web.display->SendMonitorLayout(web.display, 1, &m) != CHANNEL_RC_OK;
 		}
 		pthread_mutex_unlock(&displayLock);
+		// The previous desktop remains usable if the optional display channel
+		// rejects a resize. The transport detects a real disconnect separately.
+		if (rejected)
+			MAIN_THREAD_EM_ASM({ Module.webDiagnostic("resize-rejected"); });
 	}
 	return !web.failed;
 }
@@ -207,7 +212,7 @@ static BOOL paint(rdpContext* ctx)
 			return FALSE;
 		const BYTE* src = gdi->primary_buffer + (size_t)rect->y * gdi->stride + rect->x * 4;
 		MAIN_THREAD_EM_ASM(
-		    { Module.webPaint($0, $1, $2, $3, $4, $5); }, rect->x, rect->y, rect->w, rect->h,
+		    { Module.webPaint($0, $1, $2, $3, $4, $5, HEAPU8); }, rect->x, rect->y, rect->w, rect->h,
 		    gdi->stride, src);
 	}
 	web.frames++;
@@ -403,12 +408,20 @@ out:
 }
 
 EMSCRIPTEN_KEEPALIVE int web_start(int w, int h, int flags, const char* user, const char* password,
-                                   const char* host, int port, const char* sha256)
+                                   const char* host, int port, const char* sha256, const char* level)
 {
 	if (!valid_size(w, h) || !user || !password || !host || !sha256 ||
 	    strlen(user) >= sizeof(web.user) || strlen(password) >= sizeof(web.password) ||
 	    strlen(host) >= sizeof(web.host) || port < 1 || port > UINT16_MAX || strlen(sha256) != 64 ||
 	    strspn(sha256, "0123456789abcdefABCDEF") != 64 || atomic_exchange(&web.started, true))
+		return 0;
+	// Verbose session diagnostics are emitted by the relay. Keep raw PDU
+	// traces out of the browser console even when the relay runs at trace.
+	DWORD severity = WLOG_OFF;
+	if (level && *level)
+		severity = !strcmp(level, "error") ? WLOG_ERROR :
+		           !strcmp(level, "warn")  ? WLOG_WARN : WLOG_INFO;
+	if (!WLog_SetLogLevel(WLog_GetRoot(), severity))
 		return 0;
 	web.width = w;
 	web.height = h;

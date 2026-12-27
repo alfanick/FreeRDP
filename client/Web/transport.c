@@ -123,6 +123,7 @@ EMSCRIPTEN_KEEPALIVE void web_receive(int udp, const void* data, int length)
 	if (size > STREAM_BYTES - used)
 	{
 		/* Missing stream bytes would corrupt the TLS record sequence. */
+		EM_ASM({ Module.webDiagnostic("wasm-stream-full"); });
 		web_eof();
 		return;
 	}

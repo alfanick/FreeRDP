@@ -16,7 +16,7 @@
     <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
   </main>
   <aside id="key-panel" aria-label="Remote keyboard">
-    <label for="typing">Type on desktop</label>
+    <label for="typing">Type on desktop<small id="key-count"></small></label>
     <textarea id="typing" rows="1" aria-label="Type on remote desktop" tabindex="-1" inputmode="none"
       autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></textarea>
     <button id="hide-keys" type="button">Done</button>
@@ -29,6 +29,7 @@
     </svg>
     <h1>Console RDP</h1>
     <p id="status">Starting the web client…</p>
+    <button id="fallback" hidden></button>
     <button id="reconnect" hidden>Reconnect</button>
   </section>
   <aside id="controls" aria-label="Session controls" hidden>

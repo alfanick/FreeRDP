@@ -36,6 +36,7 @@ function publish() {
   stats.input_events = keyboardStats.events;
   stats.input_sent = keyboardStats.sent;
   window.consoleRDPStats = Object.freeze({ ...stats });
+  byId('key-count').textContent = keyboardStats.events + ' seen · ' + keyboardStats.sent + ' sent';
   if (byId('stats').hidden) return;
   byId('endpoint').textContent = viewer ? 'Native gateway' : 'Browser · WASM';
   byId('transport').textContent = stats.transport === 'webrtc' ? 'WebRTC' : 'WebSocket';
@@ -87,28 +88,50 @@ async function end(message, failed = false, retry = true) {
   scratch = image = null;
   await cleanup;
   byId('reconnect').hidden = !retry;
+  if (failed && retry && !stopTimer && !viewer) offerViewer();
 }
 
 function reload() {
-  history.replaceState(null, '', location.pathname + (query.size ? '?' + query : '') + '#' + token);
+  const url = new URL(location.href);
+  url.search = query.toString();
+  url.hash = token;
+  history.replaceState(null, '', url);
   location.reload();
 }
 
-async function decoderFailed(name) {
-  if (finished || stopTimer || codec === 'progressive') return;
-  // A browser may accept a probe and reject the actual stream profile. Retry
-  // at most once per codec, always with a fresh decoder and RDP session.
-  const fallback = name?.startsWith('hvc') && codec === 'auto' ? 'h264' : 'progressive';
-  query.set('codec', fallback);
-  await end('Retrying with a compatible decoder…', false, false);
-  reload();
+// A retry creates a new RDP connection and can change the physical layout.
+// Never loop through codecs on a live desktop without a user gesture.
+function offerFallback(label, options) {
+  const button = byId('fallback');
+  button.textContent = label;
+  button.onclick = () => {
+    for (const [name, value] of Object.entries(options)) query.set(name, value);
+    reload();
+  };
+  button.hidden = false;
+}
+
+function offerViewer() {
+  offerFallback('Use lightweight viewer', { mode: 'viewer-ws' });
+}
+
+async function decoderFailed(name, reason = 'decoder-error') {
+  if (finished || stopTimer) return;
+  relay.diagnostic(reason);
+  const format = name?.startsWith('hvc') ? 'HEVC' : name ? 'H.264' : 'video';
+  await end(reason === 'decoder-timeout' ? 'The ' + format + ' decoder timed out.' :
+    'This browser could not display the ' + format + ' frame.', true);
+  if (viewer && codec !== 'progressive') {
+    const avc = format === 'HEVC' && codec === 'auto';
+    offerFallback(avc ? 'Try H.264' : 'Try Progressive', { codec: avc ? 'h264' : 'progressive' });
+  }
 }
 
 async function tileFailed() {
   if (finished || stopTimer || !tiles) return;
-  query.set('tiles', 'off');
-  await end('Retrying with server-side tile decoding…', false, false);
-  reload();
+  relay.diagnostic('tile-error');
+  await end('The browser could not decode a desktop tile.', true);
+  offerFallback('Decode tiles on the host', { tiles: 'off' });
 }
 
 function toggle(show) {
@@ -128,6 +151,7 @@ byId('disconnect').onclick = () => {
   // Let FreeRDP send its disconnect before closing the underlying channels.
   // Shadow can then restore the local desktop without a reconnect grace period.
   if (finished || stopTimer) return;
+  relay.diagnostic('user-close');
   releaseKeys?.();
   state('disconnecting', 'Disconnecting…');
   stopTimer = setTimeout(() => end(), 1500);
@@ -145,7 +169,12 @@ byId('fullscreen').onclick = async () => {
   } catch { /* The browser can decline fullscreen without interrupting RDP. */ }
 };
 canvas.addEventListener('pointerdown', () => { if (!byId('tools').hidden) toggle(false); });
-window.addEventListener('pagehide', () => end('Disconnected from the desktop.'));
+window.addEventListener('pagehide', () => {
+  relay?.diagnostic('pagehide');
+  end('Disconnected from the desktop.');
+});
+window.addEventListener('error', () => relay?.diagnostic('page-error'));
+window.addEventListener('unhandledrejection', () => relay?.diagnostic('page-error'));
 
 function webResize(w, h) {
   if (finished || w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) return;
@@ -200,7 +229,8 @@ function webCursor(w, h, x, y, ptr) {
 
 function webStatus(code, text) {
   if (code === 'disconnected' || code === 'error') {
-    end(text || 'The RDP session ended.', code === 'error');
+    if (!stopTimer) relay.diagnostic(code === 'error' ? (viewer ? 'viewer-error' : 'rdp-error') : 'rdp-eof');
+    end(text || 'The RDP session ended.', code === 'error' || (!stopTimer && !viewer));
   } else if (!stats.paints) state('connecting', code === 'connected' ? 'Waiting for the first frame…' : text);
 }
 
@@ -304,11 +334,25 @@ function loadScript(url) {
   });
 }
 
+// A desktop-mode iPad can send the same HTTP user agent as a Mac.
+// Send only a coarse hint, never a build number or device identifier.
+function browserHints() {
+  const ua = navigator.userAgent;
+  const ipad = /iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const os = ipad ? 'ipados' : /iPhone|iPod/.test(ua) ? 'ios' : undefined;
+  const browser = /FxiOS|Firefox\//.test(ua) ? 'firefox' :
+    /EdgiOS|Edg\//.test(ua) ? 'edge' : /CriOS/.test(ua) ? 'chrome' : undefined;
+  return { browser, os };
+}
+
 // Keep both full-client WASM assets off the viewer's request path.
 async function wasmClient(callbacks) {
   const [wasmBinary] = await Promise.all([fetchClient(), loadScript('freerdp.js')]);
   return createFreeRDP({ ...callbacks, wasmBinary,
-    onAbort: () => end('The WebAssembly client stopped.', true) });
+    onAbort: () => {
+      relay.diagnostic('wasm-abort');
+      end('The WebAssembly client stopped.', true);
+    } });
 }
 
 async function viewerClient(callbacks) {
@@ -323,11 +367,16 @@ async function start() {
   if (!token) return end('Open the full link printed by run_web.', true, false);
   if (!isSecureContext)
     return end('Use a trusted HTTPS link or localhost.', true, false);
-  if (!viewer && (!crossOriginIsolated || typeof SharedArrayBuffer !== 'function'))
-    return end('Use a trusted HTTPS link or localhost. This browser needs cross-origin isolation for WebAssembly threads.', true, false);
+  if (!viewer && (!window.crossOriginIsolated || typeof SharedArrayBuffer !== 'function')) {
+    offerViewer();
+    return end('This browser does not provide the shared memory needed by the full RDP client.', true, false);
+  }
   if (!context || (viewer && typeof DecompressionStream !== 'function'))
     return end('This browser lacks canvas or compressed image support. Update the browser and try again.', true);
-  startupTimer = setTimeout(() => end('Timed out waiting for the desktop.', true), 45000);
+  startupTimer = setTimeout(() => {
+    relay?.diagnostic('startup-timeout');
+    end('Timed out waiting for the desktop.', true);
+  }, 45000);
   const webHardware = {};
   relay = new Relay(token, receive, udp => {
     if (udp) client._web_udp_eof();
@@ -336,6 +385,7 @@ async function start() {
   const callbacks = {
     webFullRange: fullRange, webHardware, webPaint, webResize, webCursor, webStatus, webStats,
     webSend: (udp, bytes) => relay.send(udp, bytes),
+    webDiagnostic: code => relay.diagnostic(code),
     webDecoder: (name, format, preference) => {
       stats.format = format || 'VideoFrame';
       stats.preference = preference;
@@ -359,15 +409,21 @@ async function start() {
   const [width, height] = requested;
   const transport = mode === 'viewer-ws' || mode === 'websocket' ? 'websocket' :
     mode === 'auto' || mode === 'udp' ? 'auto' : 'stream';
-  const target = await relay.connect(transport, viewer ? { viewer, width, height, avc, hevc, tiles } : {});
+  const offer = browserHints();
+  if (viewer) Object.assign(offer, { viewer, width, height, avc, hevc, tiles });
+  const target = await relay.connect(transport, offer);
   if (finished) return;
   stats.transport = relay.pc ? 'webrtc' : 'websocket';
   if (viewer) return startStats();
   const flags = (avc ? 1 : 0) | (hevc ? 2 : 0) | (relay.datagrams ? 4 : 0);
   const ok = client.ccall('web_start', 'number',
-    ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'string'],
-    [...requested, flags, target.username, target.password, target.hostname, target.port, target.sha256]);
-  if (!ok) return end('Could not start the RDP session.', true);
+    ['number', 'number', 'number', 'string', 'string', 'string', 'number', 'string', 'string'],
+    [...requested, flags, target.username, target.password, target.hostname, target.port, target.sha256,
+      target.log_level || '']);
+  if (!ok) {
+    relay.diagnostic('wasm-start');
+    return end('Could not start the RDP session.', true);
+  }
   startStats();
 }
 

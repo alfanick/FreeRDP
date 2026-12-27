@@ -5,16 +5,28 @@ cd "$(dirname "$0")"
 umask 077
 ulimit -c 0
 build=1
+level=
+next_level=0
 for arg in "$@"; do
+    if (( next_level )); then
+        level="$arg"
+        next_level=0
+        continue
+    fi
     case "$arg" in
         --no-build|--help|-h) build=0 ;;
+        --log-level|-log-level) next_level=1 ;;
+        --log-level=*|-log-level=*) level=${arg#*=} ;;
     esac
 done
 
 mkdir -p build-web
 (
     cd client/Web/relay
-    go build -trimpath -mod=readonly -ldflags='-s -w' -o ../../../build-web/web-relay .
+    go build -trimpath -mod=readonly -ldflags='-s -w' -o ../../../build-web/web-relay . >../../../build-web/relay-build.log 2>&1 || {
+        echo "Could not build the web relay. See build-web/relay-build.log." >&2
+        exit 1
+    }
 )
 if (( build )); then
     (
@@ -33,13 +45,16 @@ if (( build )); then
               ! -s build-web/dist/tiles.wasm.br || ! -s build-web/dist/freerdp.wasm.br || ! -f build-web/signature ||
               $(cat build-web/signature 2>/dev/null || :) != "$key" ]]; then
             for script in build-host build; do
-                echo "Building Console RDP Web ($script)…" >&2
+                if [[ $level =~ ^(info|debug|trace)$ ]]; then
+                    echo "Building Console RDP Web ($script)…" >&2
+                fi
                 bash "client/Web/$script.sh" > "build-web/$script.log" 2>&1 || {
-                    tail -35 "build-web/$script.log" >&2
+                    echo "Could not build the web client. See build-web/$script.log." >&2
+                    if [[ -n $level ]]; then tail -35 "build-web/$script.log" >&2; fi
                     exit 1
                 }
             done
-            tail -12 build-web/build.log >&2
+            if [[ $level =~ ^(debug|trace)$ ]]; then tail -12 build-web/build.log >&2; fi
             printf '%s\n' "$key" > build-web/signature
         fi
     ) 9>build-web/build.lock

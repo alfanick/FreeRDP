@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The browser runs the RDP client. This process only moves bytes between a
+// single authorized browser and one preselected loopback shadow instance.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
+)
+
+const chunk = 16 << 10
+
+type target struct {
+	runtime  string
+	Hostname string `json:"hostname"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	SHA256   string `json:"sha256"`
+}
+
+func (t target) addr() string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(t.Port)) }
+
+func secret() string {
+	b := make([]byte, 32)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func equal(a, b string) bool {
+	return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+type relay struct {
+	ctx     context.Context
+	origin  *url.URL
+	token   string
+	backend target
+	assets  *os.Root
+	api     *webrtc.API
+	mu      sync.Mutex
+	current *session
+}
+
+type session struct {
+	ctx                        context.Context
+	cancel                     context.CancelFunc
+	id, transport              string
+	started                    time.Time
+	addr                       string
+	opened, tcp, udp           atomic.Bool
+	tcpRx, tcpTx, udpRx, udpTx atomic.Uint64
+}
+
+func (r *relay) reserve(kind string) *session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.current != nil && r.current.ctx.Err() == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(r.ctx)
+	s := &session{ctx: ctx, cancel: cancel, id: secret(), transport: kind, started: time.Now(), addr: r.backend.addr()}
+	r.current = s
+	timer := time.AfterFunc(30*time.Second, func() {
+		if !s.opened.Load() {
+			s.cancel()
+		}
+	})
+	context.AfterFunc(ctx, func() { timer.Stop() })
+	return s
+}
+
+func (r *relay) find(id string) *session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.current; s != nil && equal(id, s.id) && s.ctx.Err() == nil {
+		return s
+	}
+	return nil
+}
+
+func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cross-Origin-Embedder-Policy", "require-corp")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' "+strings.Replace(r.origin.String(), "http", "ws", 1))
+	if !strings.EqualFold(req.Host, r.origin.Host) || (req.Header.Get("Origin") != "" && req.Header.Get("Origin") != r.origin.String()) {
+		http.Error(w, "wrong origin", http.StatusForbidden)
+		return
+	}
+	path := req.URL.Path
+	if !strings.HasPrefix(path, "/api/") {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		name := strings.TrimPrefix(path, "/")
+		if name == "" {
+			name = "index.html"
+		}
+		if strings.HasPrefix(name, ".") || strings.Contains(name, "/") {
+			http.NotFound(w, req)
+			return
+		}
+		f, err := r.assets.Open(name)
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil || !st.Mode().IsRegular() {
+			http.NotFound(w, req)
+			return
+		}
+		if strings.HasSuffix(name, ".wasm") {
+			h.Set("Content-Type", "application/wasm")
+		}
+		h.Set("Vary", "Accept-Encoding")
+		for _, encoding := range encodings(req.Header.Get("Accept-Encoding")) {
+			suffix := ".br"
+			if encoding == "gzip" {
+				suffix = ".gz"
+			}
+			packed, err := r.assets.Open(name + suffix)
+			if err != nil {
+				continue
+			}
+			defer packed.Close()
+			info, err := packed.Stat()
+			if err != nil || !info.Mode().IsRegular() || info.ModTime().Before(st.ModTime()) {
+				continue
+			}
+			h.Set("Content-Encoding", encoding)
+			f = packed
+			break
+		}
+		http.ServeContent(w, req, name, st.ModTime(), f)
+		return
+	}
+	if path == "/api/ws" {
+		if req.Header.Get("Origin") != r.origin.String() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		r.websocket(w, req)
+		return
+	}
+	if req.Method != http.MethodPost || !equal(req.Header.Get("Authorization"), "Bearer "+r.token) {
+		http.Error(w, "missing or expired access link", http.StatusUnauthorized)
+		return
+	}
+	var msg struct {
+		Type    string `json:"type"`
+		SDP     string `json:"sdp"`
+		Session string `json:"session"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 64<<10)).Decode(&msg); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if path == "/api/offer" {
+		kind := "websocket"
+		if msg.Type == "offer" && msg.SDP != "" {
+			kind = "webrtc"
+		} else if msg.Type != "websocket" {
+			http.Error(w, "expected offer or websocket", http.StatusBadRequest)
+			return
+		}
+		s := r.reserve(kind)
+		if s == nil {
+			http.Error(w, "session already in use", http.StatusConflict)
+			return
+		}
+		var answer *webrtc.SessionDescription
+		if kind == "webrtc" {
+			answer = r.answer(req.Context(), s, msg.SDP)
+			if answer == nil {
+				s.cancel()
+				http.Error(w, "unable to establish WebRTC", http.StatusBadGateway)
+				return
+			}
+		}
+		h.Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(struct {
+			target
+			Session string                     `json:"session"`
+			Answer  *webrtc.SessionDescription `json:"answer,omitempty"`
+		}{r.backend, s.id, answer}); err != nil {
+			s.cancel()
+		}
+		return
+	}
+	s := r.find(msg.Session)
+	switch path {
+	case "/api/close":
+		if s != nil {
+			s.cancel()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case "/api/stats":
+		if s == nil {
+			http.Error(w, "session closed", http.StatusGone)
+			return
+		}
+		h.Set("Content-Type", "application/json")
+		var status map[string]json.RawMessage
+		stats := map[string]any{
+			"transport": s.transport, "uptime": int(time.Since(s.started).Seconds()),
+			"tcpRx": s.tcpRx.Load(), "tcpTx": s.tcpTx.Load(), "udpRx": s.udpRx.Load(), "udpTx": s.udpTx.Load(),
+		}
+		if shadowStatus(r.backend.runtime, "freerdp-shadow-control.sock", &status) {
+			// Count real RDP graphics bytes only. A browser-side datagram or
+			// a successful UDP handshake doesn't establish graphics routing.
+			for _, key := range []string{"transport", "udp_gfx", "udp_ready", "negotiated_codec", "codec", "hardware", "encoder", "fps", "rtt_ms"} {
+				if v, ok := status[key]; ok {
+					if key == "transport" {
+						key = "rdp_transport"
+					}
+					stats[key] = v
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(stats)
+	default:
+		http.NotFound(w, req)
+	}
+}
+
+// A WebSocket API cannot set Authorization. The first text message proves
+// possession of the one-use session key without writing it to access logs.
+func (r *relay) websocket(w http.ResponseWriter, req *http.Request) {
+	ws, err := websocket.Accept(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(128)
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	typ, data, err := ws.Read(ctx)
+	cancel()
+	if err != nil || typ != websocket.MessageText {
+		return
+	}
+	s := r.find(string(data))
+	if s == nil || s.transport != "websocket" || !s.tcp.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.cancel()
+	ws.SetReadLimit(64 << 10)
+	c, err := s.dial("tcp4")
+	if err != nil {
+		return
+	}
+	s.opened.Store(true)
+	go s.pump(c, false, func(b []byte) error { return ws.Write(s.ctx, websocket.MessageBinary, b) })
+	for {
+		typ, b, err := ws.Read(s.ctx)
+		if err != nil || typ != websocket.MessageBinary || !s.write(c, b, false) {
+			return
+		}
+	}
+}
+
+func (s *session) dial(network string) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	c, err := dialer.DialContext(s.ctx, network, s.addr)
+	if err == nil {
+		context.AfterFunc(s.ctx, func() { c.Close() })
+	}
+	return c, err
+}
+
+func (s *session) write(c net.Conn, b []byte, udp bool) bool {
+	if len(b) == 0 || udp && len(b) > 2048 {
+		return false
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	n, err := c.Write(b)
+	if err != nil || n != len(b) {
+		return false
+	}
+	if udp {
+		s.udpTx.Add(uint64(n))
+	} else {
+		s.tcpTx.Add(uint64(n))
+	}
+	return true
+}
+
+func (s *session) pump(c net.Conn, udp bool, send func([]byte) error) {
+	if !udp {
+		defer s.cancel()
+	}
+	defer c.Close()
+	b := make([]byte, chunk)
+	for {
+		n, err := c.Read(b)
+		if n > 0 {
+			if udp && n > 2048 {
+				continue
+			}
+			if send(b[:n]) != nil {
+				return
+			}
+			if udp {
+				s.udpRx.Add(uint64(n))
+			} else {
+				s.tcpRx.Add(uint64(n))
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Prefer Brotli at equal weights. Respect explicit q=0 exclusions.
+func encodings(accept string) []string {
+	q := map[string]float64{}
+	for item := range strings.SplitSeq(strings.ToLower(accept), ",") {
+		name, opt, has := strings.Cut(item, ";")
+		weight := 1.0
+		if has {
+			var err error
+			weight, err = strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(opt), "q="), 64)
+			if err != nil || weight > 1 || weight < 0 {
+				continue
+			}
+		}
+		q[strings.TrimSpace(name)] = weight
+	}
+	for _, k := range []string{"br", "gzip"} {
+		if _, ok := q[k]; !ok {
+			q[k] = q["*"]
+		}
+	}
+	order := []string{"br", "gzip"}
+	if q["br"] < q["gzip"] {
+		order[0], order[1] = order[1], order[0]
+	}
+	allowed := order[:0]
+	for _, k := range order {
+		if q[k] > 0 {
+			allowed = append(allowed, k)
+		}
+	}
+	return allowed
+}

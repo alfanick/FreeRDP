@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Use the same staged trees as the two packages, before the Arch backend split.
+set -euo pipefail
+core=$1/usr/lib/console-rdp
+web=$2/usr/lib/console-rdp-web
+out=$(realpath "$3")
+version=$(cat packaging/console-rdp/VERSION)
+source /etc/os-release
+revision=1
+case $ID in
+  arch) suite=$PACMAN_LANE; revision=$PACMAN_REVISION ;;
+  fedora) suite=fc$VERSION_ID ;;
+  ubuntu|debian) suite=$VERSION_CODENAME ;;
+  *) exit 2 ;;
+esac
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+prefix=console-rdp-share-$version-$suite-$revision-$(uname -m)
+# Python is already a runtime requirement. Use its xz implementation to
+# avoid a new package dependency on minimal hosts.
+archive() (
+  cd "$work"
+  local part=$1
+  shift
+  tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$@" |
+    python3 -I -c 'import lzma, shutil, sys
+with lzma.open(sys.stdout.buffer, "wb", preset=6) as out:
+    shutil.copyfileobj(sys.stdin.buffer, out)' > "$out/$prefix-$part.tar.xz"
+)
+mkdir -p "$work"/{console-rdp,doc,optional}
+cp -a "$core"/{x11,portal,dynamic,console-rdp-setup.py} "$work/console-rdp/"
+cp -a "$web" "$work/"
+cp -a "$1/usr/share/doc/console-rdp" "$2/usr/share/doc/console-rdp-web" "$work/doc/"
+# Transfer one copy of each asset. The bootstrap inflates the identity
+# representation locally. Native packages still carry Brotli and gzip.
+rm "$work/console-rdp-web/dist/"*.br
+for asset in "$work/console-rdp-web/dist/"*.gz; do rm "${asset%.gz}"; done
+# Only the in-browser RDP endpoint needs the full FreeRDP module.
+wasm=(console-rdp-web/dist/freerdp.{js,wasm}.gz)
+archive wasm "${wasm[@]}"
+for asset in "${wasm[@]}"; do rm "$work/$asset"; done
+for backend in x11 portal; do
+  files=("console-rdp/$backend" console-rdp/console-rdp-setup.py)
+  if [[ $backend == portal ]]; then files+=(console-rdp/dynamic); fi
+  # Only reuse an existing backend when every required file matches.
+  (cd "$work" && find "${files[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$work/$backend.sha256"
+  archive "$backend" "${files[@]}" doc/console-rdp
+done
+extras=()
+if [[ $ID != arch ]]; then
+  provider=apt
+  if [[ $ID == fedora ]]; then provider=dnf; fi
+  mkdir "$work/support"
+  cp "$4" "$work/support/libraries.json"
+  cp "packaging/console-rdp/web/${provider}_fetch.py" "$work/support/fetch.py"
+  cp packaging/console-rdp/web/resolve.py "$work/support/"
+  extras=(support)
+fi
+archive web console-rdp-web doc/console-rdp-web x11.sha256 portal.sha256 "${extras[@]}"
+# Redistribute small, permissively licensed runtime dependencies only with
+# their distro copyright files. Host FFmpeg, libc, GPU and desktop stay native.
+ldd "$web/web-native" "$core/x11/shadow" "$core/portal/shadow" > "$work/closure"
+if grep -F 'not found' "$work/closure"; then exit 1; fi
+while read -r lib path; do
+  case "$lib" in
+    libopus.so.*) owner=opus ;;
+    liburiparser.so.*) owner=uriparser ;;
+    libjson-c.so.*) owner=json-c ;;
+    *) continue ;;
+  esac
+  case $ID in
+    ubuntu|debian)
+      pkg=$(dpkg-query -S "$(realpath "$path")" | head -1 | cut -d: -f1 || :)
+      notice=/usr/share/doc/$pkg/copyright ;;
+    *) notice=/usr/share/licenses/$owner ;;
+  esac
+  if [[ -e "$notice" ]]; then
+    cp -L "$path" "$work/optional/$lib"
+    cp -rL "$notice" "$work/doc/$lib.license"
+    archive "$lib" "optional/$lib" "doc/$lib.license"
+  fi
+done < <(awk '$2=="=>" && $3~/^\// {print $1,$3}' "$work/closure" | sort -u)

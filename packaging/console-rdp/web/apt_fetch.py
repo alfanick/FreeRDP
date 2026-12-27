@@ -5,6 +5,7 @@ import hashlib
 import os
 import platform
 import re
+import shutil
 import subprocess
 import time
 from email.utils import parsedate_to_datetime
@@ -105,6 +106,24 @@ def _url(origin, suite, arch, targets, filename, digest):
     raise ValueError("candidate outside official archives")
 
 
+def _reuse(directory, package, arch, size, digest, archive):
+    # APT may have already fetched the candidate for a pending update. File
+    # names vary with epochs, so match the signed digest before reusing it.
+    for path in directory.glob(f"{package}_*_{arch}.deb"):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+                continue
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == digest:
+                    stream.seek(0)
+                    with archive.open("xb") as output:
+                        shutil.copyfileobj(stream, output)
+                    return True
+        except PermissionError:
+            continue
+    return False
+
+
 def fetch(package: str, work: Path) -> Path:
     """Download and unpack a single APT candidate without installing or running scripts."""
     if os.geteuid() == 0 or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", package):
@@ -127,8 +146,10 @@ def fetch(package: str, work: Path) -> Path:
         archive, payload = work / "package.deb", work / "payload"
         if any(work.iterdir()):
             raise ValueError("expected a fresh scratch directory")
-        _run(_HELPER, "download-file", uri, archive, "SHA256:" + digest)
-        if archive.stat().st_size != int(candidate["Size"]):
+        size = int(candidate["Size"])
+        if not _reuse(Path("/var/cache/apt/archives"), package, arch, size, digest, archive):
+            _run(_HELPER, "download-file", uri, archive, "SHA256:" + digest)
+        if archive.stat().st_size != size:
             raise ValueError("unexpected package size")
         with archive.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:

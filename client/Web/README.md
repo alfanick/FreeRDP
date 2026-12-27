@@ -1,19 +1,125 @@
 # Console RDP Web experiment
 
-Open a link to control the desktop already running on the host. The demo
-shares one X11 monitor, follows the browser viewport, and restores the local
-layout after disconnect. It builds a private X11 Shadow binary with
-browser feedback. The installed service, its configuration and its ports
-stay unchanged.
+Open a link to control the desktop already running on the host. The packaged
+launcher supports X11 and Wayland on Plasma, GNOME and Hyprland. It starts a
+temporary server for one monitor and follows the browser viewport by default.
+Run it as the logged-in user. It leaves the installed service, settings and
+ports alone.
 
-## Run on Neptun
+## Temporary sharing
 
-From the root of this checkout in your desktop session, disconnect any
-existing RDP client and run
+**Release status** — These commands describe the next release that includes
+the web package. The published 0.6.6 release predates the web assets. For
+development use the source launcher below or a locally built package.
+
+Start in a terminal on the desktop you want to share. Sign in to Tailscale
+first and check that your user can run Serve on this device. Once the web
+release is published, run one of the following commands.
+
+```sh
+# Private link
+curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash
+
+# Check dependencies, signature, desktop access and network state without sharing
+curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash -s -- --check
+
+# Public link with a 30-minute limit
+curl -fsSL https://alfanick.github.io/FreeRDP/share.sh | bash -s -- --funnel
+```
+
+The four words identify this run. The random secret after `#` grants access.
+Keep the **entire link and QR code private**. Ctrl+C closes the share and
+removes the temporary download. Closing a browser session lets you reconnect
+with the original link until the launcher stops.
+
+The script first checks for an installed web package of the matching
+version. Otherwise it verifies the signed release manifest, downloads the web
+client, and compares the installed server files with the release checksums.
+It fetches only the selected X11 or Wayland backend if those files differ or
+are missing. It fetches fallback copies of Opus, uriparser or json-c only for
+unresolved libraries and only when the distribution provided license files.
+Each download is verified before extraction.
+
+| Host state | Example binary download on Ubuntu 26.04 x86-64 |
+|---|---:|
+| Matching web and server packages | 0 MB |
+| Matching server only | 4.9 MB |
+| Neither package, X11 | 6.6 MB |
+| Neither package, Wayland | 6.6 MB |
+
+These measurements use decimal MB and exclude verification metadata and
+optional fallback libraries. The default gateway and `--mode viewer` skip
+the full browser-side FreeRDP module. Select `--mode wasm`, `--mode udp` or
+`--mode websocket` when starting the share to download it (1.3 MB extra).
+The temporary download carries one gzip copy of each selected browser asset.
+The script expands them locally. Installed packages include all modes and
+Brotli. The launcher leaves no download cache behind.
+
+Use Bash, curl, GnuPG, Python 3 with XZ support, gzip, standard system tools
+and a writable, executable temporary directory. Set `TMPDIR` if your usual
+temporary mount forbids execution.
+
+On APT and DNF systems, a missing shared library can also come from its native
+package. The signed build inventory identifies the package that provided each
+library. The launcher downloads each needed package once, extracts it without
+running package scripts and exposes only the missing library names. It checks
+again for indirect dependencies. APT uses the existing distribution-signed
+indexes and reuses a cached DEB if its digest matches. On Fedora a cold repository cache can cost roughly 50 MiB, so the launcher asks
+before fetching fresh metadata. Any temporary indexes leave with the share.
+
+Working Tailscale, desktop services, drivers and the base system runtime remain
+host prerequisites. Missing or unverifiable dependencies produce a diagnostic.
+No package is installed, no service is registered and no tailnet policy changes.
+
+Binary downloads follow the native package targets on x86-64 and ARM64.
+Arch and Omarchy stable are x86-64 only. On [NixOS](../../nix/README.md#optional-browser-sharing)
+use the flake output instead.
+
+## Optional installed command
+
+After configuring the project repository, install `console-rdp-web` with
+APT, DNF or pacman. It depends on the exact matching Console RDP build.
+On Fedora, run the updated setup once if your old managed repository only
+allows `console-rdp`. On Arch and Omarchy, select the backend for your
+desktop if pacman asks. The ordinary installer keeps web access opt-in.
+Installing the add-on opens no listener.
+
+```sh
+console-rdp-web --check
+console-rdp-web
+console-rdp-web --funnel
+```
+
+The same options work with `share.sh`. Choose `--monitor 0` on X11 or
+`--connector DP-1` on Wayland. Use `--fixed` to keep the current desktop
+size. On Wayland approve screen and control access locally and select one
+monitor. When the portal needs an application identity and none is installed,
+the launcher temporarily links a hidden, non-launching descriptor into your
+user applications directory. It removes its link on exit and recognizes its
+own stale link after a crash. Hyprland asks separately about input and
+clipboard. Window management and any virtual output need separate approval
+for dynamic resizing.
+Without a working GNOME extension, you can accept fixed-size sharing.
+The temporary launcher does not install or enable the extension.
+Plasma 6.8.4 in our test VM required fixed-size sharing because its output
+registry differed from the one this server supports.
+
+An active RDP session or a pending layout recovery blocks sharing. An idle
+service may remain active if the desktop is free. An idle Wayland server can
+still own the portal lease. If another client takes over the installed service,
+the web share closes. If restoration is blocked, unlock locally and retry
+the launcher from the same desktop.
+
+## Development launcher for X11
+
+From the root of this checkout in your X11 session, disconnect any existing
+RDP client and run
 
 ```sh
 ./run_web
 ```
+
+This builds a private X11 Shadow binary with browser feedback.
 
 Scan the QR code or open the entire printed link, including the fragment.
 The page connects immediately. Tap the small handle at the top for the
@@ -208,7 +314,7 @@ relay, so WebRTC UDP does not prove a direct physical network route.
 ## Architecture
 
 * The Go relay creates a new 256-bit URL secret, a temporary NLA identity
-  and a pinned certificate. It starts the experiment's X11 Shadow binary in
+  and a pinned certificate. It starts the selected Shadow backend in
   a private per-run directory. Both its ordinary and dynamic sockets bind
   to loopback. The browser cannot supply the RDP destination. The launcher
   holds the installed dynamic layout lock until shutdown. Avoid concurrent
@@ -276,7 +382,7 @@ is pending. The browser opens no camera for those frames.
 
 ## Build and verify
 
-The experiment targets a Linux X11 session with a private XDG runtime directory and
+The source launcher targets a Linux X11 session with a private XDG runtime directory and
 permission to run Tailscale Serve. Source builds need Go 1.26, CMake, a C
 toolchain, pkg-config, OpenSSL and zlib development files, Bash, curl,
 flock, Python 3 with Brotli, and rootless Podman. The first build downloads

@@ -88,8 +88,8 @@ done
 web=$work/console-rdp-web
 "$base/web/stage" "$out" "$web"
 inventory() {
-  "$base/web/bundle" "$1" "$2" "$dist"
-  python3 "$base/sbom.py" "$1/usr/lib/console-rdp" "$dist" "$2"
+  python3 "$base/sbom.py" "$1/usr/lib/console-rdp" "$dist" "$2" "$work/libraries.json"
+  "$base/web/bundle" "$1" "$2" "$dist" "$work/libraries.json"
 }
 # Pacman and dpkg keep the pre-stripped executables byte-for-byte.
 if [[ $ID != fedora ]]; then inventory "$root" "$web"; fi

@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Test a signed share bundle as a normal user. No real download or Tailscale CLI."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tarfile
+import gzip
+from tempfile import TemporaryDirectory
+import time
+import urllib.request
+
+import websocket
+
+here = Path(__file__).resolve().parent
+bundle = Path(sys.argv[1]).resolve()
+
+
+def wait(probe, process):
+    for _ in range(300):
+        if process.poll() is not None:
+            raise RuntimeError(f"process exited early ({process.returncode})")
+        result = probe()
+        if result:
+            return result
+        time.sleep(0.1)
+    raise TimeoutError("Timed out waiting for test application")
+
+
+def paint(work, env, link):
+    # Chrome connects to the mock's random loopback port while retaining
+    # the original HTTPS origin for the relay's host and WebSocket checks.
+    port = (work / "port").read_text()
+    profile = work / "browser"
+    flags = [
+        "chromium",
+        "--headless",
+        "--no-first-run",
+        "--disable-background-networking",
+        "--no-proxy-server",
+        "--ignore-certificate-errors",
+        "--disable-dev-shm-usage",
+        "--remote-debugging-port=0",
+        f"--user-data-dir={profile}",
+        f"--host-resolver-rules=MAP demo.test 127.0.0.1:{port}, MAP * ~NOTFOUND",
+    ]
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        flags.append("--no-sandbox")
+    chrome = sp.Popen(flags + ["about:blank"], env=env, stderr=sp.DEVNULL)
+    try:
+        dev = profile / "DevToolsActivePort"
+        wait(dev.exists, chrome)
+        endpoint = "http://127.0.0.1:" + dev.read_text().splitlines()[0]
+        with urllib.request.urlopen(endpoint + "/json/list", timeout=5) as f:
+            page = next(p for p in json.load(f) if p["type"] == "page")
+        ws = websocket.create_connection(
+            page["webSocketDebuggerUrl"], timeout=5, suppress_origin=True
+        )
+
+        def cdp(method, **params):
+            ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+            while True:
+                msg = json.loads(ws.recv())
+                if msg.get("id") == 1:
+                    return msg["result"]
+
+        cdp("Page.navigate", url=link)
+
+        def stats():
+            result = cdp(
+                "Runtime.evaluate",
+                expression="window.consoleRDPStats",
+                returnByValue=True,
+            )
+            value = result["result"].get("value") or {}
+            if value.get("paints", 0) > 0:
+                return value
+
+        frame = wait(stats, chrome)
+        assert frame["viewer"] and frame["transport"] == "websocket"
+        print(
+            "Browser painted a remote frame over WSS",
+            frame["width"],
+            frame["height"],
+            flush=True,
+        )
+        ws.close()
+    finally:
+        chrome.terminate()
+        chrome.wait(timeout=12)
+
+
+def test(work):
+    runtime = work / "run"
+    tmp = work / "tmp"
+    for d in [runtime, tmp, work / "gpg"]:
+        d.mkdir(mode=0o700)
+    env = dict(
+        HOME=str(work),
+        PATH=str(work) + ":" + os.environ["PATH"],
+        FIXTURE=str(work),
+        XDG_RUNTIME_DIR=str(runtime),
+        TMPDIR=str(tmp),
+        XDG_SESSION_TYPE="x11",
+        GNUPGHOME=str(work / "gpg"),
+        LANG="C.UTF-8",
+    )
+    cli = work / "tailscale"
+    shutil.copy(here / "mock_tailscale.py", cli)
+    cli.chmod(0o700)
+    curl = work / "curl"
+    curl.write_text("""#!/bin/bash
+set -eu
+[[ ${!#} == https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v*/* ]]
+basename "${!#}" >> "$FIXTURE/fetched"
+cp "$FIXTURE/$(basename "${!#}")" .
+""")
+    curl.chmod(0o700)
+    for name in ("curl", "tailscale"):
+        assert shutil.which(name, path=env["PATH"]) == str(work / name)
+
+    def run(*args):
+        return sp.check_output(args, env=env, cwd=work, text=True)
+
+    run(
+        "openssl",
+        "req",
+        "-x509",
+        "-nodes",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-keyout",
+        "key",
+        "-out",
+        "cert",
+        "-subj",
+        "/CN=demo.test",
+        "-days",
+        "1",
+    )
+    run(
+        "gpg",
+        "--batch",
+        "--passphrase",
+        "",
+        "--quick-generate-key",
+        "Test <ci@example.invalid>",
+        "ed25519",
+        "sign",
+        "1d",
+    )
+    fingerprint = next(
+        x.split(":")[9]
+        for x in run("gpg", "--with-colons", "--list-keys").splitlines()
+        if x.startswith("fpr:")
+    )
+    (work / "signing-key.asc").write_text(
+        run("gpg", "--armor", "--export", fingerprint)
+    )
+    script = re.sub(
+        r"readonly fingerprint=[0-9A-F]+",
+        "readonly fingerprint=" + fingerprint,
+        (here.parents[2] / "share.sh").read_text(),
+    )
+    installed = work / "installed"
+    installed.mkdir()
+    script = script.replace(
+        "readonly installed=/usr/lib", f"readonly installed={installed}"
+    )
+    (work / "share.sh").write_text(script)
+    prefix = bundle.name.removesuffix("web.tar.xz")
+    parts = sorted(bundle.parent.glob(prefix + "*.tar.xz"))
+    for part in parts:
+        shutil.copy(part, work / part.name)
+    (work / "SHA256SUMS").write_text(
+        "".join(
+            f"{hashlib.sha256(part.read_bytes()).hexdigest()}  {part.name}\n"
+            for part in parts
+        )
+    )
+    run("gpg", "--batch", "--armor", "--detach-sign", "SHA256SUMS")
+    local = work / bundle.name
+    local.write_text("corrupt")
+    xvfb = sp.Popen(
+        ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1024x768x24"],
+        env=env,
+        stdout=sp.PIPE,
+        text=True,
+    )
+    try:
+        number = xvfb.stdout.readline().strip()
+        assert number.isdecimal()
+        env["DISPLAY"] = ":" + number
+
+        def check(ok, reason, *args):
+            res = sp.run(
+                ["bash", "share.sh", "--check", *args],
+                env=env,
+                cwd=work,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert (res.returncode == 0) == ok and reason in res.stderr, res.stderr
+            assert not list(tmp.glob("console-rdp-share.*"))
+            assert not (work / "mapping").exists()
+
+        check(False, "Bundle verification failed")
+        shutil.copy(bundle, local)
+        sums = work / "SHA256SUMS"
+        signed = sums.read_text()
+        sums.write_text(signed + "tamper\n")
+        check(False, "Invalid release signature")
+        sums.write_text(signed)
+        fetched = work / "fetched"
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
+            bundle.name,
+            prefix + "x11.tar.xz",
+        ]
+        fetched.write_text("")
+        check(True, "Checks passed", "--mode", "udp")
+        assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
+            bundle.name,
+            prefix + "wasm.tar.xz",
+            prefix + "x11.tar.xz",
+        ]
+        # Missing a single small library must not also download libopus.
+        small = next((p for p in parts if "-liburiparser.so." in p.name), None)
+        if small:
+            soname = small.name.removeprefix(prefix).removesuffix(".tar.xz")
+            loader = work / "ldd"
+            loader.write_text(
+                f'#!/bin/bash\nif [[ $# == 2 && ! -e fallback/{soname} ]]; then echo "{soname} => not found"; '
+                'else exec /usr/bin/ldd "$@"; fi\n'
+            )
+            loader.chmod(0o700)
+            fetched.write_text("")
+            check(True, "Checks passed")
+            assert [p for p in fetched.read_text().splitlines() if "-lib" in p] == [
+                small.name
+            ]
+            loader.unlink()
+        # A matching core saves the server download. Changing its helper
+        # invalidates that match, even if the product version did not change.
+        with tarfile.open(work / (prefix + "x11.tar.xz")) as archive:
+            archive.extractall(installed, filter="data")
+        fetched.write_text("")
+        check(True, "Reusing the matching installed server")
+        assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
+            bundle.name
+        ]
+        (installed / "console-rdp/console-rdp-setup.py").write_text("wrong revision")
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert prefix + "x11.tar.xz" in fetched.read_text()
+        for public in (False, True):
+            args = ["--funnel", "--fixed"] if public else []
+            output = work / "stdout"
+            with output.open("w") as out:
+                proc = sp.Popen(
+                    ["bash", "-s", "--", *args],
+                    stdin=sp.PIPE,
+                    stdout=out,
+                    env=env,
+                    cwd=work,
+                    text=True,
+                )
+                proc.stdin.write(script)
+                proc.stdin.close()
+                try:
+                    result = wait(
+                        lambda: re.search(r"^URL (.+)$", output.read_text(), re.M), proc
+                    )
+                    link = result[1]
+                    assert re.fullmatch(
+                        r"https://demo.test:"
+                        + ("10000" if public else "7443")
+                        + r"/\?mode=viewer-ws&share=[a-z]+(?:-[a-z]+){3}#[\w-]{43}",
+                        link,
+                    )
+                    if not public:
+                        paint(work, env, link)
+                finally:
+                    proc.send_signal(signal.SIGTERM if public else signal.SIGINT)
+                    proc.wait(timeout=45)
+            assert not (work / "mapping").exists()
+            assert not list(tmp.glob("console-rdp-share.*"))
+            assert not list(runtime.glob("crdp-web-*"))
+        # With both packages installed the bootstrap must skip curl entirely.
+        for component in (bundle.name, prefix + "x11.tar.xz"):
+            with tarfile.open(work / component) as archive:
+                archive.extractall(installed, filter="data")
+        for asset in (installed / "console-rdp-web/dist").glob("*.gz"):
+            asset.with_suffix("").write_bytes(gzip.decompress(asset.read_bytes()))
+        fetched.write_text("")
+        check(True, "Checks passed")
+        assert not fetched.read_text()
+        assert not (work / ".config/console-rdp").exists()
+        print(
+            "Signed temporary share, tamper rejection, private/public modes and cleanup passed."
+        )
+    finally:
+        xvfb.terminate()
+        xvfb.wait(timeout=10)
+        run("gpgconf", "--kill", "gpg-agent")
+
+
+with TemporaryDirectory() as root:
+    test(Path(root))

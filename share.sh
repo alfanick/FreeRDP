@@ -6,7 +6,7 @@ share_main() {
     set -euo pipefail
     umask 077
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.7.0
+    readonly version=0.7.1
     readonly releases=https://github.com/alfanick/FreeRDP/releases/download
     readonly product=console-rdp-v$version
     case ${1:-} in
@@ -14,12 +14,12 @@ share_main() {
         --help|-h)
             cat <<'HELP'
 Usage: share.sh [--funnel] [--check] [--fixed] [--monitor INDEX | --connector NAME]
-                [--mode viewer-ws|viewer|wasm|udp|websocket] [--log-level LEVEL]
+                [--mode auto|viewer-ws|viewer|wasm|udp|websocket] [--log-level LEVEL]
 Share an existing X11 or Wayland desktop until Ctrl+C. Private Tailscale by default.
 --funnel makes the link public for up to 30 minutes (viewer-ws only).
 --check verifies the download and prerequisites without opening any listener.
 --fixed keeps the current desktop size. Dynamic resizing is preferred by default.
-Anyone with the complete link can control your desktop, sound and clipboard.
+Keep the four words private. Anyone with the link can control your desktop, sound and clipboard.
 HELP
             return ;;
     esac
@@ -145,7 +145,7 @@ with tarfile.open(sys.argv[1], "r:xz") as archive:
     }
     # The default native gateway and WebRTC viewer both use only the small
     # tile and audio modules. Pull the full client only for browser-side RDP.
-    local mode=viewer-ws previous="" arg
+    local mode=auto previous="" arg
     for arg in "$@"; do
         case "$previous" in
             -mode|--mode) mode=$arg ;;

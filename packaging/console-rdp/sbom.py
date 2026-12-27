@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Collect the shipped executable's dynamic library closure, including distro source versions."""
+"""Collect the server and web add-on inventory, including distro source versions."""
 from hashlib import sha256
 import json
 import os
@@ -9,7 +9,8 @@ import platform
 import subprocess
 import sys
 
-app, dest = map(Path, sys.argv[1:])
+app, dest, web_root = map(Path, sys.argv[1:])
+web = web_root / "usr/lib/console-rdp-web"
 release = platform.freedesktop_os_release()
 product = Path(__file__).with_name("VERSION").read_text().strip()
 upstream, revision = Path(__file__).with_name("UPSTREAM").read_text().split()
@@ -44,6 +45,7 @@ closures = {
     for backend in ("x11", "portal")
 }
 closures["telemetry"] = output("ldd", app / "telemetry").splitlines()
+closures["web-native"] = output("ldd", web / "web-native").splitlines()
 owners = {}
 for backend, rows in closures.items():
     for row in rows:
@@ -56,7 +58,8 @@ for path, backends in owners.items():
     name, version, src, license_name = package(path)
     required = "telemetry" in backends or {"x11", "portal"} <= backends
     item = {"type": "library", "name": name, "version": version, "scope": "required" if required else "optional",
-            "properties": [{"name": "console-rdp:distribution-source", "value": src}]}
+            "properties": [{"name": "console-rdp:distribution-source", "value": src},
+                           {"name": "console-rdp:used-by", "value": ",".join(sorted(backends))}]}
     if license_name:
         item["licenses"] = [{"license": {"name": license_name}}]
     components[name] = item
@@ -69,6 +72,16 @@ for path in sorted(app.rglob("*.so.3")):
     components[name] = {"type": "library", "name": name, "version": upstream + "+console." + product,
                         "properties": [{"name": "console-rdp:upstream-commit", "value": revision}],
                         "hashes": [{"alg": "SHA-256", "content": sha256(path.read_bytes()).hexdigest()}]}
+web_components = []
+for manifest in ("go-modules.txt", "wasm-modules.txt"):
+    for line in (web_root / "usr/share/doc/console-rdp-web/licenses" / manifest).read_text().splitlines():
+        name, version = line.split()
+        web_components.append({"type": "library", "name": name, "version": version})
+for path in (web / "console-rdp-web", web / "web-native", *sorted((web / "dist").glob("*.wasm"))):
+    web_components.append({"type": "file", "name": str(path.relative_to(web)),
+                           "hashes": [{"alg": "SHA-256", "content": sha256(path.read_bytes()).hexdigest()}]})
+components["console-rdp-web"] = {"type": "application", "name": "console-rdp-web", "version": product,
+                                 "scope": "optional", "components": web_components}
 doc = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
        "metadata": {"component": {"type": "application", "name": "console-rdp", "version": product}},
        "components": [components[k] for k in sorted(components)]}

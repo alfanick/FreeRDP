@@ -90,8 +90,17 @@ STUB
   grep -Fq -- '--machine=1000@.host stop console-rdp-telemetry.service' calls
 )
 add_backend "$first" "$core"
+test ! -e /usr/bin/console-rdp-web
 if pacman -Q "console-rdp-$second"; then exit 1; fi
 check "$first"
+"${install[@]}" "/out/console-rdp-web-$suffix"
+console-rdp-web --help
+"${app}-web/web-native" --check
+test -s "${app}-web/dist/freerdp.wasm.br"
+test -s /usr/share/licenses/console-rdp-web/licenses/go-modules.txt
+pacman -R --noconfirm console-rdp-web
+test ! -e "${app}-web"
+test ! -L /usr/bin/console-rdp-web
 pacman -S --needed --noconfirm freerdp
 add_backend "$second"
 "${install[@]}" "$core"

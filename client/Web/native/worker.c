@@ -425,8 +425,22 @@ static BOOL configure(freerdp* instance, const Config* config)
 #undef STR
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
+	/* Exercise the packaged loader and client initialization without a relay or desktop. */
+	if (argc == 2 && strcmp(argv[1], "--check") == 0)
+	{
+		freerdp* client = freerdp_new();
+		if (!client)
+			return 1;
+		const BOOL ready = freerdp_context_new(client);
+		if (ready)
+			freerdp_context_free(client);
+		freerdp_free(client);
+		return ready ? 0 : 1;
+	}
+	if (argc != 1)
+		return 2;
 	signal(SIGPIPE, SIG_IGN);
 	const struct timeval limit = { .tv_sec = 10 };
 	if (setsockopt(RELAY_FD, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) ||

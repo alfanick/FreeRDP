@@ -21,9 +21,18 @@ Console RDP shares one monitor in the logged-in user's X11 or Wayland session.
 Run console-rdp setup as that desktop user to enable it.
 Upgrades restart running Console RDP services. Remote clients must reconnect.
 
+%package web
+Summary: Browser access to an existing Console RDP desktop
+License: Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib
+Requires: console-rdp%{?_isa} = %{version}-%{release}
+
+%description web
+Run console-rdp-web from your desktop terminal with Tailscale connected.
+
 %install
 mkdir -p %{buildroot}
 cp -a %{stage}/usr %{buildroot}/
+cp -a %{web_stage}/usr %{buildroot}/
 
 # On upgrade it is the incoming package that knows to request a restart.
 # Do not preset the service for all users. Setup is opt-in per desktop.
@@ -42,3 +51,8 @@ if [ "$1" -eq 0 ]; then /usr/lib/console-rdp/stop-telemetry || :; fi
 /usr/lib/systemd/user/console-rdp.service
 /usr/lib/systemd/user/console-rdp-telemetry.service
 /usr/share/doc/console-rdp
+
+%files web
+/usr/bin/console-rdp-web
+/usr/lib/console-rdp-web
+/usr/share/doc/console-rdp-web

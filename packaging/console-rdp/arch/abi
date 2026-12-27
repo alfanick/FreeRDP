@@ -7,7 +7,12 @@ set -euo pipefail
 suffix="$PACMAN_LANE-$PRODUCT_VERSION-$PACMAN_REVISION-x86_64.pkg.tar.zst"
 work=$(mktemp -d)
 cd "$work"
-for pkg in console-rdp console-rdp-x11 console-rdp-wayland; do
+products=(console-rdp console-rdp-x11 console-rdp-wayland)
+# The rolling probe also supports signed releases predating the web add-on.
+if awk -v name="console-rdp-web-$suffix" '$2==name {found=1} END {exit !found}' /out/SHA256SUMS; then
+  products+=(console-rdp-web)
+fi
+for pkg in "${products[@]}"; do
   file="/out/$pkg-$suffix"
   bsdtar -xOf "$file" .PKGINFO > info
   grep -Fxq "pkgname = $pkg" info
@@ -31,6 +36,7 @@ else
   exit 42
 fi
 targets=()
+if [[ -f usr/lib/console-rdp-web/web-native ]]; then targets+=(usr/lib/console-rdp-web/web-native); fi
 # Releases before 0.4.0 have no exporter in the core package.
 if [[ -f usr/lib/console-rdp/telemetry ]]; then targets+=(usr/lib/console-rdp/telemetry); fi
 for backend in x11 portal; do

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Combine the prebuilt, platform-independent client and static Go relay for
+# this architecture with a worker linked against the target distribution.
+set -euo pipefail
+build=$1/web
+root=$2
+assets=build-web/package
+app=$root/usr/lib/console-rdp-web
+doc=$root/usr/share/doc/console-rdp-web
+for file in index.html freerdp.wasm tiles.wasm opus.wasm; do
+  for suffix in '' .br .gz; do test -s "$assets/dist/$file$suffix"; done
+done
+test -s "$assets/licenses/go-modules.txt"
+test -s "$assets/licenses/wasm-modules.txt"
+WEB_NATIVE_DIR=$build JOBS=${BUILD_JOBS:-4} bash client/Web/build-host.sh
+install -Dm755 "$build/web-native" "$app/web-native"
+install -m755 "$assets/web-relay" "$app/console-rdp-web"
+install -d "$root/usr/bin" "$doc"
+ln -s ../lib/console-rdp-web/console-rdp-web "$root/usr/bin/console-rdp-web"
+install -Dm644 -t "$app/dist" "$assets/dist/"*
+install -m644 LICENSE packaging/console-rdp/NOTICE "$doc/"
+install -Dm644 -t "$doc/licenses" "$assets/licenses/"*.txt
+# Minimal Debian images can omit every documentation file except copyright.
+{
+  cat "$doc/NOTICE" "$doc/LICENSE"
+  for file in "$doc/licenses/"*.txt; do
+    printf '\n\n%s\n\n' "${file##*/}"
+    cat "$file"
+  done
+} > "$doc/copyright"
+ldd -r "$app/web-native" > "$build/closure"
+if grep -E 'not found|undefined symbol|lib(freerdp|winpr|X11|wayland)|/build/' "$build/closure"; then
+  exit 1
+fi
+"$root/usr/bin/console-rdp-web" --help
+"$app/web-native" --check

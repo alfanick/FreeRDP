@@ -85,8 +85,11 @@ for backend in x11 portal; do
   [[ $reported == *"FreeRDP version $upstream "* ]]
   grep -Fq 'libaom.so.' "$work/ldd"
 done
+web=$work/console-rdp-web
+"$base/web/stage" "$out" "$web"
+"$base/web/bundle" "$root" "$web" "$dist"
+python3 "$base/sbom.py" "$app" "$dist" "$web"
 if [[ $ID == arch ]]; then
-  python3 "$base/sbom.py" "$app" "$dist"
   "$base/arch/package" "$root" "$dist"
   exit
 elif [[ $ID == ubuntu || $ID == debian ]]; then
@@ -132,6 +135,22 @@ Description: Native RDP sharing for an existing Linux X11 or Wayland desktop
  Upgrades restart running Console RDP services. Remote clients must reconnect.
 CONTROL
   dpkg-deb --root-owner-group --build "$root" "$dist/"
+  mkdir -p "$web/DEBIAN"
+  webdeps=$(cd "$work" && dpkg-shlibdeps -O "$web/usr/lib/console-rdp-web/web-native")
+  [[ $webdeps == shlibs:Depends=?* ]]
+  cat > "$web/DEBIAN/control" <<CONTROL
+Package: console-rdp-web
+Version: $version
+Architecture: $arch
+Section: net
+Priority: optional
+Maintainer: Console RDP <33990+alfanick@users.noreply.github.com>
+Homepage: https://alfanick.github.io/FreeRDP/
+Depends: console-rdp (= $version), ${webdeps#shlibs:Depends=}
+Description: Browser access to an existing Console RDP desktop
+ Run console-rdp-web from your desktop terminal with Tailscale connected.
+CONTROL
+  dpkg-deb --root-owner-group --build "$web" "$dist/"
 else
   [[ $ID == fedora ]]
   for backend in x11 portal; do
@@ -140,15 +159,18 @@ else
   done
   deps=$(python3 "$base/backend-deps.py" rpm "$work")
   rpmbuild -bb --define "_topdir $work/rpm" --define "stage $root" \
+    --define "web_stage $web" \
     --define "backend_requires $deps" \
     --define "product_version $version" --define "dist .fc$VERSION_ID" "$base/console-rdp.spec"
-  pkg=$(find "$work/rpm/RPMS" -name 'console-rdp-*.rpm')
+  pkg=$(find "$work/rpm/RPMS" -name "console-rdp-$version-*.rpm")
+  webpkg=$(find "$work/rpm/RPMS" -name "console-rdp-web-$version-*.rpm")
   rpm -qp --provides "$pkg" > "$work/provides"
   rpm -qp --requires "$pkg" > "$work/requires"
   rpm -qp --scripts "$pkg" > "$work/scripts"
   grep -Fq "mark-restart-user-units console-rdp.service" "$work/scripts"
   grep -Eq 'mark-restart-user-units .*console-rdp-telemetry\.service' "$work/scripts"
   if grep -E 'lib(console-rdp-|freerdp|winpr)' "$work/"{provides,requires}; then exit 1; fi
-  cp "$pkg" "$dist/"
+  rpm -qp --requires "$webpkg" > "$work/web-requires"
+  grep -Fxq "console-rdp$(rpm --eval '%{?_isa}') = $version-1.fc$VERSION_ID" "$work/web-requires"
+  cp "$pkg" "$webpkg" "$dist/"
 fi
-python3 "$base/sbom.py" "$app" "$dist"

@@ -124,8 +124,13 @@ class Repository:
             "[console-rdp]\nname=Console RDP\n"
             f"baseurl={BASE}/rpm/{self.release}/$basearch/\n"
             f"enabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://{self.key}\n"
-            "includepkgs=console-rdp\n"
+            "includepkgs=console-rdp,console-rdp-web\n"
         )
+
+    def old_fedora_content(self):
+        if self.manager == "dnf":
+            return self.content().replace("includepkgs=console-rdp,console-rdp-web\n", "includepkgs=console-rdp\n")
+        return None
 
 
 def apt_architecture_matches(machine):
@@ -219,7 +224,7 @@ def system_file(path):
 def repo_files(repo, tmp):
     """Refuse to take over another repository or signing key."""
     exists = system_file(repo.file)
-    if exists and repo.file.read_text() != repo.content():
+    if exists and repo.file.read_text() not in (repo.content(), repo.old_fedora_content()):
         raise SetupError(f"Existing {repo.file} differs. Inspect this repository before continuing.")
     installed = system_file(repo.key)
     if installed:
@@ -353,11 +358,11 @@ def pacman_install(repo, tmp, rollback):
     # Refresh just the independently signed project index. Leave the distro's
     # own indexes untouched to avoid partial upgrades on rolling systems.
     execute("sudo", "pacman", "--config", repo.file, "--arch", "x86_64", "-Sy")
-    # Backends depend on the exact core version, including its pkgrel.
+    # Backends and the optional browser package require the same pkgrel.
     packages = ["console-rdp", *backend_packages("pacman")]
-    for backend in ("console-rdp-x11", "console-rdp-wayland"):
-        if backend not in packages and not run("pacman", "-Q", backend).returncode:
-            packages.append(backend)
+    for name in ("console-rdp-x11", "console-rdp-wayland", "console-rdp-web"):
+        if name not in packages and not run("pacman", "-Q", name).returncode:
+            packages.append(name)
     try:
         execute("sudo", "pacman", "-S", "--needed", *(f"console-rdp/{name}" for name in packages))
     except subprocess.CalledProcessError as error:
@@ -366,6 +371,17 @@ def pacman_install(repo, tmp, rollback):
             "Package installation did not complete. If dependencies are out of date, "
             f"run {upgrade} to update your system and retry setup."
         ) from error
+
+
+def web_upgrade(manager):
+    """Include the exact-version companion in upgrades only if already installed."""
+    name = "console-rdp-web"
+    if manager == "apt":
+        state = run("dpkg-query", "-W", "-f=${db:Status-Status}", name)
+        installed = state.returncode == 0 and state.stdout.strip() == "installed"
+    else:
+        installed = run("rpm", "-q", name).returncode == 0
+    return [name] if installed else []
 
 
 def update_packages(repo):
@@ -407,16 +423,22 @@ def update_packages(repo):
             verified_key(key, tmp)
             execute("sudo", "install", "-Dm0644", key, repo.key)
             rollback.callback(execute, "sudo", "rm", "-f", "--", repo.key)
-        if not exists:
+        if not exists or (repo.manager == "dnf" and repo.file.read_text() == repo.old_fedora_content()):
             source = Path(tmp) / repo.file.name
             source.write_text(repo.content())
             execute("sudo", "install", "-Dm0644", source, repo.file)
-            rollback.callback(execute, "sudo", "rm", "-f", "--", repo.file)
+            if exists:
+                old = Path(tmp) / "old.repo"
+                old.write_text(repo.old_fedora_content())
+                rollback.callback(execute, "sudo", "install", "-Dm0644", old, repo.file)
+            else:
+                rollback.callback(execute, "sudo", "rm", "-f", "--", repo.file)
         if repo.manager == "pacman":
             pacman_install(repo, tmp, rollback)
         elif repo.manager == "apt":
             execute("sudo", "apt-get", "-o", "APT::Update::Error-Mode=any", "update")
-            execute("sudo", "apt-get", "--no-remove", "install", "console-rdp", *backend_packages("apt"))
+            execute("sudo", "apt-get", "--no-remove", "install", "console-rdp",
+                    *web_upgrade("apt"), *backend_packages("apt"))
         else:
             action = "install" if run("rpm", "-q", "console-rdp").returncode else "upgrade"
             execute(
@@ -426,6 +448,7 @@ def update_packages(repo):
                 "--setopt=obsoletes=False",
                 action,
                 "console-rdp",
+                *web_upgrade("dnf"),
                 *(backend_packages("dnf") if action == "install" else []),
             )
         # A successful transaction may already have installed shared files.
@@ -441,7 +464,7 @@ def remove_package(repo):
     if repo.manager == "pacman":
         packages = [
             p
-            for p in ("console-rdp", "console-rdp-wayland", "console-rdp-x11")
+            for p in ("console-rdp", "console-rdp-wayland", "console-rdp-x11", "console-rdp-web")
             if not run("pacman", "-Q", p).returncode
         ]
         if packages:
@@ -862,7 +885,7 @@ def portal_status():
     return result
 
 
-def hyprland_grant(desktop, sharing):
+def hyprland_grant(desktop, sharing, *, temporary=False):
     # ScreenCast alone never authorizes virtual input or the data-control protocol.
     name = desktop["CONNECTOR"]
     if name == "auto" or not CONNECTOR.fullmatch(name):
@@ -896,12 +919,14 @@ def hyprland_grant(desktop, sharing):
     if not authorize(
         f"Allow Console RDP clients to control this desktop while sharing {name}?\n\n"
         "Virtual keyboard and mouse access affects the whole desktop. "
-        "This choice is saved until you revoke it with console-rdp reauthorize."
+        + ("Access ends when the web share stops." if temporary else
+           "This choice is saved until you revoke it with console-rdp reauthorize.")
     ):
         raise SetupError("Local keyboard and pointer access declined.")
     clip = sharing["CLIPBOARD"] != "0" and authorize(
         "Also allow authenticated clients to read and replace clipboard text while connected? "
-        "This permission is saved separately from screen sharing."
+        + ("Access ends when the web share stops." if temporary else
+           "This permission is saved separately from screen sharing.")
     )
     return f"{name}\n{int(clip)}\n".encode()
 

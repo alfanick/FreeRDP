@@ -12,6 +12,11 @@ app=/usr/lib/console-rdp
 source_dir=$(dirname "$0")
 desktop=/usr/share/applications/io.github.alfanick.ConsoleRDP.desktop
 
+one_artifact() {
+  [[ $# == 1 && -f $1 ]] || { echo "Expected one package, got $*" >&2; return 1; }
+  printf '%s\n' "$1"
+}
+
 # Exercise the same explicit dependency choices that the installer gives the
 # native solver. A clean install must not require a running desktop or portal.
 packages() {
@@ -52,9 +57,14 @@ if not setup["backend_loads"]():
 
 if command -v apt-get >/dev/null; then
   manager=apt
+  core=$(one_artifact "$dir"/console-rdp_*.deb)
+  web=$(one_artifact "$dir"/console-rdp-web_*.deb)
   control=$(mktemp -d)
   trap 'rm -rf "$control"' EXIT
-  dpkg-deb -e "$dir"/*.deb "$control"
+  dpkg-deb -e "$core" "$control"
+  version=$(dpkg-deb -f "$core" Version)
+  [[ $(dpkg-deb -f "$web" Version) == "$version" ]]
+  [[ $(dpkg-deb -f "$web" Depends) == "console-rdp (= $version),"* ]]
   test -x "$control/postinst"
   test -x "$control/prerm"
   export DEBIAN_FRONTEND=noninteractive
@@ -63,28 +73,56 @@ if command -v apt-get >/dev/null; then
   "${install[@]}" python3
   selected=$(packages "$first")
   read -ra deps <<< "$selected"
-  "${install[@]}" "$dir"/*.deb "${deps[@]}"
+  "${install[@]}" "$core" "${deps[@]}"
+  test ! -e /usr/bin/console-rdp-web
   check_backend "$first"
+  # A mismatched packaging revision must be rejected even with the same upstream version.
+  mkdir -p "$control/wrong/DEBIAN"
+  dpkg-deb -f "$core" | sed -E "/^(Depends|Recommends):/d; s/^Version:.*/Version: $version.test/" \
+    > "$control/wrong/DEBIAN/control"
+  dpkg-deb -b "$control/wrong" "$control/wrong.deb"
+  if LC_ALL=C apt-get -s install "$control/wrong.deb" "$web" > "$control/result" 2>&1; then
+    echo "APT accepted incompatible core and web packages" >&2
+    exit 1
+  fi
+  grep -Fq "console-rdp (= $version)" "$control/result"
+  "${install[@]}" "$web"
   selected=$(packages "$second")
   read -ra deps <<< "$selected"
   "${install[@]}" remmina-plugin-rdp "${deps[@]}"
-  "${install[@]}" --reinstall "$dir"/*.deb
+  "${install[@]}" --reinstall "$core" "$web"
 else
   manager=dnf
-  rpm -qp --scripts "$dir"/*.rpm > /tmp/console-scriptlets
+  core=$(one_artifact "$dir"/console-rdp-[0-9]*.rpm)
+  web=$(one_artifact "$dir"/console-rdp-web-*.rpm)
+  [[ $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$core") == "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$web")" ]]
+  rpm -qp --scripts "$core" > /tmp/console-scriptlets
   grep -Fq 'mark-restart-user-units console-rdp.service' /tmp/console-scriptlets
   grep -Eq 'mark-restart-user-units .*console-rdp-telemetry\.service' /tmp/console-scriptlets
   install=(dnf -y install --setopt=install_weak_deps=False)
   "${install[@]}" python3
   selected=$(packages "$first")
   read -ra deps <<< "$selected"
-  "${install[@]}" "$dir"/*.rpm "${deps[@]}"
+  "${install[@]}" "$core" "${deps[@]}"
+  test ! -e /usr/bin/console-rdp-web
   check_backend "$first"
+  "${install[@]}" "$web"
   selected=$(packages "$second")
   read -ra deps <<< "$selected"
   "${install[@]}" freerdp-libs "${deps[@]}"
-  dnf -y reinstall "$dir"/*.rpm
+  dnf -y reinstall "$core" "$web"
 fi
+console-rdp-web --help
+"${app}-web/web-native" --check
+test -s "${app}-web/dist/freerdp.wasm.br"
+if [[ $manager == apt ]]; then
+  test -s /usr/share/doc/console-rdp-web/copyright
+  apt-get purge -y console-rdp-web
+else
+  dnf -y remove --no-autoremove console-rdp-web
+fi
+test ! -e "${app}-web"
+test ! -L /usr/bin/console-rdp-web
 console-rdp --help
 rdpctl --help
 rdpctl telemetry --help
@@ -94,7 +132,7 @@ test -s "$app/telemetry.py"
 test -x "$app/telemetry"
 test -x "$app/stop-telemetry"
 if [[ $manager == apt ]]; then
-  "$source_dir/test_upgrade" "$control/postinst" "$(dpkg-deb -f "$dir"/*.deb Version)" "$app/stop-telemetry"
+  "$source_dir/test_upgrade" "$control/postinst" "$version" "$app/stop-telemetry"
 fi
 ldd "$app/telemetry" > /tmp/console-telemetry-closure
 if grep -E 'not found|lib(X11|wayland|freerdp|winpr)' /tmp/console-telemetry-closure; then exit 1; fi

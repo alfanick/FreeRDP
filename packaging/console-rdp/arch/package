@@ -27,6 +27,10 @@ dependencies() {
 dependencies "$core/usr/lib/console-rdp/telemetry" | sort -u > core.deps
 grep -Fxq json-c core.deps
 grep -Fxq systemd-libs core.deps
+dependencies console-rdp-web/usr/lib/console-rdp-web/web-native | sort -u > web.deps
+grep -Fxq openssl web.deps
+install -d console-rdp-web/usr/share/licenses
+cp -R console-rdp-web/usr/share/doc/console-rdp-web console-rdp-web/usr/share/licenses/
 for variant in x11 wayland; do
   backend=$variant
   if [[ $variant == wayland ]]; then backend=portal; fi
@@ -67,18 +71,24 @@ mv "$core" core
 cp "$base/arch/console-rdp.install" .
 sed -e "s/@VERSION@/$version/" -e "s/@REVISION@/$PACMAN_REVISION/" \
     -e "s/@CORE_DEPS@/$(paste -sd' ' core.deps)/" \
+    -e "s/@WEB_DEPS@/$(paste -sd' ' web.deps)/" \
     -e "s/@X11_DEPS@/$(paste -sd' ' x11.deps)/" \
     -e "s/@WAYLAND_DEPS@/$(paste -sd' ' wayland.deps)/" \
     "$base/arch/PKGBUILD" > PKGBUILD
 makepkg --noconfirm --nosign
-for package in console-rdp console-rdp-x11 console-rdp-wayland; do
+for package in console-rdp console-rdp-x11 console-rdp-wayland console-rdp-web; do
   suffix=$version-$PACMAN_REVISION-x86_64.pkg.tar.zst
   file=$package-$suffix
   metadata=$(bsdtar -xOf "$file" .PKGINFO)
   grep -Fxq "pkgname = $package" <<< "$metadata"
   if [[ $package != console-rdp ]]; then
     grep -Fxq "depend = console-rdp=$version-$PACMAN_REVISION" <<< "$metadata"
-    grep -Eq '^depend = libavcodec\.so=[[:digit:]]+-64$' <<< "$metadata"
+    if [[ $package == console-rdp-web ]]; then
+      grep -Fxq "depend = console-rdp-backend=$version-$PACMAN_REVISION" <<< "$metadata"
+    else
+      grep -Fxq "provides = console-rdp-backend=$version-$PACMAN_REVISION" <<< "$metadata"
+      grep -Eq '^depend = libavcodec\.so=[[:digit:]]+-64$' <<< "$metadata"
+    fi
   fi
   cp "$file" "$dest/$package-$PACMAN_LANE-$suffix"
 done

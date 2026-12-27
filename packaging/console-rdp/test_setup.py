@@ -773,12 +773,52 @@ class SetupTests(unittest.TestCase):
                 else:
                     self.assertIn("repo_gpgcheck=1", repo.content())
                     self.assertIn("gpgcheck=1", repo.content())
+                    self.assertIn("includepkgs=console-rdp,console-rdp-web\n", repo.content())
         for osinfo in [
             {"ID": "linuxmint", "VERSION_ID": "27", "UBUNTU_CODENAME": "noble"},
             {"ID": "debian", "VERSION_ID": "12"},
             {"ID": "fedora", "VERSION_ID": "43"},
         ]:
             self.assertIsNone(installer.repository(osinfo, "x86_64"))
+
+    def test_fedora_only_upgrades_unmodified_repo_and_rolls_back_on_failure(self):
+        repo = installer.Repository("dnf", "44", self.config / "key", self.config / "console-rdp.repo")
+        legacy = repo.old_fedora_content()
+        self.assertIn("includepkgs=console-rdp\n", legacy)
+        repo.key.touch()
+        repo.file.write_text(legacy)
+        written = []
+
+        def execute(*args):
+            if args[1] == "dnf":
+                self.assertEqual(args[-2:], ("console-rdp", "console-rdp-web"))
+                raise subprocess.CalledProcessError(1, args)
+            if args[1] == "install":
+                written.append(args[-2].read_text())
+
+        with (
+            patch.object(installer, "execute", side_effect=execute),
+            patch.object(installer, "system_file", return_value=True),
+            patch.object(installer, "verified_key"),
+            patch.object(installer, "run", return_value=Mock(returncode=0)),
+            patch.object(installer, "confirm", return_value=True),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                installer.update_packages(repo)
+            self.assertEqual(written, [repo.content(), legacy])
+            repo.file.write_text(legacy + "skip_if_unavailable=True\n")
+            with self.assertRaises(installer.SetupError):
+                installer.update_packages(repo)
+            self.assertEqual(written, [repo.content(), legacy])
+
+    def test_upgrades_only_installed_web_packages(self):
+        for manager in ("apt", "dnf"):
+            with patch.object(installer, "run", return_value=Mock(returncode=1)):
+                self.assertEqual(installer.web_upgrade(manager), [])
+            with patch.object(installer, "run", return_value=Mock(returncode=0, stdout="installed")):
+                self.assertEqual(installer.web_upgrade(manager), ["console-rdp-web"])
+        with patch.object(installer, "run", return_value=Mock(returncode=0, stdout="config-files")):
+            self.assertEqual(installer.web_upgrade("apt"), [])
 
     def test_apt_does_not_remove_packages_and_rolls_back_own_files(self):
         repo = installer.repository({"ID": "debian", "VERSION_ID": "13"}, "aarch64")
@@ -790,6 +830,7 @@ class SetupTests(unittest.TestCase):
         with (
             patch.object(installer, "execute", side_effect=execute) as calls,
             patch.object(installer, "repo_files", return_value=(False, True)),
+            patch.object(installer, "run", return_value=Mock(returncode=1)),
             patch.object(installer, "confirm", return_value=True),
         ):
             with self.assertRaises(subprocess.CalledProcessError):

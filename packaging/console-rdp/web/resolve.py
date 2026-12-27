@@ -17,6 +17,10 @@ HOST = re.compile(
     r"^lib(?:c|m|dl|rt|pthread|stdc\+\+|gcc_s|systemd|nss_\w+|GL\w*|EGL|vulkan|drm\w*|cuda|nvidia\w*|va(?:-\w+)?)\.so\."
 )
 
+# FFmpeg can need the userspace VA and Vulkan loaders or GLU utility even when it
+# runs entirely in software. Never import driver plugins from those packages.
+USERSPACE = {"libGLU.so.1", "libva.so.2", "libva-drm.so.2", "libva-x11.so.2", "libva-wayland.so.2", "libvulkan.so.1"}
+
 
 def missing(binaries, fallback):
     path = os.pathsep.join(filter(None, (str(fallback), os.getenv("LD_LIBRARY_PATH"))))
@@ -44,13 +48,13 @@ def library(root, name):
     raise RuntimeError(f"the distribution package does not supply {name}")
 
 
-def resolve(binaries, fallback, owners, fetch):
+def resolve(binaries, fallback, owners, fetch_many):
     downloaded = {}
     while names := missing(binaries, fallback):
         for name in sorted(names):
             package = owners.get(name, "")
             if (
-                HOST.match(name)
+                (HOST.match(name) and name not in USERSPACE)
                 or not re.fullmatch(r"lib[\w.+-]+", name)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]*", package)
                 or os.path.lexists(fallback / name)
@@ -58,29 +62,33 @@ def resolve(binaries, fallback, owners, fetch):
                 raise RuntimeError(
                     f"cannot supply {name} temporarily. Check your system libraries first"
                 )
+        # Validate the entire wave before asking a package manager for
+        # anything. A package can supply more than one missing library.
+        pending = {}
         for name in sorted(names):
             package = owners[name]
-            if package not in downloaded:
-                print(
-                    f"Fetching {package} for {name} (temporary, no install)…",
-                    file=sys.stderr,
-                )
-                work = Path(tempfile.mkdtemp(dir=fallback.parent, prefix="pkg-"))
-                downloaded[package] = fetch(package, work)
+            if package not in downloaded and package not in pending:
+                pending[package] = Path(tempfile.mkdtemp(dir=fallback.parent, prefix="pkg-"))
+        if pending:
+            detail = ", ".join(pending) if len(pending) <= 3 else f"{len(pending)} packages"
+            print(f"Fetching {detail} (temporary, no install)…", file=sys.stderr)
+            downloaded.update(fetch_many(pending))
+        for name in sorted(names):
+            package = owners[name]
             # Only the requested name becomes visible to the dynamic loader.
             shutil.copyfile(library(downloaded[package], name), fallback / name)
 
 
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
-    from fetch import fetch
+    from fetch import fetch_many
 
     try:
         resolve(
             sys.argv[1:],
             Path.cwd() / "fallback",
             json.loads((HERE / "libraries.json").read_text()),
-            fetch,
+            fetch_many,
         )
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"console-rdp-web: {error}")

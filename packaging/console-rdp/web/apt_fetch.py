@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fetch one native library package from locally cached, signed APT metadata."""
+"""Fetch native library packages from locally cached, signed APT metadata."""
 
 import hashlib
 import os
@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from email.utils import parsedate_to_datetime
 from functools import cache
 from pathlib import Path
@@ -78,12 +79,16 @@ def _hashes(path, key, origin, suite):
 def _url(origin, suite, arch, targets, filename, digest):
     component = filename.removeprefix("pool/").removeprefix("updates/").split("/")[0]
     architectures = ("amd64", "amd64v3") if arch == "amd64" else ("arm64",)
+    signed_by = {None, "", f"/usr/share/keyrings/{origin.lower()}-archive-keyring.gpg"}
+    if origin == "Debian":
+        # Trixie's default sources use .pgp. The .gpg alias still pins the
+        # same archive keyring for gpgv when _hashes verifies InRelease.
+        signed_by.add("/usr/share/keyrings/debian-archive-keyring.pgp")
     for target in targets:
         if (
             target.get("Trusted") != "yes"
             or target.get("Origin") != origin
-            or target.get("Signed-By")
-            not in (None, "", f"/usr/share/keyrings/{origin.lower()}-archive-keyring.gpg")
+            or target.get("Signed-By") not in signed_by
             or target.get("Component") != component
             or target.get("Architecture") not in architectures
             or target.get("Codename") not in (suite, suite + "-updates", suite + "-security")
@@ -124,18 +129,19 @@ def _reuse(directory, package, arch, size, digest, archive):
     return False
 
 
-def fetch(package: str, work: Path) -> Path:
-    """Download and unpack a single APT candidate without installing or running scripts."""
-    if os.geteuid() == 0 or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", package):
-        raise RuntimeError("Expected an unprivileged desktop user and a native APT package name.")
-    try:
-        origin, suite, arch, targets = _sources()
-        output = _run("/usr/bin/apt-cache", *_READ_ONLY, "--no-all-versions", "show", package)
-        (record,) = output.decode().strip().split("\n\n")
+def _candidates(packages):
+    # Without a persistent pkgcache, apt-cache rereads the entire index per
+    # invocation. Ask once for the current wave of missing dependencies.
+    origin, suite, arch, targets = _sources()
+    output = _run("/usr/bin/apt-cache", *_READ_ONLY, "--no-all-versions", "show", *packages)
+    candidates = {}
+    for record in output.decode().strip().split("\n\n"):
         candidate = _fields(record)
+        package = candidate["Package"]
         filename, digest = candidate["Filename"], candidate["SHA256"]
         if (
-            candidate["Package"] != package
+            package not in packages
+            or package in candidates
             or candidate["Architecture"] != arch
             or not re.fullmatch(r"pool/[a-z0-9-]+/[a-zA-Z0-9.+~_/-]+\.deb", filename)
             or ".." in filename.split("/")
@@ -143,6 +149,15 @@ def fetch(package: str, work: Path) -> Path:
         ):
             raise ValueError("invalid candidate")
         uri = _url(origin, suite, arch, targets, filename, digest)
+        candidates[package] = (candidate, uri)
+    if missing := packages.keys() - candidates.keys():
+        raise ValueError("missing APT candidate for " + ", ".join(sorted(missing)))
+    return candidates
+
+
+def _fetch(package, work, candidate, uri):
+    try:
+        arch, digest = candidate["Architecture"], candidate["SHA256"]
         archive, payload = work / "package.deb", work / "payload"
         if any(work.iterdir()):
             raise ValueError("expected a fresh scratch directory")
@@ -164,3 +179,35 @@ def fetch(package: str, work: Path) -> Path:
         raise RuntimeError(
             f"Cannot verify or download {package} ({exc}). Check official APT sources or install {package} manually."
         ) from exc
+
+
+def fetch_many(packages: dict[str, Path]) -> dict[str, Path]:
+    """Verify a wave of APT candidates, then unpack into separate scratch directories."""
+    if not packages:
+        return {}
+    if os.geteuid() == 0 or any(
+        not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) for name in packages
+    ):
+        raise RuntimeError("Expected an unprivileged desktop user and a native APT package name.")
+    if len({path.resolve() for path in packages.values()}) != len(packages):
+        raise RuntimeError("Expected separate scratch directories for each package.")
+    try:
+        # Verify serially so workers never duplicate index decompression or
+        # signature checks. Only transfer and extraction run in parallel.
+        candidates = _candidates(packages)
+    except (KeyError, ValueError, OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cannot verify APT candidates ({exc}). Check official APT sources or install "
+            + ", ".join(packages)
+            + " manually."
+        ) from exc
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = {
+            pool.submit(_fetch, name, work, *candidates[name]): name
+            for name, work in packages.items()
+        }
+        try:
+            return {pending[job]: job.result() for job in as_completed(pending)}
+        finally:
+            for job in pending:
+                job.cancel()

@@ -37,20 +37,22 @@ launcher stops.
 
 The script first checks for an installed web package of the matching
 version. Otherwise it verifies the signed release manifest, downloads the web
-client, and compares the installed server files with the release checksums.
+client and checks the installed server files against release checksums.
 It fetches only the selected X11 or Wayland backend if those files differ or
 are missing. It fetches fallback copies of Opus, uriparser or json-c only for
 unresolved libraries and only when the distribution provided license files.
-Each download is verified before extraction.
+With no installed backend, the launcher downloads the selected server and
+web client in parallel. It chooses a single CPU build where available.
+Each batch is verified before extraction.
 
 | Host state | Example binary download on Ubuntu 26.04 x86-64 |
 |---|---:|
 | Matching web and server packages | 0 MB |
-| Matching server only | 4.9 MB |
-| Neither package, X11 | 6.6 MB |
-| Neither package, Wayland | 6.6 MB |
+| Matching server only | 4.75 MB |
+| Neither package, X11 | 6.33–6.38 MB |
+| Neither package, Wayland | 6.35–6.39 MB |
 
-These measurements use decimal MB and exclude verification metadata and
+These [local packaging measurements](bench/share-startup.md) use decimal MB and exclude verification metadata and
 optional fallback libraries. The default gateway and `--mode viewer` skip
 the full browser-side FreeRDP module. Select `--mode wasm`, `--mode udp` or
 `--mode websocket` when starting the share to download it (1.3 MB extra).
@@ -58,7 +60,7 @@ The temporary download carries one gzip copy of each selected browser asset.
 The script expands them locally. Installed packages include all modes and
 Brotli. The launcher leaves no download cache behind.
 
-Use Bash, curl, GnuPG, Python 3 with XZ support, gzip, standard system tools
+Use Bash, curl, gpgv or gpg, Python 3 with XZ support, gzip, standard system tools
 and a writable, executable temporary directory. Set `TMPDIR` if your usual
 temporary mount forbids execution.
 
@@ -67,7 +69,8 @@ package. The signed build inventory identifies the package that provided each
 library. The launcher downloads each needed package once, extracts it without
 running package scripts and exposes only the missing library names. It checks
 again for indirect dependencies. APT uses the existing distribution-signed
-indexes and reuses a cached DEB if its digest matches. On Fedora a cold repository cache can cost roughly 50 MiB, so the launcher asks
+indexes through gpgv and reuses a cached DEB if its digest matches. On
+Fedora a cold repository cache can cost roughly 50 MiB, so the launcher asks
 before fetching fresh metadata. Any temporary indexes leave with the share.
 
 Working Tailscale, desktop services, drivers and the base system runtime remain

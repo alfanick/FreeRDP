@@ -16,7 +16,8 @@ case $ID in
 esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-prefix=console-rdp-share-$version-$suite-$revision-$(uname -m)
+machine=$(uname -m)
+prefix=console-rdp-share-$version-$suite-$revision-$machine
 # Python is already a runtime requirement. Use its xz implementation to
 # avoid a new package dependency on minimal hosts.
 archive() (
@@ -25,8 +26,12 @@ archive() (
   shift
   tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$@" |
     python3 -I -c 'import lzma, shutil, sys
-with lzma.open(sys.stdout.buffer, "wb", preset=6) as out:
-    shutil.copyfileobj(sys.stdin.buffer, out)' > "$out/$prefix-$part.tar.xz"
+filters = [{"id": lzma.FILTER_LZMA2, "preset": 6}]
+# Normalize relative x86 jumps before LZMA. Standard XZ readers undo it.
+if sys.argv[1] == "x86_64" and sys.argv[2] != "wasm":
+    filters.insert(0, {"id": lzma.FILTER_X86})
+with lzma.open(sys.stdout.buffer, "wb", filters=filters) as out:
+    shutil.copyfileobj(sys.stdin.buffer, out)' "$machine" "$part" > "$out/$prefix-$part.tar.xz"
 )
 mkdir -p "$work"/{console-rdp,doc,optional}
 cp -a "$core"/{x11,portal,dynamic,console-rdp-setup.py} "$work/console-rdp/"
@@ -45,7 +50,17 @@ for backend in x11 portal; do
   if [[ $backend == portal ]]; then files+=(console-rdp/dynamic); fi
   # Only reuse an existing backend when every required file matches.
   (cd "$work" && find "${files[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$work/$backend.sha256"
-  archive "$backend" "${files[@]}" doc/console-rdp
+  # Installed packages keep both builds for the system loader. A temporary
+  # share runs on one CPU and only needs one set of private libraries.
+  lib=$work/console-rdp/$backend/lib
+  if [[ $machine == x86_64 && -d $lib/glibc-hwcaps/x86-64-v4 ]]; then
+    mv "$lib/glibc-hwcaps" "$work/$backend-hwcaps"
+    archive "$backend" "${files[@]}" doc/console-rdp
+    cp -a "$work/$backend-hwcaps/x86-64-v4/." "$lib/"
+    archive "$backend-v4" "${files[@]}" doc/console-rdp
+  else
+    archive "$backend" "${files[@]}" doc/console-rdp
+  fi
 done
 extras=()
 if [[ $ID != arch ]]; then

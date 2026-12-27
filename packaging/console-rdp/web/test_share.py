@@ -132,15 +132,27 @@ def test(work):
     ss = work / "ss"
     ss.write_text("#!/bin/sh\nexit 0\n")
     ss.chmod(0o700)
+    # Exercise the baseline path even on an AVX-512 builder.
+    loader_help = work / "ld.so"
+    loader_help.write_text("#!/bin/sh\nexit 1\n")
+    loader_help.chmod(0o700)
     cli = work / "tailscale"
     shutil.copy(here / "mock_tailscale.py", cli)
     cli.chmod(0o700)
     curl = work / "curl"
     curl.write_text("""#!/bin/bash
 set -eu
-[[ ${!#} == https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v*/* ]]
-basename "${!#}" >> "$FIXTURE/fetched"
-cp "$FIXTURE/$(basename "${!#}")" .
+echo batch >> "$FIXTURE/fetched"
+while (( $# )); do
+    if [[ $1 == -o ]]; then
+        [[ $3 == https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v*/"$2" ]]
+        echo "$2" >> "$FIXTURE/fetched"
+        cp "$FIXTURE/$2" "$2"
+        shift 3
+    else
+        shift
+    fi
+done
 """)
     curl.chmod(0o700)
     for name in ("curl", "tailscale"):
@@ -236,18 +248,40 @@ cp "$FIXTURE/$(basename "${!#}")" .
 
         check(False, "Bundle verification failed")
         shutil.copy(bundle, local)
+        # A failed or corrupt second transfer must fail the whole batch.
+        server = work / (prefix + "x11.tar.xz")
+        server.unlink()
+        check(False, "Cannot fetch")
+        server.write_text("corrupt")
+        check(False, "Bundle verification failed")
+        shutil.copy(bundle.parent / server.name, server)
         sums = work / "SHA256SUMS"
         signed = sums.read_text()
         sums.write_text(signed + "tamper\n")
         check(False, "Invalid release signature")
         sums.write_text(signed)
         fetched = work / "fetched"
+        # XWayland also provides DISPLAY. A Wayland session must request
+        # only the portal backend. Stop before needing a real grant.
+        portal = work / (prefix + "portal.tar.xz")
+        portal.write_text("corrupt")
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env["XDG_SESSION_TYPE"] = "Wayland"
+        fetched.write_text("")
+        check(False, "Bundle verification failed")
+        assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
+            bundle.name, portal.name
+        ]
+        shutil.copy(bundle.parent / portal.name, portal)
+        env["XDG_SESSION_TYPE"] = "x11"
         fetched.write_text("")
         check(True, "Checks passed")
+        assert fetched.read_text().splitlines().count("batch") == 2
         assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
             bundle.name,
             prefix + "x11.tar.xz",
         ]
+        del env["WAYLAND_DISPLAY"]
         fetched.write_text("")
         check(True, "Checks passed", "--mode", "udp")
         assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [
@@ -255,6 +289,17 @@ cp "$FIXTURE/$(basename "${!#}")" .
             prefix + "wasm.tar.xz",
             prefix + "x11.tar.xz",
         ]
+        v4 = work / (prefix + "x11-v4.tar.xz")
+        if v4.exists():
+            # Simulate a capable loader without executing its code on an
+            # older test CPU. Bad optimized data must never be extracted.
+            loader_help.write_text("#!/bin/sh\necho '  x86-64-v4 (supported, searched)'\n")
+            v4.write_text("corrupt")
+            fetched.write_text("")
+            check(False, "Bundle verification failed")
+            assert v4.name in fetched.read_text() and server.name not in fetched.read_text()
+            shutil.copy(bundle.parent / v4.name, v4)
+            loader_help.write_text("#!/bin/sh\nexit 1\n")
         # Missing a single small library must not also download libopus.
         small = next((p for p in parts if "-liburiparser.so." in p.name), None)
         if small:
@@ -275,6 +320,13 @@ cp "$FIXTURE/$(basename "${!#}")" .
         # invalidates that match, even if the product version did not change.
         with tarfile.open(work / (prefix + "x11.tar.xz")) as archive:
             archive.extractall(installed, filter="data")
+        if v4.exists():
+            # The installed package keeps both optimized and baseline ABIs.
+            with tarfile.open(v4) as archive:
+                for member in archive:
+                    if member.isfile() and member.name.startswith("console-rdp/x11/lib/"):
+                        member.name = "glibc-hwcaps/x86-64-v4/" + Path(member.name).name
+                        archive.extract(member, installed / "console-rdp/x11/lib", filter="data")
         fetched.write_text("")
         check(True, "Reusing the matching installed server")
         assert [p for p in fetched.read_text().splitlines() if p.endswith(".xz")] == [

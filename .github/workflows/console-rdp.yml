@@ -31,6 +31,8 @@ jobs:
       - name: Check release inputs and installer
         run: |
           python3 -B packaging/console-rdp/test_setup.py
+          python3 -B packaging/console-rdp/web/test_apt.py
+          python3 -B packaging/console-rdp/web/test_dnf.py
           python3 -B packaging/console-rdp/web/test_resolve.py
           python3 -B packaging/console-rdp/dynamic/test_desktop.py
           packaging/console-rdp/test_upgrade

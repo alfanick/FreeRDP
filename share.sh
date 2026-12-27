@@ -28,8 +28,8 @@ HELP
         fail "From the matching source checkout run nix run .#console-rdp-web on NixOS."
     fi
     (( EUID != 0 )) || fail "Run from your desktop terminal as a regular user."
-    local backend=x11
-    if [[ ${XDG_SESSION_TYPE:-} == wayland || ( ${XDG_SESSION_TYPE:-} != x11 && -n ${WAYLAND_DISPLAY:-} ) ]]; then
+    local backend=x11 session=${XDG_SESSION_TYPE:-}
+    if [[ ${session,,} == wayland || ( ${session,,} != x11 && -n ${WAYLAND_DISPLAY:-} ) ]]; then
         backend=portal
     fi
     # Use only the packaged entry point, never a command found on PATH.
@@ -39,9 +39,11 @@ HELP
         [[ $("$existing" --version) == "$version" ]]; then
         exec "$existing" "$@"
     fi
-    for tool in tailscale curl gpg sha256sum awk mktemp gzip python3 ldd uname timeout getconf realpath ln mkdir rm; do
+    for tool in tailscale curl sha256sum awk mktemp gzip python3 ldd uname timeout getconf realpath ln mkdir rm; do
         command -v "$tool" >/dev/null || fail "Missing $tool. Install it first and retry."
     done
+    command -v gpgv >/dev/null || command -v gpg >/dev/null ||
+        fail "Missing gpgv or gpg. Install a signature verifier first."
     [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -O $XDG_RUNTIME_DIR ]] ||
         fail "A local desktop with a private XDG_RUNTIME_DIR is required."
     [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail "Open a terminal on the desktop to share."
@@ -100,24 +102,43 @@ sys.exit(0 if s.get("BackendState") == "Running" and node.get("DNSName") else 1)
     trap 'exit 143' TERM
     cd "$work"
     fetch() {
-        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3 \
-            --connect-timeout 10 --max-time 240 -o "$2" "$1/$2" ||
-            fail "Cannot fetch $2 for $product. Check the network and release availability."
+        # One curl process per batch. Bound concurrency even for a cold
+        # browser-side RDP launch, and retry transient missing CDN objects.
+        curl -qfsSL --proto '=https' --proto-redir '=https' --parallel --parallel-max 3 \
+            --fail-early --retry 2 --retry-all-errors --connect-timeout 10 --max-time 240 "$@" ||
+            fail "Cannot fetch $product components. Check the network and release availability."
     }
     echo "Verifying Console RDP Web $version · $suite $arch…" >&2
-    fetch "$releases/$product" signing-key.asc
     manifest=$releases/$product
     if [[ $suite == arch || $suite == omarchy ]]; then
         # The signed manifest tracks ABI rebuilds of this exact product.
         manifest="https://alfanick.github.io/FreeRDP/share/$version"
     fi
-    fetch "$manifest" SHA256SUMS
-    fetch "$manifest" SHA256SUMS.asc
-    local gpg_cmd=(gpg --no-options --homedir "$work" --batch --quiet --no-auto-key-retrieve)
-    "${gpg_cmd[@]}" --dearmor -o release.gpg signing-key.asc
-    if ! "${gpg_cmd[@]}" --no-default-keyring --keyring "$work/release.gpg" --status-fd 1 \
-            --verify SHA256SUMS.asc SHA256SUMS 2>verify.log |
-            awk -v pin="$fingerprint" '$2=="VALIDSIG" && $NF==pin {ok=1} END {exit !ok}'; then
+    fetch -o signing-key.asc "$releases/$product/signing-key.asc" \
+          -o SHA256SUMS "$manifest/SHA256SUMS" -o SHA256SUMS.asc "$manifest/SHA256SUMS.asc"
+    verify_release() {
+        if command -v gpgv >/dev/null; then
+            # Minimal APT desktops already have gpgv. It needs a binary
+            # keyring, while the release carries an ASCII-armored key.
+            python3 -I -c 'import base64, pathlib
+header, body = pathlib.Path("signing-key.asc").read_text("ascii").split("\n\n", 1)
+assert header.splitlines()[0] == "-----BEGIN PGP PUBLIC KEY BLOCK-----"
+data, end = body.split("-----END PGP PUBLIC KEY BLOCK-----")
+assert not end.strip()
+pathlib.Path("release.gpg").write_bytes(base64.b64decode("".join(
+    line for line in data.splitlines() if not line.startswith("=")), validate=True))' || return 1
+            gpgv --homedir "$work" --keyring "$work/release.gpg" --status-fd 1 SHA256SUMS.asc SHA256SUMS
+        else
+            local gpg_cmd=(gpg --no-options --homedir "$work" --batch --quiet --no-auto-key-retrieve)
+            "${gpg_cmd[@]}" --dearmor -o release.gpg signing-key.asc || return 1
+            "${gpg_cmd[@]}" --no-default-keyring --keyring "$work/release.gpg" --status-fd 1 \
+                --verify SHA256SUMS.asc SHA256SUMS
+        fi
+    }
+    if ! verify_release 2>verify.log | awk -v pin="$fingerprint" '
+        $2=="VALIDSIG" && $NF==pin {ok=1}
+        $2~/^(REVKEYSIG|EXPKEYSIG|EXPSIG|KEYREVOKED|KEYEXPIRED)$/ {bad=1}
+        END {exit !(ok && !bad)}'; then
         fail "Invalid release signature. Expected $fingerprint."
     fi
     local prefix=console-rdp-share-$version-$suite- suffix=-$arch-web.tar.xz revision
@@ -133,15 +154,24 @@ sys.exit(0 if s.get("BackendState") == "Running" and node.get("DNSName") else 1)
     fi
     local stem=$prefix$revision-$arch lib
     unpack() {
-        local asset=$stem-$1.tar.xz
-        awk -v name="$asset" '$2==name {print $1 "  " name; n++} END {exit n!=1}' SHA256SUMS > expected ||
-            fail "Missing signed $1 component."
-        fetch "$releases/$tag" "$asset"
+        local part asset
+        local -a args=() names=()
+        : > expected
+        for part in "$@"; do
+            asset=$stem-$part.tar.xz
+            awk -v name="$asset" '$2==name {print $1 "  " name; n++} END {exit n!=1}' SHA256SUMS >> expected ||
+                fail "Missing signed $part component."
+            names+=("$asset")
+            args+=(-o "$asset" "$releases/$tag/$asset")
+        done
+        fetch "${args[@]}"
+        # No component is extracted until all selected downloads pass.
         sha256sum --check --strict --quiet expected || fail "Bundle verification failed."
         python3 -I -c 'import sys, tarfile
-with tarfile.open(sys.argv[1], "r:xz") as archive:
-    archive.extractall(filter="data")' "$asset"
-        rm -- "$asset"
+for name in sys.argv[1:]:
+    with tarfile.open(name, "r:xz") as archive:
+        archive.extractall(filter="data")' "${names[@]}"
+        rm -- "${names[@]}"
     }
     # The default native gateway and WebRTC viewer both use only the small
     # tile and audio modules. Pull the full client only for browser-side RDP.
@@ -153,32 +183,54 @@ with tarfile.open(sys.argv[1], "r:xz") as archive:
         esac
         previous=$arg
     done
-    unpack web
+    # Let glibc check OS and CPU support. Older signed releases carry both
+    # variants in one backend. An unknown loader always gets the safe build.
+    local variant=$backend
+    if [[ $arch == x86_64 ]] &&
+       awk -v name="$stem-$backend-v4.tar.xz" '$2==name {ok=1} END {exit !ok}' SHA256SUMS &&
+       LC_ALL=C ld.so --help 2>/dev/null | awk '$1=="x86-64-v4" && $2=="(supported," && $3=="searched)" {ok=1} END {exit !ok}'; then
+        variant=$backend-v4
+    fi
+    local -a parts=(web)
     case $mode in
-        wasm|udp|websocket) unpack wasm ;;
+        wasm|udp|websocket) parts+=(wasm) ;;
     esac
+    # If a local backend is present the signed hashes in web may save
+    # the entire server download. Otherwise start both in parallel.
+    if [[ ! -x $installed/console-rdp/$backend/shadow ]]; then parts+=("$variant"); fi
+    unpack "${parts[@]}"
     gzip -dk console-rdp-web/dist/*.gz
     local launcher=$work/console-rdp-web/console-rdp-web
     [[ -x $launcher ]] || fail "Cannot execute from $work. Choose an executable TMPDIR."
-    if [[ -x $installed/console-rdp/$backend/shadow ]] &&
-       (cd "$installed" && sha256sum --check --strict --status "$work/$backend.sha256" 2>/dev/null); then
-        ln -s "$installed/console-rdp" console-rdp
-        echo "Reusing the matching installed server." >&2
-    else
-        unpack "$backend"
+    if [[ ! -x console-rdp/$backend/shadow ]]; then
+        if (cd "$installed" && sha256sum --check --strict --status "$work/$backend.sha256" 2>/dev/null); then
+            ln -s "$installed/console-rdp" console-rdp
+            echo "Reusing the matching installed server." >&2
+        else
+            unpack "$variant"
+        fi
     fi
     # Download a fallback only for an unresolved soname. Never replace a
     # working system library or fetch a URL supplied by the loader.
     mkdir fallback
     mapfile -t missing < <(LC_ALL=C ldd "console-rdp/$backend/shadow" console-rdp-web/web-native |
         awk '$2=="=>" && $3=="not" && $4=="found" && !seen[$1]++ {print $1}')
+    local -a extras=() unavailable=()
     for lib in "${missing[@]}"; do
         if [[ $lib =~ ^lib(opus|uriparser|json-c)\.so\.[0-9.]+$ ]] &&
            awk -v name="$stem-$lib.tar.xz" '$2==name {ok=1} END {exit !ok}' SHA256SUMS; then
-            unpack "$lib"
-            ln -s "../optional/$lib" "fallback/$lib"
+            extras+=("$lib")
+        elif [[ ! -f support/resolve.py ]]; then
+            unavailable+=("$lib")
         fi
     done
+    if (( ${#unavailable[@]} )); then
+        fail "Missing host libraries on $suite. Install their distribution packages and retry: ${unavailable[*]}"
+    fi
+    if (( ${#extras[@]} )); then
+        unpack "${extras[@]}"
+        for lib in "${extras[@]}"; do ln -s "../optional/$lib" "fallback/$lib"; done
+    fi
     if [[ ${#missing[@]} -gt 0 && -f support/resolve.py ]]; then
         python3 -I -B support/resolve.py "console-rdp/$backend/shadow" console-rdp-web/web-native
     fi

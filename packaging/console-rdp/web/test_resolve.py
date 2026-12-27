@@ -34,12 +34,12 @@ class TestRuntime(unittest.TestCase):
         download.assert_not_called()
 
     def test_fetch_once_for_indirect_dependencies(self):
-        def fetch(package, work):
-            root = work / "payload"
+        def fetch(packages):
+            root = packages["example"] / "payload"
             root.mkdir()
             for name in ["liba.so.1", "libb.so.1", "libunused.so.2"]:
                 (root / name).write_bytes(b"fixture")
-            return root
+            return {"example": root}
 
         download = Mock(side_effect=fetch)
         owners = {"liba.so.1": "example", "libb.so.1": "example"}
@@ -52,11 +52,29 @@ class TestRuntime(unittest.TestCase):
             sorted(p.name for p in self.fallback.iterdir()), sorted(owners)
         )
 
+    def test_one_batch_per_wave(self):
+        owners = {"libva-drm.so.2": "one", "libva.so.2": "one", "libGLU.so.1": "two"}
+
+        def batch(packages):
+            self.assertEqual(set(packages), {"one", "two"})
+            for name, owner in owners.items():
+                (packages[owner] / name).write_bytes(b"fixture")
+            return packages
+
+        download = Mock(side_effect=batch)
+        with patch.object(resolve, "missing", side_effect=[set(owners), set()]):
+            resolve.resolve([], self.fallback, owners, download)
+        download.assert_called_once()
+        self.assertEqual(sorted(p.name for p in self.fallback.iterdir()), sorted(owners))
+
     def test_no_untrusted_or_host_packages(self):
         for name in [
             "libunknown.so.1",
             "libc.so.6",
             "libdrm.so.2",
+            "libGL.so.1",
+            "libva-other.so.2",
+            "iHD_drv_video.so",
             "libbad/../../file",
             "libbad.so.1",
         ]:

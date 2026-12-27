@@ -15,6 +15,17 @@ LIBRARY = re.compile(r"lib[\w.+-]+\.so(?:\.[\w.+-]+)?")
 TOOLS = ("dnf5", "rpm", "rpmkeys", "rpm2archive")
 
 
+def _release_key(version: str) -> Path:
+    # Fedora 45 moved fedora-gpg-keys to /usr/share. Only accept the
+    # release-specific primary key, never a repository-supplied key.
+    name = f"RPM-GPG-KEY-fedora-{version}-primary"
+    for directory in ("/etc/pki/rpm-gpg", "/usr/share/pki/rpm-gpg"):
+        key = Path(directory) / name
+        if key.is_file():
+            return key
+    raise RuntimeError(f"missing {name}. Check the system fedora-gpg-keys package")
+
+
 def _approve_metadata(cache):
     marker = cache / "metadata-approved"
     if marker.exists():
@@ -42,8 +53,11 @@ def _extract(stream, root):
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for entry in archive:
             parts = PurePosixPath(entry.name).parts
-            if (len(parts) != 3 or parts[0] != "usr" or parts[1] not in ("lib", "lib64")
-                    or not LIBRARY.fullmatch(parts[2])):
+            # Fedora FFmpeg links libsmbclient, whose private dependencies
+            # live one level deeper. Do not include arbitrary plugin trees.
+            samba = len(parts) == 4 and parts[2] == "samba" and parts[3].endswith("-private-samba.so")
+            if ((len(parts) != 3 and not samba) or parts[0] != "usr" or parts[1] not in ("lib", "lib64")
+                    or not LIBRARY.fullmatch(parts[-1])):
                 continue
             path = root.joinpath(*parts)
             if entry.isreg():
@@ -58,16 +72,25 @@ def _extract(stream, root):
             path.symlink_to(name)
 
 
-def fetch(package: str, work: Path) -> Path:
-    """Use a private scratch directory per package and one metadata cache per share."""
+def fetch_many(packages: dict[str, Path]) -> dict[str, Path]:
+    """Download one dependency round, then verify each RPM into its own workspace."""
+    if not packages:
+        return {}
     release = platform.freedesktop_os_release()
     version = release.get("VERSION_ID")
     arch = platform.machine()
     if release["ID"] != "fedora" or version not in ("44", "45") or arch not in ("x86_64", "aarch64"):
         raise RuntimeError("temporary DNF downloads require Fedora 44 or 45 on x86-64 or ARM64")
-    if os.geteuid() == 0 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]*", package):
+    if os.geteuid() == 0 or any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]*", name) for name in packages
+    ):
         raise RuntimeError("expected an unprivileged desktop user and a Fedora package name")
-    work = work.resolve()
+    packages = {name: path.resolve() for name, path in packages.items()}
+    work = next(iter(packages.values()))
+    if len(set(packages.values())) != len(packages) or any(
+        path.parent != work.parent for path in packages.values()
+    ):
+        raise RuntimeError("expected separate package workspaces under one session directory")
     # The launcher groups package directories under a private session root.
     # Keep a standalone caller's cache local if its parent is shared (/tmp).
     parent = work.parent.stat()
@@ -78,9 +101,7 @@ def fetch(package: str, work: Path) -> Path:
     for tool in TOOLS:
         if not shutil.which(tool, path=env["PATH"]):
             raise RuntimeError(f"{tool} is required for temporary Fedora library downloads")
-    key = Path(f"/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-{version}-primary")
-    if not key.is_file():
-        raise RuntimeError(f"missing {key}. Check the system fedora-gpg-keys package")
+    key = _release_key(version)
 
     def run(*args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
         try:
@@ -89,7 +110,7 @@ def fetch(package: str, work: Path) -> Path:
                 timeout=120, check=True,
             )
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"{args[0]} timed out while fetching {package}") from error
+            raise RuntimeError(f"{args[0]} timed out fetching Fedora libraries") from error
 
     # As a normal user, DNF can reuse a readable system cache. All writes,
     # including solver indexes, logs and the RPM trust database, are private.
@@ -99,39 +120,54 @@ def fetch(package: str, work: Path) -> Path:
         f"--setopt=cachedir={cache}/metadata", f"--setopt=logdir={cache}/log",
         f"--setopt=persistdir={cache}/state",
     )
-    download = ("download", f"--arch={arch}", f"--destdir={work}", package)
-    try:
+    with tempfile.TemporaryDirectory(dir=cache, prefix="rpms-") as directory:
+        download = ("download", f"--arch={arch}", f"--destdir={directory}", *packages)
         try:
-            run(*dnf, "--setopt=cacheonly=metadata", *download)
+            try:
+                run(*dnf, "--setopt=cacheonly=metadata", *download)
+            except subprocess.CalledProcessError as error:
+                if b"cache" not in error.stderr.lower():
+                    raise
+                _approve_metadata(cache)
+                run(*dnf, *download)
         except subprocess.CalledProcessError as error:
-            if b"cache" not in error.stderr.lower():
-                raise
-            _approve_metadata(cache)
-            run(*dnf, *download)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"DNF could not download {package}. Check Fedora repositories and network access") from error
+            raise RuntimeError(
+                f"DNF could not download {', '.join(packages)}. Check Fedora repositories and network access"
+            ) from error
+        return _verify_packages(run, packages, Path(directory), arch, cache, key)
 
-    files = list(work.glob("*.rpm"))
-    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
-        raise RuntimeError(f"expected exactly one Fedora RPM for {package}")
-    rpm = files[0]
+
+def _verify_packages(run, packages, directory, arch, cache, key):
+    files = list(directory.glob("*.rpm"))
+    if len(files) != len(packages) or any(f.is_symlink() or not f.is_file() for f in files):
+        raise RuntimeError("expected exactly one signed Fedora RPM per package")
     # rpmkeys normally accepts unsigned packages with valid digests. Require
     # both a signature from this Fedora release and a valid payload digest.
     db = ("--noplugins", "--dbpath", str(cache / "keys"), "--define", "_keyring rpmdb")
     verify = (*db, "--define", "_pkgverify_level all")
-    root = work / "payload"
+    expected = {f"{name} {arch}".encode(): name for name in packages}
+    verified = {}
+    payloads = {}
     try:
         run("rpmkeys", *db, "--import", key)
-        run("rpmkeys", *verify, "--checksig", rpm)
-        identity = run("rpm", *verify, "-qp", "--qf", "%{NAME} %{ARCH}", rpm)
-        if identity.stdout != f"{package} {arch}".encode():
-            raise RuntimeError(f"unexpected RPM name or architecture for {package}")
-        with rpm.open("rb") as source, tempfile.TemporaryFile(dir=work) as stream:
-            run("rpm2archive", "-n", "-", stdin=source, stdout=stream)
-            stream.seek(0)
-            _extract(stream, root)
+        for rpm in files:
+            run("rpmkeys", *verify, "--checksig", rpm)
+            identity = run("rpm", *verify, "-qp", "--qf", "%{NAME} %{ARCH}", rpm)
+            # Match the signed header, never the downloaded filename. Reject
+            # substitutions and duplicates before extracting any payload.
+            package = expected.pop(identity.stdout, None)
+            if not package:
+                raise RuntimeError(f"unexpected RPM name or architecture for {rpm.name}")
+            verified[package] = rpm
+        for package, rpm in verified.items():
+            work = packages[package]
+            with rpm.open("rb") as source, tempfile.TemporaryFile(dir=work) as stream:
+                run("rpm2archive", "-n", "-", stdin=source, stdout=stream)
+                stream.seek(0)
+                payloads[package] = work / "payload"
+                _extract(stream, payloads[package])
     except (subprocess.CalledProcessError, tarfile.TarError, OSError) as error:
         raise RuntimeError(
-            f"cannot verify or read the signed RPM for {package}. Check the Fedora signing keys and mirrors"
+            "cannot verify or read the signed RPMs. Check the Fedora signing keys and mirrors"
         ) from error
-    return root
+    return payloads

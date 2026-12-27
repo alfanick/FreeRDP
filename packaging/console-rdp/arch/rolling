@@ -101,10 +101,10 @@ sign_packages() {
   (( PACMAN_REVISION > 1 ))
   # Neither downloaded code nor executable artifacts run in the signing job.
   # Four packages, an SBOM and four required share components per lane.
-  # Optional runtime library components depend on the distro's licenses.
+  # Optional components depend on CPU builds and distro licenses.
   local count=0
   for file in dist/*; do
-    if [[ $file =~ ^dist/console-rdp-share-[0-9.]+-(arch|omarchy)-[0-9]+-x86_64-lib(opus|uriparser|json-c)\.so\.[0-9.]+\.tar\.xz$ ]]; then
+    if [[ $file =~ ^dist/console-rdp-share-[0-9.]+-(arch|omarchy)-[0-9]+-x86_64-((x11|portal)-v4|lib(opus|uriparser|json-c)\.so\.[0-9.]+)\.tar\.xz$ ]]; then
       continue
     fi
     (( ++count ))

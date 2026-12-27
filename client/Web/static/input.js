@@ -21,12 +21,35 @@ row(0x14d, 'ArrowRight');
 row(0x14f, 'End ArrowDown PageDown Insert Delete');
 row(0x15b, 'MetaLeft MetaRight ContextMenu');
 
+// Some iPad keyboards omit code, particularly for non-printing keys.
+// Prefer the physical key when known so remote layouts and shortcuts work.
+const legacy = new Map([
+  [8, 'Backspace'], [9, 'Tab'], [13, 'Enter'], [16, 'Shift'], [17, 'Control'],
+  [18, 'Alt'], [27, 'Escape'], [32, 'Space'], [33, 'PageUp'], [34, 'PageDown'],
+  [35, 'End'], [36, 'Home'], [37, 'ArrowLeft'], [38, 'ArrowUp'], [39, 'ArrowRight'],
+  [40, 'ArrowDown'], [45, 'Insert'], [46, 'Delete'], [91, 'MetaLeft'], [93, 'MetaRight']
+]);
+function physicalKey(event) {
+  if (keys.has(event.code)) return keys.get(event.code);
+  const key = event.key && event.key !== 'Unidentified' ? event.key : legacy.get(event.keyCode);
+  if (['Control', 'Alt', 'Shift', 'Meta'].includes(key))
+    return keys.get(key + (event.location === 2 ? 'Right' : 'Left'));
+  if (keys.has(key)) return keys.get(key);
+  if (key === 'Return') return keys.get('Enter');
+  if (key === 'Esc') return keys.get('Escape');
+  if (key === ' ') return keys.get('Space');
+  const ascii = key || String.fromCharCode(event.keyCode);
+  if (/^[a-zA-Z]$/.test(ascii)) return keys.get('Key' + ascii.toUpperCase());
+  if (/^[0-9]$/.test(ascii)) return keys.get('Digit' + ascii);
+}
+
 const buttons = [0x1000, 0x2000, 0x4000];
 const DOWN = 0x8000, MOVE = 0x0800, HWHEEL = 0x0400, WHEEL = 0x0200;
 
-export function enableInput(client, canvas, keyboard, button) {
+export function enableInput(client, canvas, keyboard, button, closeTools = () => {}) {
   const held = new Set();
   let pressed = 0, x = 0, y = 0;
+  let composing = false, sent = null, resetSent;
   const key = (scan, down) => client._web_key(scan & 255, Number(down), scan >> 8);
   const pointer = flags => client._web_pointer(x, y, flags);
 
@@ -34,6 +57,8 @@ export function enableInput(client, canvas, keyboard, button) {
     for (const scan of held) key(scan, false);
     held.clear();
     setButtons(0);
+    composing = false;
+    sent = null;
   }
 
   function type(text) {
@@ -44,56 +69,123 @@ export function enableInput(client, canvas, keyboard, button) {
     }
   }
 
+  // WebKit can report one edit through keydown, beforeinput and input, or
+  // commit the same IME text again just after compositionend.
+  function remember(edit, before = false) {
+    sent = { edit, before };
+    clearTimeout(resetSent);
+    resetSent = setTimeout(() => { sent = null; }, 0);
+  }
+
   function onKey(event) {
-    if (event.isComposing || event.key === 'Process') return;
-    const scan = keys.get(event.code);
+    if (document.hidden || document.body.dataset.state !== 'connected') return;
+    const target = event.target;
+    if (target !== canvas && target !== keyboard) {
+      // WebKit can dispatch hardware keys at the document after a tap.
+      // Never intercept another field, a toolbar action or a local dialog.
+      if (![document, window, document.body, document.documentElement].includes(target) ||
+          ![canvas, keyboard, document.body].includes(document.activeElement) ||
+          !button.closest('[hidden]')) return;
+    }
+    const scan = physicalKey(event);
     const down = event.type === 'keydown';
+    if (!down) {
+      if (scan && held.delete(scan)) {
+        event.preventDefault();
+        key(scan, false);
+      }
+      return;
+    }
+    if (composing || event.isComposing || event.key === 'Process' ||
+        (document.activeElement === keyboard && (event.key === 'Dead' || event.keyCode === 229))) return;
+    sent = null;
     if (scan) {
       event.preventDefault();
-      if (down) held.add(scan);
-      else if (!held.delete(scan)) return;
-      key(scan, down);
-    } else if (down && event.target === canvas && event.key && [...event.key].length === 1) {
+      held.add(scan);
+      key(scan, true);
+      remember([0x0e, 0x153, 0x1c].includes(scan) ? scan : event.key);
+    } else if (event.key && [...event.key].length === 1) {
       event.preventDefault();
       type(event.key);
+      remember(event.key);
     }
   }
 
-  for (const elem of [keyboard, canvas]) {
-    elem.addEventListener('keydown', onKey);
-    elem.addEventListener('keyup', onKey);
-    elem.addEventListener('blur', release);
-  }
+  window.addEventListener('keydown', onKey, true);
+  window.addEventListener('keyup', onKey, true);
+  canvas.addEventListener('blur', release);
+  keyboard.addEventListener('blur', release);
   window.addEventListener('blur', release);
   document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
 
+  const guard = '\u200b';
   function clear() {
     // Keep one character behind the caret so iOS emits deleteContentBackward.
-    keyboard.value = ' ';
+    keyboard.value = guard;
     keyboard.setSelectionRange(1, 1);
   }
 
+  function focusDesktop(pointerType) {
+    if (document.activeElement === keyboard) return;
+    // Keep a real editable target for external keyboards on touch devices.
+    // Opening the software keyboard still requires the dedicated button.
+    if (pointerType === 'touch' || navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches) {
+      keyboard.inputMode = 'none';
+      keyboard.focus({ preventScroll: true });
+      clear();
+    }
+    if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
+  }
+
   button.addEventListener('click', () => {
-    clear();
+    closeTools();
+    // Input mode changes take effect on focus. Keep this synchronous with
+    // the tap so WebKit can show its keyboard.
+    keyboard.blur();
+    keyboard.inputMode = 'text';
     keyboard.focus({ preventScroll: true });
+    clear();
   });
-  keyboard.addEventListener('beforeinput', event => {
-    if (event.isComposing || event.inputType === 'insertCompositionText') return;
+  keyboard.addEventListener('compositionstart', () => { composing = true; sent = null; });
+  keyboard.addEventListener('compositionend', event => {
+    composing = false;
+    if (event.data && document.activeElement === keyboard && document.body.dataset.state === 'connected') {
+      type(event.data);
+      remember(event.data);
+    }
+    clear();
+  });
+
+  function edit(event) {
+    if (composing || event.isComposing || document.activeElement !== keyboard ||
+        document.body.dataset.state !== 'connected') return;
+    const before = event.type === 'beforeinput';
+    if (before && !event.cancelable) return;
     const scan = {
       deleteContentBackward: 0x0e, deleteContentForward: 0x153,
       insertLineBreak: 0x1c, insertParagraph: 0x1c
     }[event.inputType];
-    event.preventDefault();
-    if (scan) {
-      key(scan, true);
-      key(scan, false);
-    } else if (event.inputType === 'insertText' && event.data) type(event.data);
-  });
-  keyboard.addEventListener('compositionend', event => {
-    if (event.data) type(event.data);
-    clear();
-  });
-  keyboard.addEventListener('input', event => { if (!event.isComposing) clear(); });
+    const textual = !event.inputType || ['insertText', 'insertFromComposition',
+      'insertCompositionText', 'insertReplacementText'].includes(event.inputType);
+    if (before && textual && !event.data) return; // Read the resulting value on input.
+    if (before) event.preventDefault();
+    const value = keyboard.value;
+    const text = textual && (event.data || (value.startsWith(guard) ? value.slice(1) : value));
+    const change = scan || text;
+    if (change && (change !== sent?.edit || (before && sent.before))) {
+      if (scan) {
+        key(scan, true);
+        key(scan, false);
+      } else type(text);
+    }
+    if (before) remember(change, true);
+    else {
+      sent = null;
+      clear();
+    }
+  }
+  keyboard.addEventListener('beforeinput', edit);
+  keyboard.addEventListener('input', edit);
 
   function setButtons(next) {
     buttons.forEach((flag, index) => {
@@ -115,7 +207,7 @@ export function enableInput(client, canvas, keyboard, button) {
     event.preventDefault();
     if (!event.isPrimary) return;
     if (event.type === 'pointerdown') {
-      if (document.activeElement !== keyboard) canvas.focus({ preventScroll: true });
+      focusDesktop(event.pointerType);
       canvas.setPointerCapture(event.pointerId);
     }
     position(event);
@@ -139,6 +231,6 @@ export function enableInput(client, canvas, keyboard, button) {
     }
   }, { passive: false });
 
-  canvas.focus({ preventScroll: true });
+  focusDesktop();
   return release;
 }

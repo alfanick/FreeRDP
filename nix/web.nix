@@ -5,6 +5,11 @@
   zenity, console-rdp,
 }:
 let
+  info = import ./metadata.nix {
+    inherit lib python3;
+    inherit version;
+    name = "console-rdp-web";
+  };
   inherit (console-rdp) version;
   # Keep the native worker and browser client independent of changes to the
   # relay or release metadata. Both compile against this fork of FreeRDP.
@@ -90,12 +95,7 @@ in runCommand "console-rdp-web-${version}" {
   pname = "console-rdp-web";
   inherit version;
   nativeBuildInputs = [ makeWrapper ];
-  meta = {
-    description = "Temporarily share an existing Console RDP desktop with a browser";
-    inherit (console-rdp.meta) homepage platforms;
-    mainProgram = "console-rdp-web";
-    license = with lib.licenses; [ asl20 mit isc bsd3 lib.licenses.zlib cc-by-40 ];
-  };
+  inherit (info) meta;
 } ''
   app="$out/lib/console-rdp-web"
   doc="$out/share/doc/console-rdp-web"
@@ -107,7 +107,9 @@ in runCommand "console-rdp-web-${version}" {
   cp -r ${browser}/licenses/* ${relay}/licenses/* "$doc/"
   cp ${../LICENSE} "$doc/LICENSE"
   cp ${../packaging/console-rdp/NOTICE} "$doc/NOTICE"
+  cp ${../packaging/console-rdp/LICENSE.gpt-printer} "$doc/LICENSE.gpt-printer"
   makeWrapper "$app/console-rdp-web" "$out/bin/console-rdp-web" \
     --prefix PATH : ${lib.makeBinPath [ python3 zenity ]}
+  ${info.install}
   "$out/bin/console-rdp-web" --help
 ''

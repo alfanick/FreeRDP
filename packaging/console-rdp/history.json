@@ -1,0 +1,34 @@
+[
+  {"version": "0.8.1", "date": "2026-12-28", "migration": [], "changes": [
+    "Add offline manuals, package documentation and Bash, Zsh and Fish completions.",
+    "Show the installed server version with console-rdp --version.",
+    "Publish native changelogs, AppStream metadata, release JSON and richer CycloneDX inventories.",
+    "Keep existing settings and ports. Reconnect after active user services restart."
+  ]},
+  {"version": "0.8.0", "date": "2026-12-27",
+   "migration": ["Change --funnel to --public in Web launch scripts."],
+   "changes": [
+    "Add direct HTTPS and rename the public Funnel option to --public.",
+    "Cache verified downloads and improve iPad keyboard input, audio, resizing and RDP-UDP stability."
+  ]},
+  {"version": "0.7.2", "date": "2026-12-27", "changes": ["Reduce temporary downloads and fix dependency detection on Debian and Fedora."]},
+  {"version": "0.7.1", "date": "2026-12-27", "changes": ["Check for conflicting listeners before starting a temporary share."]},
+  {"version": "0.7.0", "date": "2026-12-27", "changes": ["Package the optional Web client and keep matching server and backend revisions together."]},
+  {"version": "0.6.6", "date": "2026-12-27", "changes": ["Keep the active Plasma desktop, panel and fractional scaling during dynamic resizing."]},
+  {"version": "0.6.5", "date": "2026-12-27", "changes": ["Fix dynamic display approval and session discovery on Plasma Wayland."]},
+  {"version": "0.6.4", "date": "2026-12-25", "changes": ["Protect typing and audio under CPU pressure and restore sharpness after network changes."]},
+  {"version": "0.6.2", "date": "2026-12-25", "changes": ["Handle smaller phone resolutions in X11 Dynamic Desktop."]},
+  {"version": "0.6.1", "date": "2026-12-25", "changes": ["Allow adaptive graphics bandwidth limits above 100 Mbps."]},
+  {"version": "0.6.0", "date": "2026-12-25", "changes": ["Prioritize interactive text and refine stationary content as bandwidth permits."]},
+  {"version": "0.5.2", "date": "2026-12-25", "changes": ["Follow live client size changes sent over RDP Display Control."]},
+  {"version": "0.5.1", "date": "2026-12-25", "changes": ["Preserve native Muffin window tiling during resizing."]},
+  {"version": "0.5.0", "date": "2026-12-25", "changes": ["Add optional Dynamic Desktop and restore the local layout after disconnect."]},
+  {"version": "0.4.1", "date": "2026-12-25", "changes": ["Explain the X11 fallback on Raspberry Pi OS with labwc."]},
+  {"version": "0.4.0", "date": "2026-12-25", "changes": ["Add an optional per-user Prometheus exporter."]},
+  {"version": "0.3.2", "date": "2026-12-24", "changes": ["Support Arch Linux, Omarchy, NixOS, Hyprland and Raspberry Pi OS on X11."]},
+  {"version": "0.3.1", "date": "2026-12-24", "changes": ["Wait for the Wayland socket before starting at login."]},
+  {"version": "0.3.0", "date": "2026-12-24", "changes": ["Add KDE Plasma and GNOME Wayland support through desktop portals."]},
+  {"version": "0.2.1", "date": "2026-12-24", "changes": ["Restore the redirected drive shortcut after service restarts."]},
+  {"version": "0.2.0", "date": "2026-12-24", "changes": ["Update the FreeRDP base and restart active services during native package upgrades."]},
+  {"version": "0.1.0", "date": "2026-12-24", "changes": ["Package Console RDP for existing X11 desktops."]}
+]

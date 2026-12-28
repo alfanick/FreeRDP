@@ -36,7 +36,10 @@ with lzma.open(sys.stdout.buffer, "wb", filters=filters) as out:
 mkdir -p "$work"/{console-rdp,doc,optional}
 cp -a "$core"/{x11,portal,dynamic,console-rdp-setup.py} "$work/console-rdp/"
 cp -a "$web" "$work/"
-cp -a "$1/usr/share/doc/console-rdp" "$2/usr/share/doc/console-rdp-web" "$work/doc/"
+# Keep distribution notices, without downloading installed manuals or release data.
+mkdir "$work/doc"/{console-rdp,console-rdp-web}
+cp -a "$1/usr/share/doc/console-rdp/"{LICENSE*,NOTICE*,copyright,GPL-3,LGPL-2.1,UPSTREAM} "$work/doc/console-rdp/"
+cp -a "$2/usr/share/doc/console-rdp-web/"{LICENSE,NOTICE,copyright,licenses} "$work/doc/console-rdp-web/"
 # Transfer one copy of each asset. The bootstrap inflates the identity
 # representation locally. Native packages still carry Brotli and gzip.
 rm "$work/console-rdp-web/dist/"*.br

@@ -6,7 +6,7 @@ share_main() {
     set -euo pipefail
     umask 077
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.8.0
+    readonly version=0.8.1
     readonly releases=https://github.com/alfanick/FreeRDP/releases/download
     readonly product=console-rdp-v$version
     case ${1:-} in

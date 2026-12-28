@@ -4,6 +4,8 @@ The [interactive installer](install.md) sets up these repositories automatically
 
 Each DEB and RPM includes both X11 and Wayland backends. APT and DNF require a complete set of libraries for at least one backend. The interactive installer requests the libraries for the current desktop. On a manually installed system, `console-rdp setup` can add missing libraries if you switch desktop types. You do not need a second desktop environment.
 
+Read the [package guide](packages.md) to inspect changes before upgrading, find offline manuals or consume release data in a monitoring tool.
+
 ## Check the signing key
 
 Use a private temporary directory for the following commands. Compare the primary fingerprint with a trusted copy before installing the key. This repository also pins it in [setup.sh](../../setup.sh).
@@ -22,10 +24,10 @@ Expect exactly one primary key with the fingerprint above. Signing subkeys have 
 
 ## Verify the bootstrap or release assets
 
-To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.8.0. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
+To check the bootstrap independently, pick the desired version from [Console RDP releases](https://github.com/alfanick/FreeRDP/releases). The example uses 0.8.1. Choose a published tag when verifying an earlier build. Run this from the same temporary directory.
 
 ```bash
-version=0.8.0
+version=0.8.1
 release="https://github.com/alfanick/FreeRDP/releases/download/console-rdp-v$version"
 (
   set -euo pipefail

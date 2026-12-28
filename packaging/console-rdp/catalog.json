@@ -1,0 +1,40 @@
+{
+  "maintainer": {
+    "name": "Amadeus Juskowiak",
+    "email": "juskowiak@amadeusz.me",
+    "github": "alfanick"
+  },
+  "repository": "https://github.com/alfanick/FreeRDP",
+  "packages": {
+    "console-rdp": {
+      "id": "io.github.alfanick.ConsoleRDP",
+      "homepage": "https://alfanick.github.io/FreeRDP/",
+      "summary": "Share your running Linux desktop over RDP on X11 or Wayland",
+      "paragraphs": [
+        "Control the desktop you already use from an RDP client. Console RDP shares one monitor, keeps your applications open and runs as a systemd user service. Run console-rdp setup as the desktop user to enable access.",
+        "Adaptive graphics prioritize typing and audio when bandwidth drops. Compatible clients can share files through redirected drives and use the clipboard, speakers, microphone, camera and touch. Optional features include dynamic resizing, hardware video encoding and Prometheus metrics.",
+        "Run rdpctl status to check the session. Native package upgrades restart active user services and disconnect clients. Finish file transfers first, then reconnect to the same desktop."
+      ],
+      "license": "Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND GPL-3.0-or-later",
+      "commands": ["console-rdp", "rdpctl", "rdp-location"],
+      "readme": "README.md"
+    },
+    "console-rdp-web": {
+      "id": "io.github.alfanick.ConsoleRDP.Web",
+      "homepage": "https://alfanick.github.io/FreeRDP/Web/",
+      "summary": "Share your running Linux desktop with a web browser",
+      "paragraphs": [
+        "Run console-rdp-web on an X11 or Wayland desktop to start a temporary session. Scan the QR code or open the four-word link in a browser. The default link uses Tailscale Serve. Public Funnel links and direct HTTPS are optional.",
+        "The browser supports keyboard and pointer input, dynamic resizing, sound and clipboard transfers. Approve individual requests to share the microphone, camera or location. For file sharing through redirected drives, use a native RDP client.",
+        "Anyone who can reach the link and knows the four words can control the desktop. Press Ctrl+C to stop sharing. Keep the server and Web packages at matching versions and relaunch any temporary share after an upgrade."
+      ],
+      "license": "Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND CC-BY-4.0",
+      "commands": ["console-rdp-web"],
+      "readme": "client/Web/README.md"
+    }
+  },
+  "backends": {
+    "console-rdp-x11": "X11 desktop sharing backend for Console RDP",
+    "console-rdp-wayland": "Wayland desktop sharing backend for Console RDP"
+  }
+}

@@ -1,0 +1,41 @@
+#compdef console-rdp-web
+# SPDX-License-Identifier: Apache-2.0
+
+local -a options modes
+local word prev mode
+local direct=0 public=0 tls=0
+# Ignore the word currently being completed. A partial mode is not a choice.
+for word in "${(@)words[2,CURRENT-1]}"; do
+    case $word in
+        --public|--public=true) public=1 ;;
+        --no-tailscale|--no-tailscale=*) direct=1 ;;
+        --tls-cert|--tls-cert=*|--tls-key|--tls-key=*) tls=1 ;;
+        --mode=*) mode=${word#*=} ;;
+        *) if [[ $prev == --mode ]]; then mode=$word; fi ;;
+    esac
+    prev=$word
+done
+modes=(auto viewer-ws)
+if (( !direct && !public && !tls )); then
+    modes+=(viewer wasm udp websocket)
+fi
+if (( !public )) && [[ -z $mode || $mode == auto || $mode == viewer-ws ]]; then
+    options+=('--no-tailscale=[bind directly over HTTPS]:IP or domain and port:')
+    if (( direct || tls )); then
+        options+=(
+            '--tls-cert=[use a PEM certificate chain for direct HTTPS]:certificate:_files'
+            '--tls-key=[use a PEM private key for direct HTTPS]:private key:_files'
+        )
+    else
+        options+=('--public[share publicly for up to 30 minutes via Tailscale Funnel]')
+    fi
+fi
+_arguments '(- *)'{-h,--help}'[show help]' \
+    '(- *)--version[show the package version]' \
+    '--check[check prerequisites without sharing]' \
+    '--fixed[keep the existing desktop size]' \
+    '(--connector)--monitor=[select an X11 monitor]:zero-based monitor index:' \
+    '(--monitor)--connector=[select a Wayland output]:connector name:' \
+    '--log-level=[enable diagnostics]:level:(error warn info debug trace)' \
+    "--mode=[select the browser transport and client]:mode:($modes[*])" \
+    "$options[@]"

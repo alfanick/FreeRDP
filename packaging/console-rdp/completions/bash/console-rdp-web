@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+_console_rdp_web()
+{
+    local cur=${COMP_WORDS[COMP_CWORD]} arg opt pending='' prefix='' seen=' '
+    local public='' direct='' mode='' tls='' candidate
+    COMPREPLY=()
+    # Bash normally separates '=' and ':' in COMP_WORDS. Do not treat pieces
+    # of a bind address as option names or try to resolve them on Tab.
+    for arg in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+        if [[ $pending ]]; then
+            if [[ $arg == = ]]; then continue; fi
+            if [[ $pending == --mode ]]; then mode=$arg; fi
+            pending=
+            continue
+        fi
+        opt=${arg%%=*}
+        case $opt in
+            -h|--help|--version) return ;;
+            --public) public=yes ;;
+            --no-tailscale) direct=yes ;;
+            --tls-cert|--tls-key) tls=yes ;;
+            --mode|--log-level|--monitor|--connector|--fixed|--check) ;;
+            *) continue ;;
+        esac
+        seen+="$opt "
+        case $opt in
+            --public|--fixed|--check) ;;
+            *)
+                if [[ $arg != *=* ]]; then pending=$opt
+                elif [[ $opt == --mode ]]; then mode=${arg#*=}
+                fi ;;
+        esac
+    done
+    if [[ $cur == --*=* ]]; then
+        pending=${cur%%=*}
+        prefix=$pending=
+        cur=${cur#*=}
+    elif [[ $pending && $cur == = ]]; then
+        cur=
+    fi
+    local -a choices=()
+    case $pending in
+        --mode)
+            choices=(auto viewer-ws)
+            if [[ ! $direct && ! $public && ! $tls ]]; then
+                choices+=(viewer wasm udp websocket)
+            fi ;;
+        --log-level) choices=(error warn info debug trace) ;;
+        --tls-key|--tls-cert)
+            compopt -o filenames
+            mapfile -t COMPREPLY < <(compgen -P "$prefix" -f -- "$cur")
+            return ;;
+        '')
+            choices=(--check --fixed --mode --log-level --version --help -h)
+            if [[ $seen != *' --connector '* ]]; then choices+=(--monitor); fi
+            if [[ $seen != *' --monitor '* ]]; then choices+=(--connector); fi
+            if [[ ! $public && ( ! $mode || $mode == auto || $mode == viewer-ws ) ]]; then
+                choices+=(--no-tailscale)
+                if [[ $direct || $tls ]]; then choices+=(--tls-cert --tls-key)
+                else choices+=(--public)
+                fi
+            fi ;;
+        *) return ;;
+    esac
+    for candidate in "${choices[@]}"; do
+        if [[ $candidate == "$cur"* && $seen != *" $candidate "* ]]; then
+            COMPREPLY+=("$prefix$candidate")
+        fi
+    done
+}
+complete -F _console_rdp_web console-rdp-web

@@ -29,8 +29,8 @@ grep -Fxq json-c core.deps
 grep -Fxq systemd-libs core.deps
 dependencies console-rdp-web/usr/lib/console-rdp-web/web-native | sort -u > web.deps
 grep -Fxq openssl web.deps
-install -d console-rdp-web/usr/share/licenses
-cp -R console-rdp-web/usr/share/doc/console-rdp-web console-rdp-web/usr/share/licenses/
+cp "$core/usr/share/doc/console-rdp/CHANGELOG.md" CHANGELOG.md
+cp console-rdp-web/usr/share/doc/console-rdp-web/CHANGELOG.md WEB-CHANGELOG.md
 for variant in x11 wayland; do
   backend=$variant
   if [[ $variant == wayland ]]; then backend=portal; fi
@@ -41,14 +41,16 @@ for variant in x11 wayland; do
   if grep -Eq '^(freerdp|winpr|console-rdp)' "$variant.deps"; then exit 1; fi
   mkdir -p "$variant/usr/lib/console-rdp"
   mv "$dir" "$variant/usr/lib/console-rdp/"
+  install -Dm644 -t "$variant/usr/share/doc/console-rdp-$variant" \
+    "$core"/usr/share/doc/console-rdp/{README.md,CHANGELOG.md,LICENSE}
+  mkdir -p "$variant/usr/share/licenses"
+  cp -r "$core/usr/share/licenses/console-rdp" "$variant/usr/share/licenses/console-rdp-$variant"
 done
 grep -Fxq libx11 x11.deps
 grep -Fxq libei wayland.deps
 if grep -Fxq libx11 wayland.deps || grep -Fxq libei x11.deps; then exit 1; fi
 
 install -Dm644 "$base/arch/console-rdp.hook" "$core/usr/share/libalpm/hooks/99-console-rdp.hook"
-install -d "$core/usr/share/licenses/console-rdp"
-cp "$core"/usr/share/doc/console-rdp/{LICENSE*,NOTICE*} "$core/usr/share/licenses/console-rdp/"
 restart=$core/usr/lib/console-rdp/restart-on-upgrade
 cat > "$restart" <<'SCRIPT'
 #!/bin/sh
@@ -69,18 +71,23 @@ chmod 755 "$restart"
 
 mv "$core" core
 cp "$base/arch/console-rdp.install" .
+python3 -B "$base/metadata.py" arch > PKGBUILD.in
+export PACKAGER
+PACKAGER=$(python3 -B "$base/metadata.py" contact)
 sed -e "s/@VERSION@/$version/" -e "s/@REVISION@/$PACMAN_REVISION/" \
     -e "s/@CORE_DEPS@/$(paste -sd' ' core.deps)/" \
     -e "s/@WEB_DEPS@/$(paste -sd' ' web.deps)/" \
     -e "s/@X11_DEPS@/$(paste -sd' ' x11.deps)/" \
     -e "s/@WAYLAND_DEPS@/$(paste -sd' ' wayland.deps)/" \
-    "$base/arch/PKGBUILD" > PKGBUILD
+    PKGBUILD.in > PKGBUILD
 makepkg --noconfirm --nosign
 for package in console-rdp console-rdp-x11 console-rdp-wayland console-rdp-web; do
   suffix=$version-$PACMAN_REVISION-x86_64.pkg.tar.zst
   file=$package-$suffix
   metadata=$(bsdtar -xOf "$file" .PKGINFO)
   grep -Fxq "pkgname = $package" <<< "$metadata"
+  grep -Fxq "packager = $PACKAGER" <<< "$metadata"
+  bsdtar -xOf "$file" .CHANGELOG > /dev/null
   if [[ $package != console-rdp ]]; then
     grep -Fxq "depend = console-rdp=$version-$PACMAN_REVISION" <<< "$metadata"
     if [[ $package == console-rdp-web ]]; then

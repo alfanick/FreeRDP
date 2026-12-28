@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+_console_rdp()
+{
+    local cur=${COMP_WORDS[COMP_CWORD]} command='' json='' arg
+    COMPREPLY=()
+    for arg in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+        case $arg in
+            -h|--help|--version) return ;;
+            --json) json=yes ;;
+            *) command=$arg ;;
+        esac
+    done
+    local choices='setup doctor status password reauthorize uninstall configure login serve'
+    if [[ $cur == -* ]]; then
+        choices='-h --help --version'
+        if [[ ! $json && ( ! $command || $command == doctor ) ]]; then
+            choices+=' --json'
+        fi
+    elif [[ $command ]]; then
+        return
+    elif [[ $json ]]; then
+        choices=doctor
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "$choices" -- "$cur")
+}
+complete -F _console_rdp console-rdp

@@ -1,6 +1,6 @@
 [Unit]
 Description=Console RDP Prometheus exporter
-Documentation=https://github.com/alfanick/FreeRDP/blob/x11-console/telemetry/observability.md
+Documentation=man:rdpctl(1) https://github.com/alfanick/FreeRDP/blob/x11-console/telemetry/observability.md
 ConditionPathExists=%h/.config/console-rdp/telemetry.conf
 StartLimitIntervalSec=0
 

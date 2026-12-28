@@ -113,6 +113,7 @@ else
   dnf -y reinstall "$core" "$web"
 fi
 console-rdp-web --help
+test "$(console-rdp --version)" = "$(console-rdp-web --version)"
 "${app}-web/web-native" --check
 test -s "${app}-web/dist/freerdp.wasm.br"
 if [[ $manager == apt ]]; then

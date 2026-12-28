@@ -1,0 +1,319 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH RDPCTL 1 "2026-12-28" "Console RDP" "User Commands"
+.SH NAME
+rdpctl \- inspect and tune RDP, resize the desktop and export metrics
+.SH SYNOPSIS
+.B rdpctl
+.RB [ \-\-json ]
+.RB [ status " | " watch " | " reset ]
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B quality
+.BR auto " | " responsive " | " sharp
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B bandwidth
+.I KBPS
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B fps
+.BR auto " | " \fIFPS\fP
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B codec
+.BR auto " | " hevc " | " av1 " | " off " | " default
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B predictive
+.BR auto " | " off " | " low " | " medium " | " high
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B dynamic yes
+.RI [ IP:PORT ]
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B dynamic
+.BR status " | " no
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B telemetry on
+.RI [ IP:PORT ]
+.br
+.B rdpctl
+.RB [ \-\-json ]
+.B telemetry
+.BR status " | " off
+.SH DESCRIPTION
+Run as the user sharing the desktop.
+Use
+.B console\-rdp status
+to check the service before connecting.
+Once an RDP client authenticates,
+.B rdpctl
+reports the live session through a private control socket.
+The normal service enables this socket by default.
+.PP
+Quality, bandwidth and frame pacing change immediately and expire on
+disconnect.
+Codec choices take effect on the next connection.
+Predictive mode, Dynamic Desktop and telemetry are saved across logins.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print a JSON object for a successful operation.
+With
+.BR watch ,
+print one object per sample, one per line.
+This flag can also follow the subcommand.
+Check the exit status before parsing output.
+.TP
+.BR \-h ", " \-\-help
+Show help for the command or subcommand and exit.
+.SH SESSION COMMANDS
+.TP
+.B status
+Default.
+Report the desktop, input method, transport, encoder, rates, queues,
+prediction, CPU pressure and device activity for the current connection.
+.TP
+.B watch
+Sample once per second until interrupted with Ctrl+C.
+Wait silently between connections while the control socket is absent.
+.TP
+.B quality \fIMODE\fP
+Use
+.B auto
+to adapt to the connection,
+.B responsive
+to favor timely updates, or
+.B sharp
+to favor detail, including lossless text repairs on supported paths.
+.TP
+.B bandwidth \fIKBPS\fP
+Set the graphics ceiling in decimal kbit/s, from 500 to 4294967.
+For example, 250000 allows 250 Mbit/s.
+The adaptive target can be lower.
+Device traffic, protocol overhead and short bursts can exceed this budget.
+.TP
+.B fps \fIFPS\fP
+Set a fixed pacing target of 1 to 60 frames per second.
+Use
+.B fps auto
+to restore the configured range.
+The server may deliver fewer frames when bandwidth, CPU or screen
+activity is low.
+.TP
+.B reset
+Restore the configured quality, bandwidth ceiling and frame pacing for
+this connection.
+Saved preferences and the codec override are separate.
+.SH CONNECTION PREFERENCES
+.TP
+.B codec \fIMODE\fP
+Override the next connections until logout or
+.BR "rdpctl codec default" .
+Use
+.B auto
+to try HEVC420, then AV1, then standard graphics.
+Choose
+.B hevc
+or
+.B av1
+to try only that experimental codec before falling back.
+.B off
+disables both.
+.B default
+clears the override and restores the saved preference.
+Client support and available encoders determine what is actually sent.
+Reconnect to renegotiate.
+.TP
+.B predictive \fILEVEL\fP
+Save the level and request a live change if the session is active.
+With adaptive graphics,
+.B auto
+uses delivery delay, screen activity and CPU pressure to prioritize
+input and audio when quality is also
+.BR auto .
+Changing quality to
+.B responsive
+or
+.B sharp
+suspends automatic prediction.
+.B off
+disables link and CPU prediction while leaving the adaptive encoder available.
+.IP
+Manual levels
+.BR low ,
+.B medium
+and
+.B high
+budget 5%, 20% and 50% of one CPU core respectively for extra analysis.
+These levels also work with manual quality.
+The server can back off under load.
+The budget excludes normal capture and encoding.
+.SH DYNAMIC DESKTOP
+.TP
+.B dynamic yes \fR[\fIIP:PORT\fR]
+Enable a second listener that fits the desktop to the client.
+Start the normal service first.
+The default is its address and port plus one, usually 3390.
+An explicit address must be a unique local unicast IPv4 address or a
+bracketed IPv6 address, with a port from 1024 to 65535.
+Choose a distinct endpoint and protect it like the normal listener.
+Both ports use the same login, certificate and single-client limit.
+.IP
+On Wayland, disconnect and approve window management and the temporary
+display locally.
+GNOME can require a new graphical login to load its extension.
+The physical display shows a copy of the shared output.
+On X11 the server can change monitor timing temporarily.
+.TP
+.B dynamic status
+Show the saved and active listener state.
+In JSON,
+.B enabled
+means the setting is saved,
+.B listening
+means the port is open, and
+.B exact
+means the desktop matches the requested size.
+A reason of
+.B aligned
+means X11 added a few pixels of padding.
+Check
+.B layouts
+before and after rotating a device.
+If the client sends no new Display Control layout, reconnect at the
+desired size.
+.TP
+.B dynamic no
+Close the extra listener and remove the preference.
+This disconnects an active dynamic client and restores the original layout.
+A regular client can remain connected.
+.PP
+A dynamic session accepts one screen, 200 to 8192 pixels per side, even
+width and up to 16777216 pixels.
+A refused mode can result in a fitted picture with bars.
+A clean disconnect restores surviving floating windows.
+After transport loss, the server can hold the layout for up to ten seconds
+for the same user to reconnect.
+If restoration fails, reconnect missing monitors, unlock locally and
+inspect the service journal before restarting the user service.
+.SH TELEMETRY
+.TP
+.B telemetry on \fR[\fIIP:PORT\fR]
+Start and enable a separate Prometheus exporter.
+It follows the RDP interface and address on TCP port 9339 by default.
+An explicit IPv4 or bracketed IPv6 address and port select an independent
+listener.
+Running this command again without an address restores the default.
+.IP
+The endpoint serves
+.B /metrics
+over unauthenticated HTTP.
+Restrict it to loopback or a trusted collector.
+Wildcard addresses expose all interfaces of the selected family.
+The exporter can keep running under the user manager while RDP is idle
+or stopped.
+.TP
+.B telemetry status
+Show whether the exporter is enabled and active, the saved bind setting
+and the current URL if available.
+.TP
+.B telemetry off
+Stop and disable the exporter and remove its saved bind setting.
+.SH INTERPRETING STATUS
+Compare
+.B sent_kbps
+(actual graphics traffic),
+.B target_kbps
+(adaptive target) and
+.B limit_kbps
+(ceiling).
+The frame rate counts server motion updates and excludes idle refinements.
+For reliable UDP, watch
+.B udp_gfx
+increase during motion to confirm graphics delivery.
+A ready tunnel alone does not establish which path carried frames.
+.PP
+Compare
+.B rtt_ms
+with
+.B ack_ms
+and check
+.BR queued_bytes ,
+.B pending_frames
+and
+.BR pending_tiles .
+Growing queues can explain slow feedback.
+During playback, check the speaker queue and dropped audio.
+Server measurements cannot confirm what the client displayed or played.
+.SH EXAMPLES
+Inspect motion after selecting an experimental codec and reconnecting.
+.PP
+.in +4n
+.EX
+rdpctl codec auto
+rdpctl status \-\-json
+.EE
+.in
+.PP
+Return to automatic quality, prediction and pacing.
+.PP
+.in +4n
+.EX
+rdpctl quality auto
+rdpctl predictive auto
+rdpctl fps auto
+.EE
+.in
+.PP
+Set the live ceiling, enable the default dynamic listener and keep
+monitoring on loopback.
+.PP
+.in +4n
+.EX
+rdpctl bandwidth 250000
+rdpctl dynamic yes
+rdpctl dynamic status \-\-json
+rdpctl telemetry on 127.0.0.1:9339
+rdpctl telemetry status \-\-json
+.EE
+.in
+.SH FILES
+.TP
+.I $XDG_RUNTIME_DIR/freerdp\-shadow\-control.sock
+Private session control socket.
+.TP
+.I $XDG_RUNTIME_DIR/console\-rdp\-dynamic.sock
+Dynamic listener management socket.
+.TP
+.I $XDG_RUNTIME_DIR/console\-rdp\-codec
+Codec override for new connections.
+.TP
+.I ~/.config/console\-rdp/
+Saved predictive, dynamic and telemetry preferences.
+.SH EXIT STATUS
+Zero on success.
+Invalid arguments, an unavailable service for a requested operation
+or an unsafe control endpoint produce a nonzero status.
+Saving a predictive level while disconnected can succeed without a
+live update.
+.SH AUTHORS
+Amadeus Juskowiak <juskowiak@amadeusz.me> and contributors.
+.SH SEE ALSO
+.BR console\-rdp (1),
+.BR rdp\-location (1),
+.BR console\-rdp.conf (5)
+.PP
+.UR https://alfanick.github.io/FreeRDP/
+Console RDP
+.UE

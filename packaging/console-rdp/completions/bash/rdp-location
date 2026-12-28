@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+_rdp_location()
+{
+    local choices='-h --help --check'
+    if (( COMP_CWORD > 1 )); then
+        choices='-h --help'
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "$choices" -- "${COMP_WORDS[COMP_CWORD]}")
+}
+complete -F _rdp_location rdp-location

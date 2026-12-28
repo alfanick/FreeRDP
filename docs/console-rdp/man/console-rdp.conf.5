@@ -1,0 +1,296 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH CONSOLE-RDP.CONF 5 "2026-12-28" "Console RDP" "File Formats"
+.SH NAME
+console\-rdp.conf \- settings for the Console RDP user service
+.SH SYNOPSIS
+.I ~/.config/console\-rdp/network.conf
+.br
+.I ~/.config/console\-rdp/desktop.conf
+.br
+.I ~/.config/console\-rdp/sharing.conf
+.br
+.I ~/.config/console\-rdp/performance.conf
+.SH DESCRIPTION
+The packaged service reads several files in
+.IR ~/.config/console\-rdp/ .
+Use
+.B console\-rdp setup
+to create them and review permissions before enabling devices.
+The temporary browser launcher manages its own session independently.
+.PP
+Settings use one literal
+.B KEY=value
+per line.
+Omit shell quoting, spaces around the equals sign and inline comments.
+Blank lines and lines whose first nonspace character is
+.B #
+are ignored.
+Unknown, duplicate and missing required keys are errors.
+Boolean settings accept 0 or 1 only.
+Numbers use decimal digits without leading zeros.
+Setup can rewrite these files and remove comments.
+.PP
+Keep directories private to the desktop user (mode 0700) and files
+private and singly linked (mode 0600).
+The service rejects symlinks and configuration files larger than 64 KiB.
+Keep secure backups of credentials and approvals.
+.PP
+For a manual change, edit the existing key, check the configuration with
+.B console\-rdp doctor
+and restart the user service.
+Restarting disconnects the client and unmounts redirected drives.
+Use
+.BR rdpctl (1)
+for changes that can be applied live.
+.SH NETWORK.CONF
+All four settings are required.
+.TP
+.B INTERFACE
+Local network interface selected at setup.
+The listener never switches to another interface.
+.TP
+.B ADDRESS
+A fixed local IP address, or
+.B auto4
+or
+.B auto6
+to follow one unambiguous address of that family on the interface.
+Automatic selection refuses a public address.
+The service checks for address changes and can restart to bind again.
+.TP
+.B PORT
+RDP port from 1024 through 65535.
+The setup default is 3389.
+Reliable RDP-UDP, when negotiated, uses the same port number as TCP.
+.TP
+.B MONITOR
+X11 monitor index from 0 through 15.
+Keep the key even when using a Wayland connector.
+.SH DESKTOP.CONF
+This file is optional.
+.TP
+.B BACKEND
+One of
+.B auto
+(default),
+.B x11
+or
+.BR portal .
+An explicit backend must match the active desktop session.
+.TP
+.B CONNECTOR
+Wayland monitor name such as
+.B DP\-1
+or
+.B auto
+by default.
+Use setup to select and approve a specific connector for Dynamic Desktop.
+.TP
+.B PEN
+Allow Wayland pen input where supported (default 0).
+Requires touch permission, a single connected monitor and write access to
+.IR /dev/uinput .
+Unavailable on Hyprland and in dynamic Wayland sessions.
+.SH SHARING.CONF
+Use the full key names below.
+All are required.
+Features depend on the client's capabilities and the desktop's permissions.
+.TP
+.B FREERDP_SHADOW_CLIPBOARD
+0 disables clipboard sharing, 1 enables text and
+.B rich
+also allows supported formatted text and images.
+Hyprland supports separately approved text.
+.TP
+.B FREERDP_SHADOW_DRIVES
+0 disables drive redirection, 1 requests read-only and
+.B rw
+allows Linux applications to modify or delete files on the client.
+Drive mounting uses FUSE 3.
+.TP
+.B FREERDP_SHADOW_DRIVE_LINK
+Create the managed
+.I ~/RDP\-Drives
+shortcut when drives are enabled.
+Use setup to manage the link itself.
+.TP
+.B FREERDP_SHADOW_AUDIO
+Send desktop sound to the client.
+.TP
+.B FREERDP_SHADOW_MICROPHONE
+Offer an on-demand microphone through PipeWire.
+.TP
+.B FREERDP_SHADOW_CAMERA
+0 disables cameras.
+.B pipewire
+offers client cameras to local applications on demand.
+.TP
+.B FREERDP_SHADOW_CAMERA_DEVICE
+Select
+.BR all ,
+.B front
+or
+.B rear
+among cameras the client offers.
+.TP
+.B FREERDP_SHADOW_CAMERA_SIZE
+Select
+.B 1280x720
+or
+.BR 1920x1080 .
+The client can limit the source resolution.
+.TP
+.B FREERDP_SHADOW_LOCATION
+Allow applications to request client location on demand.
+See
+.BR rdp\-location (1).
+.TP
+.B FREERDP_SHADOW_TOUCH
+Enable touch and pen through uinput on X11 or request touch from a
+compatible Wayland portal.
+Hyprland does not offer these inputs.
+.TP
+.B FREERDP_SHADOW_CURSOR
+Draw the desktop cursor in the stream where supported.
+.TP
+.B FREERDP_SHADOW_ASPECT
+A display-fit grid such as
+.B 2752x1976
+or an empty value for native fit.
+Both dimensions must be 320 through 8192.
+Aspect correction can add padding while preserving monitor resolution.
+.TP
+.B FREERDP_SHADOW_INPUT
+Client coordinate grid with the same format and limits.
+Setup pairs it with the aspect grid for pointer correction.
+Leave the value empty when no correction is needed.
+.SH PERFORMANCE.CONF
+The values below describe a new setup.
+Keep every key except the optional experimental codec preference.
+.TP
+.B FREERDP_SHADOW_ADAPTIVE
+Enable adaptive quality and frame pacing (default 1).
+.TP
+.B FREERDP_SHADOW_QUALITY
+Initial quality,
+.B auto
+(default),
+.B responsive
+or
+.BR sharp .
+.TP
+.B FREERDP_SHADOW_FPS
+Normal motion target, 1 through 60 (default 30).
+.TP
+.B FREERDP_SHADOW_MAX_FPS
+Maximum motion target, 1 through 60 (default 60).
+This must be at least the normal target.
+.TP
+.B FREERDP_SHADOW_KBPS
+Graphics ceiling in kbit/s, 500 through 4294967 (default 100000).
+The adaptive target and the actual send rate can differ from this limit.
+.TP
+.B FREERDP_SHADOW_CONTROL
+Enable the private session control socket (default 1).
+The runtime codec override also needs this setting.
+.TP
+.B FREERDP_SHADOW_UDP
+Try reliable UDP when supported (default 1).
+Set 0 for TCP only.
+.TP
+.B FREERDP_SHADOW_HWACCEL
+.B auto
+(default) tries VAAPI for supported video encoders and camera decoders.
+Set 0 for software processing.
+.TP
+.B FREERDP_SHADOW_AVC444
+Allow software AVC444 on compatible clients (default 0).
+.TP
+.B FREERDP_SHADOW_EXPERIMENTAL_CODEC
+One of
+.B off
+(default if absent),
+.BR auto ,
+.B hevc
+or
+.BR av1 .
+A temporary
+.B rdpctl codec
+override takes precedence.
+.SH OTHER FILES
+Paths below are relative to
+.IR ~/.config/console\-rdp/ .
+.TP
+.I predictive.conf
+A single level name, written by
+.BR "rdpctl predictive" .
+This file uses plain text without a key.
+.TP
+.I dynamic.conf
+Optional additional listener with
+.B BIND
+and
+.BR INTERFACE .
+Use
+.B rdpctl dynamic yes
+or
+.B rdpctl dynamic no
+to coordinate the live port, saved setting and desktop approvals.
+.TP
+.I telemetry.conf
+Optional exporter setting,
+.B BIND=auto
+or a numeric address and port.
+Manage with
+.BR "rdpctl telemetry" .
+This is a separate unauthenticated HTTP listener.
+.TP
+.I SAM
+RDP password verifier.
+Protect it like the password.
+Use
+.B console\-rdp password
+to change it.
+.TP
+.I freerdp/shadow/shadow.crt
+TLS certificate.
+Verify its SHA-256 fingerprint before trusting a new connection.
+.TP
+.I freerdp/shadow/shadow.key
+Private key matching the certificate.
+.TP
+.I wayland/
+Saved approval tokens and grants where supported.
+Use
+.B console\-rdp reauthorize
+to request fresh approval after disconnecting.
+.SH EXAMPLES
+For a persistent 250 Mbit/s graphics ceiling, replace the existing line in
+.I performance.conf
+with
+.PP
+.in +4n
+.EX
+FREERDP_SHADOW_KBPS=250000
+.EE
+.in
+.PP
+Check the configuration and apply it once clients have disconnected.
+.PP
+.in +4n
+.EX
+console\-rdp doctor
+systemctl \-\-user restart console\-rdp.service
+console\-rdp status
+.EE
+.in
+.SH AUTHORS
+Amadeus Juskowiak <juskowiak@amadeusz.me> and contributors.
+.SH SEE ALSO
+.BR console\-rdp (1),
+.BR rdp\-location (1),
+.BR rdpctl (1)
+.PP
+.UR https://alfanick.github.io/FreeRDP/
+Console RDP
+.UE

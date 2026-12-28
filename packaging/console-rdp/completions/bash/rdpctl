@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+_rdpctl()
+{
+    local cur=${COMP_WORDS[COMP_CWORD]} json='' arg choices
+    local -a args=()
+    COMPREPLY=()
+    # --json is accepted both before and after the operation.
+    for arg in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+        case $arg in
+            -h|--help) return ;;
+            --json) json=yes ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+    if [[ $cur == -* ]]; then
+        choices='-h --help'
+        if [[ ! $json ]]; then choices+=' --json'; fi
+    elif (( ${#args[@]} == 0 )); then
+        choices='status watch reset codec predictive quality bandwidth fps dynamic telemetry'
+    elif (( ${#args[@]} == 1 )); then
+        case ${args[0]} in
+            codec) choices='auto hevc av1 off default' ;;
+            predictive) choices='auto off low medium high' ;;
+            quality) choices='auto responsive sharp' ;;
+            # Common targets. Other values in the documented ranges are valid.
+            bandwidth) choices='500 1000 2500 5000 10000 25000 50000 100000 250000 1000000' ;;
+            fps) choices='auto 15 24 30 45 60' ;;
+            dynamic) choices='yes no status' ;;
+            telemetry) choices='on off status' ;;
+            *) return ;;
+        esac
+    else
+        return
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "$choices" -- "$cur")
+}
+complete -F _rdpctl rdpctl

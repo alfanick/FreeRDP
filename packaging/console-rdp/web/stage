@@ -19,11 +19,11 @@ install -m755 "$assets/web-relay" "$app/console-rdp-web"
 install -d "$root/usr/bin" "$doc"
 ln -s ../lib/console-rdp-web/console-rdp-web "$root/usr/bin/console-rdp-web"
 install -Dm644 -t "$app/dist" "$assets/dist/"*
-install -m644 LICENSE packaging/console-rdp/NOTICE "$doc/"
+install -m644 LICENSE packaging/console-rdp/{NOTICE,LICENSE.gpt-printer} "$doc/"
 install -Dm644 -t "$doc/licenses" "$assets/licenses/"*.txt
 # Minimal Debian images can omit every documentation file except copyright.
 {
-  cat "$doc/NOTICE" "$doc/LICENSE"
+  cat "$doc/NOTICE" "$doc/LICENSE" "$doc/LICENSE.gpt-printer"
   for file in "$doc/licenses/"*.txt; do
     printf '\n\n%s\n\n' "${file##*/}"
     cat "$file"

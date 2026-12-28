@@ -18,8 +18,9 @@ for image in ubuntu:24.04 ubuntu:26.04 debian:13 registry.fedoraproject.org/fedo
     bash /src/packaging/console-rdp/check-repositories
 done
 cmp "$release/share.sh" "$work/site/share.sh"
+cmp "$release/console-rdp-${tag#console-rdp-v}-update.json" "$work/site/updates/latest.json"
 cmp "$release/SHA256SUMS" "$work/site/share/${tag#console-rdp-v}/SHA256SUMS"
-for script in setup.sh share.sh; do
+for script in setup.sh share.sh "console-rdp-${tag#console-rdp-v}-update.json"; do
   mv "$release/$script" "$work/$script"
   echo tampered > "$release/$script"
   if packaging/console-rdp/repositories "$work/releases" "$work/tampered-$script"; then

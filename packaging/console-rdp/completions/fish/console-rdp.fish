@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+complete -c console-rdp -f
+complete -c console-rdp -s h -l help -d 'Show help'
+complete -c console-rdp -l version -d 'Show the package version'
+complete -c console-rdp -l json -n 'not __fish_seen_argument -l json; and begin; __fish_use_subcommand; or __fish_seen_subcommand_from doctor; end' -d 'Print doctor results as JSON'
+complete -c console-rdp -n __fish_use_subcommand -a doctor -d 'Check desktop and package prerequisites'
+set -l first '__fish_use_subcommand; and not __fish_seen_argument -l json'
+complete -c console-rdp -n "$first" -a setup -d 'Configure desktop sharing for this user'
+complete -c console-rdp -n "$first" -a status -d 'Inspect service and Wayland approval'
+complete -c console-rdp -n "$first" -a password -d 'Change the RDP password'
+complete -c console-rdp -n "$first" -a reauthorize -d 'Renew Wayland desktop approval'
+complete -c console-rdp -n "$first" -a uninstall -d 'Remove Console RDP for this user'
+complete -c console-rdp -n "$first" -a configure -d 'Configure the installed server'
+complete -c console-rdp -n "$first" -a login -d 'Start the service at graphical login'
+complete -c console-rdp -n "$first" -a serve -d 'Run the server in the foreground'

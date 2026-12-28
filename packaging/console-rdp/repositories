@@ -6,6 +6,7 @@ source packaging/console-rdp/arch/repository.sh
 prepare_key
 input=$(realpath "${1:-releases}")
 site=$(realpath -m "${2:-site}")
+metadata=$(realpath packaging/console-rdp/metadata.py)
 mkdir "$site"
 latest=$(printf '%s\n' "$input"/console-rdp-v* | sort -V | tail -1)
 for release in "$input"/console-rdp-v*; do
@@ -29,8 +30,21 @@ for release in "$input"/console-rdp-v*; do
       echo "Missing signed web release for $version" >&2
       exit 1
     fi
-    if [[ $release == "$latest" ]]; then verified_copy setup.sh "$site"; fi
+    if [[ $release == "$latest" ]]; then
+      verified_copy setup.sh "$site"
+      update=console-rdp-$version-update.json
+      if grep -Fxq "$update" < <(awk '{print $2}' SHA256SUMS); then
+        verified_copy "$update" "$site/updates"
+        cp "$site/updates/$update" "$site/updates/latest.json"
+      fi
+    fi
     for suite in noble resolute trixie; do
+      # Before Web declared Source: console-rdp, apt used its binary name.
+      for name in "${names[@]}"; do
+        dir="$site/apt/$suite/changelogs/c/$name"
+        mkdir -p "$dir"
+        python3 -B "$metadata" changelog "$suite" "$version" > "$dir/${name}_${version}-1.${suite}_changelog"
+      done
       for arch in arm64 amd64; do
         for name in "${names[@]}"; do
           verified_copy "${name}_${version}-1.${suite}_${arch}.deb" "$site/apt/$suite/pool"
@@ -49,10 +63,13 @@ done
 for dir in "$site"/apt/*; do
   (
     cd "$dir"
+    suite=${dir##*/}
     dpkg-scanpackages --multiversion pool /dev/null > Packages
     gzip -n -c Packages > Packages.gz
     apt-ftparchive -o APT::FTPArchive::Release::Origin=console-rdp \
       -o APT::FTPArchive::Release::Label=console-rdp release . > "$site/Release.tmp"
+    printf 'Changelogs: https://alfanick.github.io/FreeRDP/apt/%s/changelogs/@CHANGEPATH@_changelog\n' \
+      "$suite" >> "$site/Release.tmp"
     mv "$site/Release.tmp" Release
     sign --clearsign -o InRelease Release
     sign --armor --detach-sign -o Release.gpg Release

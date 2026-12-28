@@ -1,0 +1,27 @@
+#compdef console-rdp
+# SPDX-License-Identifier: Apache-2.0
+
+local context state state_descr line
+local -A opt_args
+local -a commands options
+commands=('doctor:check desktop and package prerequisites')
+if (( ! ${words[(I)--json]} )); then
+    commands+=(
+        'setup:configure desktop sharing for this user'
+        'status:inspect the service and Wayland approval'
+        'password:change the RDP password'
+        'reauthorize:renew Wayland desktop approval'
+        'uninstall:remove Console RDP for this user'
+        'configure:configure the installed server'
+        'login:start the service at graphical login'
+        'serve:run the server in the foreground'
+    )
+fi
+if (( ${words[(I)doctor]} || ${words[(I)--json]} || CURRENT == 2 )); then
+    options+=('--json[print doctor results as JSON]')
+fi
+_arguments '(- *)'{-h,--help}'[show help]' \
+    '(- *)--version[show the package version]' "$options[@]" '1:command:->command' && return
+if [[ $state == command ]]; then
+    _describe 'command' commands
+fi

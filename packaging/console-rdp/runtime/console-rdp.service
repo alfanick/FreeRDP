@@ -1,6 +1,6 @@
 [Unit]
 Description=Console RDP shared desktop
-Documentation=https://alfanick.github.io/FreeRDP/
+Documentation=man:console-rdp(1) man:console-rdp.conf(5) https://alfanick.github.io/FreeRDP/
 PartOf=graphical-session.target
 StartLimitIntervalSec=0
 

@@ -31,6 +31,10 @@ else
   names=(console-rdp)
   if [[ -f /site/share.sh ]]; then names+=(console-rdp-web); fi
   for name in "${names[@]}"; do
+    apt-get "${flags[@]}" --print-uris changelog "$name:amd64" > /tmp/changelog-uri
+    grep -F "https://alfanick.github.io/FreeRDP/apt/$VERSION_CODENAME/changelogs/c/" /tmp/changelog-uri
+    path=$(grep -oE 'changelogs/c/[a-z-]+/[a-z-]+_[0-9a-z.-]+_changelog' /tmp/changelog-uri)
+    test -s "/site/apt/$VERSION_CODENAME/$path"
     for arch in amd64 arm64; do
       apt-cache "${flags[@]}" show "$name:$arch" > /tmp/candidate
       grep -Fx "Architecture: $arch" /tmp/candidate

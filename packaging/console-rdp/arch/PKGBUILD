@@ -5,10 +5,11 @@ pkgbase=console-rdp
 pkgname=(console-rdp console-rdp-x11 console-rdp-wayland console-rdp-web)
 pkgver=@VERSION@
 pkgrel=@REVISION@
-pkgdesc='Control an existing Linux desktop over RDP'
-url='https://alfanick.github.io/FreeRDP/'
+pkgdesc=@CORE_SUMMARY@
+url=@CORE_HOMEPAGE@
+changelog=CHANGELOG.md
 arch=(x86_64)
-license=('Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND GPL-3.0-or-later')
+license=(@CORE_LICENSE@)
 options=(!debug !strip !lto)
 depends=(python openssl systemd iproute2 coreutils fuse3 @CORE_DEPS@)
 optdepends=('console-rdp-x11: existing X11 desktops' 'console-rdp-wayland: existing Wayland desktops')
@@ -19,7 +20,7 @@ package_console-rdp() {
 }
 
 package_console-rdp-x11() {
-  pkgdesc='Console RDP X11 session backend'
+  pkgdesc=@X11_SUMMARY@
   depends=("console-rdp=$pkgver-$pkgrel" @X11_DEPS@)
   provides=("console-rdp-backend=$pkgver-$pkgrel")
   optdepends=()
@@ -27,7 +28,7 @@ package_console-rdp-x11() {
 }
 
 package_console-rdp-wayland() {
-  pkgdesc='Console RDP Wayland session backend'
+  pkgdesc=@WAYLAND_SUMMARY@
   depends=("console-rdp=$pkgver-$pkgrel" zenity python-gobject @WAYLAND_DEPS@)
   provides=("console-rdp-backend=$pkgver-$pkgrel")
   optdepends=()
@@ -35,8 +36,10 @@ package_console-rdp-wayland() {
 }
 
 package_console-rdp-web() {
-  pkgdesc='Browser access to an existing Console RDP desktop via Tailscale or direct HTTPS'
-  license=('Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND CC-BY-4.0')
+  pkgdesc=@WEB_SUMMARY@
+  url=@WEB_HOMEPAGE@
+  license=(@WEB_LICENSE@)
+  changelog=WEB-CHANGELOG.md
   depends=("console-rdp=$pkgver-$pkgrel" "console-rdp-backend=$pkgver-$pkgrel" @WEB_DEPS@)
   optdepends=()
   cp -a --no-preserve=ownership "$startdir/console-rdp-web/usr" "$pkgdir/"

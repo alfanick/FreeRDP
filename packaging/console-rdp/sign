@@ -10,6 +10,7 @@ prepare_key "${1:---release}"
 dir=${2:-dist}
 cp setup.sh share.sh "$p/runtime/console-rdp-setup.py" "$dir/"
 "$p/archive" "$dir/console-rdp-$version.tar.gz"
+python3 -B "$p/metadata.py" update "$dir/console-rdp-$version-update.json"
 if [[ ${1:-} == --test ]]; then
   sed -i "s/^    readonly fingerprint=.*/    readonly fingerprint=$GPG_FINGERPRINT/" "$dir/setup.sh" "$dir/share.sh"
 else

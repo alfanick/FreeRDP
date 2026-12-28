@@ -1,6 +1,6 @@
 # Maintaining Console RDP
 
-Console RDP 0.8.0 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
+Console RDP 0.8.1 targets X11 and Wayland Shadow on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658)
 (`3.35.1-dev0`). [UPSTREAM](../../packaging/console-rdp/UPSTREAM) pins the
 exact revision and library version. [VERSION](../../packaging/console-rdp/VERSION)
 identifies the product release. Builds disable tag-derived library versions.
@@ -219,8 +219,16 @@ Restrict the signing and github-pages environments to x11-console, review
 changes to that branch and leave immutable releases enabled. Do not run
 untrusted build scripts with signing secrets.
 
-1. Bump packaging/console-rdp/VERSION and the version pinned by setup.sh.
-   Add notes in docs/console-rdp/releases/console-rdp-vX.Y.Z.md. Update
+1. Bump packaging/console-rdp/VERSION and the versions pinned by setup.sh and share.sh.
+   Add notes in docs/console-rdp/releases/console-rdp-vX.Y.Z.md. Lead with the user impact,
+   changes to defaults, required migrations and how to verify the upgrade.
+   Prepend the version, UTC release date and concise changes to
+   `packaging/console-rdp/history.json`. Include a `migration` array for required actions.
+   Use `packaging/console-rdp/catalog.json` for descriptions, contacts, links and
+   license expressions. Check the [package outputs](packages.md) with
+   `python3 -B packaging/console-rdp/test_metadata.py`,
+   `python3 -B docs/console-rdp/man/test_man.py` and
+   `python3 -B packaging/console-rdp/completions/test_completions.py`. Update
    installer documentation for any platform changes. Check the assembled
    source from a committed checkout with
    `packaging/console-rdp/archive /tmp/console-rdp-source.tar.gz`.

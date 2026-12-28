@@ -12,7 +12,9 @@ latest=$(tail -1 releases/tags)
 while read -r tag; do
   [[ $tag =~ ^console-rdp-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
   more=()
-  if [[ $tag == "$latest" ]]; then more+=(--pattern '*.pkg.tar.zst*'); fi
+  if [[ $tag == "$latest" ]]; then
+    more+=(--pattern '*.pkg.tar.zst*' --pattern 'console-rdp-*-update.json')
+  fi
   gh release download "$tag" --dir "releases/$tag" --pattern '*.deb' --pattern '*.rpm' "${more[@]}" \
     --pattern SHA256SUMS --pattern SHA256SUMS.asc --pattern setup.sh --pattern share.sh
 done < <(tail -n 6 releases/tags)

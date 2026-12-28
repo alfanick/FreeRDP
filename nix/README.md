@@ -53,7 +53,7 @@ Add the project to your existing flake inputs and import its module into
 the machine's module list. Replace `alice` with the desktop user.
 
 ```nix
-inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.8.0";
+inputs.console-rdp.url = "github:alfanick/FreeRDP/console-rdp-v0.8.1";
 ```
 
 ```nix

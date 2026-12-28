@@ -2363,7 +2363,8 @@ def uninstall(repo):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="console-rdp", description=__doc__)
+    parser.add_argument("--version", action="store_true", help="Print the installed product version and exit")
     parser.add_argument(
         "command",
         nargs="?",
@@ -2382,6 +2383,14 @@ def main():
     )
     parser.add_argument("--json", action="store_true", help="Machine-readable doctor output")
     args = parser.parse_args()
+    if args.version:
+        path = Path(__file__).with_name("VERSION")
+        if not path.exists() and path.parent.name == "runtime":
+            path = path.parent.parent / "VERSION"
+        if not path.is_file():
+            parser.error("No package version file. Run console-rdp --version from your installation.")
+        print(path.read_text().strip())
+        return 0
     if args.json and args.command != "doctor":
         parser.error("--json only applies to doctor")
     os.environ["PATH"] = SYSTEM_PATH

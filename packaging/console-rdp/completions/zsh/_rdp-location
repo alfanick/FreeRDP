@@ -1,0 +1,5 @@
+#compdef rdp-location
+# SPDX-License-Identifier: Apache-2.0
+
+_arguments '(- *)'{-h,--help}'[show help]' \
+    '--check[request a fix without showing coordinates]'

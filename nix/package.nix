@@ -4,6 +4,11 @@
   coreutils, iproute2, openssl, libx11, zenity, glib,
 }:
 let
+  info = import ./metadata.nix {
+    inherit lib python3;
+    inherit (engine) version;
+    name = "console-rdp";
+  };
   desktopPython = python3.withPackages (p: [ p.pygobject3 ]);
   engine = callPackage ./server.nix { };
   runtime = ../packaging/console-rdp/runtime;
@@ -15,13 +20,7 @@ in runCommandCC "console-rdp-${engine.version}" {
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ json_c systemd ];
   pname = "console-rdp";
-  meta = {
-    description = "Share an existing Linux desktop over RDP using FreeRDP";
-    homepage = "https://alfanick.github.io/FreeRDP/";
-    mainProgram = "console-rdp";
-    platforms = [ "x86_64-linux" "aarch64-linux" ];
-    license = with lib.licenses; [ asl20 mit gpl3Plus ];
-  };
+  inherit (info) meta;
 } ''
   app="$out/lib/console-rdp"
   doc="$out/share/doc/console-rdp"
@@ -64,6 +63,8 @@ in runCommandCC "console-rdp-${engine.version}" {
   cp ${../LICENSE} "$doc/LICENSE"
   cp ${legal}/{LICENSE.gpt-printer,NOTICE,GPL-3,LGPL-2.1,UPSTREAM} "$doc/"
   cp ${../server/shadow/Portal/protocols/NOTICE} "$doc/NOTICE.protocols"
+  ${info.install}
+  test "$("$out/bin/console-rdp" --version)" = "${engine.version}"
   "$out/bin/console-rdp" --help > /dev/null
   "$out/bin/rdpctl" telemetry --help > /dev/null
   grep -Fq "$app" "$out/bin/rdpctl"

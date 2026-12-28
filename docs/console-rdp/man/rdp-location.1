@@ -1,0 +1,95 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH RDP-LOCATION 1 "2026-12-28" "Console RDP" "User Commands"
+.SH NAME
+rdp\-location \- request a single location fix from the connected RDP client
+.SH SYNOPSIS
+.B rdp\-location
+.RB [ \-\-check ]
+.br
+.B rdp\-location
+.RB [ \-h " | " \-\-help ]
+.SH DESCRIPTION
+Run as the user sharing the Linux desktop.
+The command requests one fix from the current client and prints a
+single JSON line to standard output.
+There is no continuous location subscription.
+The reader sets a 21-second socket timeout.
+.PP
+For a native session, enable on-demand location in
+.B console\-rdp setup
+and allow location sharing in both the RDP client and its operating
+system.
+The client must support the RDP location channel.
+Some clients decline it even with permission.
+For a browser session, open the viewer menu and approve
+.B Share location once
+while the request is pending.
+Each fix needs a fresh tap.
+.SH OPTIONS
+.TP
+.B \-\-check
+Request a real fix and print a confirmation without displaying coordinates.
+This can trigger a permission prompt and activate the device's location
+provider.
+.TP
+.BR \-h ", " \-\-help
+Print help without requesting a fix.
+.SH OUTPUT
+On success without
+.BR \-\-check ,
+the object contains
+.B location.lat
+and
+.B location.lng
+in degrees, and
+.B accuracy
+in metres or
+.B null
+if the client omitted accuracy.
+For example, a synthetic response might be
+.PP
+.in +4n
+.EX
+{"location": {"lat": 0.0, "lng": 0.0}, "accuracy": null}
+.EE
+.in
+.SH PRIVACY
+Any program running under the same desktop user ID can request a fix
+while location sharing is available.
+Console RDP closes the channel after a fix, cancellation or timeout.
+The server does not store coordinates.
+Applications and shell logs can retain command output.
+Use the check mode for troubleshooting.
+.PP
+The optional GeoClue bridge lets authorized applications request a fix
+through the system location service.
+This command works independently of GeoClue.
+.SH EXAMPLES
+Check availability without printing coordinates.
+.PP
+.in +4n
+.EX
+rdp\-location \-\-check
+.EE
+.in
+.SH FILES
+.TP
+.I $XDG_RUNTIME_DIR/freerdp\-location.sock
+Private Unix stream socket.
+The runtime directory and socket must belong to the desktop user and
+exclude group and other access.
+.SH EXIT STATUS
+Zero indicates success.
+Missing or unsafe sockets, a timeout, no fix or an invalid reply produce
+a diagnostic on standard error and a nonzero exit status.
+.SH AUTHORS
+Amadeus Juskowiak <juskowiak@amadeusz.me> and contributors.
+.SH SEE ALSO
+.BR console\-rdp (1),
+.BR console\-rdp\-web (1),
+.BR rdpctl (1),
+.BR console\-rdp.conf (5)
+.PP
+.UR https://alfanick.github.io/FreeRDP/
+Console RDP
+.UE

@@ -9,25 +9,27 @@
 Name: console-rdp
 Version: %{product_version}
 Release: 1%{?dist}
-Summary: Native RDP sharing for an existing X11 or Wayland desktop
-License: Apache-2.0 AND MIT AND BSD-2-Clause AND GPL-3.0-or-later
-URL: https://alfanick.github.io/FreeRDP/
+Summary: @CORE_SUMMARY@
+License: @CORE_LICENSE@
+URL: @CORE_HOMEPAGE@
+Packager: @CONTACT@
+Vendor: @VENDOR@
+BugURL: @BUGS@
 BuildRequires: systemd-rpm-macros
 Requires: python3, openssl, systemd, iproute, coreutils, fuse3
 Requires: %{backend_requires}
 Recommends: python3-gobject-base, zenity
 %description
-Console RDP shares one monitor in the logged-in user's X11 or Wayland session.
-Run console-rdp setup as that desktop user to enable it.
-Upgrades restart running Console RDP services. Remote clients must reconnect.
+@CORE_DESCRIPTION@
 
 %package web
-Summary: Browser access to an existing Console RDP desktop
-License: Apache-2.0 AND MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND CC-BY-4.0
+Summary: @WEB_SUMMARY@
+License: @WEB_LICENSE@
+URL: @WEB_HOMEPAGE@
 Requires: console-rdp%{?_isa} = %{version}-%{release}
 
 %description web
-Run console-rdp-web for a private Tailscale link or choose direct HTTPS.
+@WEB_DESCRIPTION@
 
 %install
 mkdir -p %{buildroot}
@@ -51,8 +53,32 @@ if [ "$1" -eq 0 ]; then /usr/lib/console-rdp/stop-telemetry || :; fi
 /usr/lib/systemd/user/console-rdp.service
 /usr/lib/systemd/user/console-rdp-telemetry.service
 /usr/share/doc/console-rdp
+%license /usr/share/licenses/console-rdp
+/usr/share/metainfo/io.github.alfanick.ConsoleRDP.metainfo.xml
+/usr/share/man/man1/console-rdp.1*
+/usr/share/bash-completion/completions/console-rdp
+/usr/share/zsh/site-functions/_console-rdp
+/usr/share/fish/vendor_completions.d/console-rdp.fish
+/usr/share/man/man1/rdpctl.1*
+/usr/share/bash-completion/completions/rdpctl
+/usr/share/zsh/site-functions/_rdpctl
+/usr/share/fish/vendor_completions.d/rdpctl.fish
+/usr/share/man/man1/rdp-location.1*
+/usr/share/bash-completion/completions/rdp-location
+/usr/share/zsh/site-functions/_rdp-location
+/usr/share/fish/vendor_completions.d/rdp-location.fish
+/usr/share/man/man5/console-rdp.conf.5*
 
 %files web
 /usr/bin/console-rdp-web
 /usr/lib/console-rdp-web
 /usr/share/doc/console-rdp-web
+%license /usr/share/licenses/console-rdp-web
+/usr/share/metainfo/io.github.alfanick.ConsoleRDP.Web.metainfo.xml
+/usr/share/man/man1/console-rdp-web.1*
+/usr/share/bash-completion/completions/console-rdp-web
+/usr/share/zsh/site-functions/_console-rdp-web
+/usr/share/fish/vendor_completions.d/console-rdp-web.fish
+
+%changelog
+@CHANGELOG@

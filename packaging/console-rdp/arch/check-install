@@ -95,6 +95,7 @@ if pacman -Q "console-rdp-$second"; then exit 1; fi
 check "$first"
 "${install[@]}" "/out/console-rdp-web-$suffix"
 console-rdp-web --help
+test "$(console-rdp --version)" = "$(console-rdp-web --version)"
 "${app}-web/web-native" --check
 test -s "${app}-web/dist/freerdp.wasm.br"
 test -s /usr/share/licenses/console-rdp-web/licenses/go-modules.txt

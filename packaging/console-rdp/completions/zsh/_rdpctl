@@ -1,0 +1,40 @@
+#compdef rdpctl
+# SPDX-License-Identifier: Apache-2.0
+
+local context state state_descr line
+local -A opt_args
+local -a actions expl
+_arguments '(- *)'{-h,--help}'[show help]' \
+    '--json[print JSON]' \
+    '1:action:->action' '2:value:->value' '3:listen address:->bind' && return
+case $state in
+    action)
+        actions=(
+            'status:show the current session'
+            'watch:follow session statistics'
+            'reset:reset live session overrides'
+            'codec:choose a codec preference for new connections'
+            'predictive:save and apply the predictive mode'
+            'quality:adjust the current session quality'
+            'bandwidth:set the session bandwidth ceiling in kbit/s'
+            'fps:set the target frame rate'
+            'dynamic:manage the client-sized desktop listener'
+            'telemetry:manage the Prometheus endpoint'
+        )
+        _describe 'action' actions ;;
+    value)
+        case $line[1] in
+            codec) _values 'preference' auto hevc av1 off default ;;
+            predictive) _values 'mode' auto off low medium high ;;
+            quality) _values 'quality' auto responsive sharp ;;
+            bandwidth) _wanted bandwidth expl 'kbit/s (500 to 4294967)' compadd \
+                500 1000 2500 5000 10000 25000 50000 100000 250000 1000000 ;;
+            fps) _wanted fps expl 'target (auto or 1 to 60)' compadd auto 15 24 30 45 60 ;;
+            dynamic) _values 'operation' yes no status ;;
+            telemetry) _values 'operation' on off status ;;
+        esac ;;
+    bind)
+        case "$line[1] $line[2]" in
+            'dynamic yes'|'telemetry on') _message 'optional IP:PORT' ;;
+        esac ;;
+esac

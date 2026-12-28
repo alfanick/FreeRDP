@@ -1,0 +1,229 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH CONSOLE-RDP 1 "2026-12-28" "Console RDP" "User Commands"
+.SH NAME
+console\-rdp \- share one monitor of your running Linux desktop over RDP
+.SH SYNOPSIS
+.B console\-rdp
+.RB [ setup " | " configure " | " status ]
+.br
+.B console\-rdp
+.BR password " | " reauthorize " | " uninstall
+.br
+.B console\-rdp doctor
+.RB [ \-\-json ]
+.br
+.B console\-rdp
+.BR login " | " serve
+.br
+.B console\-rdp
+.BR \-h " | " \-\-help " | " \-\-version
+.SH DESCRIPTION
+Run
+.B console\-rdp setup
+in a terminal as the signed-in desktop user.
+Choose a trusted interface, address, port and monitor.
+Set a separate RDP password.
+On Wayland, approve access at the computer.
+Enter the address and login shown by setup in a compatible RDP client.
+Verify the SHA-256 certificate fingerprint through a trusted channel
+before accepting it.
+.PP
+The server runs under your systemd user manager.
+It shares the existing windows, pointer and keyboard with one client
+at a time.
+Anyone at the local display can see your work.
+Disconnecting leaves your applications open.
+Logging out ends sharing.
+.PP
+The packaged service uses TLS and Network Level Authentication (NLA).
+It listens on the selected interface and IP address, normally on TCP
+port 3389, and can negotiate reliable UDP on the same port.
+Prefer a private network or VPN and restrict both protocols to trusted
+devices.
+Setup leaves firewall rules unchanged.
+.SH COMMANDS
+.TP
+.B setup
+Default when no command is supplied.
+Check prerequisites, configure the desktop, create missing credentials
+and enable the user service at graphical login.
+Review saved choices on subsequent runs.
+The installed command can request administrator access for missing
+desktop dependencies or the optional system GeoClue bridge.
+.TP
+.B configure
+Perform the installed configuration step directly.
+The distribution installer uses this command after installing packages.
+.TP
+.B doctor
+Check the local platform, desktop, user manager, network, dependencies
+and optional devices.
+When configured, also check the saved listener and credentials.
+For scripts,
+.B \-\-json
+prints a single object with
+.B ready
+and
+.BR checks .
+Each check has a status and detail.
+An early failure may instead report
+.B ready
+as false with an
+.B error
+message.
+.TP
+.B status
+Show systemd service status.
+On Wayland, report available portal state including the monitor, input
+method and permissions.
+Use
+.B rdpctl status
+for an authenticated client's performance data.
+.TP
+.B password
+Prompt twice for a new RDP password of 8 to 1023 bytes.
+This changes future RDP logins and leaves the Linux account password alone.
+.TP
+.B reauthorize
+After disconnecting, stop the service, forget the current Wayland
+approval and start the service to request local consent again.
+Use this after revocation.
+If the monitor changed, rerun setup to select it.
+.TP
+.B uninstall
+After disconnecting, disable sharing for this user and remove managed
+shortcuts and optional GeoClue integration.
+The uninstaller preserves settings, credentials and approval tokens.
+Removing the shared package and repository is a separate confirmation
+affecting other users.
+For a managed NixOS installation, also remove this user from the
+module configuration and rebuild.
+.TP
+.B login
+Graphical autostart entry point.
+Import the local session environment and start an enabled user service.
+This command requires local login.
+.TP
+.B serve
+Foreground service entry point for systemd.
+Validate the saved configuration and launch the desktop backend.
+Manage normal operation with
+.B systemctl \-\-user
+to avoid competing listeners.
+.SH OPTIONS
+.TP
+.B \-\-json
+Write machine-readable diagnostics.
+Only valid with
+.BR doctor .
+.TP
+.BR \-h ", " \-\-help
+Print command help and exit.
+.TP
+.B \-\-version
+Print the installed product version and exit.
+.SH SHARING PRESETS
+.TP
+.B Desktop
+Share the screen, keyboard and pointer.
+.TP
+.B Full iPad
+Also request rich clipboard, read/write drives, a drive shortcut,
+sound, on-demand microphone and cameras, touch and X11 pen support.
+Linux applications can change or delete original files on writable
+client drives.
+.TP
+.B Custom
+Select features individually, including text-only clipboard and
+read-only drives.
+.PP
+Device availability depends on the client, local permissions and
+desktop support.
+Location requires a separate opt-in.
+The optional GeoClue bridge can make fixes available to authorized
+applications outside the RDP client.
+.SH DESKTOP ACCESS
+X11 supports depths 24, 30 and 32.
+On Wayland, use KDE Plasma, GNOME or Hyprland with PipeWire and the
+matching portal.
+Select the approved monitor in the local screen picker.
+Enable remote interaction on GNOME.
+Hyprland asks separately for keyboard and pointer control and for
+clipboard text.
+Older portals may require approval at each login.
+Locking a Wayland desktop disconnects the client.
+Unlock locally and wait for ready status before reconnecting.
+.PP
+Setup over SSH can offer a single verified, unlocked local graphical
+session belonging to the same user.
+Confirm the selection in the terminal.
+Grant screen and input access on the local desktop.
+If the session cannot be identified, run setup there.
+.SH EXAMPLES
+Configure sharing, then inspect the service and any connected client.
+.PP
+.in +4n
+.EX
+console\-rdp setup
+console\-rdp doctor \-\-json
+console\-rdp status
+rdpctl watch
+.EE
+.in
+.PP
+Stop sharing immediately, resume it or review recent service output.
+.PP
+.in +4n
+.EX
+systemctl \-\-user stop console\-rdp.service
+systemctl \-\-user start console\-rdp.service
+journalctl \-\-user \-u console\-rdp.service \-b \-n 60
+.EE
+.in
+.PP
+To share temporarily with a browser, install the optional
+.B console\-rdp\-web
+package and run
+.BR console\-rdp\-web (1).
+.SH FILES
+.TP
+.I ~/.config/console\-rdp/
+Private settings, credentials and Wayland approvals.
+See
+.BR console\-rdp.conf (5).
+.TP
+.I ~/RDP\-Drives
+Optional shortcut to the client's redirected drives.
+Only connected drives are mounted.
+.TP
+.I ~/.config/autostart/console\-rdp.desktop
+Login fallback on desktops without a working graphical session target.
+.SH UPGRADES
+APT, DNF and pacman upgrades can restart running user services.
+Finish file transfers first.
+Reconnect to the same desktop after the upgrade.
+Stopped services stay stopped.
+.SH EXIT STATUS
+Zero means success.
+.B doctor
+returns 1 for blocked checks, warnings or installation requirements.
+Optional device reports alone do not make it fail.
+.B status
+returns the systemd status command's exit code.
+.B serve
+can return 77 to suppress automatic retries when the backend is
+unavailable or permission was denied.
+Other failures return a nonzero status.
+.SH AUTHORS
+Amadeus Juskowiak <juskowiak@amadeusz.me> and contributors.
+.SH SEE ALSO
+.BR console\-rdp\-web (1),
+.BR journalctl (1),
+.BR rdp\-location (1),
+.BR rdpctl (1),
+.BR systemctl (1),
+.BR console\-rdp.conf (5)
+.PP
+.UR https://alfanick.github.io/FreeRDP/
+Console RDP
+.UE

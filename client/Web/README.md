@@ -123,8 +123,10 @@ console-rdp-web --connector DP-1
 console-rdp-web --mode udp --log-level debug
 ```
 
+Run `man console-rdp-web` for examples, link access, transports and troubleshooting.
 Use `console-rdp-web --help` for all flags and `console-rdp-web --version`
-for the installed version. See [public sharing](#optional-public-link) and
+for the installed version. The [package](../../docs/console-rdp/packages.md)
+includes Bash, Zsh and Fish completions. See [public sharing](#optional-public-link) and
 [direct HTTPS](#direct-https) before exposing the listener outside your tailnet.
 
 ### Other package managers

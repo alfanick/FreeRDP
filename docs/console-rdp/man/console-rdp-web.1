@@ -1,0 +1,254 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH CONSOLE-RDP-WEB 1 "2026-12-28" "Console RDP" "User Commands"
+.SH NAME
+console\-rdp\-web \- share your Linux desktop with a browser
+.SH SYNOPSIS
+.B console\-rdp\-web
+.RB [ \-\-check ]
+.RB [ \-\-fixed ]
+.br
+.RS 16
+.RB [ \-\-monitor " \fIINDEX\fP | " \-\-connector " \fINAME\fP]"
+.br
+.RB [ \-\-public " | " \-\-no\-tailscale " \fIHOST:PORT\fP]"
+.br
+.RB [ \-\-tls\-cert " \fICHAIN\fP " \-\-tls\-key " \fIKEY\fP]"
+.br
+.RB [ \-\-mode " \fIMODE\fP] [" \-\-log\-level " \fILEVEL\fP]"
+.RE
+.B console\-rdp\-web
+.BR \-\-version " | " \-\-help
+.SH DESCRIPTION
+Run this experimental launcher in a terminal as the signed-in desktop user.
+By default, both devices must be on the same tailnet.
+The host needs a working Tailscale installation, a tailnet IPv4 address,
+a DNS name, HTTPS and permission to run Serve.
+.PP
+Open the printed link or scan the QR code from the other device.
+You can also visit the host address and enter the four words separated
+by spaces or hyphens.
+Only one browser can control the desktop at a time.
+Keep the terminal open.
+In the viewer, choose
+.B Disconnect
+to restore the layout and leave the link available for another connection.
+Press Ctrl+C in the terminal to stop sharing and expire the link.
+.PP
+The launcher starts a temporary loopback RDP server with disposable
+credentials.
+It does not require setup of a persistent RDP service.
+An active RDP session, pending layout recovery or a Wayland portal lease
+held by the installed service can block startup.
+.SH ACCESS AND SECURITY
+The four words after the URL's number sign are the entire access key.
+Anyone who can reach the address and has the key can control the computer,
+hear desktop sound and request clipboard data.
+Protect the QR code, terminal output, logs and original link.
+The browser removes the key from the address bar after opening the link.
+Keep the original to reconnect after reloading.
+.PP
+Private mode uses Tailscale Serve on HTTPS port 443, falling back to 7443.
+The launcher preserves existing mappings and never falls back to public
+access.
+Public and direct modes accept only
+.B auto
+and
+.BR viewer\-ws ,
+both using the host gateway over secure WebSocket (WSS).
+.SH OPTIONS
+.TP
+.B \-\-check
+Check the desktop, runtime libraries, selected connection mode and
+network prerequisites without sharing.
+Actual listener availability and local consent are resolved at launch.
+.TP
+.B \-\-fixed
+Keep the current desktop size.
+By default the desktop follows the browser viewport, including rotation,
+where the desktop permits it.
+.TP
+.B \-\-monitor \fIINDEX\fP
+Select a zero-based X11 monitor.
+The default is 0.
+.TP
+.B \-\-connector \fINAME\fP
+Select a Wayland connector such as
+.BR DP\-1 .
+If omitted, the launcher uses the only output or asks you to choose.
+.TP
+.B \-\-public
+Publish a public HTTPS link through Tailscale Funnel for up to 30 minutes.
+This requires Funnel permission.
+The launcher tries port 443, then 10000 if necessary.
+Anyone on the internet holding the link can connect.
+There is no recipient identity check.
+.TP
+.B \-\-no\-tailscale \fIHOST:PORT\fP
+Listen directly on HTTPS until stopped.
+This option and
+.B \-\-public
+are mutually exclusive.
+Give a local IPv4 address, a bracketed IPv6 address or a name resolving
+to a local address.
+Specify a port from 1 to 65535, even for 443.
+Use an unprivileged port available to your user.
+.IP
+Check firewall rules before starting.
+Explicit wildcards
+.B 0.0.0.0
+and
+.B [::]
+bind every interface in that address family.
+The QR code uses one concrete address.
+Direct mode makes no firewall changes and does not use Tailscale.
+.TP
+.B \-\-tls\-cert \fICHAIN\fP
+With direct HTTPS, load a PEM certificate chain valid for the requested
+host or local address.
+Also supply
+.BR \-\-tls\-key .
+By default direct mode creates a temporary self-signed certificate
+in memory.
+Verify its SHA-256 fingerprint against the terminal before connecting.
+Some browsers restrict media or WebSockets with untrusted certificates.
+.TP
+.B \-\-tls\-key \fIKEY\fP
+Read the matching private key from a PEM file.
+Keep it private.
+Only valid with
+.B \-\-no\-tailscale
+and
+.BR \-\-tls\-cert .
+.TP
+.B \-\-mode \fIMODE\fP
+Choose the viewer and transport.
+See
+.B CONNECTION MODES
+below.
+.TP
+.B \-\-log\-level \fILEVEL\fP
+Enable diagnostics at
+.BR error ,
+.BR warn ,
+.BR info ,
+.B debug
+or
+.B trace
+level.
+Normal output includes the link and a short connection summary.
+.TP
+.B \-\-version
+Print the installed product version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print launcher options and exit.
+.SH CONNECTION MODES
+.TP
+.B auto
+Default.
+The lightweight browser viewer uses a native FreeRDP worker on the host
+over WSS.
+Private mode can try WebRTC if WebSocket setup fails.
+.TP
+.B viewer\-ws
+Use the native worker and WSS only.
+.TP
+.B viewer
+Use the native worker with an ordered WebRTC data channel and WebSocket
+fallback.
+.TP
+.B websocket
+Run the full FreeRDP client in WebAssembly over WebSocket.
+.TP
+.B wasm
+Run the full WebAssembly client over ordered WebRTC with WebSocket fallback.
+.TP
+.B udp
+Run the full WebAssembly client and request a separate WebRTC datagram
+channel for reliable RDP-UDP.
+WebRTC over UDP and RDP-UDP are negotiated independently.
+Check the statistics during motion to confirm graphics delivery.
+A failed setup can leave the session on TCP.
+Loss of an established channel may require a reconnect.
+.SH DESKTOP AND DEVICE ACCESS
+On Wayland, approve one physical monitor and remote control at the desktop.
+Hyprland needs separate approval for native input and clipboard text.
+Dynamic resizing can require additional window management and virtual
+output permissions.
+If the desktop cannot resize, try
+.BR \-\-fixed .
+The launcher does not install GNOME Shell extensions.
+.PP
+Tap the top handle to open the viewer menu.
+One finger controls the pointer.
+Click inside the remote application to focus a physical keyboard.
+If keys do not arrive, open the keyboard control and tap the text field.
+The statistics panel reports input counts, graphics delivery and media.
+.PP
+Interact with the desktop to start sound.
+If playback remains blocked, tap
+.BR "Enable sound" .
+A Linux application opening the remote microphone or camera triggers
+a request.
+Each start requires a tap in the viewer and any browser permissions.
+Other desktop applications can share an active stream until the last
+reader closes.
+Use the menu to stop capture or switch camera lenses.
+Approve each requested location fix separately.
+Hiding the tab stops microphone and camera capture and outstanding
+location requests.
+.PP
+For clipboard transfers, copy first, choose
+.B "To desktop"
+or
+.B "From desktop"
+and paste in the receiving application.
+Supported formats include plain text, sanitized HTML and PNG images.
+Use a native RDP client with drive redirection to share files.
+.SH EXAMPLES
+Check prerequisites and start a private share.
+.PP
+.in +4n
+.EX
+console\-rdp\-web \-\-check && console\-rdp\-web
+.EE
+.in
+.PP
+Choose one of these launches after stopping the previous share.
+.PP
+.in +4n
+.EX
+console\-rdp\-web \-\-fixed \-\-monitor 0
+console\-rdp\-web \-\-connector DP\-1
+console\-rdp\-web \-\-mode udp \-\-log\-level debug
+.EE
+.in
+.PP
+Test HTTPS on loopback without exposing a network interface.
+.PP
+.in +4n
+.EX
+console\-rdp\-web \-\-no\-tailscale 127.0.0.1:8443
+.EE
+.in
+.SH ENVIRONMENT
+.TP
+.B XDG_RUNTIME_DIR
+Private runtime directory of the active graphical session.
+.TP
+.B NO_COLOR
+A nonempty value disables colors in the terminal's share information.
+.SH EXIT STATUS
+Zero indicates success or an orderly shutdown.
+Invalid options, missing prerequisites, desktop access failures and
+listener errors return a nonzero status.
+.SH AUTHORS
+Amadeus Juskowiak <juskowiak@amadeusz.me> and contributors.
+.SH SEE ALSO
+.BR console\-rdp (1),
+.BR rdp\-location (1),
+.BR rdpctl (1)
+.PP
+.UR https://alfanick.github.io/FreeRDP/Web/
+Console RDP Web
+.UE

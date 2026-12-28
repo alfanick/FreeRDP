@@ -9,10 +9,12 @@ import platform
 import subprocess
 import sys
 
+from metadata import CATALOG, CORE, PACKAGES, RELEASE, REPO, TAG, VERSION, WEB
+
 app, dest, web_root, library_map = map(Path, sys.argv[1:])
 web = web_root / "usr/lib/console-rdp-web"
 release = platform.freedesktop_os_release()
-product = Path(__file__).with_name("VERSION").read_text().strip()
+product = VERSION
 upstream, revision = Path(__file__).with_name("UPSTREAM").read_text().split()
 components = {}
 debian = release["ID"] in ("ubuntu", "debian")
@@ -88,10 +90,31 @@ for manifest in ("go-modules.txt", "wasm-modules.txt"):
 for path in (web / "console-rdp-web", web / "web-native", *sorted((web / "dist").glob("*.wasm"))):
     web_components.append({"type": "file", "name": str(path.relative_to(web)),
                            "hashes": [{"alg": "SHA-256", "content": sha256(path.read_bytes()).hexdigest()}]})
-components["console-rdp-web"] = {"type": "application", "name": "console-rdp-web", "version": product,
-                                 "scope": "optional", "components": web_components}
+
+
+def application(name):
+    info = PACKAGES[name]
+    contact = CATALOG["maintainer"]
+    return {
+        "type": "application", "name": name, "version": product,
+        "description": info["summary"],
+        "supplier": {"name": contact["name"], "contact": [
+            {"name": contact["name"], "email": contact["email"]},
+        ]},
+        "licenses": [{"expression": info["license"]}],
+        "externalReferences": [
+            {"type": "website", "url": info["homepage"]},
+            {"type": "vcs", "url": f"{REPO}/tree/{TAG}"},
+            {"type": "documentation", "url": f"{REPO}/blob/{TAG}/{info['readme']}"},
+            {"type": "issue-tracker", "url": f"{REPO}/issues"},
+            {"type": "release-notes", "url": RELEASE},
+        ],
+    }
+
+
+components[WEB] = dict(application(WEB), scope="optional", components=web_components)
 doc = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
-       "metadata": {"component": {"type": "application", "name": "console-rdp", "version": product}},
+       "metadata": {"component": application(CORE)},
        "components": [components[k] for k in sorted(components)]}
 if release["ID"] == "arch":
     file = f"console-rdp-{os.environ['PACMAN_LANE']}-{product}-{os.environ['PACMAN_REVISION']}-x86_64.cdx.json"

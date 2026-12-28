@@ -46,10 +46,16 @@ jobs:
           for script in setup.sh share.sh packaging/console-rdp/* packaging/console-rdp/web/*; do
             if [[ -f $script ]] && head -1 "$script" | grep -q '^#!.*bash'; then bash -n "$script"; fi
           done
-      - name: Test X11 placement and Muffin snap detection
+      - name: Check package metadata, manuals and shell completions
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libxrandr-dev libsystemd-dev libjson-c-dev
+          sudo apt-get install -y --no-install-recommends libx11-dev libxrandr-dev libsystemd-dev libjson-c-dev \
+            appstream groff-base zsh fish
+          python3 -B packaging/console-rdp/test_metadata.py
+          python3 -B docs/console-rdp/man/test_man.py
+          python3 -B packaging/console-rdp/completions/test_completions.py
+      - name: Test X11 placement and Muffin snap detection
+        run: |
           cd server/shadow/X11
           cc -O2 -Wall -Wextra -Werror test/TestShadowX11Layout.c x11_layout.c x11_windows.c \
             -lX11 -lXrandr -o "$RUNNER_TEMP/test-layout"

@@ -1862,13 +1862,19 @@ static BOOL shadow_client_send_avc444(rdpShadowClient* client, const BYTE* pSrcD
 	{
 		if (avc444.LC == 2)
 		{
-			/* A chroma-only PDU carries its sole stream in slot zero. */
-			const RDPGFX_AVC420_BITMAP_STREAM tmp = avc444.bitstream[0];
+			/* [MS-RDPEGFX] 2.2.4.5 RFX_AVC444_BITMAP_STREAM: a chroma picture without a luma one
+			 * is sent as the first stream, and the size of the luma picture must be 0.
+			 * avc444_compress always returns the chroma picture as the second stream. */
+			const RDPGFX_AVC420_BITMAP_STREAM empty = WINPR_C_ARRAY_INIT;
+
+			free_h264_metablock(&avc444.bitstream[0].meta);
 			avc444.bitstream[0] = avc444.bitstream[1];
-			avc444.bitstream[1] = tmp;
+			avc444.bitstream[1] = empty;
+			avc444.cbAvc420EncodedBitstream1 = 0;
 		}
 		else if (avc444.LC == 0)
 			avc444.cbAvc420EncodedBitstream1 = rdpgfx_estimate_h264_avc420(&avc444.bitstream[0]);
+
 		encoder->perf.frameBytes += avc444.bitstream[0].length + avc444.bitstream[1].length;
 		cmd->extra = (void*)&avc444;
 		error =

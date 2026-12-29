@@ -1,4 +1,9 @@
 [
+  {"version": "0.8.2", "date": "2026-12-29", "migration": [], "changes": [
+    "Update FreeRDP to master at 6484471 and batch TCP writes for large virtual channel messages.",
+    "Use upstream's handling of color-only updates in optional AVC444 and AVC444v2 sessions.",
+    "Raise the advertised token size limit for Negotiate authentication."
+  ]},
   {"version": "0.8.1", "date": "2026-12-28", "migration": [], "changes": [
     "Add offline manuals, package documentation and Bash, Zsh and Fish completions.",
     "Show the installed server version with console-rdp --version.",

@@ -59,11 +59,11 @@ Preferences and credentials live under `~/.config/console-rdp/`. **Finish file t
 
 A VNC server can share an existing X11 screen and handle keyboard and pointer input. Console RDP also gives Linux applications access to a compatible client's files and media devices through the RDP connection. For example, edit a document on an iPad drive, then select the iPad camera in a Linux browser. [Compare the protocols and see one measured 4K Wi-Fi to 5G handover](docs/console-rdp/compare.md).
 
-[Console RDP 0.8.1](docs/console-rdp/releases/console-rdp-v0.8.1.md) builds on [FreeRDP master at `8f9b706`](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
+[Console RDP 0.8.2](docs/console-rdp/releases/console-rdp-v0.8.2.md) builds on [FreeRDP master at `6484471`](https://github.com/FreeRDP/FreeRDP/tree/6484471e5240988f2e3e29d040e5d2d0d60dee56). This independent fork adds KDE Plasma, GNOME and Hyprland support, X11 depth-30 capture, adaptive graphics, live controls and device redirection. The package keeps FreeRDP and WinPR under `/usr/lib/console-rdp/` so clients such as Remmina can use their distribution libraries.
 
 ## What changed from upstream
 
-The comparison covers the [X11 Shadow server](https://github.com/FreeRDP/FreeRDP/tree/8f9b706b36396b012128da5f82bdd4ef53b8a658/server/shadow) at that commit. Other FreeRDP backends and clients have their own capabilities. See the [implementation comparison](docs/console-rdp/compare.md#what-the-fork-adds) for source links.
+The comparison covers the [X11 Shadow server](https://github.com/FreeRDP/FreeRDP/tree/6484471e5240988f2e3e29d040e5d2d0d60dee56/server/shadow) at that commit. Other FreeRDP backends and clients have their own capabilities. See the [implementation comparison](docs/console-rdp/compare.md#what-the-fork-adds) for source links.
 
 | Area | Upstream X11 Shadow | This branch |
 | --- | --- | --- |

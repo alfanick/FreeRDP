@@ -4,7 +4,7 @@
 
 ## What the fork adds
 
-Console RDP 0.8.2 builds on [FreeRDP master at `6484471`](https://github.com/FreeRDP/FreeRDP/tree/6484471e5240988f2e3e29d040e5d2d0d60dee56). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
+Console RDP 0.8.3 builds on [FreeRDP master at `6484471`](https://github.com/FreeRDP/FreeRDP/tree/6484471e5240988f2e3e29d040e5d2d0d60dee56). This table compares the Linux X11 Shadow server at that exact revision. FreeRDP clients, libraries and other capture backends have their own capabilities.
 
 | Task | Upstream X11 Shadow | Console RDP |
 | --- | --- | --- |
@@ -20,6 +20,10 @@ Console RDP 0.8.2 builds on [FreeRDP master at `6484471`](https://github.com/Fre
 Upstream also offers an experimental [Mutter backend](../../server/shadow/Mutter/) for GNOME. Console RDP’s [Wayland implementation](../../server/shadow/Portal/) uses the desktop portals for screen sharing and input on both KDE Plasma and GNOME. Hyprland uses portal screen sharing and separately approved virtual keyboard, pointer and clipboard text. The user approves access locally. Clipboard, touch and remembered approvals vary by desktop. See [Wayland approval](install.md#wayland-approval).
 
 The fork now uses upstream’s UDP implementation. Console RDP keeps its own rules for when to offer UDP and which channels to move. Keyboard input, clipboard and redirected drives remain on TCP. [More implementation details](../../README.md#what-changed-from-upstream) cover X11, Wayland and the media bridges.
+
+## Local checks for 0.8.3
+
+On Linux Mint 27 x86-64 with libfuse 3.18.2, five drive sessions on 0.8.2 left five `fusermount3` helpers and five extra sockets in an isolated user service. With the fix, Shadow returned to its idle count of 16 file descriptors, including five sockets, after each of 100 connections. The [4K session test](../../server/shadow/test/TestShadowPerformance.py) also passed with a read-only drive over TCP and a writable drive in a UDP graphics session.
 
 ## Local checks for 0.8.2
 

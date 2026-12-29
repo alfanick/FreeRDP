@@ -1389,12 +1389,12 @@ def fingerprint():
     return fp.stdout.strip().partition("=")[2]
 
 
-def recover_drive_mount(runtime):
-    """A killed service can take FUSE's auto_unmount helper down with it."""
+def recover_drive_mount(runtime, name="rdp-drives"):
+    """Detach only a verified, disconnected mount left by a killed Shadow."""
     if not runtime or not os.path.isabs(runtime):
         return
     base = Path(runtime)
-    link = base / "rdp-drives"
+    link = base / name
     try:
         private(base, True)
         info = link.lstat()
@@ -1418,12 +1418,16 @@ def recover_drive_mount(runtime):
             return
         if f"user_id={os.getuid()}".encode() not in mount[2].split(b","):
             return
+        # A cached getattr can still succeed immediately after Shadow dies.
+        # Open the directory itself without following a replacement symlink.
         try:
-            target.lstat()
-            return  # A live mount is never ours to detach.
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as error:
             if error.errno != errno.ENOTCONN:
                 return
+        else:
+            os.close(fd)
+            return  # A live mount is never ours to detach.
         if not os.path.samestat(info, link.lstat()):
             return
         # A file manager may still hold the disconnected mount open. Detach
@@ -1435,6 +1439,13 @@ def recover_drive_mount(runtime):
         return
     except (OSError, SetupError, subprocess.TimeoutExpired) as error:
         print(f"Skipped Console RDP drive cleanup ({error}).", file=sys.stderr)
+
+
+def recover_drives():
+    # The shortcut preference can change between a crash and the next start.
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    for name in ("rdp-drives", ".rdp-drive-mount"):
+        recover_drive_mount(runtime, name)
 
 
 DYNAMIC = "dynamic.conf"
@@ -1490,6 +1501,9 @@ def dynamic_request(command):
 
 
 def dynamic_manager(operation, bind=None):
+    if operation == "recover":
+        # ExecStopPost also runs after SIGKILL, even without a usable display.
+        recover_drives()
     desktop = desktop_config()
     connector = desktop["CONNECTOR"]
     path = CONFIG / DYNAMIC
@@ -1616,10 +1630,12 @@ def serve():
     username()
     fingerprint()
     address = resolve(network, addresses())
-    if sharing["DRIVES"] != "0" and sharing["DRIVE_LINK"] == "1":
-        recover_drive_mount(os.environ.get("XDG_RUNTIME_DIR"))
     env = {k: v for k, v in os.environ.items() if not k.startswith(FEATURE)}
     env.update({FEATURE + k: v for k, v in (sharing | perf).items() if v and v != "0"})
+    if sharing["DRIVES"] != "0":
+        recover_drives()
+        if sharing["DRIVE_LINK"] != "1":
+            env[FEATURE + "DRIVE_LINK"] = "recovery"
     env[FEATURE + "PREDICTIVE_FILE"] = str(CONFIG / "predictive.conf")
     env["FREERDP_SHADOW_INTERFACE"] = address.interface
     env[FEATURE + "DYNAMIC_CONTROL"] = "1"

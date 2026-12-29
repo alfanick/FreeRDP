@@ -777,7 +777,7 @@ static BOOL stale_drive_link(const x11Drives* d, int fd)
 		return FALSE;
 
 	/* A service restart can kill the old server before x11_drives_stop().
-	 * FUSE auto_unmount then leaves the empty mkdtemp directory behind.
+	 * Recovery can then leave the empty mkdtemp directory behind.
 	 * Only reclaim our private mount point on the runtime filesystem.
 	 * rmdir is the final check: it rejects live mounts (including bind
 	 * mounts), nonempty directories and symlinks without following them. */
@@ -796,10 +796,16 @@ static BOOL stale_drive_link(const x11Drives* d, int fd)
 static void publish_drive_link(x11Drives* d, const char* runtime)
 {
 	const char* opt = getenv("FREERDP_SHADOW_DRIVE_LINK");
-	if (!opt || strcmp(opt, "1"))
+	if (!opt)
 		return;
-	/* The mount path already fit, and this name is seven bytes shorter. */
-	snprintf(d->linkpath, sizeof(d->linkpath), "%s/rdp-drives", runtime);
+	/* The single-client service needs an exact recovery target even when
+	 * the user opted out of the shortcut. Both names fit the mount path. */
+	if (!strcmp(opt, "1"))
+		snprintf(d->linkpath, sizeof(d->linkpath), "%s/rdp-drives", runtime);
+	else if (!strcmp(opt, "recovery"))
+		snprintf(d->linkpath, sizeof(d->linkpath), "%s/.rdp-drive-mount", runtime);
+	else
+		return;
 	if (symlink(d->mountpath, d->linkpath) < 0)
 	{
 		if (errno != EEXIST)
@@ -842,7 +848,10 @@ static BOOL create_mount(x11Drives* d)
 		return FALSE;
 
 	char program[] = "rdp-drives";
-	char options[] = "-onoexec,nosuid,nodev,default_permissions,auto_unmount,fsname=rdp-drives";
+	/* libfuse's auto_unmount keeps a socket and a privileged fusermount3
+	 * alive until process exit, even after fuse_unmount(). Shadow serves
+	 * many connections per process. Unmount in x11_drives_stop() instead. */
+	char options[] = "-onoexec,nosuid,nodev,default_permissions,fsname=rdp-drives";
 	char readonly[] = "-oro";
 	char readwrite[] = "-orw";
 	char* argv[] = { program, options, d->writable ? readwrite : readonly, NULL };
@@ -926,15 +935,15 @@ void x11_drives_stop(x11Drives* d)
 	pthread_mutex_unlock(&d->lock);
 	if (d->mounted)
 	{
+		fuse_exit(d->fs);
+		fuse_unmount(d->fs);
+		if (d->running)
+			pthread_join(d->thread, NULL);
 		if (d->linkfd >= 0)
 		{
 			unlink_owned(d->linkpath, d->linkfd);
 			close(d->linkfd);
 		}
-		fuse_exit(d->fs);
-		fuse_unmount(d->fs);
-		if (d->running)
-			pthread_join(d->thread, NULL);
 		rmdir(d->mountpath);
 	}
 	if (d->channel)

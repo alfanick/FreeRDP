@@ -109,7 +109,7 @@ Run hardware checks only on a host with a compatible VAAPI render node.
 
 ```sh
 tests=server/shadow/test
-python3 "$tests/TestShadowPerformance.py" build --transport udp --drives rw
+python3 "$tests/TestShadowPerformance.py" build --transport udp --drives rw --telemetry
 python3 "$tests/TestShadowPerformance.py" build --transport udp --network ipv6
 python3 "$tests/TestShadowPerformance.py" build --transport blocked
 python3 "$tests/TestShadowPerformance.py" build --codec progressive --prefer auto
@@ -148,6 +148,13 @@ with a running desktop to validate the distribution’s systemd behavior.
 Run `python3 -B packaging/console-rdp/test_drive_restart.py` as a regular
 user with FUSE 3 and unprivileged user namespaces enabled. This reproduces
 a disconnected mount with an open directory handle in a private namespace.
+
+The drive test with `--telemetry` reconnects to the same Shadow process.
+After each disconnect, check that the mount, its shortcut and the service's
+`fusermount3` helper are gone. Libfuse's `auto_unmount` keeps a helper and
+socket until the server exits, even when a connection unmounts cleanly.
+The user service uses its stop hook to recover disconnected mounts after
+a crash. Test with the drive shortcut both enabled and disabled.
 
 Also test a 0.2.0 upgrade with an idle redirected drive. After the
 service restarts, reconnect with storage enabled and open `~/RDP-Drives`

@@ -397,7 +397,11 @@ int main(int argc, char** argv)
 #ifdef __linux__
 	server->listener->Open = console_open;
 	server->OpenDynamic = open_pinned;
-	if (getenv("FREERDP_SHADOW_DYNAMIC_CONTROL"))
+	/* Direct CLI sessions also need time to unmount redirected drives. */
+	const char* drives = getenv("FREERDP_SHADOW_DRIVES");
+	const BOOL graceful = getenv("FREERDP_SHADOW_DYNAMIC_CONTROL") ||
+	                      (drives && (!strcmp(drives, "1") || !strcmp(drives, "rw")));
+	if (graceful)
 	{
 		struct sigaction action = { 0 };
 		action.sa_handler = request_shutdown;
@@ -424,7 +428,7 @@ int main(int argc, char** argv)
 #endif
 
 #ifdef __linux__
-	if (getenv("FREERDP_SHADOW_DYNAMIC_CONTROL"))
+	if (graceful)
 	{
 		while (WaitForSingleObject(server->thread, 200) == WAIT_TIMEOUT)
 		{

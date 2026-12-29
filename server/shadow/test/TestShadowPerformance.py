@@ -27,6 +27,25 @@ from TestShadowDrives import prepare, verify
 from TestShadowCommon import await_ready, run, stop, xvfb
 
 
+def drives_released(shadow, mount):
+    # An unmounted directory alone doesn't prove that the connection's
+    # fusermount3 has exited. Check only this test server's children.
+    if mount.is_symlink() or any(mount.parent.glob("rdp-drives-??????")):
+        return False
+    for children in Path(f"/proc/{shadow.pid}/task").glob("*/children"):
+        try:
+            pids = children.read_text().split()
+        except FileNotFoundError:
+            continue
+        for pid in pids:
+            try:
+                if Path(f"/proc/{pid}/comm").read_text().strip() == "fusermount3":
+                    return False
+            except FileNotFoundError:
+                continue
+    return True
+
+
 def snapshot(receiver, sessions, active, minimum_frames=0):
     """Drain any earlier heartbeats and wait for the selected state."""
     deadline = time.monotonic() + 12
@@ -146,7 +165,7 @@ def check(build, work, stack, args):
     mount = work / "rdp-drives"
     if args.drives:
         # Exercise both possible leftovers after an interrupted package
-        # restart. FUSE auto_unmount can leave the mkdtemp directory in place.
+        # restart. Recovery can leave the mkdtemp directory in place.
         previous = work / "rdp-drives-old123"
         if args.drives == "rw":
             previous.mkdir(mode=0o700)
@@ -298,7 +317,7 @@ def check(build, work, stack, args):
     stop(client)
     await_ready(shadow, lambda: not endpoint.exists(), "remove control socket")
     if args.drives:
-        await_ready(shadow, lambda: not mount.is_symlink(), "remove drive link")
+        await_ready(shadow, lambda: drives_released(shadow, mount), "release drive mount and helper")
     if args.telemetry:
         idle = snapshot(receiver, 1, 0)
         check_totals(sample, idle)
@@ -310,6 +329,9 @@ def check(build, work, stack, args):
             saved = control("predictive", "low")
             assert saved == {"predictive": "low", "applied_live": False}
         client = connect()
+        if args.drives:
+            await_ready(client, lambda: mount.is_symlink() and mount.resolve().is_mount(),
+                        "remount the isolated drive")
         second = snapshot(receiver, 2, 1, idle["frames"] + 1)
         check_totals(idle, second)
         if "predictive" in initial and control()["predictive"] != "low":
@@ -318,6 +340,8 @@ def check(build, work, stack, args):
             raise RuntimeError("missing traffic from second session")
         stop(client)
         check_totals(second, snapshot(receiver, 2, 0))
+        if args.drives:
+            await_ready(shadow, lambda: drives_released(shadow, mount), "release reconnected drive")
         print("PASS telemetry", args.transport, "including reconnect", flush=True)
 
 

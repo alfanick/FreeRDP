@@ -1118,6 +1118,26 @@ class SetupTests(unittest.TestCase):
         installer.shortcut(False)
         self.assertFalse(installer.DRIVES.is_symlink())
 
+    def test_service_drive_link_modes(self):
+        installer.write_private(installer.SAM, b"tester:::" + b"1" * 32 + b":::\n")
+        with (
+            patch.object(installer, "configuration") as config,
+            patch.object(installer, "fingerprint"),
+            patch.object(installer, "addresses", return_value=[self.ip]),
+            patch.object(installer, "recover_drives") as recover,
+            patch.object(subprocess, "Popen") as launch,
+        ):
+            launch.return_value.wait.return_value = 0
+            for mode, link, expected in [("0", "0", None), ("1", "0", "recovery"), ("rw", "1", "1")]:
+                with self.subTest(mode=mode, link=link):
+                    recover.reset_mock()
+                    sharing = dict(installer.DESKTOP, DRIVES=mode, DRIVE_LINK=link)
+                    config.return_value = network, sharing, installer.PERFORMANCE
+                    installer.serve()
+                    env = launch.call_args.kwargs["env"]
+                    self.assertEqual(env.get("FREERDP_SHADOW_DRIVE_LINK"), expected)
+                    self.assertEqual(recover.called, mode != "0")
+
     def test_drive_recovery_only_detaches_disconnected_console_mount(self):
         link = self.config / "rdp-drives"
         target = self.config / "rdp-drives-aBC123"
@@ -1126,18 +1146,13 @@ class SetupTests(unittest.TestCase):
         entry = (
             f"91 25 0:91 / {target} rw - fuse rdp-drives rw,user_id={os.getuid()},group_id=0\n"
         ).encode()
-        real_stat = Path.lstat
-
-        def disconnected(path):
-            if path == target:
-                raise OSError(errno.ENOTCONN, "dead FUSE mount")
-            return real_stat(path)
-
         with patch.object(installer, "run") as helper, patch.object(Path, "read_bytes") as mounts:
             mounts.return_value = entry
             installer.recover_drive_mount(str(self.config))  # Live target
             helper.assert_not_called()
-            with patch.object(Path, "lstat", disconnected):
+            # getattr can still be cached on a disconnected mount. Only an
+            # ENOTCONN on opening the verified mount permits detaching it.
+            with patch.object(os, "open") as probe:
                 for unrelated in [
                     b"",
                     entry + entry,
@@ -1149,11 +1164,33 @@ class SetupTests(unittest.TestCase):
                     mounts.return_value = unrelated
                     installer.recover_drive_mount(str(self.config))
                     helper.assert_not_called()
+                probe.assert_not_called()
                 mounts.return_value = entry
+                probe.side_effect = PermissionError(errno.EACCES, "access denied")
+                installer.recover_drive_mount(str(self.config))
+                helper.assert_not_called()
+                probe.side_effect = OSError(errno.ENOTCONN, "dead FUSE mount")
                 helper.return_value.returncode = 0
                 installer.recover_drive_mount(str(self.config))
+                probe.assert_called_with(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 helper.assert_called_once_with("fusermount3", "-uz", target, timeout=3)
             self.assertEqual(link.readlink(), target)
+
+    def test_drive_recovery_after_stop_without_shortcut(self):
+        link = self.config / ".rdp-drive-mount"
+        target = self.config / "rdp-drives-XyZ123"
+        link.symlink_to(target)
+        entry = f"91 25 0:91 / {target} ro - fuse rdp-drives ro,user_id={os.getuid()}\n".encode()
+        with (
+            patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.config), DISPLAY=""),
+            patch.object(Path, "read_bytes", return_value=entry),
+            patch.object(os, "open", side_effect=OSError(errno.ENOTCONN, "dead FUSE mount")),
+            patch.object(installer, "run") as helper,
+        ):
+            helper.return_value.returncode = 0
+            installer.dynamic_manager("recover")
+            helper.assert_called_once_with("fusermount3", "-uz", target, timeout=3)
+        self.assertFalse((self.config / "rdp-drives").is_symlink())
 
     def test_drive_recovery_rejects_unrelated_links(self):
         link = self.config / "rdp-drives"

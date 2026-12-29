@@ -48,6 +48,21 @@ def stop(p):
             p.wait()
 
 
+def drive_released():
+    # A detached drive can still leave a privileged fusermount3 behind.
+    # Other desktop applications have their own FUSE helpers.
+    return remote("""
+        mountpoint -q "$XDG_RUNTIME_DIR/rdp-drives" && exit 1
+        group=$(systemctl --user show -p ControlGroup --value console-rdp.service) || exit 1
+        if test -n "$group"; then
+            while read -r pid; do
+                if grep -qsx fusermount3 "/proc/$pid/comm"; then exit 1; fi
+            done < "/sys/fs/cgroup$group/cgroup.procs" || exit 1
+        fi
+        echo released
+    """) == "released"
+
+
 def request(d, w, h):
     xtest.fake_input(d, X.MotionNotify, x=w // 2 - 90, y=h // 2 - 75)
     d.sync()
@@ -206,15 +221,7 @@ def main():
             wait(lambda: p.poll() is not None, "disconnect on desktop lock")
             print("Lock disconnected the RDP client")
         stop(p)
-        wait(
-            lambda: (
-                remote(
-                    'test ! -L "$XDG_RUNTIME_DIR/rdp-drives" || ! mountpoint -q "$XDG_RUNTIME_DIR/rdp-drives"; echo $?'
-                )
-                == "0"
-            ),
-            "unmount",
-        )
+        wait(drive_released, "drive unmount and fusermount3 exit")
         print("Disconnected and unmounted")
 
 

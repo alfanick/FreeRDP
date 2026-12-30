@@ -10,6 +10,7 @@
 #include "shadow_predictive.h"
 #include "shadow_scheduler.h"
 #include "shadow_activity.h"
+#include "shadow_pen.h"
 #include "shadow_playback.h"
 
 typedef struct
@@ -20,6 +21,7 @@ typedef struct
 	BOOL allowRelay;
 	ShadowScheduler scheduler;
 	ShadowActivity activity;
+	ShadowPen pen;
 	ShadowPlaybackBudget playback;
 	char path[108];
 	UINT32 quality, fps, ceiling, targetFps, maxFps;
@@ -81,5 +83,6 @@ ShadowDimensions shadow_performance_dimensions(const rdpShadowEncoder* enc);
 void shadow_performance_sent(rdpShadowEncoder* enc, UINT64 start);
 void shadow_performance_ack(rdpShadowEncoder* enc, UINT32 id, UINT32 depth);
 BOOL shadow_performance_wait(rdpShadowEncoder* enc);
+BOOL shadow_performance_bulk_wait(rdpShadowEncoder* enc);
 UINT32 shadow_performance_level(rdpShadowEncoder* enc, UINT32 count);
 #endif

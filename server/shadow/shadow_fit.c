@@ -13,20 +13,8 @@ static BOOL fit_geometry(struct shadow_fit* fit, const rdpShadowSurface* src)
 	if (r.left >= r.right || r.top >= r.bottom || r.right > src->width || r.bottom > src->height ||
 	    src->format != PIXEL_FORMAT_BGRX32)
 		return FALSE;
-	const UINT32 sw = r.right - r.left;
-	const UINT32 sh = r.bottom - r.top;
-	const UINT32 w = fit->canvas->width;
-	const UINT32 h = fit->canvas->height;
-	UINT32 pw = w;
-	UINT32 ph = h;
-	if (sw * h > sh * w)
-		ph = MAX(1U, (w * sh + sw / 2) / sw);
-	else
-		pw = MAX(1U, (h * sw + sh / 2) / sh);
-	const UINT32 x = (w - pw) / 2;
-	const UINT32 y = (h - ph) / 2;
 	fit->source = r;
-	fit->picture = (RECTANGLE_16){ (UINT16)x, (UINT16)y, (UINT16)(x + pw), (UINT16)(y + ph) };
+	fit->picture = shadow_fit_picture(r, fit->canvas->width, fit->canvas->height);
 	return TRUE;
 }
 

@@ -26,6 +26,7 @@ static int destroyed;
 static struct input_event recorded[512];
 static int sources[512];
 static size_t count;
+static BOOL failReport;
 
 static int sink_open(const char* path, int flags)
 {
@@ -52,6 +53,8 @@ static ssize_t sink_write(int fd, const void* data, size_t size)
 {
 	assert(fd == SCREEN_FD || fd == PEN_FD);
 	assert(size == sizeof(struct input_event) && count < ARRAYSIZE(recorded));
+	if (failReport && ((const struct input_event*)data)->type == EV_SYN)
+		return 0;
 	memcpy(&recorded[count], data, size);
 	sources[count++] = fd;
 	return (ssize_t)size;
@@ -89,9 +92,13 @@ static size_t nActions;
 static BOOL native_geometry(rdpShadowSubsystem* sub, ShadowTouchGeometry* geometry)
 {
 	assert(sub);
-	*geometry = (ShadowTouchGeometry){
-		.content = { 0, 90, 960, 630 }, .width = 960, .height = 540, .num = 1, .den = 1
-	};
+	*geometry = (ShadowTouchGeometry){ .content = { 0, 90, 960, 630 },
+		                               .width = 960,
+		                               .height = 540,
+		                               .num = 1,
+		                               .den = 1,
+		                               .desktopWidth = 960,
+		                               .desktopHeight = 720 };
 	return TRUE;
 }
 
@@ -129,9 +136,13 @@ int main(void)
 	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, 960));
 	assert(freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, 720));
 	client.context.settings = settings;
+	InitializeCriticalSection(&client.lock);
+	InitializeCriticalSection(&server.lock);
 	const ShadowTouchBackend backend = { .geometry = x11_touch_geometry };
 	sub.common.server = &server;
 	sub.common.touchBackend = &backend;
+	sub.common.monitors[0] = (MONITOR_DEF){ .left = 1920, .right = 2879, .bottom = 719 };
+	x11_publish_input_geometry(&sub);
 	x11ShadowTouch t = { .client = &client, .backend = &backend };
 	RdpeiServerContext ctx = { .user_data = &t,
 		                       .clientVersion = RDPINPUT_PROTOCOL_V300,
@@ -193,18 +204,77 @@ int main(void)
 	assert(last(PEN_FD, EV_KEY, BTN_TOUCH) == 1 && last(PEN_FD, EV_KEY, BTN_STYLUS) == 1);
 	assert(last(PEN_FD, EV_ABS, ABS_PRESSURE) == 1024 && last(PEN_FD, EV_ABS, ABS_Z) == 90);
 	assert(last(PEN_FD, EV_ABS, ABS_TILT_X) == -90 && last(PEN_FD, EV_ABS, ABS_TILT_Y) == 60);
+	ShadowPenPath* path = &encoder.perf.pen.path;
+	ShadowDeviceMetrics* metrics = &encoder.perf.devices;
+	assert(path->count == 1 && path->points[0].ink && !path->points[0].join);
+	assert(path->points[0].x == 220 && path->points[0].y == 361);
 	pen.penFlags = RDPINPUT_PEN_FLAG_INVERTED;
 	pen.contactFlags = update;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK);
 	assert(last(PEN_FD, EV_KEY, BTN_TOOL_PEN) == 0 && last(PEN_FD, EV_KEY, BTN_TOOL_RUBBER) == 1);
 	assert(last(PEN_FD, EV_KEY, BTN_TOUCH) == 0 && last(PEN_FD, EV_ABS, ABS_PRESSURE) == 0);
+	assert(path->count == 2 && !path->points[0].ink && !path->points[0].join);
 	pen.contactFlags |= RDPINPUT_CONTACT_FLAG_CANCELED;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	assert(!path->count && !shadow_device_gauge(metrics, SD_PEN_LAST));
 	client.inLobby = TRUE;
 	pen.contactFlags = down;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
 	assert(shadow_device_counter(&encoder.perf.devices, SD_INPUT_PEN) == 3);
 	client.inLobby = FALSE;
+
+	/* RDPEI batches retain every pressure and report boundary. Missing
+	 * pressure uses the device default without reporting a pressure change. */
+	RDPINPUT_PEN_CONTACT samples[3] = { pen, pen, pen };
+	RDPINPUT_PEN_FRAME batch[3] = { 0 };
+	for (size_t i = 0; i < ARRAYSIZE(samples); i++)
+	{
+		samples[i].x += (INT32)i;
+		samples[i].contactFlags = i ? update | RDPINPUT_CONTACT_FLAG_INCONTACT : down;
+		samples[i].pressure = (UINT16)(80 + 150 * i);
+		batch[i].contactCount = 1;
+		batch[i].contacts = &samples[i];
+	}
+	samples[2].fieldsPresent &= ~RDPINPUT_PEN_CONTACT_PRESSURE_PRESENT;
+	const RDPINPUT_PEN_EVENT stroke = { .frameCount = 3, .frames = batch };
+	const size_t first = count;
+	assert(pen_event(&ctx, &stroke) == CHANNEL_RC_OK);
+	const int pressures[] = { 80, 230, 512 };
+	size_t reports = 0;
+	int pressure = -1;
+	for (size_t i = first; i < count; i++)
+	{
+		assert(sources[i] == PEN_FD);
+		if (recorded[i].type == EV_ABS && recorded[i].code == ABS_PRESSURE)
+			pressure = recorded[i].value;
+		if (recorded[i].type == EV_SYN)
+		{
+			assert(reports < ARRAYSIZE(pressures) && pressure == pressures[reports]);
+			reports++;
+			pressure = -1;
+		}
+	}
+	assert(reports == 3 && path->count == 3 && path->points[0].join && !path->points[2].join);
+	assert(shadow_device_counter(metrics, SD_PEN_STROKES) == 2);
+	assert(shadow_device_counter(metrics, SD_PEN_CONTACTS) == 4);
+	assert(shadow_device_counter(metrics, SD_PEN_PRESSURES) == 3);
+	assert(shadow_device_counter(metrics, SD_PEN_CHANGES) == 2);
+	/* Lift without a position, followed by cancellation. */
+	pen.contactFlags = RDPINPUT_CONTACT_FLAG_UP;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	assert(!path->points[0].ink && path->points[0].x == path->points[1].x);
+	pen.contactFlags = RDPINPUT_CONTACT_FLAG_CANCELED;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !path->count);
+	pen.contactFlags = down;
+	sub.inputGeometry.pen = FALSE;
+	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool && !path->count);
+	sub.inputGeometry.pen = TRUE;
+	failReport = TRUE;
+	assert(pen_event(&ctx, &pens) == ERROR_WRITE_FAULT && !path->count);
+	failReport = FALSE;
+	assert(shadow_device_counter(metrics, SD_PEN_CONTACTS) == 4);
+	release_contacts(&t);
+
 	/* A 320x480 portrait client sees the whole physical monitor centered
 	 * from y=150 to y=329. The regular profile's bars are excluded. */
 	struct shadow_fit fit = { .source = sub.content, .picture = { 0, 150, 320, 330 } };
@@ -224,8 +294,10 @@ int main(void)
 	client.resizing = SHADOW_LAYOUT_STABLE;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && t.penTool);
 	assert(last(PEN_FD, EV_ABS, ABS_X) == AXIS_MAX && last(PEN_FD, EV_ABS, ABS_Y) == AXIS_MAX);
+	assert(path->count == 1 && path->points[0].x == 319 && path->points[0].y == 329);
 	pen.y = 330;
 	assert(pen_event(&ctx, &pens) == CHANNEL_RC_OK && !t.penTool);
+	assert(!path->count);
 	client.dynamicPeer = FALSE;
 	client.fit = nullptr;
 	client.fitSize = 0;
@@ -238,6 +310,7 @@ int main(void)
 	contacts[0].contactFlags = down;
 	assert(touch_event(&ctx, &fingers) == CHANNEL_RC_OK && t.slots[0].active);
 	close_devices(&t);
+	assert(!path->count && !shadow_device_gauge(metrics, SD_PEN_LAST));
 	assert(destroyed == 2 && !t.penTool && t.pen < 0 && t.screen < 0);
 	assert(last(PEN_FD, EV_KEY, BTN_TOOL_RUBBER) == 0 && last(SCREEN_FD, EV_KEY, BTN_TOUCH) == 0);
 	/* A compositor backend uses a plain subsystem with no X11 fields. */
@@ -274,6 +347,8 @@ int main(void)
 	assert(nActions == 14);
 	assert(created == 2 && destroyed == 2);
 	freerdp_settings_free(settings);
+	DeleteCriticalSection(&client.lock);
+	DeleteCriticalSection(&server.lock);
 	DeleteCriticalSection(&surface.lock);
 	puts("RDPEI fake sink: multitouch, pen, offsets, scaling, padding and release passed");
 	return 0;

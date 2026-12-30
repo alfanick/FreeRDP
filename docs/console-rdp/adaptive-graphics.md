@@ -90,6 +90,18 @@ The predictor does not read the document, query the application's text, request 
 
 A blinking caret, animated text or a dashboard in the same window can mislead the heuristic. A very slow application can miss the priority interval. Scaling on the client can soften even a lossless patch. No metric contains the text, a screenshot, a window title or the position of the inferred input area. Activity states and event counts can reveal when someone is using the machine, so keep monitoring access private.
 
+## Drawing with a pen
+
+The [RDPEI worker](../../server/shadow/X11/x11_touch.c) injects admitted pen samples in order using a snapshot of display geometry. It can map a contact without waiting for a surface being encoded. X11 coalesces requests for an early capture and follows up at roughly 16 ms intervals to catch delayed paint. A Wayland compositor controls its own capture timing.
+
+For a peer with a valid tile reference, [pen selection](../../server/shadow/shadow_pen.c) runs before keyboard, pointer, motion and idle work, even on a healthy link, with predictive scheduling off or with its CPU budget spent. The newest eligible tip gets the first changed 64 × 64 tile and its eight neighbors. The server walks recent segments backwards, selecting up to 12 changed tiles per frame. A short history of at most 64 positions guides selection for 150 ms. Hover can move the brush outline. Lifting the pen ends the segment, and separate strokes never share a connecting line. Cancellation and layout changes clear the hints.
+
+The frame also erases and redraws an embedded cursor when required. Only delivered tiles advance the comparison image. The rest stay eligible for the next pass. Lossless Planar patches can update an exact reference. Otherwise the server can send a fill, a lossless tile or a full-resolution Progressive or RemoteFX tile. A later brush-outline erasure can retain lossless detail without promoting unrelated changes. Pen frames skip video downsampling and ordinary background pacing. They still respect blocked output, transport queues, the frame limit and the configured maximum frame rate.
+
+Adaptive video can switch temporarily to Progressive when the client negotiated it and a previous frame can seed the tile reference. Whole-frame paths and initial refreshes cannot isolate a stroke. A report that arrives during an encode cannot preempt work already in progress or bytes already on the wire.
+
+See the [iPad drawing check](ipad.md#check-apple-pencil-in-gimp) and [pen metrics](../../telemetry/observability.md#pen-input-and-drawing). A matching frame means a fresh capture changed near the pen. The server cannot tell which application painted those pixels.
+
 ## Cursor response under load
 
 Many clients render a native RDP pointer locally. On a 30-bit X11 desktop Console RDP can also draw the pointer into the captured image so it stays visible in Windows App. With an embedded pointer, every movement has to travel to the server and the changed pixels have to travel back.

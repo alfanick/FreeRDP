@@ -41,6 +41,8 @@ extern "C"
 
 	void shadow_input_register_callbacks(rdpInput* input);
 	void shadow_input_map_point(rdpShadowClient* client, UINT16* x, UINT16* y);
+	void shadow_input_map_grid(rdpShadowClient* client, UINT16* x, UINT16* y, UINT32 targetWidth,
+	                           UINT32 targetHeight);
 
 	/** @brief Releases the keys the client holds down and no other client does, so that none
 	 *  stays down on the shared desktop when the client is gone */

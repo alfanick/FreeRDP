@@ -26,6 +26,16 @@ void shadow_activity_clear(ShadowActivity* a)
 	memset(a, 0, offsetof(ShadowActivity, interactiveBytes));
 }
 
+void shadow_activity_pause(ShadowActivity* a)
+{
+	/* Pen scheduling also needs the last delivered cursor on a healthy link. */
+	const RECTANGLE_16 sent = a->sentPointer;
+	const UINT64 generation = a->sentGeneration;
+	shadow_activity_clear(a);
+	a->sentPointer = sent;
+	a->sentGeneration = generation;
+}
+
 static BOOL overlaps(const RFX_RECT* t, const RECTANGLE_16* box, int margin)
 {
 	return box->right && t->x < box->right + margin && t->y < box->bottom + margin &&
@@ -293,6 +303,29 @@ static UINT16 select_changes(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count,
 	return kept;
 }
 
+/* Preserve the pen prefix, if any. Erase and draw a captured cursor together,
+ * even when one or both of its footprints already belong to that prefix. */
+UINT16 shadow_activity_pointer(ShadowActivity* a, RFX_RECT* tiles, UINT16 count, UINT16 prefix)
+{
+	a->pointerTiles = 0;
+	if (!a->pointerGeneration || !a->sentGeneration || a->pointerGeneration == a->sentGeneration)
+		return prefix;
+	for (UINT16 i = 0; i < count; i++)
+	{
+		const RFX_RECT t = tiles[i];
+		if (overlaps(&t, &a->sentPointer, 0) || overlaps(&t, &a->pointer, 0))
+		{
+			a->pointerTiles++;
+			if (i >= prefix)
+			{
+				tiles[i] = tiles[prefix];
+				tiles[prefix++] = t;
+			}
+		}
+	}
+	return prefix;
+}
+
 UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count, BOOL moved)
 {
 	ShadowPerformance* p = &e->perf;
@@ -312,20 +345,7 @@ UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count
 	/* A captured cursor is part of the desktop. Erase the last delivered
 	 * shape and paint the new one in the same frame. Never split this set
 	 * with text selection or mistake it for a keyboard response. */
-	UINT16 prefix = 0;
-	if (pointer)
-	{
-		for (UINT16 i = 0; i < count; i++)
-		{
-			const RFX_RECT t = tiles[i];
-			if (overlaps(&t, &a->sentPointer, 0) || overlaps(&t, &a->pointer, 0))
-			{
-				tiles[i] = tiles[prefix];
-				tiles[prefix++] = t;
-			}
-		}
-	}
-	a->pointerTiles = prefix;
+	UINT16 prefix = shadow_activity_pointer(a, tiles, count, 0);
 	/* A movie closing can leave hundreds of blank tiles. They fit in one
 	 * SolidFill (8 bytes per rectangle). Group them ahead of typing updates
 	 * so stale damage cannot hide the first line of a new typing burst. */
@@ -369,8 +389,8 @@ const BYTE* shadow_activity_filter(rdpShadowEncoder* e, const BYTE* src, UINT32 
 	ShadowPerformance* p = &e->perf;
 	ShadowActivity* a = &p->activity;
 	const UINT64 now = GetTickCount64();
-	if (!p->predictive.active || !e->gfxSnapshotValid || a->urgent || !a->regions ||
-	    now >= a->videoUntil || now < a->scrollUntil || a->scale < 2 || !count)
+	if (!p->predictive.active || !e->gfxSnapshotValid || a->urgent || p->pen.frameTiles ||
+	    !a->regions || now >= a->videoUntil || now < a->scrollUntil || a->scale < 2 || !count)
 		return src;
 	const UINT64 start = shadow_predictive_begin(&p->predictive, now);
 	if (!start)

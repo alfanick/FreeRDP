@@ -69,6 +69,7 @@ struct x11_shadow_subsystem
 	UINT32 scaleNum;
 	UINT32 scaleDen;
 	RECTANGLE_16 content; /* scaled picture within the remote surface, excluding padding */
+	ShadowTouchGeometry inputGeometry;
 	BOOL refreshSurface;
 	BOOL queryFocus;
 	UINT32 canvasWidth, canvasHeight; /* dynamic RDP size, zero on the regular desktop */
@@ -134,21 +135,33 @@ struct x11_shadow_subsystem
 	WCHAR surrogate;
 };
 
+static inline void x11_publish_input_geometry(x11ShadowSubsystem* sub)
+{
+	const MONITOR_DEF* m = &sub->common.monitors[sub->common.selectedMonitor];
+	ShadowTouchGeometry g = { .content = sub->content,
+		                      .width = sub->width,
+		                      .height = sub->height,
+		                      .x = (UINT32)m->left,
+		                      .y = (UINT32)m->top,
+		                      .num = sub->scaleNum,
+		                      .den = sub->scaleDen,
+		                      .pen = TRUE,
+		                      .desktopWidth = (UINT32)(m->right - m->left + 1),
+		                      .desktopHeight = (UINT32)(m->bottom - m->top + 1) };
+	EnterCriticalSection(&sub->common.server->lock);
+	sub->inputGeometry = g;
+	LeaveCriticalSection(&sub->common.server->lock);
+}
+
 static inline BOOL x11_touch_geometry(rdpShadowSubsystem* common, ShadowTouchGeometry* g)
 {
 	x11ShadowSubsystem* sub = (x11ShadowSubsystem*)common;
 	if (InterlockedCompareExchange(&sub->changing, 0, 0))
 		return FALSE;
-	const rdpShadowSurface* surface = common->server->surface;
-	g->content = sub->content;
-	g->width = sub->width;
-	g->height = sub->height;
-	g->x = surface->x;
-	g->y = surface->y;
-	g->num = sub->scaleNum;
-	g->den = sub->scaleDen;
-	g->pen = TRUE;
-	return TRUE;
+	EnterCriticalSection(&common->server->lock);
+	*g = sub->inputGeometry;
+	LeaveCriticalSection(&common->server->lock);
+	return g->width && g->height;
 }
 
 #ifdef __cplusplus

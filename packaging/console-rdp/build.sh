@@ -73,6 +73,9 @@ if [[ $variant == baseline ]]; then
   server/shadow/test/shadow_predictive_test.sh "$build"
   server/shadow/test/TestShadowMediaPressure.sh "$build"
   server/shadow/test/TestShadowActivity.sh "$build"
+  if [[ $x11 = ON ]]; then
+    server/shadow/test/TestShadowTouch.sh "$build"
+  fi
   if [[ $portal = ON ]]; then
     server/shadow/Portal/test/run.sh "$build"
     server/shadow/test/TestPortalInput.sh "$build"

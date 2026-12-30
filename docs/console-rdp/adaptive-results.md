@@ -1,5 +1,32 @@
 # Measuring adaptive graphics
 
+## Pen drawing on a padded 4K desktop
+
+The [pen test](../../server/shadow/test/TestShadowPen.py) drives a real FreeRDP RDPEI channel between two isolated X displays. A test sink receives Linux input reports in place of `/dev/uinput`. It draws a continuous line of varying thickness while the viewer checks which parts have appeared. The test also checks pressure, release, the completed line and a one-time update far from the pen during competing workloads.
+
+The source was a 3840 × 2160 depth-30 display. The client connected at 2752 × 1976 and kept that input grid on the 3840 × 2756 padded surface. Each run used TCP, Progressive, the embedded cursor, automatic scheduling, 2 ms simulated RTT and a four-second stroke. These are medians of three runs per build against `e5a2dfb9a` (0.8.3).
+
+| Other activity | Viewer p95 before → after | Visible advances/s before → after | Server p95 to capture / frame / ACK |
+| --- | ---: | ---: | ---: |
+| Quiet canvas | 48.3 → 35.4 ms | 36.0 → 50.5 | 14 / 18 / 21 ms |
+| Scrolling text | 44.6 → 34.9 ms | 45.8 → 50.5 | 11 / 17 / 19 ms |
+| Animated image | 47.0 → 34.0 ms | 47.0 → 49.8 | 12 / 17 / 19 ms |
+
+The viewer timer starts with a synthetic X input event and ends when the newest visible position advances. The test requests 120 moves/s. This client delivered about 50 contact reports/s, so the viewer does not measure 120 independent samples. The server columns use the last 128 matched observations for each stage. They overlap. A single repeat with a simulated 15 ms Wi-Fi RTT gave 46.2–49.6 ms viewer p95. Background animation can skip intermediate frames while the pen is active.
+
+These figures describe the test client and drawing window. A physical Pencil, Windows App, application paint time and the iPad display can change the result. Use the [GIMP check](ipad.md#check-apple-pencil-in-gimp) to assess brush behavior on a device.
+
+With the two shared builds described [below](#reproduce), run the same client against both servers. Repeat each command three times. `--no-planar`, `--mode off`, `--graphics-codec avc420` and `--link wifi --udp` cover alternative paths.
+
+```sh
+cmake --build /tmp/new/baseline --target winpr-hash
+test_script=server/shadow/test/TestShadowPen.py
+python3 -B "$test_script" /tmp/old/baseline --source /old --client-build /tmp/new/baseline \
+    --size 3840x2756 --overlay --seconds 4 --scenes idle busy video
+python3 -B "$test_script" /tmp/new/baseline \
+    --size 3840x2756 --overlay --seconds 4 --scenes idle busy video
+```
+
 ## CPU contention in 0.6.4
 
 The [CPU scheduling report](cpu-scheduling.md#measured-results) compares visible key delay, decoded music, movie cadence and local responsiveness with and without competing CPU work. It also covers the effect of Linux CPU weights, nice values and quotas in a separate VM.

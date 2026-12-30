@@ -156,7 +156,7 @@ static BOOL planar(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, const RFX_R
 	/* At a narrow right screen edge RLE can expand beyond the Planar
 	 * scratch space. Raw planes are bounded even for a one-pixel column. */
 	BITMAP_PLANAR_CONTEXT* raw = nullptr;
-	if ((e->perf.predictive.active || e->perf.handoff.tiles) && t->width < 16)
+	if (t->width < 16)
 	{
 		const DWORD flags =
 		    freerdp_settings_get_bool(e->client->context.settings, FreeRDP_DrawAllowSkipAlpha)
@@ -230,6 +230,16 @@ void shadow_detail_copy(rdpShadowEncoder* e, const RDPGFX_SURFACE_TO_SURFACE_PDU
 	const BOOL adaptive = p->predictive.active && a->regions && a->count == p->dirtyCount;
 	if (p->predictive.active)
 		a->copiedPixels += (UINT64)w * h;
+	if (!adaptive && a->regions)
+	{
+		/* Regions can also outlive a pen burst on a healthy connection.
+		 * A copy invalidates their lossless patch references. */
+		for (size_t i = 0; i < a->count; i++)
+		{
+			a->regions[i].exact = 0;
+			a->regions[i].lastPen = 0;
+		}
+	}
 	if (!adaptive && (!p->pending || p->quality || p->predictive.mode != SHADOW_PREDICT_AUTO))
 		return;
 	const size_t columns = (e->gfxSnapshotWidth + 63u) / 64u;
@@ -296,13 +306,16 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 	if (!grid(p, cmd->width, cmd->height))
 		return FALSE;
 	ShadowActivity* a = &p->activity;
-	const BOOL adaptive = p->predictive.active && a->regions && a->count == p->dirtyCount;
+	const BOOL tracked = a->regions && a->count == p->dirtyCount;
+	const BOOL adaptive = p->predictive.active && tracked;
+	const BOOL drawing = p->pen.frameTiles != 0;
+	const UINT64 now = tracked ? GetTickCount64() : 0;
 	const BOOL lossless = freerdp_settings_get_bool(e->client->context.settings, FreeRDP_GfxPlanar);
 	if (e->progressive && p->scrollUntil && e->gfxSnapshotValid && p->pending)
 	{
 		/* A copied video tile no longer has a valid upgrade reference. */
 		for (size_t i = 0; i < p->dirtyCount; i++)
-			if (p->dirty[i] == 3)
+			if (p->dirty[i] == 3 && !(tracked && a->regions[i].lastPen))
 				p->dirty[i] = 1;
 	}
 	if (moved)
@@ -321,7 +334,7 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 	const BOOL small = !(adaptive && a->remaining) && *count <= (p->quality == 2 ? 16 : 6) &&
 	                   freerdp_settings_get_bool(e->client->context.settings, FreeRDP_GfxPlanar);
 	RECTANGLE_16 fills[256];
-	UINT16 nfill = 0, kept = 0;
+	UINT16 nfill = 0, kept = 0, cleanups = 0;
 	RDPGFX_COLOR32 color = { 0 };
 	REGION16 other;
 	region16_init(&other);
@@ -332,10 +345,28 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 		const BYTE* src = data + t.y * (size_t)stride + t.x * 4;
 		const size_t idx = index_of(cmd->width, &t);
 		const RECTANGLE_16 r = rect(&t);
-		const BOOL priority = adaptive && lossless && (a->urgent || i < a->pointerTiles);
-		const BOOL canCrop = priority && a->regions[idx].exact;
-		if (adaptive)
+		const BOOL exact = tracked && a->regions[idx].exact;
+		/* Brush and embedded cursor erasures can arrive separately after
+		 * the next stroke starts. Don't promote the rest of their frames. */
+		const BOOL cleanup = !drawing && exact && cleanups < SHADOW_PEN_BATCH &&
+		                     a->regions[idx].lastPen && now - a->regions[idx].lastPen < 500 &&
+		                     ui_tile(src, stride, t.width, t.height);
+		if (cleanup)
+			cleanups++;
+		/* Crop on known exact pixels. Use native tile compression for a
+		 * new photographic background instead of a large raw RGB patch. */
+		const BOOL priority =
+		    lossless && (drawing ? exact || ui_tile(src, stride, t.width, t.height)
+		                         : cleanup || (adaptive && (a->urgent || i < a->pointerTiles)));
+		const BOOL canCrop = priority && exact;
+		if (tracked)
+		{
 			a->regions[idx].exact = 0;
+			if (i < p->pen.frameTiles)
+				a->regions[idx].lastPen = now;
+			else if (!cleanup)
+				a->regions[idx].lastPen = 0;
+		}
 		if (adaptive && nfill == ARRAYSIZE(fills))
 		{
 			const RDPGFX_SOLID_FILL_PDU fill = { cmd->surfaceId, color, nfill, fills };
@@ -368,7 +399,9 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 			const BOOL sharpen =
 			    p->quality == 2 &&
 			    freerdp_settings_get_bool(e->client->context.settings, FreeRDP_GfxPlanar);
-			if (adaptive && lossless && a->regions[idx].ui == 1)
+			if (i < p->pen.frameTiles)
+				mark(p, idx, lossless ? 3 : 0);
+			else if (adaptive && lossless && a->regions[idx].ui == 1)
 				mark(p, idx, 3);
 			else if (adaptive && a->scale > 1 && a->regions[idx].ui == 2)
 				mark(p, idx, 1);
@@ -382,7 +415,7 @@ BOOL shadow_detail_filter(rdpShadowEncoder* e, RDPGFX_SURFACE_COMMAND* cmd, cons
 			ok = FALSE;
 			break;
 		}
-		if (adaptive)
+		if (tracked)
 			a->regions[idx].exact = 1;
 		mark(p, idx, 0);
 	}
@@ -433,9 +466,10 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 	ShadowPerformance* p = &e->perf;
 	const UINT64 now = GetTickCount64();
 	ShadowActivity* a = &p->activity;
-	const BOOL adaptive = p->predictive.active && a->regions && a->count == p->dirtyCount;
+	const BOOL tracked = a->regions && a->count == p->dirtyCount;
+	const BOOL adaptive = p->predictive.active && tracked;
 	const BOOL resume = p->handoff.tiles != nullptr;
-	if (!p->pending ||
+	if (!p->pending || shadow_pen_active(e, now) ||
 	    now < (adaptive ? a->nextDetail
 	           : resume ? p->handoff.due
 	                    : p->deadline) ||
@@ -578,7 +612,9 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 		if (kind == 3)
 		{
 			const BYTE* pixel = src + y * (size_t)stride + x * 4;
-			if ((!adaptive || a->regions[i].ui != 1) &&
+			/* Repair native photographic pen tiles as well as flat UI once
+			 * the brush has stopped. Only use the committed snapshot. */
+			if (!(tracked && a->regions[i].lastPen) && (!adaptive || a->regions[i].ui != 1) &&
 			    (!ui_tile(pixel, stride, tiles[n].width, tiles[n].height) ||
 			     shadow_solid_tile(pixel, stride, tiles[n].width, tiles[n].height)))
 			{
@@ -661,17 +697,22 @@ BOOL shadow_detail_idle(rdpShadowEncoder* e)
 			goto out;
 		p->sentCodecId = cmd.codecId;
 	}
-	if (adaptive)
+	if (tracked)
 	{
 		for (UINT16 i = 0; i < n; i++)
 		{
 			const size_t idx = index_of(width, &tiles[i]);
 			ShadowRegion* cell = &a->regions[idx];
+			cell->exact = kind == 3;
+			if (!adaptive)
+				continue;
 			if (cell->changed)
 				shadow_latency_observe(&a->detailLatency, now - cell->changed);
-			cell->exact = kind == 3;
 			a->cursor = idx + 1;
 		}
+	}
+	if (adaptive)
+	{
 		/* Bound background bandwidth by bytes, including lossless overlays. */
 		const UINT32 safe = p->playback.graphics ? p->playback.graphics : p->predictive.safeKbps;
 		const UINT64 wait = (p->frameBytes + cmd.length) * 8 / MAX(1u, safe / (kind == 3 ? 3 : 6));

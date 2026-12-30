@@ -10,6 +10,7 @@ typedef struct
 {
 	RECTANGLE_16 content;
 	UINT32 width, height, x, y, num, den;
+	UINT32 desktopWidth, desktopHeight;
 	BOOL pen;
 } ShadowTouchGeometry;
 
@@ -23,8 +24,8 @@ typedef enum
 
 typedef struct shadow_touch_backend
 {
-	/* Geometry is read with the surface locked. All callbacks run on the
-	 * RDPEI worker. A missing contact callback selects Linux uinput. */
+	/* Supply a synchronized snapshot independent of the pixel surface lock.
+	 * All callbacks run on the RDPEI worker. No contact callback means uinput. */
 	BOOL (*geometry)(rdpShadowSubsystem* sub, ShadowTouchGeometry* geometry);
 	BOOL (*contact)(rdpShadowSubsystem* sub, ShadowTouchAction action, UINT32 slot, int x, int y);
 } ShadowTouchBackend;

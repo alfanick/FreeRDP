@@ -455,6 +455,29 @@ int shadow_rfx_plan_tiles(rdpShadowEncoder* encoder, const BYTE* pSrcData, UINT3
 	return 0;
 }
 
+BOOL shadow_rfx_probe_tile(const rdpShadowEncoder* encoder, const BYTE* data, UINT32 col,
+                           UINT32 row, RFX_RECT* tile)
+{
+	const UINT32 width = encoder->gfxSnapshotWidth, height = encoder->gfxSnapshotHeight;
+	const UINT32 cols = (width + RFX_TILE_SIZE - 1) / RFX_TILE_SIZE;
+	if (!encoder->gfxSnapshotValid || col >= cols ||
+	    row >= (height + RFX_TILE_SIZE - 1) / RFX_TILE_SIZE)
+		return FALSE;
+	const UINT32 x = col * RFX_TILE_SIZE, y = row * RFX_TILE_SIZE;
+	*tile = (RFX_RECT){ (UINT16)x, (UINT16)y, (UINT16)MIN(width - x, RFX_TILE_SIZE),
+		                (UINT16)MIN(height - y, RFX_TILE_SIZE) };
+	sTilesSeen++;
+	if (!encoder->gfxTileEncoded[row * cols + col])
+		return TRUE;
+	for (UINT32 i = 0; i < tile->height; i++)
+	{
+		const size_t offset = (size_t)(y + i) * encoder->gfxSnapshotStep + x * RFX_BYTES_PER_PIXEL;
+		if (memcmp(data + offset, encoder->gfxSnapshot + offset, tile->width * RFX_BYTES_PER_PIXEL))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 void shadow_rfx_commit_tiles(rdpShadowEncoder* encoder, const BYTE* pSrcData, UINT32 nSrcStep,
                              const RFX_RECT* rects, UINT16 numRects, UINT32 wireBytes)
 {

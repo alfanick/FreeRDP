@@ -622,6 +622,8 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	encoder->fps = 16;
 	encoder->maxFps = encoder->server->maxFrameRate;
 	shadow_performance_clear(encoder);
+	if (shadow_device_gauge(&encoder->perf.devices, SD_PEN_LAST))
+		shadow_pen_reset(encoder->client);
 	/* A deferred frame and the idle-detail snapshot reference the old surface. */
 	encoder->perf.deferred = FALSE;
 	encoder->perf.width = encoder->perf.height = encoder->perf.stride = 0;

@@ -256,6 +256,29 @@ and
 Growing queues can explain slow feedback.
 During playback, check the speaker queue and dropped audio.
 Server measurements cannot confirm what the client displayed or played.
+.PP
+When pen reports arrive, compare
+.BR input_pen ,
+.B pen_strokes
+and
+.BR pen_pressure_samples .
+.B pen_pressure_varies
+records whether the client has supplied different contact pressures.
+.B pen_frames
+and
+.B pen_tiles
+count priority updates.
+.BR pen_capture_p95_ms ,
+.B pen_frame_p95_ms
+and
+.B pen_ack_p95_ms
+measure time from server input to a matching capture, frame submission and acknowledgement.
+The percentiles cover up to 128 recent observations each.
+Check
+.B pen_frame_samples
+and
+.B pen_ack_samples
+before interpreting zero values.
 .SH EXAMPLES
 Inspect motion after selecting an experimental codec and reconnecting.
 .PP

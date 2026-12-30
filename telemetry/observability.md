@@ -123,6 +123,35 @@ For the 95th percentile of frame acknowledgement delay in milliseconds, keep the
 1000 * histogram_quantile(0.95, sum by (host, le) (rate(console_rdp_frame_ack_seconds_bucket{job="console-rdp"}[5m])))
 ```
 
+## Pen input and drawing
+
+Compare these series during the [GIMP drawing check](../docs/console-rdp/ipad.md#check-apple-pencil-in-gimp). They use the `console_rdp_` prefix and need a server built with touch and pen support and a compatible exporter. Older samples can omit the whole group. The counters cover the server process across connections. Local `rdpctl status --json` counts describe the current peer.
+
+| Metric after the prefix | What it tells you |
+| --- | --- |
+| `input_events_total{name="pen"}` | Delivered pen reports, including hover and lift. Compare with `name="touch"` and `name="pointer"` to check which input path the client uses. |
+| `pen_strokes_total`, `pen_contact_samples_total` | Starts of strokes and all reports in contact. One stroke can generate many samples. |
+| `pen_pressure_samples_total`, `pen_pressure_changes_total` | Contact samples with an explicit pressure field and changes between successive reported pressures within a session. The fallback pressure is excluded. |
+| `pen_priority_frames_total`, `pen_priority_tiles_total`, `pen_priority_bytes_total` | Completed priority frames, changed tiles selected along the pen path and encoded frame payload. Payload can include the embedded cursor. Fills and cache hits can send zero encoded pixel bytes. Transport counters already include this traffic. |
+| `pen_input_to_capture_seconds`, `pen_input_to_frame_seconds`, `pen_input_to_ack_seconds` | Histograms from server receipt of an admitted report to the associated capture, completed frame submission and client frame acknowledgement. Each duration starts at the same report. Do not add them. |
+
+The server matches a changed tile to a recent report on the same surface. A moving background or a brush outline can also change those pixels. Several reports can share one frame and several frames can carry one stroke. Additional frames for the same report do not add timing observations. A client that suppresses frame acknowledgements can leave the ACK series empty. The metrics omit the trip from the tablet to the server and cannot measure physical display time. No position, drawing, pressure value or device ID is exported.
+
+For a Grafana latency panel, estimate p95 submission time in milliseconds and hide windows with fewer than five observations. Substitute `capture` or `ack` for `frame` in both metric names for the other lines. The local status uses the most recent 128 matched samples per stage, so its exact p95 can differ from a time-windowed estimate.
+
+```promql
+1000 * histogram_quantile(0.95, sum by (host, le) (rate(console_rdp_pen_input_to_frame_seconds_bucket{job="console-rdp"}[30s])))
+and on (host) (sum by (host) (increase(console_rdp_pen_input_to_frame_seconds_count{job="console-rdp"}[30s])) >= 5)
+```
+
+For the share of matched frames submitted within 25 ms, use the bucket directly. A 30-second window suits a five-second scrape interval. Increase the window for slower scrapes.
+
+```promql
+100 * sum by (host) (rate(console_rdp_pen_input_to_frame_seconds_bucket{job="console-rdp",le="0.025"}[30s]))
+/ sum by (host) (rate(console_rdp_pen_input_to_frame_seconds_count{job="console-rdp"}[30s]))
+and on (host) (sum by (host) (increase(console_rdp_pen_input_to_frame_seconds_count{job="console-rdp"}[30s])) >= 5)
+```
+
 ## Predictive scheduling in 0.6.0
 
 Compare the extra CPU time with the change in interactive delay. In `auto`, the estimator can keep sampling a healthy connection while the scheduler remains inactive. The exporter reports the configured level and the effective level separately. A CPU backoff can also lower the effective level. Use `rdpctl predictive off` for a comparison with both the estimator and the scheduler disabled.

@@ -17,6 +17,7 @@
 #include <winpr/thread.h>
 #include "x11_touch.h"
 #include "../shadow_encoder.h"
+#include "../shadow_fit.h"
 #include "../shadow_input.h"
 
 #define TAG SERVER_TAG("shadow.x11.touch")
@@ -44,6 +45,9 @@ struct x11_shadow_touch
 	TouchSlot slots[TOUCH_SLOTS];
 	int penTool;
 	UINT8 penId;
+	BOOL penDown;
+	UINT16 tipX, tipY;
+	UINT64 penWake;
 };
 
 static BOOL axis(int fd, UINT16 code, int min, int max, int resolution)
@@ -121,25 +125,44 @@ static int map_axis(UINT32 pixel, UINT32 num, UINT32 den, UINT32 origin, UINT32 
 
 static BOOL query_geometry(x11ShadowTouch* touch, ShadowTouchGeometry* g)
 {
-	rdpShadowSurface* surface = touch->client->server->surface;
-	EnterCriticalSection(&surface->lock);
-	const BOOL ok = touch->backend->geometry(touch->client->server->subsystem, g);
-	LeaveCriticalSection(&surface->lock);
-	return ok && g->width && g->height && g->num && g->den;
+	return touch->backend->geometry(touch->client->server->subsystem, g) && g->width && g->height &&
+	       g->num && g->den && g->content.left < g->content.right &&
+	       g->content.top < g->content.bottom;
 }
 
-static BOOL point(x11ShadowTouch* touch, INT32 x, INT32 y, int* px, int* py)
+static BOOL point(x11ShadowTouch* touch, INT32 x, INT32 y, int* px, int* py, ShadowPenPoint* pen)
 {
 	rdpShadowClient* client = touch->client;
 	if (!allowed(client) || x < 0 || y < 0 || x > UINT16_MAX || y > UINT16_MAX)
 		return FALSE;
+	ShadowTouchGeometry g = { 0 };
+	if (!query_geometry(touch, &g) || (pen && !g.pen))
+		return FALSE;
+	const UINT32 fit =
+	    client->dynamicPeer ? (UINT32)InterlockedCompareExchange(&client->fitSize, 0, 0) : 0;
 	UINT16 u = (UINT16)x;
 	UINT16 v = (UINT16)y;
-	shadow_input_map_point(client, &u, &v);
-	ShadowTouchGeometry g = { 0 };
-	if (!query_geometry(touch, &g) || u < g.content.left || v < g.content.top ||
-	    u >= g.content.right || v >= g.content.bottom)
+	if (fit)
+	{
+		const RECTANGLE_16 picture = shadow_fit_picture(g.content, fit & 0xffffu, fit >> 16);
+		UINT32 sx = u, sy = v;
+		if (!shadow_fit_map(&picture, &g.content, &sx, &sy))
+			return FALSE;
+		u = (UINT16)sx;
+		v = (UINT16)sy;
+	}
+	else
+		shadow_input_map_grid(client, &u, &v, g.desktopWidth, g.desktopHeight);
+	if (u < g.content.left || v < g.content.top || u >= g.content.right || v >= g.content.bottom ||
+	    InterlockedCompareExchange(&client->resizing, 0, 0) ||
+	    touch->layoutGeneration != InterlockedCompareExchange(&client->layoutGeneration, 0, 0))
 		return FALSE;
+	if (pen)
+	{
+		/* The encoder sees the padded remote picture, not root or uinput coordinates. */
+		pen->x = fit ? (UINT16)x : u;
+		pen->y = fit ? (UINT16)y : v;
+	}
 	*px = map_axis(u - g.content.left, g.num, g.den, g.x, g.width);
 	*py = map_axis(v - g.content.top, g.num, g.den, g.y, g.height);
 	return *px >= 0 && *py >= 0;
@@ -158,7 +181,8 @@ static BOOL touch_contact(x11ShadowTouch* touch, const RDPINPUT_CONTACT_DATA* c)
 	const UINT32 flags = c->contactFlags;
 	const BOOL end = flags & (RDPINPUT_CONTACT_FLAG_UP | RDPINPUT_CONTACT_FLAG_CANCELED);
 	int x = 0, y = 0;
-	if (end || !(flags & RDPINPUT_CONTACT_FLAG_INCONTACT) || !point(touch, c->x, c->y, &x, &y))
+	if (end || !(flags & RDPINPUT_CONTACT_FLAG_INCONTACT) ||
+	    !point(touch, c->x, c->y, &x, &y, nullptr))
 	{
 		if (active < 0)
 			return TRUE;
@@ -244,11 +268,21 @@ static BOOL pen_out(x11ShadowTouch* touch)
 		return TRUE;
 	const int tool = touch->penTool;
 	touch->penTool = 0;
+	touch->penDown = FALSE;
 	return emit_event(touch->pen, EV_KEY, BTN_TOUCH, 0) &&
 	       emit_event(touch->pen, EV_KEY, BTN_STYLUS, 0) &&
 	       emit_event(touch->pen, EV_ABS, ABS_PRESSURE, 0) &&
 	       emit_event(touch->pen, EV_KEY, (UINT16)tool, 0) &&
 	       emit_event(touch->pen, EV_SYN, SYN_REPORT, 0);
+}
+
+static void pen_wake(x11ShadowTouch* touch, UINT64 now)
+{
+	rdpShadowSubsystem* sub = touch->client->server->subsystem;
+	if (now >= touch->penWake && sub->captureBackend && !strcmp(sub->captureBackend, "X11") &&
+	    sub->MsgPipe &&
+	    MessageQueue_Post(sub->MsgPipe->In, nullptr, SHADOW_MSG_IN_PEN_WAKE_ID, nullptr, nullptr))
+		touch->penWake = now + 8;
 }
 
 static BOOL pen_contact(x11ShadowTouch* touch, const RDPINPUT_PEN_CONTACT* c)
@@ -257,15 +291,30 @@ static BOOL pen_contact(x11ShadowTouch* touch, const RDPINPUT_PEN_CONTACT* c)
 		return TRUE;
 	int x = 0, y = 0;
 	const UINT32 flags = c->contactFlags;
+	ShadowPenPoint tip = { .time = GetTickCount64() };
 	if (!(flags & RDPINPUT_CONTACT_FLAG_INRANGE) || (flags & RDPINPUT_CONTACT_FLAG_CANCELED) ||
-	    !point(touch, c->x, c->y, &x, &y))
+	    !point(touch, c->x, c->y, &x, &y, &tip))
 	{
-		if (touch->penTool)
+		const BOOL hadTool = touch->penTool != 0;
+		const BOOL lifted = touch->penDown && (flags & RDPINPUT_CONTACT_FLAG_UP);
+		if (!pen_out(touch))
+			return FALSE;
+		if (hadTool)
 			shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_PEN, 1);
-		return pen_out(touch);
+		if ((flags & RDPINPUT_CONTACT_FLAG_CANCELED) || (flags & RDPINPUT_CONTACT_FLAG_INRANGE))
+			shadow_pen_reset(touch->client);
+		else if (lifted)
+		{
+			/* OUT_OF_RANGE may carry no usable position. Let the brush finish
+			 * at the last contact, even after a long stationary press. */
+			tip.x = touch->tipX;
+			tip.y = touch->tipY;
+			if (shadow_pen_record(touch->client, tip, UINT32_MAX, touch->layoutGeneration))
+				pen_wake(touch, tip.time);
+		}
+		return TRUE;
 	}
 
-	shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_PEN, 1);
 	const UINT32 buttons =
 	    (c->fieldsPresent & RDPINPUT_PEN_CONTACT_PENFLAGS_PRESENT) ? c->penFlags : 0;
 	const UINT16 tool = buttons & (RDPINPUT_PEN_FLAG_INVERTED | RDPINPUT_PEN_FLAG_ERASER_PRESSED)
@@ -286,16 +335,30 @@ static BOOL pen_contact(x11ShadowTouch* touch, const RDPINPUT_PEN_CONTACT* c)
 	    (c->fieldsPresent & RDPINPUT_PEN_CONTACT_TILTY_PRESENT) ? MAX(-90, MIN(90, c->tiltY)) : 0;
 	const int rotation =
 	    (c->fieldsPresent & RDPINPUT_PEN_CONTACT_ROTATION_PRESENT) ? c->rotation % 360 : 0;
-	return emit_event(touch->pen, EV_KEY, tool, 1) && emit_event(touch->pen, EV_ABS, ABS_X, x) &&
-	       emit_event(touch->pen, EV_ABS, ABS_Y, y) &&
-	       emit_event(touch->pen, EV_ABS, ABS_PRESSURE, down ? pressure : 0) &&
-	       emit_event(touch->pen, EV_ABS, ABS_TILT_X, tiltX) &&
-	       emit_event(touch->pen, EV_ABS, ABS_TILT_Y, tiltY) &&
-	       emit_event(touch->pen, EV_ABS, ABS_Z, rotation) &&
-	       emit_event(touch->pen, EV_KEY, BTN_STYLUS,
-	                  !!(buttons & RDPINPUT_PEN_FLAG_BARREL_PRESSED)) &&
-	       emit_event(touch->pen, EV_KEY, BTN_TOUCH, down) &&
-	       emit_event(touch->pen, EV_SYN, SYN_REPORT, 0);
+	const BOOL ok = emit_event(touch->pen, EV_KEY, tool, 1) &&
+	                emit_event(touch->pen, EV_ABS, ABS_X, x) &&
+	                emit_event(touch->pen, EV_ABS, ABS_Y, y) &&
+	                emit_event(touch->pen, EV_ABS, ABS_PRESSURE, down ? pressure : 0) &&
+	                emit_event(touch->pen, EV_ABS, ABS_TILT_X, tiltX) &&
+	                emit_event(touch->pen, EV_ABS, ABS_TILT_Y, tiltY) &&
+	                emit_event(touch->pen, EV_ABS, ABS_Z, rotation) &&
+	                emit_event(touch->pen, EV_KEY, BTN_STYLUS,
+	                           !!(buttons & RDPINPUT_PEN_FLAG_BARREL_PRESSED)) &&
+	                emit_event(touch->pen, EV_KEY, BTN_TOUCH, down) &&
+	                emit_event(touch->pen, EV_SYN, SYN_REPORT, 0);
+	if (!ok)
+		return FALSE;
+	tip.ink = down;
+	tip.join = down && touch->penDown && !(flags & RDPINPUT_CONTACT_FLAG_DOWN);
+	touch->penDown = down;
+	touch->tipX = tip.x;
+	touch->tipY = tip.y;
+	shadow_device_add(&touch->client->encoder->perf.devices, SD_INPUT_PEN, 1);
+	const UINT32 reported =
+	    (c->fieldsPresent & RDPINPUT_PEN_CONTACT_PRESSURE_PRESENT) ? (UINT32)pressure : UINT32_MAX;
+	if (shadow_pen_record(touch->client, tip, reported, touch->layoutGeneration))
+		pen_wake(touch, tip.time);
+	return TRUE;
 }
 
 static UINT pen_event(RdpeiServerContext* context, const RDPINPUT_PEN_EVENT* event)
@@ -362,7 +425,10 @@ static void release_contacts(x11ShadowTouch* touch)
 	}
 	memset(touch->slots, 0, sizeof(touch->slots));
 	if (touch->pen >= 0)
+	{
 		(void)pen_out(touch);
+		shadow_pen_reset(touch->client);
+	}
 }
 
 static void close_devices(x11ShadowTouch* touch)
@@ -443,8 +509,12 @@ static DWORD WINAPI touch_worker(LPVOID arg)
 			touch->layoutGeneration = generation;
 		}
 		/* A portal lock may interrupt a stroke even when the peer is idle. */
-		if (touch->penTool && (!query_geometry(touch, &g) || !g.pen) && !pen_out(touch))
-			break;
+		if (touch->penTool && (!query_geometry(touch, &g) || !g.pen))
+		{
+			shadow_pen_reset(touch->client);
+			if (!pen_out(touch))
+				break;
+		}
 		if (rc == WAIT_OBJECT_0 + 1 && rdpei_server_handle_messages(ctx))
 			break;
 	}

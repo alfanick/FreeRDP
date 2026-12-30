@@ -80,6 +80,15 @@ def show(d):
           f'{d["quality"]}   {d["sent_kbps"]:,} kbps sent   {d["target_kbps"]:,}/{d["limit_kbps"]:,} kbps target/limit')
     print(f'RTT {d["rtt_ms"]} ms   frame ACK {d["ack_ms"]} ms   {d["pending_frames"]} in flight   '
           f'{d["queued_bytes"]:,} bytes queued   {d["pending_tiles"]} tiles to refine')
+    if d.get("input_pen"):
+        pressure = "varying" if d["pen_pressure_varies"] else "constant" if d["pen_pressure_samples"] else "unavailable"
+        fields = [f'Pen reports {d["input_pen"]}', f'strokes {d["pen_strokes"]}', f'pressure {pressure}',
+                  f'priority frames {d["pen_frames"]}', f'tiles {d["pen_tiles"]}']
+        if d["pen_frame_samples"]:
+            fields.append(f'p95 to capture {d["pen_capture_p95_ms"]} ms, frame {d["pen_frame_p95_ms"]} ms')
+        if d["pen_ack_samples"]:
+            fields.append(f'p95 to ACK {d["pen_ack_p95_ms"]} ms')
+        print("   ".join(fields))
     if "predictive" in d:
         print(f'Predictive {d["predictive"]}   effective {d["effective"]}   {d["activity"]}   '
               f'forecast queue {d["forecast_ms"]} ms   safe {d["safe_kbps"]:,} kbps   '

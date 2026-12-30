@@ -21,6 +21,23 @@ BOOL shadow_fit_size(rdpShadowClient* client, const rdpShadowSurface* surface, U
 const rdpShadowSurface* shadow_fit_render(rdpShadowClient* client, const rdpShadowSurface* surface);
 BOOL shadow_fit_cursor(rdpShadowClient* client, UINT32* x, UINT32* y);
 
+/* RDPEI can project the same canvas from its input geometry snapshot without
+ * waiting for a renderer that owns the surface pixels. */
+static inline RECTANGLE_16 shadow_fit_picture(RECTANGLE_16 source, UINT32 w, UINT32 h)
+{
+	const UINT32 sw = source.right - source.left;
+	const UINT32 sh = source.bottom - source.top;
+	UINT32 pw = w;
+	UINT32 ph = h;
+	if (sw * h > sh * w)
+		ph = MAX(1U, (w * sh + sw / 2) / sw);
+	else
+		pw = MAX(1U, (h * sw + sh / 2) / sh);
+	const UINT32 x = (w - pw) / 2;
+	const UINT32 y = (h - ph) / 2;
+	return (RECTANGLE_16){ (UINT16)x, (UINT16)y, (UINT16)(x + pw), (UINT16)(y + ph) };
+}
+
 /* Both directions include the first and last visible pixel. */
 static inline UINT32 shadow_fit_axis(UINT32 pixel, UINT32 from, UINT32 to)
 {

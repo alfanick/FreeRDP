@@ -163,13 +163,18 @@ static const struct
 	  "Wall time for a batch of tile analysis" },
 };
 
-/* Sound and capture workers increment independent scalar bins. A v1 exporter
+/* Channel and peer threads increment independent scalar bins. A v1 exporter
  * predating this feature ignores extra numbers in devices, but would reject
  * unknown top-level arrays and discard the rest of the server snapshot. */
 static const struct
 {
 	const char *key, *name, *help;
-} speaker_histograms[] = {
+} device_histograms[] = {
+	{ "pen_capture", "pen_input_to_capture_seconds", "Pen report to matching desktop capture" },
+	{ "pen_frame", "pen_input_to_frame_seconds",
+	  "Pen report to matching priority frame submission" },
+	{ "pen_ack", "pen_input_to_ack_seconds",
+	  "Pen report to matching priority frame acknowledgement" },
 	{ "speaker_wait", "speaker_queue_wait_seconds",
 	  "Time from speaker enqueue to processing with the channel lock" },
 	{ "speaker_gap", "speaker_submission_gap_seconds",
@@ -178,7 +183,7 @@ static const struct
 	  "Time to receive a matching speaker block confirmation" },
 };
 
-static bool valid_speaker_hist(json_object* devices, const char* prefix)
+static bool valid_device_hist(json_object* devices, const char* prefix)
 {
 	char key[64];
 	snprintf(key, sizeof(key), "%s_sum_ms", prefix);
@@ -231,8 +236,8 @@ static bool valid(json_object* s)
 	json_object* d = field(s, "devices");
 	if (!json_object_is_type(d, json_type_object))
 		return false;
-	for (size_t i = 0; i < LEN(speaker_histograms); i++)
-		if (!valid_speaker_hist(d, speaker_histograms[i].key))
+	for (size_t i = 0; i < LEN(device_histograms); i++)
+		if (!valid_device_hist(d, device_histograms[i].key))
 			return false;
 	json_object_object_foreach(d, name, value)
 	{
@@ -711,12 +716,12 @@ static void predictive(FILE* f, json_object* s, bool active)
 	                         { 0 } });
 }
 
-static void speaker(FILE* f, json_object* d, bool active)
+static void device_timings(FILE* f, json_object* d)
 {
-	for (size_t i = 0; i < LEN(speaker_histograms); i++)
+	for (size_t i = 0; i < LEN(device_histograms); i++)
 	{
-		const char* key = speaker_histograms[i].key;
-		const char* name = speaker_histograms[i].name;
+		const char* key = device_histograms[i].key;
+		const char* name = device_histograms[i].name;
 		char field_name[64];
 		snprintf(field_name, sizeof(field_name), "%s_sum_ms", key);
 		if (!field(d, field_name))
@@ -730,9 +735,12 @@ static void speaker(FILE* f, json_object* d, bool active)
 			count += num(d, field_name);
 			bins[j] = count;
 		}
-		histogram(f, name, speaker_histograms[i].help, bins, sum);
+		histogram(f, name, device_histograms[i].help, bins, sum);
 	}
+}
 
+static void speaker(FILE* f, json_object* d, bool active)
+{
 	/* Capture and queue lengths use 48 kHz source frames, even when the
 	 * negotiated wire format resamples stereo audio to another rate. */
 	static const struct field totals[] = {
@@ -785,6 +793,20 @@ static void speaker(FILE* f, json_object* d, bool active)
 
 static void devices(FILE* f, json_object* d, bool active)
 {
+	static const struct field pen[] = {
+		{ "pen_contacts", "pen_contact_samples_total", "Injected pen samples in contact", 1 },
+		{ "pen_strokes", "pen_strokes_total", "Pen contacts starting a stroke", 1 },
+		{ "pen_pressures", "pen_pressure_samples_total", "Contact samples with reported pressure",
+		  1 },
+		{ "pen_changes", "pen_pressure_changes_total",
+		  "Changes between successive reported contact pressures within a session", 1 },
+		{ "pen_frames", "pen_priority_frames_total", "Submitted pen priority frames", 1 },
+		{ "pen_tiles", "pen_priority_tiles_total", "Changed tiles selected along the pen path", 1 },
+		{ "pen_bytes", "pen_priority_bytes_total", "Encoded payload bytes in pen priority frames",
+		  1 },
+	};
+	emit_fields(f, d, pen, LEN(pen), true);
+	device_timings(f, d);
 	speaker(f, d, active);
 	bool first = true;
 	for (size_t i = 0; i < LEN(components); i++)

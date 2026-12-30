@@ -213,6 +213,8 @@ void shadow_performance_clear(rdpShadowEncoder* e)
 	p->sentCodecId = 0;
 	p->refining = FALSE;
 	memset(p->ackTimes, 0, sizeof(p->ackTimes));
+	memset(p->pen.ackStart, 0, sizeof(p->pen.ackStart));
+	p->pen.nextFrame = p->pen.frameInput = p->pen.frameTiles = 0;
 }
 
 void shadow_performance_close(rdpShadowEncoder* e)
@@ -310,7 +312,7 @@ static BOOL command(rdpShadowEncoder* e, const char* cmd)
 		{
 			if (p->activity.remaining)
 				e->gfxHeld = TRUE;
-			shadow_activity_clear(&p->activity);
+			shadow_activity_pause(&p->activity);
 		}
 		p->activity.nextDetail = 0;
 		shadow_device_set(&p->devices, SD_PRESSURE, 0);
@@ -559,6 +561,12 @@ static void control(rdpShadowEncoder* e)
 			count = (n > 0 && (size_t)n < left) ? count + n - 1 : 0;
 			if (count > 0)
 			{
+				const int extra =
+				    shadow_pen_status(out + count - 1, sizeof(out) - (size_t)count + 1, e);
+				count = extra > 0 ? count + extra - 1 : 0;
+			}
+			if (count > 0)
+			{
 				const int extra = shadow_scheduler_status(
 				    out + count - 1, sizeof(out) - (size_t)count + 1, &p->scheduler);
 				count = extra > 0 ? count + extra - 1 : 0;
@@ -643,10 +651,11 @@ void shadow_performance_tick(rdpShadowEncoder* e)
 		{
 			if (p->activity.remaining)
 				e->gfxHeld = TRUE;
-			shadow_activity_clear(&p->activity);
+			shadow_activity_pause(&p->activity);
 		}
 		const UINT32 level = p->predictive.pressure;
-		const BOOL interactive = now - p->activity.lastKey < 600 || now < p->activity.scrollUntil;
+		const BOOL interactive = now - p->activity.lastKey < 600 || now < p->activity.scrollUntil ||
+		                         shadow_pen_active(e, now);
 		const ShadowPredictiveLink* link =
 		    p->predictive.udpGfx ? &p->predictive.udp : &p->predictive.tcp;
 		shadow_playback_update(&p->playback, &p->devices, now, p->activity.lastKey,
@@ -777,6 +786,7 @@ void shadow_performance_ack(rdpShadowEncoder* e, UINT32 id, UINT32 depth)
 		{
 			p->ackMs = (UINT32)((p->ackMs * 3ULL + MIN(now - sent, 10000ULL) + 2) / 4);
 			shadow_latency_observe(&p->ackLatency, now - sent);
+			shadow_pen_ack(e, id, now);
 			const size_t slot = id % ARRAYSIZE(p->activity.ackId);
 			if (p->activity.ackStart[slot] && p->activity.ackId[slot] == id)
 			{
@@ -812,7 +822,8 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 		p->lastMotion = now;
 	}
 	ShadowActivity* a = &p->activity;
-	if (!p->refining && p->predictive.active)
+	const BOOL penFrame = p->pen.frameTiles != 0;
+	if (!p->refining && p->predictive.active && !penFrame)
 	{
 		if (a->urgent)
 		{
@@ -842,6 +853,7 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 	    (UINT64)pace *
 	        (p->predictive.active && now >= a->videoUntil && now >= a->scrollUntil ? 320u : 120u) /
 	        8000);
+	shadow_pen_sent(e, now);
 	p->frameBytes = 0;
 	p->lastFrame = now;
 	/* Recovery frames have their own timer. Account their actual bandwidth
@@ -850,19 +862,27 @@ void shadow_performance_sent(rdpShadowEncoder* e, UINT64 start)
 		return;
 	/* Accumulate deadlines in fps*ms to avoid rounding 30fps to 25fps. */
 	const UINT64 base = start * p->fps;
-	if (p->nextFrame + 1000 < base || p->nextFrame > base + 1000)
+	if (penFrame || p->nextFrame + 1000 < base || p->nextFrame > base + 1000)
 		p->nextFrame = base;
 	p->nextFrame += 1000;
+	/* Bulk tiles must not consume the next pen slot. A whole-frame-only
+	 * peer has no tile snapshot, so pace its fallback on the pen clock. */
+	if (penFrame || (!p->refining && !e->gfxSnapshotValid && shadow_pen_active(e, now)))
+		p->pen.nextFrame = start + 1000 / MAX(1u, p->maxFps);
 	if (!p->refining)
 		p->deadline = now + (p->quality == 2 ? 180 : p->quality == 1 ? 650 : 350);
 }
 
-BOOL shadow_performance_wait(rdpShadowEncoder* e)
+/* A pen can bypass byte debt, video pacing and the normal motion clock.
+ * Keep the queue guard shared. The caller also checks blocked output, VCM
+ * and maximum outstanding frames. Bulk work never borrows this exception. */
+static BOOL must_wait(rdpShadowEncoder* e, BOOL allowPen)
 {
 	ShadowPerformance* p = &e->perf;
-	if (!e->adaptive)
-		return FALSE;
 	const UINT64 now = GetTickCount64();
+	const BOOL pen = allowPen && shadow_pen_active(e, now);
+	if (!e->adaptive)
+		return pen && now < p->pen.nextFrame;
 	if (p->predictive.active)
 	{
 		const ShadowActivity* a = &p->activity;
@@ -875,6 +895,8 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 		const BOOL key = a->key && now - a->key < 250 && !a->bypass;
 		if (link->queued * 8ULL > safe * 40ULL && age < 120)
 			return TRUE;
+		if (pen)
+			return now < p->pen.nextFrame;
 		if (key && age >= 5)
 			return FALSE;
 		/* A coalesced pointer may pass video pacing and background byte
@@ -914,13 +936,28 @@ BOOL shadow_performance_wait(rdpShadowEncoder* e)
 		return p->byteDebt > (age + grace) * safe / 8 || (now + 1) * p->fps < p->nextFrame;
 	}
 	const UINT32 grace = p->quality == 2 ? 180 : 100;
+	if (p->queued > e->targetBitrate / 40 && now - p->lastFrame < grace)
+		return TRUE;
+	if (pen)
+		return now < p->pen.nextFrame;
 	const UINT64 credit = (now - p->debtTime + 50) * e->targetBitrate / 8000;
-	return p->byteDebt > credit || (now + 1) * p->fps < p->nextFrame ||
-	       (p->queued > e->targetBitrate / 40 && now - p->lastFrame < grace);
+	return p->byteDebt > credit || (now + 1) * p->fps < p->nextFrame;
+}
+
+BOOL shadow_performance_wait(rdpShadowEncoder* e)
+{
+	return must_wait(e, TRUE);
+}
+
+BOOL shadow_performance_bulk_wait(rdpShadowEncoder* e)
+{
+	return must_wait(e, FALSE);
 }
 
 UINT32 shadow_performance_level(rdpShadowEncoder* e, UINT32 count)
 {
+	if (e->perf.pen.frameTiles)
+		return 0;
 	if (count <= 16 && (!e->perf.predictive.active || !e->perf.activity.remaining))
 		return 0;
 	const ShadowPerformance* p = &e->perf;

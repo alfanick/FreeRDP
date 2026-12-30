@@ -106,7 +106,7 @@ static BOOL shadow_input_key_is_down(const rdpShadowClient* client, size_t index
 
 /* rdpShadowServer::keysHeld counts the clients holding each key, so that no client thread needs
  * to walk server->clients: a capture thread may hold that list's lock while it waits for the
- * client thread to take a frame. Guarded by server->lock, which nothing else takes. */
+ * client thread to take a frame. Guarded by the short-lived input lock, server->lock. */
 
 /* Marks the key as pressed or released by this client. */
 static void shadow_input_key_mark(rdpShadowClient* client, size_t index, BOOL down)
@@ -387,6 +387,16 @@ void shadow_input_map_point(rdpShadowClient* client, UINT16* x, UINT16* y)
 		*y = inside ? (UINT16)v : UINT16_MAX;
 		return;
 	}
+	const rdpSettings* settings = client->context.settings;
+	if (!settings || !client->encoder)
+		return;
+	shadow_input_map_grid(client, x, y, freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+	                      freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+}
+
+void shadow_input_map_grid(rdpShadowClient* client, UINT16* x, UINT16* y, UINT32 targetWidth,
+                           UINT32 targetHeight)
+{
 	const rdpShadowEncoder* encoder = client->encoder;
 	if (!encoder)
 		return;
@@ -395,11 +405,8 @@ void shadow_input_map_point(rdpShadowClient* client, UINT16* x, UINT16* y)
 	const UINT32 height = client->dynamicPeer ? grid >> 16 : encoder->inputHeight;
 	if (!width || !height)
 		return;
-	const rdpSettings* settings = client->context.settings;
-	*x = shadow_input_map_axis(*x, width,
-	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth));
-	*y = shadow_input_map_axis(*y, height,
-	                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+	*x = shadow_input_map_axis(*x, width, targetWidth);
+	*y = shadow_input_map_axis(*y, height, targetHeight);
 }
 
 WINPR_ATTR_NODISCARD

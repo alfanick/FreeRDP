@@ -60,6 +60,7 @@ struct portal_input
 	size_t head, count;
 	BOOL reset;
 	RECTANGLE_16 touchContent;
+	UINT32 desktopWidth, desktopHeight;
 	BOOL allowPen, allowTouch;
 
 	/* Only accessed on the session owner thread. */
@@ -266,6 +267,8 @@ static BOOL touch_geometry(rdpShadowSubsystem* sub, ShadowTouchGeometry* g)
 	pthread_mutex_lock(&input->mutex);
 	g->pen = input->allowPen && pen && strcmp(pen, "1") == 0;
 	g->content = input->touchContent;
+	g->desktopWidth = input->desktopWidth;
+	g->desktopHeight = input->desktopHeight;
 	const BOOL touch = input->allowTouch;
 	pthread_mutex_unlock(&input->mutex);
 	g->width = g->content.right - g->content.left;
@@ -972,6 +975,8 @@ void portal_input_set_layout(PortalShadow* shadow, const PortalShadow* head)
 	const PortalStream* stream = portal_session_stream(head->session);
 	pthread_mutex_lock(&input->mutex);
 	input->touchContent = head->content;
+	input->desktopWidth = head->paddedWidth;
+	input->desktopHeight = head->paddedHeight;
 	input->allowPen = stream->singleOutput;
 	input->allowTouch = (stream->devices & PORTAL_TOUCH) != 0;
 	pthread_mutex_unlock(&input->mutex);

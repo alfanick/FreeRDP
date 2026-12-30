@@ -1255,6 +1255,9 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 		}
 #endif
 		rdpShadowServer* server = subsystem->common.server;
+		EnterCriticalSection(&server->lock);
+		subsystem->inputGeometry = (ShadowTouchGeometry){ 0 };
+		LeaveCriticalSection(&server->lock);
 		XLockDisplay(subsystem->display);
 		EnterCriticalSection(&server->surface->lock);
 		EnterCriticalSection(&server->lobby->lock);
@@ -1284,6 +1287,7 @@ static BOOL x11_shadow_check_resize(x11ShadowSubsystem* subsystem)
 
 		subsystem->width = (UINT32)attr.width;
 		subsystem->height = (UINT32)attr.height;
+		x11_publish_input_geometry(subsystem);
 
 		virtualScreen->left = 0;
 		virtualScreen->top = 0;
@@ -1938,6 +1942,7 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 	DWORD dwInterval = 0;
 	UINT64 frameTime = 0;
 	UINT64 nextPointerCapture = 0;
+	UINT64 nextPenCapture = 0, penUntil = 0;
 	HANDLE events[32];
 	wMessage message;
 	wMessagePipe* MsgPipe = nullptr;
@@ -1974,7 +1979,15 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 					subsystem->queryFocus = TRUE;
 					continue;
 				}
-				if (message.id == SHADOW_MSG_IN_POINTER_WAKE_ID)
+				if (message.id == SHADOW_MSG_IN_PEN_WAKE_ID)
+				{
+					/* A native pointer can move locally, but brush pixels always
+					 * need capture. Allow a second chance for delayed application paint. */
+					const UINT64 now = GetTickCount64();
+					penUntil = now + 36;
+					frameTime = MIN(frameTime, MAX(nextPenCapture, now + 2));
+				}
+				else if (message.id == SHADOW_MSG_IN_POINTER_WAKE_ID)
 				{
 					/* Coalesce moves at the latest server position. Native RDP
 					 * pointers do not need an extra desktop capture. */
@@ -1985,8 +1998,7 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 					}
 					continue;
 				}
-				const int rc = x11_shadow_subsystem_process_message(subsystem, &message);
-				if (rc < 0)
+				else if (x11_shadow_subsystem_process_message(subsystem, &message) < 0)
 					break;
 			}
 		}
@@ -1995,10 +2007,12 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 		if (!x11_shadow_drain_events(subsystem, readable))
 			break;
 
-		if ((status == WAIT_TIMEOUT) || (GetTickCount64() > frameTime))
+		if ((status == WAIT_TIMEOUT) || (GetTickCount64() >= frameTime))
 		{
 			BOOL failed = FALSE;
 			nextPointerCapture = GetTickCount64() + 16;
+			if (GetTickCount64() < penUntil)
+				nextPenCapture = nextPointerCapture;
 #ifdef WITH_SHADOW_XRANDR
 			EnterCriticalSection(&subsystem->layoutLock);
 			if (x11_validate_head(subsystem) && x11_shadow_check_resize(subsystem))
@@ -2015,6 +2029,8 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 			dwInterval = 1000 / subsystem->common.captureFrameRate;
 			/* Drop missed deadlines instead of repeatedly capturing stale frames. */
 			frameTime = MAX(frameTime + dwInterval, GetTickCount64());
+			if (nextPenCapture < penUntil && GetTickCount64() < penUntil)
+				frameTime = MIN(frameTime, nextPenCapture);
 		}
 	}
 
@@ -2288,6 +2304,7 @@ static int x11_shadow_subsystem_init(rdpShadowSubsystem* sub)
 
 	if (!x11_shadow_set_geometry(subsystem))
 		goto fail;
+	x11_publish_input_geometry(subsystem);
 	subsystem->format = (ImageByteOrder(subsystem->display) == LSBFirst) ? PIXEL_FORMAT_BGRA32
 	                                                                     : PIXEL_FORMAT_ARGB32;
 

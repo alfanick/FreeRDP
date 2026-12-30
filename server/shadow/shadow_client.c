@@ -893,7 +893,12 @@ static BOOL shadow_client_suppress_output(rdpContext* context, BYTE allow, const
 
 	WINPR_ASSERT(client);
 
-	client->suppressOutput = !(allow);
+	/* The pen worker tests this flag while publishing a capture hint. */
+	EnterCriticalSection(&client->lock);
+	client->suppressOutput = !allow;
+	LeaveCriticalSection(&client->lock);
+	if (!allow)
+		shadow_pen_reset(client);
 	const char* trace = getenv("FREERDP_SHADOW_ROTATION_TRACE");
 	if (client->dynamicPeer && trace && strcmp(trace, "1") == 0)
 		WLog_INFO(TAG, "Dynamic output %s", allow ? "resumed" : "suspended");
@@ -1996,6 +2001,9 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	const BOOL valid = enc->gfxSnapshotValid && enc->gfxSnapshotWidth == width &&
 	                   enc->gfxSnapshotHeight == height && enc->gfxSnapshotStep == stride;
 	ShadowActivity* a = &enc->perf.activity;
+	ShadowPen* pen = &enc->perf.pen;
+	const UINT64 now = GetTickCount64();
+	const BOOL drawing = valid && shadow_pen_active(enc, now);
 	const BOOL keyPending =
 	    enc->perf.predictive.active && a->key && !a->bypass && GetTickCount64() - a->key < 250;
 	/* A copy mutates the reference before encoding its corrections. Keep
@@ -2004,7 +2012,7 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	                      (GetTickCount64() - a->lastKey < 250 || damage->left > a->anchor.right ||
 	                       damage->right < a->anchor.left || damage->top > a->anchor.bottom ||
 	                       damage->bottom < a->anchor.top);
-	const BOOL moved = !keyPending && !tracking && valid && gfx->SurfaceToSurface &&
+	const BOOL moved = !drawing && !keyPending && !tracking && valid && gfx->SurfaceToSurface &&
 	                   !getenv("FREERDP_SHADOW_NO_MOVE") &&
 	                   shadow_rfx_plan_move(enc, data, stride, damage, &move, &destination);
 	if (valid)
@@ -2014,7 +2022,25 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 		bounds.top = damage->top;
 		bounds.bottom = damage->bottom;
 	}
-	if (shadow_rfx_plan_tiles(enc, data, stride, &bounds, width, height, &tiles, &count) < 0)
+	BOOL unexamined = FALSE;
+	if (drawing)
+	{
+		count = shadow_pen_plan(enc, data, damage, now, &tiles, &unexamined);
+		const UINT64 last = shadow_device_gauge(&enc->perf.devices, SD_PEN_LAST);
+		if (!count &&
+		    (shadow_performance_bulk_wait(enc) ||
+		     (!keyPending && now - a->lastScene < 100 && (last > now || now - last < 20))))
+		{
+			/* This capture may predate application paint. Never spend a
+			 * pen pacing exception on unrelated damage. */
+			a->remaining = TRUE;
+			a->nextBulk = now + 16;
+			shadow_client_mark_invalid(client, 1, damage);
+			return TRUE;
+		}
+	}
+	if (!count &&
+	    shadow_rfx_plan_tiles(enc, data, stride, &bounds, width, height, &tiles, &count) < 0)
 		goto out;
 	if (!count && !moved)
 	{
@@ -2024,25 +2050,49 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 	}
 
 	enc->perf.codec = progressive ? "Progressive" : "RemoteFX";
-	shadow_activity_observe(enc, data, stride, tiles, count, moved);
-	if (valid && enc->perf.predictive.active && enc->gfxSnapshotValid &&
-	    freerdp_settings_get_bool(client->context.settings, FreeRDP_GfxPlanar))
+	UINT16 chosen = count;
+	if (pen->frameTiles)
 	{
-		const UINT16 chosen = shadow_activity_select(enc, tiles, count, moved);
-		if (chosen > a->pointerTiles && keyPending && a->captured >= a->key)
-			a->bypass = TRUE;
-		a->remaining = chosen < count;
-		if (a->remaining)
-			shadow_client_mark_invalid(client, 1, damage);
-		if (!chosen && !moved)
+		/* No heuristic, prediction budget or Planar requirement. One small
+		 * frame contains the stroke and any displaced embedded pointer. */
+		chosen = shadow_activity_pointer(a, tiles, count, pen->frameTiles);
+		a->nextBulk = now + 16;
+		if (shadow_activity_grid(a, width, height))
 		{
-			ok = TRUE;
-			goto out;
+			for (UINT16 i = 0; i < chosen; i++)
+			{
+				const size_t idx = (tiles[i].y / 64u) * a->columns + tiles[i].x / 64u;
+				a->regions[idx].changed = a->captured;
+				a->regions[idx].ui = 0;
+			}
 		}
-		count = chosen;
 	}
 	else
-		a->remaining = FALSE;
+	{
+		shadow_activity_observe(enc, data, stride, tiles, count, moved);
+		if (valid && enc->perf.predictive.active && enc->gfxSnapshotValid &&
+		    freerdp_settings_get_bool(client->context.settings, FreeRDP_GfxPlanar))
+		{
+			chosen = shadow_activity_select(enc, tiles, count, moved);
+			if (chosen > a->pointerTiles && keyPending && a->captured >= a->key)
+				a->bypass = TRUE;
+		}
+		if (drawing && chosen > SHADOW_PEN_BATCH && !a->urgent)
+		{
+			const UINT16 prefix = shadow_activity_pointer(a, tiles, chosen, 0);
+			chosen = MAX(prefix, SHADOW_PEN_BATCH);
+			a->nextBulk = now + 16;
+		}
+	}
+	a->remaining = unexamined || chosen < count;
+	if (a->remaining)
+		shadow_client_mark_invalid(client, 1, damage);
+	if (!chosen && !moved)
+	{
+		ok = TRUE;
+		goto out;
+	}
+	count = chosen;
 	const UINT32 level = shadow_performance_level(enc, count);
 	RDPGFX_START_FRAME_PDU first = *start;
 	RDPGFX_END_FRAME_PDU last = *end;
@@ -2123,15 +2173,12 @@ static BOOL shadow_client_send_tiles(rdpShadowClient* client, const BYTE* data, 
 		enc->perf.sentCodecId = cmd->codecId;
 	enc->perf.frameBytes += cmd->length;
 	shadow_rfx_commit_tiles(enc, data, stride, all, original, cmd->length);
-	/* Only a completed frame can advance the embedded cursor reference. */
-	a->sentPointer = a->pointer;
-	a->sentGeneration = a->pointerGeneration;
 	if (a->pointerTiles)
 	{
 		a->pointerSent = GetTickCount64();
 		a->pointerFrames++;
 	}
-	if (!a->pointerOnly && !a->urgent)
+	if (!pen->frameTiles && !a->pointerOnly && !a->urgent)
 		a->lastScene = GetTickCount64();
 	if (!enc->tileLogged)
 	{
@@ -2586,7 +2633,8 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 
 #endif
 	const BOOL useRfx = freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0);
-	if (encoder->adaptive && !client->server->shareSubRect &&
+	if ((encoder->adaptive || shadow_device_counter(&encoder->perf.devices, SD_INPUT_PEN)) &&
+	    !client->server->shareSubRect &&
 	    (useRfx || freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive)))
 		return shadow_client_send_tiles(client, pSrcData, nSrcStep, SrcFormat, srcWidth, srcHeight,
 		                                !useRfx, damage, &cmd, &cmdstart, &cmdend);
@@ -3313,12 +3361,15 @@ static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATU
 			 * buffer also used for idle detail. Once consumed, never access
 			 * the live surface again during this round. */
 			ShadowPerformance* perf = &client->encoder->perf;
+			perf->pen.frameInput = perf->pen.frameTiles = 0;
 			perf->activity.urgent = FALSE;
 			perf->activity.pointerTiles = 0;
 			perf->activity.pointerOnly = FALSE;
 			const BOOL overlay = output == surface && !server->shareSubRect && fullframegfx;
-			perf->activity.pointerGeneration = overlay ? surface->cursorGeneration : 0;
-			perf->activity.pointer = overlay ? surface->cursorBounds : (RECTANGLE_16){ 0 };
+			const UINT64 cursorGeneration = overlay ? surface->cursorGeneration : 0;
+			const RECTANGLE_16 cursorBounds = overlay ? surface->cursorBounds : (RECTANGLE_16){ 0 };
+			perf->activity.pointerGeneration = cursorGeneration;
+			perf->activity.pointer = cursorBounds;
 			perf->activity.captured = surface->capturedAt;
 			perf->activity.focus = (output == surface) ? surface->focusBounds : (RECTANGLE_16){ 0 };
 			const UINT16 sw = (UINT16)(surfaceRect.right - surfaceRect.left);
@@ -3338,11 +3389,12 @@ static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATU
 				const BOOL stable = !perf->forceRefresh && !client->first_frame && last &&
 				                    perf->width == sw && perf->height == sh &&
 				                    perf->stride == nSrcStep;
+				const BOOL drawing = shadow_pen_active(client->encoder, now);
 				if (stable && !perf->videoFailed &&
 				    freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive) &&
-				    !getenv("FREERDP_SHADOW_NO_MOVE") &&
-				    (perf->scrollUntil > now ||
-				     shadow_rfx_is_scroll(pSrcData, last, nSrcStep, &damage)))
+				    (drawing || perf->scrollUntil > now ||
+				     (!getenv("FREERDP_SHADOW_NO_MOVE") &&
+				      shadow_rfx_is_scroll(pSrcData, last, nSrcStep, &damage))))
 				{
 					if (!perf->scrollUntil)
 					{
@@ -3352,6 +3404,11 @@ static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATU
 							progressive_invalidate(client->encoder->progressive, nullptr);
 						if (shadow_rfx_seed(client->encoder, last, nSrcStep, sw, sh))
 						{
+							for (size_t i = 0; i < perf->activity.count; i++)
+							{
+								perf->activity.regions[i].exact = 0;
+								perf->activity.regions[i].lastPen = 0;
+							}
 							perf->scrollUntil = now + 500;
 							if (perf->dirty)
 							{
@@ -3411,7 +3468,13 @@ static BOOL shadow_client_surface_pass(rdpShadowClient* client, SHADOW_GFX_STATU
 				WTSVirtualChannelManagerSetGraphicsPacing(client->vcm, 0);
 			sent = ret && !perf->deferred && before != client->encoder->frameId;
 			if (sent)
+			{
+				/* A pen frame can immediately follow a video frame. Track the last
+				 * delivered cursor across codecs and mandatory keyframes. */
+				perf->activity.sentPointer = cursorBounds;
+				perf->activity.sentGeneration = cursorGeneration;
 				shadow_performance_sent(client->encoder, start);
+			}
 		}
 		else
 		{
@@ -3744,7 +3807,7 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 			{
 				shadow_device_adjust(&devices->gauges[SD_SPEAKER_QUEUE_FRAMES],
 				                     -(LONG64)msg->nFrames);
-				shadow_speaker_observe(devices, SD_SPEAKER_WAIT, GetTickCount64() - message->time);
+				shadow_device_observe(devices, SD_SPEAKER_WAIT, GetTickCount64() - message->time);
 			}
 
 			/* Samples that arrive before the client agreed on a format (or when it
@@ -4264,14 +4327,21 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		                   : enc->perf.predictive.active && enc->perf.activity.regions
 		                       ? enc->perf.activity.nextDetail
 		                       : enc->perf.deadline;
-		DWORD timeout =
-		    enc->gfxHeld || enc->perf.deferred ||
-		            (enc->perf.activity.remaining &&
-		             GetTickCount64() >= enc->perf.activity.nextBulk) ||
-		            (enc->perf.pending && GetTickCount64() >= due && !client->suppressOutput)
-		        ? 4
-		    : enc->adaptive && client->activated ? 80
-		                                         : INFINITE;
+		const UINT64 tick = GetTickCount64();
+		const BOOL penActive = shadow_pen_active(enc, tick);
+		DWORD timeout = enc->adaptive && client->activated ? 80 : INFINITE;
+		if (enc->gfxHeld || perf->deferred ||
+		    (perf->pending && tick >= due && !client->suppressOutput && !penActive))
+			timeout = 4;
+		/* Revisit omitted damage even when no further desktop event arrives.
+		 * Coalesce attempts until the earliest allowed send time. */
+		if (perf->activity.remaining && !client->suppressOutput)
+		{
+			const UINT64 bulk = perf->activity.nextBulk;
+			timeout = MIN(timeout, bulk > tick ? (DWORD)MIN(bulk - tick, 80u) : 4u);
+		}
+		if (penActive)
+			timeout = MIN(timeout, SHADOW_PEN_TAIL_MS);
 		if (WTSVirtualChannelManagerGraphicsPending(client->vcm))
 			timeout = MIN(timeout, 4u);
 		if (client->rdpsnd)
@@ -4329,8 +4399,11 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 
 		const BOOL cpuBusy = perf->scheduler.pressure >= SS_BUSY;
 		const BOOL resuming = perf->handoff.tiles != nullptr;
-		const BOOL earlyInput =
-		    (perf->predictive.active || cpuBusy || resuming) && client->activated;
+		BOOL earlyInput = perf->predictive.active || cpuBusy || resuming;
+#ifdef WITH_SHADOW_TOUCH
+		earlyInput |= touch != nullptr;
+#endif
+		earlyInput = earlyInput && client->activated;
 		const UINT64 passStart = cpuBusy ? GetTickCount64() : 0;
 		WINPR_ASSERT(peer->CheckFileDescriptor);
 		if (earlyInput && !peer->CheckFileDescriptor(peer))

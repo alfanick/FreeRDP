@@ -69,8 +69,20 @@ def speaker_sample():
     return snap
 
 
-def scheduler_sample():
+def pen_sample():
     snap = speaker_sample()
+    d = snap["devices"]
+    d.update(input_pen=231, pen_contacts=219, pen_strokes=4, pen_pressures=218,
+             pen_changes=96, pen_frames=102, pen_tiles=203, pen_bytes=12346)
+    for key, index, elapsed in (("pen_capture", 2, 5), ("pen_frame", 4, 14), ("pen_ack", 6, 29)):
+        for i in range(14):
+            d[f"{key}_{i}"] = 100 if i == index else 0
+        d[key + "_sum_ms"] = 100 * elapsed
+    return snap
+
+
+def scheduler_sample():
+    snap = pen_sample()
     snap.update(scheduler_enabled=True, scheduler_pressure=2, scheduler_recovering=True,
                 scheduler_eligible_cpus=4, scheduler_physical_cores=2, scheduler_quota_milli=1500,
                 scheduler_cpu_weight=100, scheduler_worker_limit=1, scheduler_role_mask=3,
@@ -320,6 +332,49 @@ class Telemetry(unittest.TestCase):
             show({k: v for k, v in status.items() if not k.startswith("scheduler_")})
         self.assertNotIn("CPU scheduling", out.getvalue())
 
+    def test_pen_status(self):
+        show = runpy.run_path(str(ROOT / "server/shadow/tools/rdpctl"))["show"]
+        status = dict(scheduler_sample(), target_fps=30, target_kbps=12000, sent_kbps=10000,
+                      queued_bytes=0, pending_frames=1, pending_tiles=2, ack_ms=33,
+                      speaker_format=0, mic_format=0, camera_bytes=0, gfx_version=1, wire_codec_id=1,
+                      input_pen=2, pen_strokes=1, pen_pressure_varies=False, pen_pressure_samples=0,
+                      pen_frames=1, pen_tiles=4, pen_frame_samples=0, pen_ack_samples=0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show(status)
+        self.assertIn("Pen reports 2   strokes 1   pressure unavailable", out.getvalue())
+        self.assertNotIn("p95 to", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            show(dict(status, pen_pressure_samples=2, pen_pressure_varies=True, pen_frame_samples=1,
+                      pen_ack_samples=1, pen_capture_p95_ms=4, pen_frame_p95_ms=7, pen_ack_p95_ms=15))
+        self.assertIn("pressure varying", out.getvalue())
+        self.assertIn("p95 to capture 4 ms, frame 7 ms   p95 to ACK 15 ms", out.getvalue())
+
+    def test_pen(self):
+        with self.start():
+            wait_for(self.sock.exists)
+            self.send(sample())
+            self.assertNotIn("console_rdp_pen_", self.metrics("console_rdp_sessions_active 1"))
+            snap = pen_sample()
+            for invalid in (dict(pen_frame_0=1), dict(pen_ack_sum_ms=3),
+                            dict(snap["devices"], pen_capture_2=-1)):
+                self.send(dict(snap, devices=invalid))
+            self.metrics("console_rdp_exporter_collection_errors_total 3")
+            self.send(snap)
+            body = self.metrics("console_rdp_pen_strokes_total 4")
+            for line in ("contact_samples_total 219", "pressure_samples_total 218",
+                         "pressure_changes_total 96", "priority_frames_total 102",
+                         "priority_tiles_total 203", "priority_bytes_total 12346",
+                         'input_to_capture_seconds_bucket{le="0.005"} 100',
+                         'input_to_frame_seconds_bucket{le="0.01"} 0',
+                         'input_to_frame_seconds_bucket{le="0.016"} 100',
+                         "input_to_frame_seconds_sum 1.400", "input_to_ack_seconds_count 100"):
+                self.assertIn("console_rdp_pen_" + line + "\n", body)
+            subprocess.run([ARGS.promtool, "check", "metrics"], input=body, text=True, check=True)
+            self.send(dict(snap, active=0, disconnects=3))
+            idle = self.metrics("console_rdp_sessions_active 0")
+            self.assertIn("console_rdp_pen_strokes_total 4", idle)
+            self.assertIn("console_rdp_pen_input_to_ack_seconds_count 100", idle)
+
     def test_speaker(self):
         with self.start():
             wait_for(self.sock.exists)
@@ -481,6 +536,7 @@ scrape_configs:
                 self.send(scheduler_sample())
                 query = ('console_rdp_frames_per_second{service="console-rdp",host="desktop",site="lab"} '
                          'and (console_rdp_speaker_queue_wait_seconds_count == 5) '
+                         'and (console_rdp_pen_input_to_frame_seconds_count == 100) '
                          'and (console_rdp_scheduler_quota_cores == 1.5)')
                 code, _, body = fetch(port, "/api/v1/query?" + urlencode(dict(query=query)))
                 if code == 200:

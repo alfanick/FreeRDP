@@ -69,6 +69,11 @@ extern "C"
 	                          const RECTANGLE_16* damage, RDPGFX_SURFACE_TO_SURFACE_PDU* move,
 	                          RDPGFX_POINT16* destination);
 
+	/* Probe one cell of an existing snapshot without scanning the rest of the damage. */
+	WINPR_ATTR_NODISCARD
+	BOOL shadow_rfx_probe_tile(const rdpShadowEncoder* encoder, const BYTE* data, UINT32 col,
+	                           UINT32 row, RFX_RECT* tile);
+
 	/* Return the list of tiles (RFX_RECT, surface absolute coordinates) below
 	 * cmd whose content differs from the last encoded snapshot. rects is
 	 * allocated here and freed by the caller. Returns 0 on success and <0 on

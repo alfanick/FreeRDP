@@ -76,7 +76,7 @@ static void rdpsnd_audio_sent(RdpsndServerContext* context, UINT32 bytes)
 	const UINT64 gap = now - last;
 	const AUDIO_FORMAT* format = &context->client_formats[context->selected_client_format];
 	const UINT64 expected = format->wFormatTag == WAVE_FORMAT_AAC_MS ? 40 : 20;
-	shadow_speaker_observe(devices, SD_SPEAKER_GAP, gap);
+	shadow_device_observe(devices, SD_SPEAKER_GAP, gap);
 	if (gap > expected + 10)
 	{
 		shadow_device_add(devices, SD_SPEAKER_LATE, 1);
@@ -101,7 +101,7 @@ static UINT rdpsnd_confirm(RdpsndServerContext* context, BYTE block, UINT16 stam
 		return CHANNEL_RC_OK;
 	playback->sent[block] = 0;
 	ShadowDeviceMetrics* devices = &playback->client->encoder->perf.devices;
-	shadow_speaker_observe(devices, SD_SPEAKER_CONFIRM, now - sent);
+	shadow_device_observe(devices, SD_SPEAKER_CONFIRM, now - sent);
 	shadow_device_set(devices, SD_SPEAKER_CONFIRM_MS, now - sent);
 	shadow_device_set(devices, SD_SPEAKER_CONFIRM_AT, now);
 	return CHANNEL_RC_OK;

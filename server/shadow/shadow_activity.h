@@ -8,7 +8,7 @@
 
 typedef struct
 {
-	UINT64 changed;
+	UINT64 changed, lastPen;
 	BYTE motion, ui, exact, fill;
 } ShadowRegion;
 
@@ -50,11 +50,13 @@ static inline BOOL shadow_solid_tile(const BYTE* src, UINT32 stride, UINT32 w, U
 
 const char* shadow_activity_name(const ShadowActivity* a, UINT64 now);
 void shadow_activity_clear(ShadowActivity* a);
+void shadow_activity_pause(ShadowActivity* a);
 BOOL shadow_activity_grid(ShadowActivity* a, UINT32 width, UINT32 height);
 void shadow_activity_observe(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
                              const RFX_RECT* tiles, UINT16 count, BOOL moved);
 const BYTE* shadow_activity_filter(rdpShadowEncoder* e, const BYTE* src, UINT32 step,
                                    const RFX_RECT* tiles, UINT16 count);
 UINT16 shadow_activity_select(rdpShadowEncoder* e, RFX_RECT* tiles, UINT16 count, BOOL moved);
+UINT16 shadow_activity_pointer(ShadowActivity* a, RFX_RECT* tiles, UINT16 count, UINT16 prefix);
 void shadow_activity_feedback(rdpShadowEncoder* e, UINT64 bytes, UINT64 now);
 #endif

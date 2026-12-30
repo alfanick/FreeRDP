@@ -85,7 +85,7 @@ console_rdp_setup() (
     set -euo pipefail
     umask 077
     readonly fingerprint=F74988044310FCCBF47A968253D3BEA044B61822
-    readonly version=0.8.3
+    readonly version=0.9.0
     if [[ ${1:-} == --version ]]; then
         printf '%s\n' "$version"
         exit

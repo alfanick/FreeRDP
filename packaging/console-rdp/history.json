@@ -1,4 +1,9 @@
 [
+  {"version": "0.9.0", "date": "2026-12-30", "migration": [], "changes": [
+    "Prioritize pen input and send changed tiles around the tip and recent stroke before background updates.",
+    "Show pen pressure, stroke and tile counts, and time to capture, frame submission and acknowledgement in rdpctl and Prometheus.",
+    "Include optional GIMP ink and eraser presets in the source archive for testing pressure and tilt."
+  ]},
   {"version": "0.8.3", "date": "2026-12-29", "migration": [], "changes": [
     "Release the FUSE helper and socket for each redirected drive session so they no longer accumulate across reconnects.",
     "Recover disconnected mounts after a server crash even when the drive shortcut is disabled."

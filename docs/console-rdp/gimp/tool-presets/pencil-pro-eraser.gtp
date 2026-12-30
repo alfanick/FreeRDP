@@ -1,0 +1,24 @@
+# GIMP tool preset file
+
+(icon-name "gimp-tool-eraser")
+(name "Pencil Pro Eraser")
+(tool-options "GimpEraserOptions"
+    (tool "gimp-eraser-tool")
+    (brush "2. Hardness 100")
+    (dynamics "Pressure Size")
+    (dynamics-enabled yes)
+    (brush-size 96)
+    (brush-aspect-ratio 0)
+    (brush-spacing 0.05)
+    (brush-hardness 1)
+    (brush-force 0.5))
+(use-fg-bg no)
+(use-opacity-paint-mode no)
+(use-brush yes)
+(use-dynamics yes)
+(use-gradient no)
+(use-pattern no)
+(use-palette no)
+(use-font no)
+
+# end of GIMP tool preset file

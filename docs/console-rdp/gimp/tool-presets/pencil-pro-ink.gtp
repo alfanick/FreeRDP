@@ -1,0 +1,24 @@
+# GIMP tool preset file
+
+(icon-name "gimp-tool-paintbrush")
+(name "Pencil Pro Ink")
+(tool-options "GimpPaintOptions"
+    (tool "gimp-paintbrush-tool")
+    (brush "Pencil Pro Ink")
+    (dynamics "Pencil Pro Pressure + Tilt")
+    (dynamics-enabled yes)
+    (brush-size 109)
+    (brush-aspect-ratio 1.894736791911878)
+    (brush-spacing 0.05)
+    (brush-hardness 0.82)
+    (brush-force 0.5))
+(use-fg-bg no)
+(use-opacity-paint-mode no)
+(use-brush yes)
+(use-dynamics yes)
+(use-gradient no)
+(use-pattern no)
+(use-palette no)
+(use-font no)
+
+# end of GIMP tool preset file

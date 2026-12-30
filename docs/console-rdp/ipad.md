@@ -42,6 +42,22 @@ For the tested iPad profile, choose **2752 × 1976 with pointer correction**. On
 
 Hyprland supports keyboard, pointer and optional clipboard text. Touch and pen are unavailable there. On other supported desktops, touch and pen require RDPEI in the client. On Wayland, look for `touch=1` in `console-rdp status`. Pen is a separate opt-in for a single monitor and requires `/dev/uinput` access. On X11, both touch and pen use `/dev/uinput`. Pointer and keyboard input remain available independently.
 
+## Check Apple Pencil in GIMP
+
+1. Connect with pen redirection enabled. Run `rdpctl watch` on Linux, then hover and touch the canvas. The **Pen reports** line appears when the server receives usable pen input.
+2. In GIMP, check that **FreeRDP Pen stylus** is in **Screen** mode under **Input Devices**. On a blank image choose Paintbrush, a round brush and **Pressure Size** dynamics. If your usual dynamics use tilt alone, increasing pressure may have no visible effect.
+3. Draw lightly, press harder, then make a fast diagonal and two separate dots. Look for **pressure varying**, increasing stroke and tile counts, the expected change in brush width and clean gaps between strokes. Repeat with a moving window or video alongside the canvas.
+
+For a tilt test, try the [optional GIMP 3.2 presets](gimp/). With GIMP closed, copy the files from `brushes`, `dynamics` and `tool-presets` into the corresponding personal folders listed under **Preferences → Folders**. On a native Linux installation these are usually under `~/.config/GIMP/3.2/`. Console RDP leaves these folders alone.
+
+Open **Windows → Dockable Dialogs → Tool Presets**. Use the **Pencil tip** to select **Pencil Pro Ink**. GIMP remembers tools per device and can restore the old round brush if you select the new one with a mouse. Press harder for a wider, darker stroke. Make two dabs at the same pressure, leaning the Pencil sideways and then forward. The oval should turn if the client sends tilt.
+
+Select **Pencil Pro Eraser** with the tip and erase across the stroke, then select **Pencil Pro Ink** again. This works even when the client sends no eraser gesture. The eraser uses pressure to control its size. It clears to transparency on a layer with alpha and to the background color on an opaque layer.
+
+Use `rdpctl status --json` to compare `input_pen`, `input_pointer` and `input_touch`. If only the pointer or touch count increases, check the client's pen support and the Linux input device. A mouse event cannot supply a missing pen pressure value. If pen reports arrive but `pen_pressure_samples` stays zero during contact, the client supplied no pressure. A count with `pen_pressure_varies=false` means the server has seen only one pressure level so far.
+
+[Pen priority](adaptive-graphics.md#drawing-with-a-pen) applies automatically. The frame and acknowledgement times start at the server. Use the iPad itself to judge how closely the brush follows the tip.
+
 ## Check a connection
 
 Run `rdpctl watch` on Linux while moving a window. In the [0.1.0 mobile test](compare.md#one-wi-fi-to-5g-handover), Windows App used TCP and Progressive graphics while Linux decoded the iPad camera in hardware. The desktop and camera choose codecs independently.

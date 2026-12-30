@@ -74,7 +74,7 @@ The comparison covers the [X11 Shadow server](https://github.com/FreeRDP/FreeRDP
 | Transport | Experimental server UDP, Soft-Sync and network measurements | Pins UDP to the TCP listener’s interface and the client’s IP. Moves graphics and eligible media channels, reports traffic by channel and uses TCP on a quick retry after tunnel loss. |
 | Hardware | FFmpeg and optional hardware acceleration | Adds low-latency VAAPI upload and bitrate control for compatible AVC420 and HEVC420 encoders. Can decode redirected H.264 and MJPEG camera frames via VAAPI. |
 | Live controls | Startup settings | [rdpctl](server/shadow/tools/rdpctl) shows negotiated codecs, changes quality, bandwidth and frame rate during a session, and sets the next connection’s codec preference. |
-| Touch and pen | Pointer and keyboard control | RDPEI touch through the Wayland portal or X11 uinput. Optional pen via uinput. |
+| Touch and pen | Pointer and keyboard control | RDPEI touch through the Wayland portal or X11 uinput. Optional pen via uinput. [Drawing](docs/console-rdp/ipad.md#check-apple-pencil-in-gimp) prioritizes changed tiles at the tip and along recent strokes. |
 | Clipboard | No X11 text bridge | Bidirectional CLIPRDR Unicode text, with opt-in HTML, RTF and PNG or DIB images. Wayland needs the Clipboard portal and permission. X11 PRIMARY and file lists stay separate. |
 | Client files | No X11 drive mount | RDPDR drives mounted through FUSE 3 for the connection, with separate read-only and read/write modes. |
 | Sound | No X11 desktop playback capture | Sends the default output monitor using RDPSND. Negotiates compressed or PCM playback, prefers the dynamic channel and falls back to static audio. |
